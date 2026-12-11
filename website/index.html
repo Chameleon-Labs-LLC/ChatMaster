@@ -638,13 +638,13 @@ python main.py --scope guild   <span class="c"># or override it: guild | global<
   const read = $('read'), pings = $('pings');
   const axis = (pos, neg) => (pos.some(k => keys.has(k)) ? 1 : 0) - (neg.some(k => keys.has(k)) ? 1 : 0);
   function stepExplore(dt, t) {
-    let tf = axis(['w', 'arrowup'], ['s', 'arrowdown']) + stick.f;
+    let tf = axis(['w'], ['s']) + stick.f;
     const ts = axis(['d'], ['a']) + stick.s, tu = axis(['e', ' '], ['q', 'c']) + stick.u;
-    const turn = axis(['arrowright'], ['arrowleft']);
-    if (tf || ts || tu || turn) lastInput = t; else if (on && t - lastInput > 6000) tf = 0.16;   // idle: drift on
+    const turn = axis(['arrowright'], ['arrowleft']), tilt = axis(['arrowdown'], ['arrowup']);
+    if (tf || ts || tu || turn || tilt) lastInput = t; else if (on && t - lastInput > 6000) tf = 0.16;   // idle: drift on
     const sp = keys.has('shift') ? 24 : 10, k = Math.min(1, dt * 5);
     vel.f += (clamp(tf, -1, 1) * sp - vel.f) * k; vel.s += (clamp(ts, -1, 1) * sp - vel.s) * k; vel.u += (clamp(tu, -1, 1) * sp * 0.6 - vel.u) * k;
-    cam.yaw += turn * 1.5 * dt;
+    cam.yaw += turn * 1.5 * dt; cam.pitch = clamp(cam.pitch + tilt * 1.2 * dt, -1.2, 1.2);
     const s = Math.sin(cam.yaw), c = Math.cos(cam.yaw);
     cam.x += (s * vel.f + c * vel.s) * dt; cam.z += (c * vel.f - s * vel.s) * dt;
     cam.y = clamp(cam.y - vel.u * dt, CEIL + 1.2, FLOOR - 0.9);
@@ -685,6 +685,8 @@ python main.py --scope guild   <span class="c"># or override it: guild | global<
     if (ev.key === 'Escape') { setExplore(false); return; }
     if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
     const k = ev.key.toLowerCase();
+    // Space on a focused control (Exit, Hide tips) keeps its native job
+    if (k === ' ' && ev.target.closest && ev.target.closest('button, a, input, select, textarea')) return;
     if (GAME_KEYS.has(k)) { keys.add(k); if (k !== 'shift') ev.preventDefault(); }
   });
   addEventListener('keyup', (ev) => keys.delete(ev.key.toLowerCase()));

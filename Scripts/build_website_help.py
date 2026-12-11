@@ -136,10 +136,13 @@ def markdown_to_html(source: str, guide_ids: set[str]) -> tuple[str, str]:
         stripped = line.strip()
         if not stripped:
             i += 1
-        elif stripped.startswith("```"):
+        elif m := re.match(r"`{3,}|~{3,}", stripped):
+            # A fence closes only on a line of the same character, at least as long as the opener.
+            fence = m.group(0)
+            closing = re.compile(re.escape(fence[0]) + "{" + str(len(fence)) + r",}\s*$")
             i += 1
             code = []
-            while i < len(lines) and not lines[i].strip().startswith("```"):
+            while i < len(lines) and not closing.match(lines[i].strip()):
                 code.append(lines[i])
                 i += 1
             i += 1
@@ -174,12 +177,13 @@ def markdown_to_html(source: str, guide_ids: set[str]) -> tuple[str, str]:
             tag = "ol" if m.group(1)[0].isdigit() else "ul"
             pattern = r"\d+\.\s+(.*)" if tag == "ol" else r"[-*]\s+(.*)"
             items = []
+            base = len(line) - len(line.lstrip())  # the list's own indent; deeper lines continue an item
             while i < len(lines):
                 cur = lines[i].strip()
                 item = re.match(pattern, cur)
-                if item and not lines[i].startswith("  "):
+                if item and len(lines[i]) - len(lines[i].lstrip()) < base + 2:
                     items.append(item.group(1))
-                elif cur and items and lines[i].startswith("  ") and not cur.startswith("```"):
+                elif cur and items and len(lines[i]) - len(lines[i].lstrip()) >= base + 2 and not re.match(r"```|~~~", cur):
                     items[-1] += "<br>" if re.match(r"([-*]|\d+\.)\s+", cur) else " "
                     items[-1] += cur
                 else:
@@ -194,7 +198,7 @@ def markdown_to_html(source: str, guide_ids: set[str]) -> tuple[str, str]:
             out.append(f"<blockquote><p>{inline(' '.join(quote))}</p></blockquote>")
         else:
             para = []
-            while i < len(lines) and lines[i].strip() and not re.match(r"(```|#{1,6}\s|\||>|-{3,}$|([-*]|\d+\.)\s)", lines[i].strip()):
+            while i < len(lines) and lines[i].strip() and not re.match(r"(```|~~~|#{1,6}\s|\||>|-{3,}$|([-*]|\d+\.)\s)", lines[i].strip()):
                 para.append(lines[i].strip())
                 i += 1
             out.append(f"<p>{inline(' '.join(para))}</p>")
