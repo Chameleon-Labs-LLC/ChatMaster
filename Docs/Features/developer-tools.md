@@ -2,7 +2,7 @@
 
 ## Overview
 
-ChatMaster includes tools built for developers -- index GitHub repositories for AI-powered code search, receive alerts from external software via a REST API, and create GitHub issues directly from Discord. These features let you integrate your development workflow with your Discord server without leaving the conversation.
+ChatMaster includes tools built for developers -- index GitHub repositories for AI-powered code search and create GitHub issues directly from Discord. These features let you integrate your development workflow with your Discord server without leaving the conversation.
 
 ## Features
 
@@ -66,181 +66,6 @@ Once a repository is indexed, you can ask the AI questions about it by mentionin
 ```
 
 You do not need to use any special syntax or commands -- just mention the repository name naturally and the AI handles the rest. If the repo is indexed, the AI will search it. If not, it will let you know.
-
----
-
-### Alert API
-
-The Alert API is a REST endpoint that lets any external software send alerts to your Discord DMs. Use it for monitoring alerts, CI/CD notifications, IoT devices, cron job results, or anything else that can make an HTTP request.
-
-#### Getting Started
-
-**1. Register for an API key:**
-```
-/alert_api register name:my-server expires_days:90
-```
-Your API key and secret are sent to you via DM. Save the secret immediately -- it is only shown once.
-
-**2. Test the integration:**
-```
-/alert_api test
-```
-This sends a test alert to your DMs to verify everything is working.
-
-**3. View your keys:**
-```
-/alert_api keys
-```
-
-**4. View recent alerts:**
-```
-/alert_api history
-/alert_api history limit:20
-```
-
-**5. Revoke a key:**
-```
-/alert_api revoke key_name:my-server
-```
-
-#### Alert Sharing
-
-Share your alerts with teammates so they receive the same notifications you do.
-
-**Share alerts with someone:**
-```
-/alert_api share user:@teammate
-/alert_api share user:@ops services:web-server,database
-```
-You can optionally limit the share to specific services. The other user can unsubscribe at any time.
-
-**View who you are sharing with:**
-```
-/alert_api shares
-```
-
-**Stop sharing with someone:**
-```
-/alert_api unshare user:@teammate
-```
-
-**View alerts shared with you:**
-```
-/alert_api subscriptions
-```
-
-**Pause or resume a subscription:**
-```
-/alert_api unsubscribe subscription_id:123
-/alert_api resubscribe subscription_id:123
-```
-
-**Configure which priority levels you receive from a subscription:**
-```
-/alert_api config subscription_id:123 priorities:P1,P2
-```
-
-#### Priority Levels
-
-| Priority | Severity | Use For |
-|----------|----------|---------|
-| P1 | Critical | Production down, data loss |
-| P2 | High | Major degradation, service impaired |
-| P3 | Medium | Minor issues, warnings |
-| P4 | Low | Informational, routine notifications |
-
-Alerts are delivered as color-coded Discord embeds (red for P1, orange for P2, yellow for P3, cyan for P4).
-
-#### Sending Alerts via the REST API
-
-Any software that can make HTTP requests can send alerts. The API uses HMAC-SHA256 signed requests for security.
-
-**Endpoint:**
-```
-POST http://your-chatmaster-server:8080/api/v1/alert
-```
-
-**Required headers:**
-```
-X-API-Key: cm_your_api_key
-X-Timestamp: <unix_timestamp>
-X-Signature: <hmac_sha256_signature>
-Content-Type: application/json
-```
-
-**Request body:**
-```json
-{
-    "service": "my-app",
-    "priority": "P2",
-    "title": "Alert Title",
-    "message": "Detailed alert message (max 2000 characters)",
-    "source": "my-app-name",
-    "details": {
-        "host": "server01.example.com",
-        "error_type": "timeout",
-        "any_custom_field": "any value"
-    }
-}
-```
-
-The `service`, `priority`, and `title` fields are required. The `source` and `details` fields are optional. Any key-value pairs in `details` are displayed in the Discord embed.
-
-**Python example:**
-```python
-import hmac, hashlib, time, json, requests
-
-API_KEY = "cm_your_api_key"
-API_SECRET = "your_secret_here"
-ENDPOINT = "http://your-chatmaster-server:8080/api/v1/alert"
-
-def send_alert(service, title, message, priority="P3", details=None):
-    timestamp = str(int(time.time()))
-    payload = {"service": service, "priority": priority,
-               "title": title, "message": message}
-    if details:
-        payload["details"] = details
-
-    body = json.dumps(payload)
-    signature = hmac.new(
-        API_SECRET.encode(),
-        f"{timestamp}.{body}".encode(),
-        hashlib.sha256
-    ).hexdigest()
-
-    return requests.post(ENDPOINT, data=body, headers={
-        "Content-Type": "application/json",
-        "X-API-Key": API_KEY,
-        "X-Timestamp": timestamp,
-        "X-Signature": signature,
-    }).json()
-
-# Examples:
-send_alert("backup", "Backup Complete", "Nightly backup finished", "P4")
-send_alert("payments", "Payment Failures", "Stripe returning 500s", "P1",
-           details={"error_count": 47, "affected_users": 12})
-```
-
-**Bash/cURL example:**
-```bash
-TIMESTAMP=$(date +%s)
-BODY='{"service":"cron","priority":"P2","title":"Disk Low","message":"Less than 10% free"}'
-SIGNATURE=$(echo -n "${TIMESTAMP}.${BODY}" | openssl dgst -sha256 -hmac "$API_SECRET" | cut -d' ' -f2)
-
-curl -X POST "$ENDPOINT" \
-    -H "Content-Type: application/json" \
-    -H "X-API-Key: $API_KEY" \
-    -H "X-Timestamp: $TIMESTAMP" \
-    -H "X-Signature: $SIGNATURE" \
-    -d "$BODY"
-```
-
-**Health check (no authentication required):**
-```
-GET http://your-chatmaster-server:8080/api/v1/health
-```
-
-The API includes multi-tier rate limiting, alert deduplication (suppresses identical alerts within a configurable window), and timestamp validation (requests must be within 5 minutes of server time).
 
 ---
 
@@ -321,20 +146,8 @@ A: You need moderator or admin permissions to use `/repo index`. Regular users c
 **Q: Can I index private GitHub repositories?**
 A: Yes, but a server admin must first add the repository to the bot's allowlist in the configuration file. Public repositories can be indexed without any allowlist entry.
 
-**Q: How quickly do Alert API messages arrive?**
-A: Alerts are delivered as Discord DMs almost instantly. The API includes deduplication, so identical alerts within the configured window (default: 60 minutes) are suppressed to prevent spam.
-
-**Q: What happens if my DMs are disabled when an alert fires?**
-A: The alert is logged in history but the DM delivery fails. Enable DMs from server members in your Discord privacy settings (User Settings > Privacy & Safety) to receive alerts.
-
-**Q: Can I limit my API key to specific services?**
-A: Yes. When registering a key, you can restrict it to only accept alerts from named services. Alerts from other services will be rejected.
-
 **Q: How do I report a bug if I am not sure which project it belongs to?**
 A: Use `/report` without a project, or describe it conversationally to the bot. The AI will help categorize it, and you can confirm before submission.
 
 **Q: Can I attach screenshots to AI-powered reports?**
 A: Screenshots are supported with the `/report project` slash command. For AI conversation-based reports, describe the visual issue in text -- the slash command is better for screenshot-heavy reports.
-
-**Q: Is the Alert API free?**
-A: The Alert API is free to use on the Chameleon Labs Discord server. Join at https://discord.gg/chameleonlabs to get started.
