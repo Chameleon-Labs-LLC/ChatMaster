@@ -1,0 +1,466 @@
+# ChatMaster Video Script - Admin & Moderator Features
+
+**Target Duration:** 15-20 minutes
+**Audience:** Server administrators and moderators
+**Prerequisites:** Appropriate Discord permissions on your server (see below)
+
+> **Discord Permission Requirements:**
+> - **Admin commands** require the **Administrator** permission on your Discord server.
+> - **Moderator commands** require **Manage Roles** and/or **Manage Channels** permissions.
+> - Available permissions vary by guild/server configuration. Contact your server owner if you need access.
+
+---
+
+## INTRODUCTION (30 seconds)
+**[Screen: Discord Server Overview]**
+
+> "Welcome to ChatMaster's admin and moderator features tour. This video covers all administrative commands for managing your BBS-style Discord server. Make sure you have Manage Roles and Manage Channels permissions to follow along."
+
+---
+
+## SECTION 1: MODERATION & ADMINISTRATION (3 minutes)
+
+### 1.1 Channel Exclusion Management
+**[Screen: Text channel with bot active]**
+
+> "Let's start with channel management. Sometimes you want the bot silent in specific channels."
+
+**Commands to demonstrate:**
+```
+/exclude_channel
+```
+- Show bot stops responding to mentions
+- Try mentioning bot - no response
+
+```
+/include_channel
+```
+- Re-enable bot responses
+- Mention bot - gets response
+
+```
+/list_excluded_channels
+```
+- Show all excluded channels
+
+```
+/list_included_channels
+```
+- Show all LLM-enabled channels organized by category
+
+```
+/channel group_context mode:on
+```
+- (Moderator) Two people chat in the channel; mention the bot and ask about what the other person said
+- The bot follows the group conversation instead of treating each person separately
+- `mode:off` turns it back off; `mode:status` shows the current state
+
+**Note:** *Pause after each command to show the result*
+
+---
+
+### 1.2 Broadcasting Messages
+**[Screen: General channel]**
+
+> "Need to reach everyone? Use the wall command - a classic Unix-style broadcast."
+
+**Commands to demonstrate:**
+```
+/wall message:'Server maintenance in 10 minutes - please save your work!'
+```
+- Show message appears prominently in channel
+- Explain requires Manage Roles permission
+
+### 1.3 Rebuilding a Repository Index (moderator)
+```
+/repo index repo_url:owner/repo rebuild:True
+```
+- Re-clones the repository and rebuilds its index from the current content
+- Use it when the Access field of `/repo status` (or `/repo index`) reads "Treated as private: the indexed commit is not public on GitHub" (the result the last visibility check recorded, for example after a force-push), or when a search or file read was refused with advice to rebuild
+
+---
+
+## SECTION 2: KEY MANAGEMENT SYSTEM (4 minutes)
+
+### 2.1 Understanding Keys
+**[Screen: Show keys documentation or overview]**
+
+> "ChatMaster uses a capability key system inspired by Major BBS. Keys grant temporary or permanent permissions to users."
+
+### 2.2 Granting Keys
+**[Screen: User profile visible]**
+
+> "Let's grant some keys to a user."
+
+**Commands to demonstrate:**
+```
+/key_grant user:@TestUser key:invite_all
+```
+- Explain: Permanent, unlimited uses
+
+```
+/key_grant user:@TestUser key:channel_invite uses:5 minutes:1440
+```
+- Explain: 5 uses, expires in 24 hours
+
+```
+/key_grant user:@TestUser key:noai
+```
+- Explain: Special key that denies LLM access
+
+### 2.3 Listing and Revoking Keys
+**Commands to demonstrate:**
+```
+/key_list user:@TestUser
+```
+- Show guild and global keys
+
+```
+/key_revoke user:@TestUser key:channel_invite
+```
+- Remove the temporary key
+
+---
+
+## SECTION 3: CHANNEL KEY PROTECTION (3 minutes)
+
+### 3.1 Protecting Channels with Keys
+**[Screen: Private or VIP channel]**
+
+> "You can protect channels by requiring users to have specific keys."
+
+**Commands to demonstrate:**
+```
+/channel_require_key channel:#vip-lounge key:vip_access
+```
+- Show channel is now protected
+
+### 3.2 User Perspective
+**[Screen: Switch to regular user view]**
+
+```
+/channel_check_access channel:#vip-lounge
+```
+- Show user doesn't have access
+
+```
+/join_channel channel:#vip-lounge
+```
+- Show failure without key
+
+**[Switch back to admin]**
+```
+/key_grant user:@TestUser key:vip_access
+```
+
+**[Switch back to user]**
+```
+/join_channel channel:#vip-lounge
+```
+- Success! User can now access
+
+### 3.3 Removing Protection
+**[Screen: Admin view]**
+```
+/channel_remove_requirement channel:#vip-lounge
+```
+- Channel returns to normal permissions
+
+---
+
+## SECTION 4: REPORTS MANAGEMENT (3 minutes)
+
+### 4.1 Viewing Reports
+**[Screen: Show channel for reports]**
+
+> "ChatMaster includes a built-in bug and feature tracking system."
+
+**Commands to demonstrate:**
+```
+/reports_list
+```
+- Show all recent reports with stats
+
+```
+/reports_list category:Error status:Open
+```
+- Filter by category and status
+
+```
+/reports_list order:Newest
+```
+- Sort by different criteria
+
+### 4.2 Exporting Reports
+**Commands to demonstrate:**
+```
+/reports_doc
+```
+- Generate markdown document of all reports
+
+```
+/reports_doc category:Suggestion status:Open limit:50
+```
+- Filtered export
+
+**Note:** *Show the generated document file*
+
+### 4.3 GitHub Issue Caps and Auto-Investigation (Admin)
+**Commands to demonstrate:**
+```
+/report_admin caps
+/report_admin caps per_user:5 per_server:25
+```
+- View or set how many GitHub issues reports can file per 24 hours (0 = unlimited). Over a cap, the report is still saved and in a server the bot tries to DM admins who follow report alerts (`/reports alerts`). Reports sent in DMs have only the per-user cap.
+
+```
+/report_admin edit_repo name:ImageAI investigate:false
+```
+- Stop automatic investigation for one project: its new issues carry `[skip-agent]`. Project names that share the same GitHub repo are all affected.
+
+---
+
+## SECTION 5: ASSET MANAGEMENT (2 minutes)
+
+### 5.1 Uploading Assets
+**[Screen: Have ANSI art file ready]**
+
+> "Assets are versioned files like ANSI art or SVG graphics that can be reused."
+
+**Commands to demonstrate:**
+```
+/asset_upload name:rrose file:[attach rose.ans] type:ansi
+```
+- Upload first version
+
+```
+/asset_upload name:rrose file:[attach rose_v2.ans] type:ansi note:Fixed colors
+```
+- Upload new version with note
+
+### 5.2 Asset Information and Sending
+**Commands to demonstrate:**
+```
+/asset_info name:rrose type:ansi
+```
+- Show version history with notes
+
+```
+/asset_send name:rrose type:ansi target:@TestUser
+```
+- Send asset to channel, optionally mention user
+
+---
+
+## SECTION 6: NEWS MANAGEMENT (2 minutes)
+
+### 6.1 Creating News Items
+**[Screen: General channel]**
+
+> "Manage server announcements with the news system."
+
+**Commands to demonstrate:**
+```
+/news_edit
+```
+- Modal opens for creating news
+- Fill in: Title, Body, Author, Pinned (yes/no)
+- Submit and show news ID
+
+### 6.2 Editing and Deleting News
+**Commands to demonstrate:**
+```
+/news_edit news_id:1
+```
+- Edit existing news item
+
+```
+/news
+```
+- Show news as users see it
+
+```
+/news_delete news_id:2
+```
+- Remove a news item
+
+---
+
+## SECTION 7: LLM MONITORING (3 minutes)
+
+### 7.1 User LLM Statistics
+**[Screen: User with chat history]**
+
+> "Monitor AI usage across your server."
+
+**Commands to demonstrate:**
+```
+/llm_stats
+```
+- Show global summary and top users
+
+```
+/llm_stats user:@TestUser
+```
+- Show specific user stats
+
+### 7.2 LLM History
+**Commands to demonstrate:**
+```
+/llm_history user:@TestUser limit:20
+```
+- View recent AI conversations
+
+```
+/llm_history user:@TestUser start:2025-01-01 end:2025-01-31
+```
+- Filter by date range
+
+### 7.3 Exporting History
+**Commands to demonstrate:**
+```
+/llm_history_csv user:@TestUser limit:1000
+```
+- Export to CSV file
+- Show the file download
+
+---
+
+## SECTION 8: MULTI-LLM CONFIGURATION (2 minutes)
+
+### 8.1 Channel Configuration
+**[Screen: Multi-LLM enabled channel]**
+
+> "Configure multi-personality AI conversations."
+
+**Commands to demonstrate:**
+```
+/multi_llm_list channel:#ai-chat
+```
+- Show configured personalities
+
+```
+/configure_channel max_rounds:5 compression_threshold:15
+```
+- Adjust conversation limits
+
+### 8.2 Personality Management
+**Level:** moderator/admin. **Who can change what:** a moderator can edit,
+delete or restore only **this server's** personalities. Shared personalities,
+which every server uses, can be changed only by the bot owner. A moderator who
+picks a shared one in `/personality edit` is offered a **Copy to this server**
+button, and then edits the server's copy. `/llm upgrade` follows the same rule.
+`<name>` below is a personality this server owns.
+
+**Commands to demonstrate:**
+```
+/personality show personality:<name>
+```
+- View full personality details
+
+```
+/personality edit personality:<name> description:Grumpy BBS admin temperature:0.8
+```
+- Edit personality settings (this server's personalities only)
+
+```
+/personality edit personality:<shared name>
+```
+- Shows "not found, or not yours to edit" and the **Copy to this server** button
+
+```
+/personality delete personality:<name>
+/personality restore personality_id:<ID from the delete message>
+```
+- Soft-delete and restore (this server's personalities only)
+
+```
+/personality show personality:<name>
+```
+- Verify changes
+
+---
+
+## SECTION 9: PRIVATE CHANNEL MANAGEMENT (1 minute)
+
+### 9.1 Channel Ownership Transfer
+**[Screen: Private channel]**
+
+**Commands to demonstrate:**
+```
+/reclaim channel:#private-olduser new_owner:@NewUser
+```
+- Transfer channel ownership
+- Show new owner gains full permissions
+
+---
+
+## SECTION 10: UTILITY COMMANDS (1 minute)
+
+### 10.1 Help System
+**Commands to demonstrate:**
+```
+/help
+```
+- Show links to online documentation at docs.chameleonlabs.ai
+
+```
+/help_inline
+```
+- Show full inline help overview in Discord
+
+---
+
+## CONCLUSION (30 seconds)
+**[Screen: Server overview]**
+
+> "You've now seen all the administrative features of ChatMaster. The key management system provides fine-grained access control, reports help track issues, and the LLM monitoring keeps your AI usage transparent. Check the user features video to see what your members experience."
+
+**[End screen with links]**
+- Documentation: Link to docs
+- GitHub: Repository link
+- Discord: Support server invite
+
+---
+
+## FILMING NOTES
+
+**Pacing:**
+- Keep transitions smooth
+- Allow 2-3 seconds after each command execution
+- Show results clearly before moving on
+
+**Screen Setup:**
+- Use 1920x1080 resolution
+- Discord in light mode for better visibility
+- Zoom to 110% for better text readability
+- Close unnecessary channels/DMs
+
+**Voice Notes:**
+- Speak clearly and at moderate pace
+- Emphasize command names
+- Explain "why" not just "what"
+
+**Post-Production:**
+- Add command overlays for clarity
+- Timestamp chapters in description
+- Add captions for accessibility
+
+---
+
+## CHAPTER MARKERS (for YouTube description)
+
+```
+0:00 - Introduction
+0:30 - Channel Management
+3:30 - Key Management System
+7:30 - Channel Key Protection
+10:30 - Reports Management
+13:30 - Asset Management
+15:30 - News Management
+17:30 - LLM Monitoring & History
+20:30 - Multi-LLM Configuration
+22:30 - Private Channel Management
+23:30 - Utility Commands
+24:30 - Conclusion
+```

@@ -1,0 +1,10 @@
+# Changes to these paths change what the scans and reviewers do (Docs/agent-guide.md, 7.2).
+/.github/             @lelandg
+/Scripts/githooks/    @lelandg
+/.gitleaksignore      @lelandg
+/.gitleaks.toml       @lelandg
+/.npmrc               @lelandg
+/.coderabbit.yaml     @lelandg
+/.greptile/           @lelandg
+osv-scanner.toml      @lelandg
+/.snyk                @lelandg

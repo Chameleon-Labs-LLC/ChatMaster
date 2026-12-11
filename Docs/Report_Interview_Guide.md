@@ -1,0 +1,288 @@
+# Report Interview Guide
+
+The Report Interview feature provides a guided, multi-message experience for creating detailed bug reports and feature requests. Instead of cramming everything into one message, you can have a natural conversation with the bot.
+
+## When to Use Interview Mode
+
+Use the interview when:
+- Your issue is complex and needs multiple details
+- You have screenshots or files to attach
+- You're not sure how to describe the problem
+- You want AI assistance structuring your report
+
+For quick, simple reports, see the [AI Report User Guide](AI_Report_User_Guide.md).
+
+## Starting an Interview
+
+### Method 1: Slash Command
+```
+/report start project:ChatMaster category:Error
+```
+
+Both parameters are optional - the bot will ask if you don't provide them.
+
+### Method 2: Natural Conversation
+If the bot detects you're uncertain or need help, it may offer interview mode:
+```
+You: @ChatMaster I think I found a bug but I'm not sure how to explain it
+Bot: Would you like me to guide you through creating a report? [Start Interview] [No Thanks]
+```
+
+## The Interview Flow
+
+```
+1. Start ──> 2. Describe ──> 3. Add Details ──> 4. Preview ──> 5. Submit
+                  ↑              │
+                  └──────────────┘
+                   (iterate until done)
+```
+
+### Step 1: Start
+The bot acknowledges and asks for initial information:
+```
+Bot: Let's create a report for ChatMaster (Error).
+     What's happening? Describe the issue in your own words.
+```
+
+### Step 2: Describe (Natural Language)
+Just describe your issue naturally:
+```
+You: The search feature isn't working right. When I search for usernames
+     it shows no results even though I know the user exists.
+```
+
+The bot extracts:
+- **Title**: Search feature not finding existing usernames
+- **Description**: Your full description
+- **Category fields** (for errors: steps to reproduce, expected vs actual)
+
+### Step 3: Add Details
+The bot asks follow-up questions based on what's missing:
+```
+Bot: Got it! Can you tell me:
+     - What steps lead to this issue?
+     - What did you expect to happen?
+```
+
+You can also attach files at any time:
+```
+You: Here's a screenshot [attach image]
+Bot: 📎 Got it! I see a search box with "testuser" entered showing "No results found"
+```
+
+### Step 4: Preview
+When you have enough info, say "done" and review:
+```
+You: done
+Bot: Here's your report preview:
+
+     **Project:** ChatMaster
+     **Category:** Error
+     **Title:** Search feature not finding existing usernames
+     **Description:** ...
+
+     [Submit] [Edit] [Save Draft] [Cancel]
+```
+
+### Step 5: Submit or Save
+- **Submit** - Creates the GitHub issue
+- **Edit** - Continue adding information
+- **Save Draft** - Save for later (see Pausing below)
+- **Cancel** - Discard the draft
+
+## Pausing and Resuming
+
+### Pause the Interview
+
+**Method 1: Chat keyword**
+```
+You: pause
+Bot: 💾 Draft Saved! Your draft has been saved. You can:
+     • /report resume - Continue where you left off
+     • /report preview - See your current draft
+     • /report abandon - Delete this draft
+```
+
+**Method 2: Slash command**
+```
+/report pause
+```
+
+**Method 3: Button**
+Say "done" to see the preview, then click **Save Draft**.
+
+### Resume Later
+```
+/report resume
+```
+Shows your draft and what's still needed.
+
+### Other Keywords That Work
+| Say This | What Happens |
+|----------|--------------|
+| `pause` or `save for later` | Saves draft, shows resume instructions |
+| `preview` | Shows current draft without submitting |
+| `done`, `submit`, `file it` | Shows submit preview with buttons |
+| `cancel` or `abandon` | Deletes the draft |
+
+## Managing Drafts
+
+### List Your Drafts
+```
+/report drafts
+```
+
+### Preview Current Draft
+```
+/report preview
+```
+
+### Delete a Draft
+```
+/report abandon
+```
+Or with a specific draft ID:
+```
+/report abandon draft_id:123
+```
+
+## Attaching Files
+
+Attach images or files at any point during the interview:
+
+```
+You: Here's what I see [attach screenshot.png]
+Bot: 📎 Got it! [AI-generated description of the image]
+```
+
+**Supported formats:**
+- Images: PNG, JPEG, GIF, WebP (max 20MB)
+- Documents: PDF, text files, code files (max 10MB)
+
+The AI automatically describes images for the GitHub issue.
+
+## Interview Commands Reference
+
+| Command | Description |
+|---------|-------------|
+| `/report start [project] [category]` | Begin a new interview |
+| `/report resume` | Continue your active draft |
+| `/report preview` | Show current draft state |
+| `/report pause` | Save draft and pause |
+| `/report drafts` | List your saved drafts |
+| `/report abandon [draft_id]` | Delete a draft |
+| `/report from-thread [thread] <project>` | Convert thread to issue (moderator) |
+
+## Tips for Effective Interviews
+
+### Be Conversational
+You don't need to format anything special. Just describe:
+```
+You: So I was trying to search for my friend's username and it just
+     showed nothing. I tried different variations of the name but
+     same result. This worked fine last week.
+```
+
+### One Issue Per Interview
+Don't combine multiple bugs. If you discover a second issue:
+```
+You: Actually that's a separate issue. Let me finish this one first.
+     [complete current report]
+
+/report start
+You: Now for the other issue...
+```
+
+### Attach Early
+If you have a screenshot, attach it with your first message:
+```
+You: The button is misaligned [attach screenshot]
+```
+
+### Use Keywords for Precision
+If the AI misunderstands something:
+```
+You: title: The exact title I want
+     description: My specific description here
+```
+
+## Thread-to-Issue Conversion (Moderators)
+
+Convert an existing discussion thread into a structured report:
+
+```
+/report from-thread thread:#bug-discussion project:ChatMaster
+```
+
+The bot:
+1. Reads the thread history
+2. Synthesizes key points
+3. Credits all contributors
+4. Creates a structured GitHub issue
+
+## Auto-Save Behavior
+
+Your interview progress is **automatically saved** as you chat. If you:
+- Close Discord
+- Get disconnected
+- Walk away
+
+Your draft is preserved. Use `/report resume` to continue.
+
+## Comparison: Interview vs Quick Report
+
+| Feature | Interview Mode | Quick Report |
+|---------|---------------|--------------|
+| **Messages** | Multiple back-and-forth | Single message |
+| **AI Guidance** | Asks follow-up questions | Extracts from your message |
+| **File Attachments** | Add anytime during chat | Describe in text |
+| **Pause/Resume** | Yes, draft saved | No draft |
+| **Best For** | Complex issues, uncertain users | Quick, clear reports |
+
+**Quick Report Example:**
+```
+@ChatMaster quick error for CM. Login fails. Clicking login does nothing.
+```
+
+**Interview Example:**
+```
+/report start project:ChatMaster category:Error
+[multi-message conversation]
+```
+
+## Troubleshooting
+
+### "No active draft found"
+You don't have an interview in progress. Start one:
+```
+/report start
+```
+
+### Bot doesn't respond to my messages
+Make sure you:
+- Started with `/report start` or accepted the interview offer
+- Are in the same server where you started
+- Mention the bot if continuing a paused interview
+
+### Draft has wrong information
+Just correct it in your next message:
+```
+You: Actually the title should be "Search fails for special characters"
+```
+
+Or use the keyword:
+```
+You: title: Search fails for special characters
+```
+
+### Want to start over
+```
+/report abandon
+/report start
+```
+
+---
+
+*See also: [AI Report User Guide](AI_Report_User_Guide.md) for quick single-message reports*
+
+*Last Updated: 2026-01-31*

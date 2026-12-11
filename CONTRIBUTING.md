@@ -9,7 +9,7 @@ Open an issue. Say what you expected, what happened, and how to reproduce it. Fo
 ## Making a change
 
 1. Fork the repository and create a branch from `main`.
-2. Install gitleaks and the hooks ([docs/security-setup.md, step 2](docs/security-setup.md#2-pre-commit-hook-gitleaks-fails-closed)):
+2. Install gitleaks and the hooks ([Docs/security-setup.md, step 2](Docs/security-setup.md#2-pre-commit-hook-gitleaks-fails-closed)):
 
    ```bash
    git config core.hooksPath Scripts/githooks
@@ -35,9 +35,9 @@ CI runs the security scans, the hook tests and shellcheck on every pull request.
 - Never commit a secret, even a test one that looks real. The pre-commit hook will stop most, not all.
 - Don't use `git commit --no-verify`, and don't add a `.gitleaksignore` entry or `gitleaks:allow` comment just to get past a check. If you think a finding is a false positive, say so in the PR.
 - Pin GitHub Actions to a full commit SHA with the version in a comment, as the existing workflows do.
-- Never use the `pull_request_target` trigger ([why](docs/security-setup.md#8-never-pull_request_target)).
+- Never use the `pull_request_target` trigger ([why](Docs/security-setup.md#8-never-pull_request_target)).
 - The hooks must run under plain POSIX `sh` on Linux, WSL and Git Bash.
 
 ## License
 
-By contributing, you agree that your contributions are licensed under the [MIT License](LICENSE).
+By contributing, you agree that your contributions are licensed under the [Apache License 2.0](LICENSE).
