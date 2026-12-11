@@ -208,24 +208,19 @@ pip-wheel-metadata/
 *_ui.py
 *_rc.py
 *.qrc.py
-Docs/Security_Audit_2025-11-26.md
-Docs/EC2_Instance_Sharing_Guide.md
 
-# EC2 Backups (contains secrets and database dumps)
+# Database backups (may contain secrets and user data)
 backups/
 bbs_app.sqlite3.backup*
-bbs_app.sqlite3.ec2*
-Docs/GitHub_PAT_Setup_Guide.md
+bbs_app*.sqlite3*
 Docs/generated/test_user.md
 Docs/generated/test_user.html
 Docs/generated/test.md
 Docs/generated/test.html
-Notes/doc-report-*.md
 bbs_app_clean.sqlite3
-bbs_app_ec2_backup_20260307.sqlite3
 
-# Generated help docs: the bot regenerates these at startup on EC2 (nginx
-# serves them from Docs/generated); Scripts/generate_help_docs.py is only a
+# Generated help docs: the bot regenerates these at startup (a web server
+# can serve them from Docs/generated); Scripts/generate_help_docs.py is only a
 # local validation tool. Never commit the output.
 Docs/generated/
 

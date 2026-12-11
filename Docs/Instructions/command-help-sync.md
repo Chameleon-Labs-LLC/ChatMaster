@@ -6,9 +6,8 @@ drift silently.
 
 ## Where the help is published
 
-Help docs are hosted at `https://docs.chameleonlabs.ai` — nginx on the
-ChatMaster EC2 box serving `/home/ubuntu/ChatMaster/Docs/generated`, which
-**the bot itself regenerates at startup** (after command sync).
+A deployment publishes its help docs by serving `Docs/generated/` with a web
+server. **The bot itself regenerates that folder at startup** (after command sync).
 `Docs/generated/` is gitignored and excluded from deploys;
 `Scripts/generate_help_docs.py` is a local validation tool only (help-coverage
 warnings), not a publishing step.
@@ -26,7 +25,7 @@ warnings), not a publishing step.
    parameters are hardcoded -- see maintenance comments at top of file).
 5. Run `python Scripts/generate_help_docs.py` and verify no coverage warnings
    (validation only — its output is gitignored; the live site updates when the
-   bot restarts on EC2).
+   bot restarts).
 6. If the change adds/removes a **top-level** command or command group, update
    `Docs/Discord_Command_Limits.md` (usage vs Discord's 100-command cap).
 7. Update `Scripts/Admin_Moderator_Features.md` or `Scripts/User_Features.md`

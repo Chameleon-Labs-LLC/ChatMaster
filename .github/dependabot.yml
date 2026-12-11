@@ -80,29 +80,29 @@ updates:
   #     - dependency-name: "*"
   #       update-types: ["version-update:semver-major"]
 
-  # --- pip: uncomment when the repo has requirements.txt or pyproject.toml --
+  # --- pip: requirements.txt at the root ------------------------------------
   # The version-update group deliberately has NO `update-types` filter.
   # Projects that declare loose floors (`httpx>=0.27`) get REQUIREMENT changes,
   # which carry no from->to pair and so match no `update-types` value: the
   # filter would silently drop every such update out of the group and open one
   # PR each.
-  # - package-ecosystem: pip
-  #   directory: /
-  #   schedule:
-  #     interval: weekly
-  #     day: monday
-  #     time: "07:00"
-  #     timezone: Etc/UTC
-  #   open-pull-requests-limit: 2
-  #   cooldown:
-  #     default-days: 7
-  #   groups:
-  #     security:
-  #       applies-to: security-updates
-  #       patterns: ["*"]
-  #     minor-and-patch:
-  #       applies-to: version-updates
-  #       patterns: ["*"]
-  #   ignore:
-  #     - dependency-name: "*"
-  #       update-types: ["version-update:semver-major"]
+  - package-ecosystem: pip
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "07:00"
+      timezone: Etc/UTC
+    open-pull-requests-limit: 2
+    cooldown:
+      default-days: 7
+    groups:
+      security:
+        applies-to: security-updates
+        patterns: ["*"]
+      minor-and-patch:
+        applies-to: version-updates
+        patterns: ["*"]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]

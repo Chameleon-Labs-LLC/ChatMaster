@@ -40,4 +40,4 @@ CI runs the security scans, the hook tests and shellcheck on every pull request.
 
 ## License
 
-By contributing, you agree that your contributions are licensed under the [MIT License](LICENSE).
+By contributing, you agree that your contributions are licensed under the [Apache License 2.0](LICENSE).
