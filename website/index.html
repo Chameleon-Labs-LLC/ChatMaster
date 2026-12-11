@@ -752,11 +752,14 @@ python main.py --scope guild   <span class="c"># or override it: guild | global<
     });
   });
   document.querySelector('.brand').addEventListener('click', (ev) => { ev.preventDefault(); show('home'); });
-  function route() {
+  function route(first) {
     const h = location.hash.slice(1);
     if (h === 'explore') { setExplore(true); return; }
+    if (!names.includes(h) && first !== true) return;   // not a tab: leave the page and the history alone
     setExplore(false, true); show(h);
   }
+  // "Skip to content" moves focus into the open tab without touching the hash
+  document.querySelector('.skip').addEventListener('click', (ev) => { ev.preventDefault(); $(returnTab).focus(); });
   addEventListener('hashchange', route); addEventListener('popstate', route);
 
   /* ---------- command reference ---------- */
@@ -869,7 +872,7 @@ python main.py --scope guild   <span class="c"># or override it: guild | global<
   resize(); populate(); buildHelp();
   const saved = store.get('cm-motion');
   setMotion(saved ? saved === 'on' : !mq.matches);
-  route();
+  route(true);
   addEventListener('load', () => { if (!explore) window.scrollTo(0, 0); });   // the browser scrolls to a #tab anchor on load
   if (!raf) draw();
 })();
