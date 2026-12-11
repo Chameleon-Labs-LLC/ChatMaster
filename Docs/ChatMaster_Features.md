@@ -1,0 +1,320 @@
+# ChatMaster Features
+
+> A Discord bot combining retro BBS features, AI chatbot capabilities, and community management tools.
+
+## Core Features
+
+### AI Chatbot
+- **Multi-Provider LLM Support** - Chat with GPT-5, Claude 4.5, Gemini 3, and more through a unified interface
+- **AI Personalities** - Switch between different AI personas with unique speaking styles
+- **Multi-LLM Conversations** - Get responses from multiple AI models simultaneously
+- **Extended Thinking Mode** - Request deeper reasoning with natural phrases like "think deeply"
+- **File Understanding** - Attach images, PDFs, and code files for the AI to analyze
+- **Web Search** - Personalities can search the web for current information
+
+### BBS Social Commands
+- **User Presence** - See who's online with `/who` and detailed profiles with `/finger`
+- **Location Tracking** - Set and display BBS-style locations
+- **Messaging** - Page users, whisper privately, or broadcast to all online
+- **Activity Plans** - Share what you're working on with `/plan`
+
+### Community Management
+- **Private Channels** - Create and manage personal channels with access control
+- **Key-Based Access** - Grant temporary or permanent access keys to users
+- **Self-Assignable Roles** - Let users join roles without moderator intervention
+- **Contests & Leaderboards** - Run engagement contests with goal tracking
+- **Polls** - Create single, multiple, or ranked-choice polls with image support
+
+### Developer Tools
+- **Repository Indexing** - Index GitHub repos for AI-powered code search
+- **Alert API** - Send alerts from any software to Discord via REST API
+- **GitHub Issue Reporting** - Create issues directly from Discord with screenshot support
+
+### Moderation
+- **Anti-Spam / Anti-Raid Protection** - Automatically detect and mitigate coordinated spam and raid attacks with one-click banning
+
+## Getting Started
+
+### Talk to the AI
+Mention @ChatMaster in any message to start a conversation:
+```
+@ChatMaster What's the best way to learn Python?
+```
+
+### Attach Files
+Upload images, PDFs, or code files when mentioning the bot:
+```
+@ChatMaster [attach image] What's wrong with this screenshot?
+```
+
+### Switch Personalities
+```
+/be                    # List the personalities this server has
+/be <name or number>   # Use one of them (e.g. /be Claude, if your server has it)
+```
+
+### Enable Extended Thinking
+Include thinking phrases in your message:
+```
+@ChatMaster think deeply about this architecture problem...
+@ChatMaster ultrathink - solve this complex math problem
+```
+
+## Feature Details
+
+### AI Chatbot System
+
+The chatbot responds when @mentioned or in DMs. It maintains conversation context per channel and supports multimodal inputs.
+
+- Attach images (PNG, JPEG, GIF, WebP) up to 20MB
+- Attach PDFs up to 10MB for document analysis
+- Attach code files (.py, .js, .ts, etc.) for code review
+- Rate limiting protects against abuse
+- Conversation history tracked per session
+
+**Web Search**: Some personalities can search the web. Supported providers:
+- Claude Native Google Search (ToS compliant)
+- OpenAI Native Search (ToS compliant)
+
+**Response Actions (react instead of echo)**: When someone the bot is chatting
+with sends a message that isn't a question or request (a joke, an aside, a lone
+word), the bot no longer replies with text — it adds a fitting emoji reaction to
+the message, or stays silent. Configured by `llm.enable_response_actions`
+(default on). The bot never repeats a user's message back to them.
+
+Moderation note: the emoji is chosen by the LLM, so users can try to talk the
+bot into unfitting reactions the same way they can steer its text replies —
+reactions carry the same trust level as any other bot output. Structured flows
+(bug-report interviews) always get a text reply; reactions are never used there.
+
+### Multi-LLM Conversations
+
+Configure channels where multiple AI personas discuss topics together:
+```
+/multi_llm add personality:Claude      # Add Claude to the channel
+/multi_llm add personality:GPT         # Add GPT to the channel
+/personalities                         # See who's available
+/continue rounds:3                     # Continue the discussion
+```
+
+### Extended Thinking Modes
+
+Supported models include reasoning capabilities. Trigger them naturally:
+
+| Phrase | Effect |
+|--------|--------|
+| "ultrathink", "go all out" | Maximum reasoning budget |
+| "think deeply", "step by step" | High reasoning |
+| "analyze", "reason about" | Medium reasoning |
+| "quick think" | Minimal reasoning |
+
+### BBS Features
+
+Classic bulletin board system commands:
+
+| Command | Description |
+|---------|-------------|
+| `/who` | List online users |
+| `/finger @user` | View detailed user info |
+| `/bbs location NYC` | Set your location |
+| `/bbs where @user` | Check someone's location |
+| `/page @user` | Send a notification |
+| `/plan Working on docs` | Share your activity |
+| `/plans` | See everyone's activities |
+| `/away BRB` | Set away status |
+
+### Contests & Achievements
+
+**Contest Types:**
+- Traditional - Most commands during the period wins
+- First to ALL - Complete all user commands
+- First to Group - Complete a command category
+- First to Count - Reach N total commands
+
+**Leaderboards:**
+```
+/bbs leaders            # Overall leaderboard
+/bbs leaders type:weekly  # Weekly rankings
+/bbs category group:games # Category leaderboard
+/bbs streaks            # Daily streak rankings
+/bbs badges             # View achievements
+```
+
+### Poll System
+
+Create polls with multiple voting methods:
+
+**Poll Types:**
+- Single choice (default)
+- Multiple choice with max selections
+- Ranked choice using Instant Runoff Voting
+
+**Features:**
+- Draft mode with publish workflow
+- Per-option image attachments for photo contests
+- Configurable result visibility
+- Role-restricted voting
+
+```
+/poll create title:"Best logo?" type:ranked_choice
+/poll add_image poll:1 option_number:1 image:[attach]
+/poll publish poll:1
+/vote poll:1 option:A rank:1
+```
+
+### Private Channels
+
+Create personal spaces with controlled access:
+
+```
+/private create name:my-space     # Create your channel
+/toggleaccess                     # Toggle private area visibility
+/invite_channel @user             # Grant someone access
+/uninvite_channel @user           # Revoke access
+```
+
+### Key-Based Permissions
+
+Grant temporary capabilities to users:
+
+```
+/key grant @user vip uses:10 minutes:60  # 10 uses, 1 hour
+/key grant @user beta                     # Unlimited until revoked
+/key revoke @user vip                     # Remove access
+/key mine                                 # View your keys
+```
+
+### Repository Indexing
+
+Index GitHub repositories for AI-powered assistance:
+
+```
+/repo index owner/repo indexing_mode:full  # Full code access
+/repo index owner/repo indexing_mode:docs_only  # Docs only
+/repo list                                 # See indexed repos
+```
+
+Then ask the AI about the code:
+```
+@ChatMaster How does authentication work in owner/repo?
+```
+
+**Security Features:**
+- Trade secret filtering (redacts API keys, passwords)
+- Per-user access control (none/filtered/full)
+- Query audit logging
+- Blocked credential queries
+
+### Alert API
+
+Send alerts from any software to Discord:
+
+```
+/alert_api register name:my-server    # Get API credentials
+/alert_api test                       # Send test alert
+/alert_api history                    # View recent alerts
+```
+
+**REST API Example (Python):**
+```python
+import hmac, hashlib, time, json, requests
+
+payload = {
+    "service": "my-app",
+    "priority": "P2",
+    "title": "Alert Title",
+    "message": "Alert details here"
+}
+# Sign with HMAC-SHA256 and POST to /api/v1/alert
+```
+
+**Alert Sharing:**
+```
+/alert_api share @teammate            # Share alerts with others
+/alert_api subscriptions              # View shared alerts
+```
+
+### GitHub Issue Reporting
+
+Create issues directly from Discord:
+
+```
+/report project project:ImageAI category:error title:"Bug" details:"..."
+/report user @user reason:Harassment
+```
+
+**AI-Powered Reports**: Describe issues naturally and the bot drafts a report:
+```
+@ChatMaster I found a bug in ImageAI where the video export fails...
+```
+
+**Issue caps and auto-investigation** (admin): every path that files a GitHub
+issue from a report is capped per rolling 24 hours, by default 5 per user and
+25 per server (DM reports have only the per-user cap). Over a cap, the report is
+still saved, the user is told no GitHub issue was filed, and for a server
+report the bot tries to DM admins who follow report alerts (no admin DM for a
+DM report). Admins change the caps with
+`/report_admin caps per_user:N per_server:N` (0 = unlimited), and turn automatic
+investigation off for one project with
+`/report_admin edit_repo name:ImageAI investigate:false`, which adds
+`[skip-agent]` to the issues it files. The setting follows the GitHub repo: if
+two project names point at the same repo, turning it off for either one affects
+both.
+
+### Anti-Spam / Anti-Raid Burst Protection
+
+Automatically detects coordinated spam bursts (the same message posted to several
+channels within ~1 second, or rapid-fire flooding of one channel), times the
+offenders out for 7 days, deletes the burst, and posts a one-click **Ban all**
+proposal to a moderation channel. The proposal shows when the timeout expires and
+links to any other messages the accounts posted. Configure with
+`/antispam status`, `/antispam enabled on|off`, and `/antispam channel #ch`.
+
+### Privacy Controls
+
+GDPR-compliant data management:
+
+```
+/privacy info          # View privacy policy
+/privacy export        # Download your data
+/privacy delete        # Request data deletion
+/privacy compliance    # View safety measures
+```
+
+## Configuration Options
+
+| Option | Description | Default |
+|--------|-------------|---------|
+| `llm.model` | Default LLM model | gpt-4o |
+| `llm.per_minute_limit` | Rate limit per user | 4 |
+| `llm.enable_tools` | Enable tool calling | true |
+| `discord.command_scope` | guild or global | guild |
+| `alert_api.enabled` | Enable Alert API | false |
+
+## Supported Models
+
+| Provider | Models | Features |
+|----------|--------|----------|
+| OpenAI | GPT-5, GPT-4.1, GPT-4o, o1/o3/o4 | Vision, extended thinking (o-series) |
+| Anthropic | Claude 4.5 Opus/Sonnet, Claude 4, Claude 3.5 | Vision, extended thinking |
+| Google | Gemini 3, Gemini 2.5/2.0, Gemini 1.5 | Vision, extended thinking |
+
+## Supported File Types
+
+**Images:** PNG, JPEG, GIF, WebP, BMP, TIFF (max 20MB)
+
+**Documents:** PDF (max 10MB)
+
+**Code/Text:** .py, .js, .ts, .json, .md, .txt, .csv, and more
+
+## Help Commands
+
+```
+/help                    # Show links to online documentation
+/help category:BBS       # Filter by category
+/help_inline             # Show full inline help overview in Discord
+```
+
+---
+
+*ChatMaster is developed by Chameleon Labs. Join us at https://discord.gg/chameleonlabs*

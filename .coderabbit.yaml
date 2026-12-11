@@ -1,13 +1,11 @@
 # CodeRabbit configuration -- https://docs.coderabbit.ai/reference/configuration
 #
-# Nothing here happens until the CodeRabbit GitHub App is installed on the
-# repository. The file only tunes it.
-#
-# These settings do not turn CodeRabbit down: `profile` stays `chill` and
-# source review is untouched. They aim the Markdown review at the one defect a
-# diff-scoped reviewer can genuinely add on a rules file (a rule here
-# contradicting the same rule somewhere else) and away from re-phrasing prose
-# that is already correct.
+# Tuned against what CodeRabbit actually did on its first PRs in the
+# ChameleonLabs repo, not against defaults. The settings do not turn it down --
+# `profile` stays `chill` and source review is untouched. They aim the Markdown
+# review at the one defect class a diff-scoped reviewer can genuinely add on a
+# rules file (a rule here contradicting the same rule somewhere else) and away
+# from re-phrasing prose that is already correct.
 
 language: en-US
 
@@ -17,7 +15,7 @@ reviews:
   # where they are easy to miss.
   profile: chill
 
-  # Never auto-approve: the merge gates are the required checks plus a human
+  # Never auto-approve: the merge gates are the ruleset checks plus a human
   # reading the findings, not a bot's approval state.
   auto_approvals:
     enabled: false
@@ -28,15 +26,19 @@ reviews:
   # status, with the error buried in the description -- green for something that
   # never happened. true makes it fail instead.
   #
-  # What this does NOT cover: CodeRabbit documents "Rate-limited reviews never
-  # fail", and a skipped review passes too. Both arrive as a GREEN check. The
-  # way to tell a review from a non-review is the check run's OUTPUT TITLE --
-  # `Finished` means reviewed, while `Review rate limited` and `Review skipped`
-  # mean it did not run. Ask for the PULL REQUEST's head, not your local HEAD;
-  # an empty result means no check at all, which is not a pass:
+  # Read what this does NOT cover, because it is the trap: CodeRabbit documents
+  # "Rate-limited reviews never fail", and a skipped review passes too. Both
+  # arrive as a GREEN check. The only way to tell a review from a non-review is
+  # the check run's OUTPUT TITLE -- `Finished` means reviewed, while
+  # `Review rate limited` and `Review skipped` mean it did not run:
+  # Ask for the PULL REQUEST's head, not `git rev-parse HEAD`: a local HEAD
+  # is routinely some other branch's commit, and the query then returns
+  # EMPTY, which reads exactly like a clean review. Empty is `missing`.
   #   SHA=$(gh pr view <PR> --json headRefOid -q .headRefOid)
-  #   gh api "repos/OWNER/REPO/commits/$SHA/check-runs" \
-  #     --jq '.check_runs[]|select(.name=="CodeRabbit")|.output.title' \
+  # Filter by name server-side: the endpoint returns 30 runs per page, so an
+  # unfiltered list can leave CodeRabbit on a page the query never reads.
+  #   gh api "repos/OWNER/REPO/commits/$SHA/check-runs?check_name=CodeRabbit" \
+  #     --jq '.check_runs[].output.title' \
   #     | grep . || echo "NO CodeRabbit check -- that head is NOT reviewed"
   # This setting narrows the hole; it does not close it.
   fail_commit_status: true
@@ -45,51 +47,66 @@ reviews:
     enabled: true
 
     # The default covers the DEFAULT BRANCH only, so a PR onto any other
-    # branch is skipped silently. `.*` is a regex over base-branch names, not
-    # a glob.
+    # branch is skipped silently while the comments above promise a review
+    # on every push. `.*` is a regex over base-branch names, not a glob.
     base_branches: [".*"]
 
-    # Reviewing drafts spends rate limit on work that is not asking to merge.
-    # A draft therefore reports `Review skipped` -- expected, not a failure.
-    # Marking it ready does not reliably review the commits it already had;
-    # comment `@coderabbitai full review` to get one (no new commit needed).
+    # Reviewing drafts spends a seat's rate limit on work that is not asking to
+    # merge. A draft therefore reports `Review skipped` and will not reach
+    # `Finished` on its own while it stays a draft -- expected, not a gate
+    # failure. Marking it ready does not reliably review the commits it already
+    # had, but you do NOT need a new commit for that: `@coderabbitai full
+    # review` is documented to override configuration skips (drafts, ignored
+    # authors, disabled automatic reviews) and to review the same commit again.
     drafts: false
 
-    # Re-review every push, so the head you merge is the head that was read.
+    # CodeRabbit re-reviews every push; GrepTile does not. That difference is
+    # load-bearing -- it is why CodeRabbit is the reviewer to wait on for the
+    # head being merged. Keep this on.
     auto_incremental_review: true
 
     # ...and `auto_incremental_review: true` ALONE DOES NOT GIVE YOU THAT.
     # `auto_pause_after_reviewed_commits` defaults to 5: after five reviewed
-    # commits, automatic review stops and waiting cannot restart it (resume
-    # with `@coderabbitai resume`). 0 means never pause. The trade-off is
-    # review allowance on a busy branch; if it ever bites, lower this to a
-    # number rather than expecting every push to be reviewed on the default.
+    # commits since the last pause, automatic review stops and waiting cannot
+    # restart it (resume with `@coderabbitai resume`). 0 means never pause --
+    # "review every push". The documented trade-off is review allowance on an
+    # active branch; if it ever bites, lower this to a number rather than
+    # leaving the default while expecting every push to be reviewed.
     #
     # Recovering a head that was NOT reviewed (failed, skipped, rate limited):
-    # comment `@coderabbitai full review`. A plain `@coderabbitai review` is
-    # INCREMENTAL -- on a head already recorded as reviewed it just replies
-    # that the last commit was already reviewed.
+    # use `@coderabbitai full review`, which is documented to review the same
+    # commit again and to override configuration skips. A plain
+    # `@coderabbitai review` is INCREMENTAL -- it reviews commits pushed since
+    # the last review, so on a head already recorded as reviewed it just
+    # replies that the last commit was already reviewed. Neither command is
+    # restricted to the paused state; `review` "works whether or not automatic
+    # reviews are enabled for the repository".
     auto_pause_after_reviewed_commits: 0
 
-    # `!` is a negative match: a PR carrying the `no-ai-review` label is not
-    # reviewed. The same label is in `.greptile/config.json` `disabledLabels`,
-    # so one label skips both bots. It must be on the PR when the review fires
-    # (`gh pr create --label no-ai-review`), not added afterwards.
+    # `!` is a negative match. This repo has no `.greptile/config.json`, so the
+    # label skips CodeRabbit only -- Codex is run by hand and is unaffected.
+    # (Where GrepTile IS configured, the same string goes in its
+    # `disabledLabels`.) The label must be on
+    # the PR when the review fires -- `gh pr create --label no-ai-review`, not
+    # added afterwards, because the filter is read at review time.
     #
-    # The label has to EXIST in the repo first or `gh pr create --label` fails:
+    # The label has to EXIST in the repo first or `gh pr create --label` fails
+    # and takes the whole PR creation with it:
     #   gh label create no-ai-review -c ededed \
     #     -d "Skip all automated AI code review on this PR" --force
+    # To avoid racing the first review on a PR that should not be reviewed at
+    # all, open it as a draft, add the label, then mark it ready.
     labels:
       - "!no-ai-review"
 
     # Dependency bumps are judged by the advisory and the lockfile diff, not by
-    # a reviewer reading them. Matches `excludeAuthors` in .greptile/config.json.
+    # a reviewer reading them. Matches GrepTile's `excludeAuthors` where that is configured.
     ignore_usernames:
       - "dependabot[bot]"
       - "renovate[bot]"
 
   # Generated and binary-ish paths; a leading `!` excludes. Kept in step with
-  # `ignorePatterns` in .greptile/config.json.
+  # GrepTile's `ignorePatterns` where that is configured.
   path_filters:
     - "!package-lock.json"
     - "!yarn.lock"
@@ -98,23 +115,45 @@ reviews:
     - "!poetry.lock"
     - "!**/*.generated.*"
     - "!**/dist/**"
-    - "!**/build/**"
+    - "!**/bin/**"
+    - "!**/obj/**"
     - "!CHANGELOG.md"
+    - "!_screenshots/**"
+    - "!Images/**"
+    # This repo's own. A review over the hourly allowance is billed per
+    # reviewed file, so anything nobody would act on a finding in stays out.
+    # Model lists regenerated from the model registry, never hand-edited:
+    - "!data/llm_models.json"
+    - "!app/model-registry.fallback.json"
+    # Binary, bundled or sample data:
+    - "!assets/**"
+    - "!certs/**"
+    - "!**/*.zip"
+    - "!**/*.csv"
+    - "!**/*.backup"
+    - "!Docs/**/*.html"
+    # Written by the lander at merge time:
+    - "!VERSION"
+    # Dated session summaries. They record what happened and are not rules,
+    # unlike Docs/ and Plans/, which stay reviewed under the Markdown
+    # instructions below.
+    - "!Notes/**"
 
   path_instructions:
     - path: "**/*.md"
       instructions: |
-        AGENTS.md, CLAUDE.md, and anything under docs/ are operational rules,
-        not product prose. AI coding agents and people read and follow them,
-        so a wrong rule causes a wrong action.
+        AGENTS.md, CLAUDE.md, and anything under Docs/ or Plans/ are
+        operational rules, not product prose. AI coding agents read and follow
+        them, so a wrong rule causes a wrong action.
 
         Report only:
           - A rule here that contradicts the same rule stated in another file in
-            this repo, or that contradicts what the repo's own config actually
-            does (.github/**, Scripts/githooks/**, .greptile/config.json,
-            .coderabbit.yaml, .npmrc). Name both sides. Check files outside the
-            diff: this is the defect a diff-scoped reviewer is most likely to
-            miss.
+            this repo (AGENTS.md vs CLAUDE.md vs a runbook vs a skill body), or
+            that contradicts what the repo's own config actually does
+            (.github/**, .greptile/config.json, .coderabbit.yaml,
+            dependabot.yml). Name both sides. This is the highest-value finding
+            you can make and the one a diff-scoped reviewer is uniquely able to
+            miss -- check files outside the diff.
           - A claim of enforcement that is not actually enforced: a doc saying a
             check gates a merge when it is not a required status check, or a
             command or path that does not exist.
@@ -122,5 +161,6 @@ reviews:
             order, a step that would fail.
 
         Do not report: wording, tone, hedging, redundancy, heading style,
-        formatting, or the strength of a stated estimate. If the only change
-        you would make is how something is phrased, say nothing.
+        formatting, or the strength of a stated estimate. Do not suggest a
+        rewrite of a sentence whose meaning is already correct. If the only
+        change you would make is how something is phrased, say nothing.

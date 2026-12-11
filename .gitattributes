@@ -1,5 +1,84 @@
-# Store text with LF line endings and check it out with LF too, on every OS.
-# The hooks are shell scripts: with CRLF endings, sh fails on the stray \r
-# ("\r: command not found"), and that is easy to get on Windows when
-# core.autocrlf is true.
-* text=auto eol=lf
+# Auto detect text files and perform LF normalization
+* text=auto
+
+# ---------------------------------------------------------------------------
+# Public snapshot boundary (Plans/2026-12-05-open-source-and-roadmap.md, 1b)
+#
+# `git archive` leaves out every path marked export-ignore. The public repo is
+# built from `git archive` only, so these paths stay in this private repo (the
+# ops overlay) and never reach the public one. A later `-export-ignore` line
+# puts a path back. Excluding a folder drops everything under it, so a
+# folder to re-include needs its own line before its contents. On Windows,
+# git matches these case-insensitively (/docs also matches /Docs). Check the result with:  git archive HEAD | tar -t
+# ---------------------------------------------------------------------------
+
+# Agent and tool config, session notes and internal plans
+/.claude export-ignore
+/.pi export-ignore
+/.hermes export-ignore
+.raginclude export-ignore
+settings.json export-ignore
+/Notes export-ignore
+/Plans export-ignore
+/Discord export-ignore
+/docs/superpowers export-ignore
+
+# Root-level dev diary, compliance status and one-off scripts
+ANTHROPIC_AUTH_GUIDE.md export-ignore
+AWS_CLAUDE.md export-ignore
+COMPLIANCE_IMPLEMENTATION_COMPLETE.md export-ignore
+ChatMaster_Help_admin.md export-ignore
+DISCORD_PERMISSIONS_SETUP.md export-ignore
+FINAL_CHECKLIST.md export-ignore
+IMPLEMENTATION_SUMMARY.md export-ignore
+MULTI_LLM_IMPLEMENTATION.md export-ignore
+NEWS_AND_COMPLIANCE_IMPROVEMENTS.md export-ignore
+OAUTH_IMPLEMENTATION.md export-ignore
+PHASE1_COMPLETE.md export-ignore
+PHASE2_DATA_RETENTION_COMPLETE.md export-ignore
+max-tool-call-bug-report.md export-ignore
+memory-system-plan.md export-ignore
+package.json export-ignore
+package-lock.json export-ignore
+reorder_commands.py export-ignore
+reset_ai_disclosure.py export-ignore
+role_toggle_bot.py export-ignore
+scifi_computer_*.csv export-ignore
+test_timestamps.py export-ignore
+
+# Docs: only user and contributor docs are public
+Docs/** export-ignore
+Docs/Features -export-ignore
+Docs/Features/** -export-ignore
+Docs/Instructions -export-ignore
+Docs/Instructions/** -export-ignore
+Docs/AI_Disclosure_User_Flow.md -export-ignore
+Docs/AI_Report_User_Guide.md -export-ignore
+Docs/ChatMaster_Features.md -export-ignore
+Docs/CodeMap.md -export-ignore
+Docs/Discord_Command_Limits.md -export-ignore
+Docs/Multimodal_Image_Support.md -export-ignore
+Docs/Report_Interview_Guide.md -export-ignore
+Docs/Repository_Whitelist_Guide.md -export-ignore
+Docs/System_Prompt_Guide_Full.md -export-ignore
+Docs/The?Friendly?Guide?to?Markdown.html -export-ignore
+
+# Ops layer: production host, deploy, backup and live-test scripts
+Scripts/backup_ec2.sh export-ignore
+Scripts/deploy_to_ec2.sh export-ignore
+Scripts/restart_ec2.sh export-ignore
+Scripts/ssh_ec2.sh export-ignore
+Scripts/rebuild_db.sh export-ignore
+Scripts/discord_test_loop.py export-ignore
+
+# Third-party mascot art (Anthropic's "Clawd"); licence unclear
+Images/clawd_* export-ignore
+Scripts/create_clawd_happy_gif.py export-ignore
+
+# Logo animation scripts with hardcoded local paths (re-add once made portable)
+Scripts/create_eye_animation.py export-ignore
+Scripts/create_vibelogo_gif.py export-ignore
+
+# Stale backup copies of source files
+*.backup export-ignore
+*.bak export-ignore

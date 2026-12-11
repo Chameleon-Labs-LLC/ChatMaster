@@ -1,0 +1,14 @@
+services:
+  chatmaster:
+    build:
+      context: ..
+      dockerfile: Scripts/Dockerfile
+    container_name: chatmaster
+    restart: unless-stopped
+    env_file:
+      # Project-root .env: DISCORD_TOKEN plus any LLM provider API keys
+      - ../.env
+    # Uncomment to use a real config.yaml (guild ID, LLM settings, db/log
+    # paths) instead of the baked-in config.example.yaml fallback:
+    # volumes:
+    #   - ../config.yaml:/app/config.yaml:ro

@@ -1,0 +1,1014 @@
+"""Tests for app.tool_pipeline — core data types, ToolRegistry, and AgentLoop."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from typing import Any, Dict, List, Optional
+from unittest.mock import AsyncMock, MagicMock, call
+
+import pytest
+
+from app.tool_pipeline import (
+    AgentLoop,
+    AgentLoopResult,
+    ToolCallRecord,
+    ToolContext,
+    ToolDefinition,
+    ToolRegistry,
+    ToolResult,
+)
+
+
+# ---------------------------------------------------------------------------
+# Helpers to build mock LiteLLM responses
+# ---------------------------------------------------------------------------
+
+
+def _make_tool_call(name: str, arguments: dict, call_id: str = "call_1") -> dict:
+    """Build a single tool_call dict matching the OpenAI chat-completion format."""
+    return {
+        "id": call_id,
+        "type": "function",
+        "function": {
+            "name": name,
+            "arguments": json.dumps(arguments),
+        },
+    }
+
+
+def _make_litellm_response(
+    content: Optional[str] = None,
+    tool_calls: Optional[List[dict]] = None,
+    finish_reason: str = "stop",
+) -> dict:
+    """Build a minimal LiteLLM / OpenAI chat-completion response dict."""
+    message: Dict[str, Any] = {"role": "assistant"}
+    if content is not None:
+        message["content"] = content
+    if tool_calls:
+        message["tool_calls"] = tool_calls
+    return {
+        "choices": [
+            {
+                "message": message,
+                "finish_reason": finish_reason,
+            }
+        ],
+    }
+
+
+# ===================================================================
+# Part 1 — Data-type tests
+# ===================================================================
+
+
+class TestToolResult:
+    def test_tool_result_success(self):
+        r = ToolResult(content="ok", status="success")
+        assert r.content == "ok"
+        assert r.status == "success"
+        assert r.deferred_action is None
+        assert r.metadata is None
+
+    def test_tool_result_with_deferred(self):
+        action = {"type": "send_dm", "user_id": 42}
+        r = ToolResult(content="queued", status="success", deferred_action=action)
+        assert r.deferred_action == action
+
+    def test_tool_result_error(self):
+        r = ToolResult(content="boom", status="error")
+        assert r.status == "error"
+        assert r.content == "boom"
+
+
+class TestToolContext:
+    def test_tool_context_defaults(self):
+        ctx = ToolContext()
+        assert ctx.channel_id is None
+        assert ctx.guild_id is None
+        assert ctx.user_id is None
+        assert ctx.discord_channel is None
+        assert ctx.storage is None
+        assert ctx.attachment_cache is None
+
+    def test_tool_context_with_values(self):
+        ctx = ToolContext(channel_id=1, guild_id=2, user_id=3, storage="fake_storage")
+        assert ctx.channel_id == 1
+        assert ctx.guild_id == 2
+        assert ctx.user_id == 3
+        assert ctx.storage == "fake_storage"
+
+
+class TestToolCallRecord:
+    def test_tool_call_record(self):
+        rec = ToolCallRecord(
+            name="search", arguments={"q": "hello"}, result_status="success", duration_ms=42.5
+        )
+        assert rec.name == "search"
+        assert rec.arguments == {"q": "hello"}
+        assert rec.result_status == "success"
+        assert rec.duration_ms == 42.5
+
+
+class TestAgentLoopResult:
+    def test_agent_loop_result_defaults(self):
+        r = AgentLoopResult(
+            text="answer", deferred_actions=[], iterations=1, tool_calls_made=[]
+        )
+        assert r.text == "answer"
+        assert r.hit_limit is False
+        assert r.thinking_content is None
+
+    def test_agent_loop_result_hit_limit(self):
+        r = AgentLoopResult(
+            text="partial",
+            deferred_actions=[],
+            iterations=5,
+            tool_calls_made=[],
+            hit_limit=True,
+            thinking_content="chain of thought",
+        )
+        assert r.hit_limit is True
+        assert r.thinking_content == "chain of thought"
+
+
+# ===================================================================
+# Part 2 — ToolRegistry tests
+# ===================================================================
+
+
+class TestToolRegistry:
+    def test_registry_register_decorator(self):
+        reg = ToolRegistry()
+
+        @reg.register(
+            name="ping",
+            description="Ping tool",
+            parameters={"type": "object", "properties": {}},
+        )
+        async def ping(*, ctx: ToolContext) -> ToolResult:
+            return ToolResult(content="pong", status="success")
+
+        assert "ping" in reg.tools
+        assert reg.tools["ping"].name == "ping"
+        assert reg.tools["ping"].description == "Ping tool"
+        assert reg.tools["ping"].execution_mode == "inline"
+        # The original function is still callable
+        assert callable(ping)
+
+    def test_registry_get_openai_schemas(self):
+        reg = ToolRegistry()
+
+        @reg.register(
+            name="search",
+            description="Search something",
+            parameters={
+                "type": "object",
+                "properties": {"query": {"type": "string"}},
+                "required": ["query"],
+            },
+        )
+        async def search(*, query: str, ctx: ToolContext) -> ToolResult:
+            return ToolResult(content=query, status="success")
+
+        schemas = reg.get_openai_schemas()
+        assert len(schemas) == 1
+        schema = schemas[0]
+        assert schema["type"] == "function"
+        assert schema["function"]["name"] == "search"
+        assert schema["function"]["description"] == "Search something"
+        assert "query" in schema["function"]["parameters"]["properties"]
+
+    def test_registry_get_openai_schemas_excludes_deferred_only_when_asked(self):
+        """By default, both inline and deferred tools appear in schemas."""
+        reg = ToolRegistry()
+
+        @reg.register(
+            name="inline_tool",
+            description="Runs inline",
+            parameters={"type": "object", "properties": {}},
+            execution_mode="inline",
+        )
+        async def inline_tool(*, ctx: ToolContext) -> ToolResult:
+            return ToolResult(content="ok", status="success")
+
+        @reg.register(
+            name="deferred_tool",
+            description="Runs later",
+            parameters={"type": "object", "properties": {}},
+            execution_mode="deferred",
+        )
+        async def deferred_tool(*, ctx: ToolContext) -> ToolResult:
+            return ToolResult(content="queued", status="success")
+
+        schemas = reg.get_openai_schemas()
+        names = {s["function"]["name"] for s in schemas}
+        # Both appear by default
+        assert names == {"inline_tool", "deferred_tool"}
+
+    @pytest.mark.asyncio
+    async def test_registry_execute_inline(self):
+        reg = ToolRegistry()
+
+        @reg.register(
+            name="add",
+            description="Add two numbers",
+            parameters={
+                "type": "object",
+                "properties": {"a": {"type": "integer"}, "b": {"type": "integer"}},
+            },
+        )
+        async def add(*, a: int, b: int, ctx: ToolContext) -> ToolResult:
+            return ToolResult(content=str(a + b), status="success")
+
+        ctx = ToolContext()
+        result = await reg.execute("add", {"a": 2, "b": 3}, ctx)
+        assert result.status == "success"
+        assert result.content == "5"
+
+    @pytest.mark.asyncio
+    async def test_registry_execute_unknown_tool(self):
+        reg = ToolRegistry()
+        ctx = ToolContext()
+        result = await reg.execute("nonexistent", {}, ctx)
+        assert result.status == "error"
+        assert "Unknown tool" in result.content
+
+    @pytest.mark.asyncio
+    async def test_registry_execute_with_timeout(self):
+        reg = ToolRegistry()
+
+        @reg.register(
+            name="slow",
+            description="Slow tool",
+            parameters={"type": "object", "properties": {}},
+        )
+        async def slow(*, ctx: ToolContext) -> ToolResult:
+            await asyncio.sleep(10)
+            return ToolResult(content="done", status="success")
+
+        ctx = ToolContext()
+        result = await reg.execute("slow", {}, ctx, timeout=0.05)
+        assert result.status == "error"
+        assert "timed out" in result.content
+
+    @pytest.mark.asyncio
+    async def test_registry_execute_catches_exceptions(self):
+        reg = ToolRegistry()
+
+        @reg.register(
+            name="broken",
+            description="Always breaks",
+            parameters={"type": "object", "properties": {}},
+        )
+        async def broken(*, ctx: ToolContext) -> ToolResult:
+            raise RuntimeError("kaboom")
+
+        ctx = ToolContext()
+        result = await reg.execute("broken", {}, ctx)
+        assert result.status == "error"
+        assert "kaboom" in result.content
+
+
+# ===================================================================
+# Part 3 — AgentLoop tests
+# ===================================================================
+
+
+def _build_registry_with_echo() -> ToolRegistry:
+    """Create a registry with a simple echo tool for testing the loop."""
+    reg = ToolRegistry()
+
+    @reg.register(
+        name="echo",
+        description="Echoes input",
+        parameters={
+            "type": "object",
+            "properties": {"text": {"type": "string"}},
+            "required": ["text"],
+        },
+    )
+    async def echo(*, text: str, ctx: ToolContext) -> ToolResult:
+        return ToolResult(content=f"echo: {text}", status="success")
+
+    return reg
+
+
+class TestAgentLoop:
+    @pytest.mark.asyncio
+    async def test_agent_loop_no_tools(self):
+        """LLM returns text with no tool calls -> immediate return."""
+        reg = ToolRegistry()
+        mock_llm = MagicMock()
+        mock_llm.acompletion = AsyncMock(
+            return_value=_make_litellm_response(content="Hello!")
+        )
+
+        loop = AgentLoop(registry=reg, litellm_client=mock_llm)
+        result = await loop.run(
+            messages=[{"role": "user", "content": "Hi"}], model="gpt-4"
+        )
+
+        assert result.text == "Hello!"
+        assert result.iterations == 0
+        assert result.hit_limit is False
+        assert result.tool_calls_made == []
+        assert result.deferred_actions == []
+
+    @pytest.mark.asyncio
+    async def test_agent_loop_single_tool_round(self):
+        """LLM calls one tool, gets result, then returns text."""
+        reg = _build_registry_with_echo()
+        mock_llm = MagicMock()
+
+        # First call: LLM asks to invoke echo tool
+        # Second call: LLM returns final text
+        mock_llm.acompletion = AsyncMock(
+            side_effect=[
+                _make_litellm_response(
+                    tool_calls=[_make_tool_call("echo", {"text": "hi"}, "call_1")],
+                    finish_reason="tool_calls",
+                ),
+                _make_litellm_response(content="The echo said: hi"),
+            ]
+        )
+
+        loop = AgentLoop(registry=reg, litellm_client=mock_llm)
+        result = await loop.run(
+            messages=[{"role": "user", "content": "echo hi"}], model="gpt-4"
+        )
+
+        assert result.text == "The echo said: hi"
+        assert result.iterations == 1
+        assert result.hit_limit is False
+        assert len(result.tool_calls_made) == 1
+        assert result.tool_calls_made[0].name == "echo"
+        assert result.tool_calls_made[0].result_status == "success"
+
+    @pytest.mark.asyncio
+    async def test_agent_loop_deferred_action(self):
+        """Deferred actions are collected but not fed back to LLM."""
+        reg = ToolRegistry()
+        deferred_payload = {"type": "send_dm", "user_id": 99}
+
+        @reg.register(
+            name="queue_dm",
+            description="Queue a DM",
+            parameters={"type": "object", "properties": {}},
+            execution_mode="deferred",
+        )
+        async def queue_dm(*, ctx: ToolContext) -> ToolResult:
+            return ToolResult(
+                content="DM queued", status="success", deferred_action=deferred_payload
+            )
+
+        mock_llm = MagicMock()
+        mock_llm.acompletion = AsyncMock(
+            side_effect=[
+                _make_litellm_response(
+                    tool_calls=[_make_tool_call("queue_dm", {}, "call_d1")],
+                    finish_reason="tool_calls",
+                ),
+                _make_litellm_response(content="Done"),
+            ]
+        )
+
+        loop = AgentLoop(registry=reg, litellm_client=mock_llm)
+        result = await loop.run(
+            messages=[{"role": "user", "content": "send dm"}], model="gpt-4"
+        )
+
+        assert len(result.deferred_actions) == 1
+        assert result.deferred_actions[0] == deferred_payload
+
+    @pytest.mark.asyncio
+    async def test_agent_loop_max_iterations(self):
+        """Loop stops when max_iterations is reached and sets hit_limit=True."""
+        reg = _build_registry_with_echo()
+        mock_llm = MagicMock()
+
+        # LLM always calls a tool (never returns pure text) with changing args
+        # so the repeated-round brake does not trigger before max_iterations.
+        call_count = 0
+
+        async def fake_completion(**kwargs):
+            nonlocal call_count
+            call_count += 1
+            return _make_litellm_response(
+                content="still thinking",
+                tool_calls=[_make_tool_call("echo", {"text": f"loop-{call_count}"}, f"call_loop_{call_count}")],
+                finish_reason="tool_calls",
+            )
+
+        mock_llm.acompletion = AsyncMock(side_effect=fake_completion)
+
+        loop = AgentLoop(registry=reg, litellm_client=mock_llm, max_iterations=3)
+        result = await loop.run(
+            messages=[{"role": "user", "content": "loop"}], model="gpt-4"
+        )
+
+        assert result.hit_limit is True
+        assert result.iterations == 3
+        assert len(result.tool_calls_made) == 3
+        assert result.text == "still thinking"
+
+    @pytest.mark.asyncio
+    async def test_agent_loop_stops_repeated_identical_tool_rounds(self):
+        """Loop brakes when the model repeats the exact same tool round consecutively."""
+        reg = _build_registry_with_echo()
+        mock_llm = MagicMock()
+        repeated_call = _make_tool_call("echo", {"text": "loop"}, "call_loop")
+        mock_llm.acompletion = AsyncMock(
+            side_effect=[
+                _make_litellm_response(
+                    content="still thinking",
+                    tool_calls=[repeated_call],
+                    finish_reason="tool_calls",
+                ),
+                _make_litellm_response(
+                    content="still thinking",
+                    tool_calls=[repeated_call],
+                    finish_reason="tool_calls",
+                ),
+                _make_litellm_response(content="This should never be reached"),
+            ]
+        )
+
+        loop = AgentLoop(registry=reg, litellm_client=mock_llm, max_iterations=5)
+        result = await loop.run(
+            messages=[{"role": "user", "content": "loop"}], model="gpt-4"
+        )
+
+        assert result.hit_limit is True
+        assert result.iterations == 2
+        assert len(result.tool_calls_made) == 2
+        assert result.text == "still thinking"
+        assert mock_llm.acompletion.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_agent_loop_timeout(self):
+        """Loop stops when overall timeout is exceeded."""
+        reg = ToolRegistry()
+
+        @reg.register(
+            name="slow_tool",
+            description="Slow",
+            parameters={"type": "object", "properties": {}},
+        )
+        async def slow_tool(*, ctx: ToolContext) -> ToolResult:
+            await asyncio.sleep(0.01)
+            return ToolResult(content="done", status="success")
+
+        mock_llm = MagicMock()
+
+        # First call: tool call, second: would be another but timeout triggers first
+        call_count = 0
+
+        async def fake_completion(**kwargs):
+            nonlocal call_count
+            call_count += 1
+            if call_count <= 10:
+                return _make_litellm_response(
+                    content="working",
+                    tool_calls=[_make_tool_call("slow_tool", {}, f"call_{call_count}")],
+                    finish_reason="tool_calls",
+                )
+            return _make_litellm_response(content="finally done")
+
+        mock_llm.acompletion = AsyncMock(side_effect=fake_completion)
+
+        loop = AgentLoop(
+            registry=reg,
+            litellm_client=mock_llm,
+            max_iterations=100,
+            timeout_seconds=0.05,  # very short timeout
+        )
+        result = await loop.run(
+            messages=[{"role": "user", "content": "go"}], model="gpt-4"
+        )
+
+        assert result.hit_limit is True
+        # Should have stopped well before 100 iterations
+        assert result.iterations < 100
+
+    @pytest.mark.asyncio
+    async def test_agent_loop_callbacks(self):
+        """on_tool_start and on_tool_end callbacks are invoked."""
+        reg = _build_registry_with_echo()
+        mock_llm = MagicMock()
+        mock_llm.acompletion = AsyncMock(
+            side_effect=[
+                _make_litellm_response(
+                    tool_calls=[_make_tool_call("echo", {"text": "cb"}, "call_cb")],
+                    finish_reason="tool_calls",
+                ),
+                _make_litellm_response(content="ok"),
+            ]
+        )
+
+        on_start = AsyncMock()
+        on_end = AsyncMock()
+
+        loop = AgentLoop(
+            registry=reg,
+            litellm_client=mock_llm,
+            on_tool_start=on_start,
+            on_tool_end=on_end,
+        )
+        await loop.run(
+            messages=[{"role": "user", "content": "test"}], model="gpt-4"
+        )
+
+        on_start.assert_awaited_once_with("echo", {"text": "cb"})
+        on_end.assert_awaited_once()
+        end_call_args = on_end.call_args
+        assert end_call_args[0][0] == "echo"
+        assert end_call_args[0][1] == {"text": "cb"}
+        assert isinstance(end_call_args[0][2], ToolResult)
+        assert end_call_args[0][2].status == "success"
+
+    @pytest.mark.asyncio
+    async def test_agent_loop_tool_error_continues(self):
+        """When a tool returns an error, the error is fed back to LLM and loop continues."""
+        reg = ToolRegistry()
+
+        @reg.register(
+            name="fail_tool",
+            description="Always fails",
+            parameters={"type": "object", "properties": {}},
+        )
+        async def fail_tool(*, ctx: ToolContext) -> ToolResult:
+            return ToolResult(content="something went wrong", status="error")
+
+        mock_llm = MagicMock()
+        mock_llm.acompletion = AsyncMock(
+            side_effect=[
+                # LLM calls the failing tool
+                _make_litellm_response(
+                    tool_calls=[_make_tool_call("fail_tool", {}, "call_f1")],
+                    finish_reason="tool_calls",
+                ),
+                # LLM sees the error and responds with text
+                _make_litellm_response(content="Sorry, that tool failed."),
+            ]
+        )
+
+        loop = AgentLoop(registry=reg, litellm_client=mock_llm)
+        result = await loop.run(
+            messages=[{"role": "user", "content": "try it"}], model="gpt-4"
+        )
+
+        assert result.text == "Sorry, that tool failed."
+        assert result.iterations == 1
+        assert result.tool_calls_made[0].result_status == "error"
+        assert result.hit_limit is False
+
+        # Verify the error content was appended to messages for the LLM
+        # The second acompletion call should have received the tool error message
+        second_call_messages = mock_llm.acompletion.call_args_list[1]
+        msgs = second_call_messages.kwargs.get("messages") or second_call_messages[1].get("messages", [])
+        tool_msg = [m for m in msgs if m.get("role") == "tool"]
+        assert len(tool_msg) == 1
+        assert "something went wrong" in tool_msg[0]["content"]
+
+
+# ===================================================================
+# Part 4 — Pipeline registry & migrated tool tests
+# ===================================================================
+
+
+class TestPipelineRegistry:
+    """Tests for get_pipeline_registry() and the 5 migrated tools."""
+
+    def test_default_registry_has_migrated_tools(self):
+        from app.tools import get_pipeline_registry
+
+        reg = get_pipeline_registry()
+        expected = {
+            "web_search",
+            "search_channel_messages",
+            "create_file",
+            "read_attachment_content",
+            "create_report",
+            # Support Bot Modernization tools
+            "search_thread_messages",
+            "search_support_history",
+            "update_thread_status",
+            # Repository tools (authorization bound to ToolContext)
+            "fetch_github_repo",
+            "get_file_content",
+            "search_codebase",
+            "list_symbols",
+        }
+        assert set(reg.tools.keys()) == expected
+
+    def test_default_registry_schemas_are_openai_format(self):
+        from app.tools import get_pipeline_registry
+
+        reg = get_pipeline_registry()
+        schemas = reg.get_openai_schemas()
+        for schema in schemas:
+            assert schema["type"] == "function"
+            assert "name" in schema["function"]
+            assert "description" in schema["function"]
+            assert "parameters" in schema["function"]
+
+    def test_legacy_tools_still_available(self):
+        from app.tools import get_available_tools
+
+        tools = get_available_tools()
+        names = {t["function"]["name"] for t in tools}
+        assert "fetch_github_repo" in names
+        assert "get_file_content" in names
+        assert "search_codebase" in names
+        assert "list_symbols" in names
+        # These should NOT be in legacy tools anymore
+        assert "create_file" not in names
+        assert "create_report" not in names
+        assert "search_channel_messages" not in names
+        assert "read_attachment_content" not in names
+
+
+class TestWebSearchTool:
+    """Tests for the web_search pipeline tool."""
+
+    @pytest.mark.asyncio
+    async def test_web_search_tool_schema(self):
+        from app.tools import get_pipeline_registry
+
+        reg = get_pipeline_registry()
+        assert "web_search" in reg.tools
+        schema = [
+            s
+            for s in reg.get_openai_schemas()
+            if s["function"]["name"] == "web_search"
+        ][0]
+        assert "query" in schema["function"]["parameters"]["properties"]
+
+    @pytest.mark.asyncio
+    async def test_web_search_tool_no_api_key(self, monkeypatch):
+        monkeypatch.delenv("SERPER_API_KEY", raising=False)
+        from app.tools import get_pipeline_registry
+
+        reg = get_pipeline_registry()
+        ctx = ToolContext()
+        result = await reg.execute("web_search", {"query": "test"}, ctx)
+        assert result.status == "error"
+
+
+class TestCreateFileTool:
+    """Tests for the create_file pipeline tool."""
+
+    @pytest.mark.asyncio
+    async def test_create_file_tool_returns_deferred(self):
+        from app.tools import FileGenerationRequest, get_pipeline_registry
+
+        reg = get_pipeline_registry()
+        ctx = ToolContext()
+        result = await reg.execute(
+            "create_file",
+            {"filename": "test.py", "content": "print('hi')", "description": "test"},
+            ctx,
+        )
+        assert result.status == "success"
+        assert isinstance(result.deferred_action, FileGenerationRequest)
+
+
+class TestCreateReportTool:
+    """Tests for the create_report pipeline tool."""
+
+    @pytest.mark.asyncio
+    async def test_create_report_tool_returns_deferred(self):
+        from app.tools import ReportCreationRequest, get_pipeline_registry
+
+        reg = get_pipeline_registry()
+        ctx = ToolContext()
+        result = await reg.execute(
+            "create_report",
+            {
+                "project": "Test",
+                "category": "error",
+                "title": "Bug",
+                "details": "broken",
+            },
+            ctx,
+        )
+        assert result.status == "success"
+        assert isinstance(result.deferred_action, ReportCreationRequest)
+
+    @pytest.mark.asyncio
+    async def test_create_report_invalid_category_defaults_to_other(self):
+        from app.tools import ReportCreationRequest, get_pipeline_registry
+
+        reg = get_pipeline_registry()
+        ctx = ToolContext()
+        result = await reg.execute(
+            "create_report",
+            {
+                "project": "Test",
+                "category": "invalid_cat",
+                "title": "Misc",
+                "details": "some details",
+            },
+            ctx,
+        )
+        assert result.status == "success"
+        assert isinstance(result.deferred_action, ReportCreationRequest)
+        assert result.deferred_action.category == "other"
+
+    @pytest.mark.asyncio
+    async def test_create_report_truncates_title_and_details(self):
+        from app.tools import ReportCreationRequest, get_pipeline_registry
+
+        reg = get_pipeline_registry()
+        ctx = ToolContext()
+        long_title = "A" * 300
+        long_details = "B" * 5000
+        result = await reg.execute(
+            "create_report",
+            {
+                "project": "Test",
+                "category": "error",
+                "title": long_title,
+                "details": long_details,
+            },
+            ctx,
+        )
+        assert result.status == "success"
+        assert len(result.deferred_action.title) <= 200
+        assert len(result.deferred_action.details) <= 3000
+
+
+class TestReadAttachmentTool:
+    """Tests for the read_attachment_content pipeline tool."""
+
+    @pytest.mark.asyncio
+    async def test_read_attachment_tool(self):
+        from app.tools import get_pipeline_registry
+
+        reg = get_pipeline_registry()
+        ctx = ToolContext(attachment_cache={"test.txt": "Hello world"})
+        result = await reg.execute(
+            "read_attachment_content", {"filename": "test.txt"}, ctx
+        )
+        assert result.status == "success"
+        assert "Hello world" in result.content
+
+    @pytest.mark.asyncio
+    async def test_read_attachment_not_found(self):
+        from app.tools import get_pipeline_registry
+
+        reg = get_pipeline_registry()
+        ctx = ToolContext(attachment_cache={})
+        result = await reg.execute(
+            "read_attachment_content", {"filename": "missing.txt"}, ctx
+        )
+        assert result.status == "error"
+
+    @pytest.mark.asyncio
+    async def test_read_attachment_no_cache(self):
+        from app.tools import get_pipeline_registry
+
+        reg = get_pipeline_registry()
+        ctx = ToolContext()  # attachment_cache is None
+        result = await reg.execute(
+            "read_attachment_content", {"filename": "missing.txt"}, ctx
+        )
+        assert result.status == "error"
+
+
+class TestSearchChannelMessagesTool:
+    """Tests for the search_channel_messages pipeline tool."""
+
+    @pytest.mark.asyncio
+    async def test_search_channel_messages_schema(self):
+        from app.tools import get_pipeline_registry
+
+        reg = get_pipeline_registry()
+        assert "search_channel_messages" in reg.tools
+        schema = [
+            s
+            for s in reg.get_openai_schemas()
+            if s["function"]["name"] == "search_channel_messages"
+        ][0]
+        assert "query" in schema["function"]["parameters"]["properties"]
+
+    @pytest.mark.asyncio
+    async def test_search_channel_messages_no_discord_channel(self):
+        from app.tools import get_pipeline_registry
+
+        reg = get_pipeline_registry()
+        ctx = ToolContext()  # no discord_channel
+        result = await reg.execute(
+            "search_channel_messages", {"query": "hello"}, ctx
+        )
+        assert result.status == "error"
+
+    @pytest.mark.asyncio
+    async def test_search_channel_messages_returns_results(self):
+        """Test with a mock discord channel that yields messages."""
+        from datetime import datetime, timezone
+
+        from app.tools import get_pipeline_registry
+
+        # Build mock messages
+        mock_msg1 = MagicMock()
+        mock_msg1.author.bot = False
+        mock_msg1.author.display_name = "Alice"
+        mock_msg1.content = "hello world from alice"
+        mock_msg1.created_at = datetime(2026, 1, 15, 10, 30, tzinfo=timezone.utc)
+
+        mock_msg2 = MagicMock()
+        mock_msg2.author.bot = True  # bot message, should be skipped
+        mock_msg2.content = "bot message"
+        mock_msg2.created_at = datetime(2026, 1, 15, 10, 31, tzinfo=timezone.utc)
+
+        mock_msg3 = MagicMock()
+        mock_msg3.author.bot = False
+        mock_msg3.author.display_name = "Bob"
+        mock_msg3.content = "no match here"
+        mock_msg3.created_at = datetime(2026, 1, 15, 10, 32, tzinfo=timezone.utc)
+
+        # Build an async iterator for channel.history()
+        async def mock_history(limit=200):
+            for msg in [mock_msg1, mock_msg2, mock_msg3]:
+                yield msg
+
+        mock_channel = MagicMock()
+        mock_channel.history = mock_history
+
+        reg = get_pipeline_registry()
+        ctx = ToolContext(discord_channel=mock_channel)
+        result = await reg.execute(
+            "search_channel_messages", {"query": "hello"}, ctx
+        )
+        assert result.status == "success"
+        assert "Alice" in result.content
+        assert "hello world" in result.content
+        # Bob's message should not be included (no keyword match)
+        assert "Bob" not in result.content
+
+
+# ===================================================================
+# Part 6 — End-to-end integration test
+# ===================================================================
+
+
+class TestEndToEnd:
+    @pytest.mark.asyncio
+    async def test_full_pipeline_web_search_then_respond(self):
+        """Full pipeline: LLM calls web_search, gets error (no key), responds."""
+        from app.tools import get_pipeline_registry
+
+        reg = get_pipeline_registry()
+        mock_llm = MagicMock()
+        mock_llm.acompletion = AsyncMock(
+            side_effect=[
+                _make_litellm_response(
+                    content="Let me search for that.",
+                    tool_calls=[
+                        _make_tool_call("web_search", {"query": "python 3.13 release"})
+                    ],
+                ),
+                _make_litellm_response(
+                    content="Python 3.13 was released in October 2024."
+                ),
+            ]
+        )
+
+        loop = AgentLoop(
+            registry=reg,
+            litellm_client=mock_llm,
+            max_iterations=5,
+            timeout_seconds=60.0,
+        )
+
+        result = await loop.run(
+            messages=[{"role": "user", "content": "When was Python 3.13 released?"}],
+            model="test-model",
+            tool_context=ToolContext(),
+        )
+
+        assert result.text == "Python 3.13 was released in October 2024."
+        assert result.iterations == 1
+        assert len(result.tool_calls_made) == 1
+        assert result.tool_calls_made[0].name == "web_search"
+        assert mock_llm.acompletion.call_count == 2
+
+    @pytest.mark.asyncio
+    async def test_pipeline_deferred_file_then_report(self):
+        """LLM creates a file and a report in one loop, both deferred."""
+        from app.tools import get_pipeline_registry
+
+        reg = get_pipeline_registry()
+        mock_llm = MagicMock()
+        mock_llm.acompletion = AsyncMock(
+            side_effect=[
+                _make_litellm_response(
+                    content="Creating file and report.",
+                    tool_calls=[
+                        _make_tool_call("create_file", {
+                            "filename": "test.py",
+                            "content": "print('hi')",
+                            "description": "test",
+                        }, call_id="call_file"),
+                        _make_tool_call("create_report", {
+                            "project": "Test",
+                            "category": "error",
+                            "title": "Bug found",
+                            "details": "Something is broken",
+                        }, call_id="call_report"),
+                    ],
+                ),
+                _make_litellm_response(content="Done! File created and report filed."),
+            ]
+        )
+
+        loop = AgentLoop(
+            registry=reg,
+            litellm_client=mock_llm,
+            max_iterations=5,
+            timeout_seconds=60.0,
+        )
+
+        result = await loop.run(
+            messages=[{"role": "user", "content": "Make a file and report a bug"}],
+            model="test-model",
+            tool_context=ToolContext(),
+        )
+
+        assert result.text == "Done! File created and report filed."
+        assert len(result.deferred_actions) == 2
+        assert result.iterations == 1
+        assert len(result.tool_calls_made) == 2
+
+    @pytest.mark.asyncio
+    async def test_pipeline_multi_round_tool_calls(self):
+        """LLM calls tools across multiple rounds before final response."""
+        reg = ToolRegistry()
+
+        @reg.register(
+            name="step",
+            description="Take a step",
+            parameters={"type": "object", "properties": {"n": {"type": "integer"}}, "required": ["n"]},
+            execution_mode="inline",
+        )
+        async def step(n: int, *, ctx: ToolContext) -> ToolResult:
+            return ToolResult(content=f"Step {n} done", status="success")
+
+        mock_llm = MagicMock()
+        mock_llm.acompletion = AsyncMock(
+            side_effect=[
+                _make_litellm_response(content="", tool_calls=[_make_tool_call("step", {"n": 1}, "c1")]),
+                _make_litellm_response(content="", tool_calls=[_make_tool_call("step", {"n": 2}, "c2")]),
+                _make_litellm_response(content="All 2 steps complete."),
+            ]
+        )
+
+        loop = AgentLoop(registry=reg, litellm_client=mock_llm, max_iterations=5, timeout_seconds=60.0)
+        result = await loop.run(
+            messages=[{"role": "user", "content": "do 2 steps"}],
+            model="test-model",
+            tool_context=ToolContext(),
+        )
+
+        assert result.text == "All 2 steps complete."
+        assert result.iterations == 2
+        assert len(result.tool_calls_made) == 2
+        assert mock_llm.acompletion.call_count == 3
+
+
+class TestAgentLoopEmptyFinalResponse:
+    """Regression: gemini-3.5-flash on litellm 1.80.5 returned a zero-token
+    final round after a tool call, and the bot went silent with no log trail."""
+
+    @pytest.mark.asyncio
+    async def test_empty_final_response_after_tool_round_logs_warning(self, caplog):
+        import logging as _logging
+
+        reg = _build_registry_with_echo()
+        mock_llm = MagicMock()
+        mock_llm.acompletion = AsyncMock(
+            side_effect=[
+                _make_litellm_response(
+                    tool_calls=[_make_tool_call("echo", {"text": "hi"}, "call_1")],
+                    finish_reason="tool_calls",
+                ),
+                _make_litellm_response(content=None, finish_reason="stop"),
+            ]
+        )
+
+        loop = AgentLoop(registry=reg, litellm_client=mock_llm)
+        with caplog.at_level(_logging.WARNING):
+            result = await loop.run(
+                messages=[{"role": "user", "content": "echo hi"}], model="gemini/gemini-3.5-flash"
+            )
+
+        assert result.text == ""
+        assert result.iterations == 1
+        assert any(
+            "empty" in rec.getMessage().lower() and rec.levelno >= _logging.WARNING
+            for rec in caplog.records
+        ), "AgentLoop must warn when the final LLM response is empty"

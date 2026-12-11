@@ -1,0 +1,295 @@
+from app.config import AppConfig
+
+
+def test_env_token_override(monkeypatch, tmp_path):
+    cfg_path = tmp_path / "cfg.yaml"
+    cfg_path.write_text(
+        """
+discord:
+  token: "file_token"
+  guild_id: 1
+  presence_role_filter: []
+  board_channel_ids: []
+app:
+  db_path: "xyz.sqlite3"
+  log_path: "x.log"
+  theme:
+    font_mono: "mono"
+    base_bg: "#000"
+    base_fg: "#fff"
+    accent1: "#0ff"
+    accent2: "#f0f"
+        """,
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("DISCORD_TOKEN", "TEST_TOKEN")
+    cfg = AppConfig.load(str(cfg_path))
+    assert cfg.discord.token == "TEST_TOKEN"
+    assert isinstance(cfg.discord.guild_id, int)
+
+
+def test_load_from_custom_file(tmp_path):
+    cfg_path = tmp_path / "cfg.yaml"
+    cfg_path.write_text(
+        """
+discord:
+  token: "file_token"
+  guild_id: 1
+  presence_role_filter: [2]
+  board_channel_ids: [3,4]
+app:
+  db_path: "xyz.sqlite3"
+  log_path: "x.log"
+  theme:
+    font_mono: "mono"
+    base_bg: "#000"
+    base_fg: "#fff"
+    accent1: "#0ff"
+    accent2: "#f0f"
+        """,
+        encoding="utf-8",
+    )
+    cfg = AppConfig.load(str(cfg_path))
+    assert cfg.discord.token == "file_token"
+    assert cfg.app.db_path == "xyz.sqlite3"
+    assert cfg.app.theme.font_mono == "mono"
+
+
+def test_load_bot_bridge_and_ephemeral_mirror_settings(tmp_path):
+    cfg_path = tmp_path / "cfg.yaml"
+    cfg_path.write_text(
+        """
+discord:
+  token: "file_token"
+  guild_id: 1
+  presence_role_filter: []
+  board_channel_ids: []
+  access_role_id: 0
+  chatting_role_id: 0
+  private_category_id: 0
+  welcome_channel_id: 0
+  command_scope: "guild"
+  ansi_key_name: "ansi"
+  bot_command_bridge:
+    enabled: true
+    allowed_bot_ids: [111, 222]
+    allowed_channel_ids: [333]
+    allowed_requester_ids: [444, 555]
+    require_mention: true
+    allow_prefix_without_mention_for_allowed_bots: true
+    prefix: "cmd"
+    allowed_commands: ["ping", "help"]
+  ephemeral_mirror:
+    enabled: true
+    allowed_bot_ids: [111]
+    allowed_channel_ids: [444]
+    allowed_commands: ["ping", "llm stats"]
+app:
+  db_path: "xyz.sqlite3"
+  log_path: "x.log"
+  theme:
+    font_mono: "mono"
+    base_bg: "#000"
+    base_fg: "#fff"
+    accent1: "#0ff"
+    accent2: "#f0f"
+llm:
+  admin_user_ids: []
+        """,
+        encoding="utf-8",
+    )
+    cfg = AppConfig.load(str(cfg_path))
+    assert cfg.discord.bot_command_bridge.enabled is True
+    assert cfg.discord.bot_command_bridge.allowed_bot_ids == [111, 222]
+    assert cfg.discord.bot_command_bridge.allowed_channel_ids == [333]
+    assert cfg.discord.bot_command_bridge.allowed_requester_ids == [444, 555]
+    assert cfg.discord.bot_command_bridge.require_mention is True
+    assert cfg.discord.bot_command_bridge.allow_prefix_without_mention_for_allowed_bots is True
+    assert cfg.discord.bot_command_bridge.prefix == "cmd"
+    assert cfg.discord.bot_command_bridge.allowed_commands == ["ping", "help"]
+    assert cfg.discord.ephemeral_mirror.enabled is True
+    assert cfg.discord.ephemeral_mirror.allowed_bot_ids == [111]
+    assert cfg.discord.ephemeral_mirror.allowed_channel_ids == [444]
+    assert cfg.discord.ephemeral_mirror.allowed_commands == ["ping", "llm stats"]
+
+
+def test_load_thread_on_address_defaults_when_absent(tmp_path):
+    cfg_path = tmp_path / "cfg.yaml"
+    cfg_path.write_text(
+        """
+discord:
+  token: "file_token"
+  guild_id: 1
+  presence_role_filter: []
+  board_channel_ids: []
+app:
+  db_path: "xyz.sqlite3"
+  log_path: "x.log"
+  theme:
+    font_mono: "mono"
+    base_bg: "#000"
+    base_fg: "#fff"
+    accent1: "#0ff"
+    accent2: "#f0f"
+llm:
+  admin_user_ids: []
+        """,
+        encoding="utf-8",
+    )
+
+    cfg = AppConfig.load(str(cfg_path))
+
+    assert cfg.thread_on_address.enabled is False
+    assert cfg.thread_on_address.channel_ids == []
+    assert cfg.thread_on_address.category_ids == []
+    assert cfg.thread_on_address.reply_in_parent_on_create is False
+
+
+def test_context_intelligence_and_group_context_default_off_when_absent(tmp_path):
+    cfg_path = tmp_path / "cfg.yaml"
+    cfg_path.write_text(
+        """
+discord:
+  token: "file_token"
+  guild_id: 1
+  presence_role_filter: []
+  board_channel_ids: []
+app:
+  db_path: "xyz.sqlite3"
+  log_path: "x.log"
+  theme:
+    font_mono: "mono"
+    base_bg: "#000"
+    base_fg: "#fff"
+    accent1: "#0ff"
+    accent2: "#f0f"
+llm:
+  admin_user_ids: []
+        """,
+        encoding="utf-8",
+    )
+
+    cfg = AppConfig.load(str(cfg_path))
+
+    assert cfg.llm.enable_context_intelligence is False
+    assert cfg.llm.group_context_enabled is False
+
+
+def test_context_intelligence_and_group_context_explicit_opt_in(tmp_path):
+    cfg_path = tmp_path / "cfg.yaml"
+    cfg_path.write_text(
+        """
+discord:
+  token: "file_token"
+  guild_id: 1
+  presence_role_filter: []
+  board_channel_ids: []
+app:
+  db_path: "xyz.sqlite3"
+  log_path: "x.log"
+  theme:
+    font_mono: "mono"
+    base_bg: "#000"
+    base_fg: "#fff"
+    accent1: "#0ff"
+    accent2: "#f0f"
+llm:
+  admin_user_ids: []
+  enable_context_intelligence: true
+  group_context_enabled: true
+        """,
+        encoding="utf-8",
+    )
+
+    cfg = AppConfig.load(str(cfg_path))
+
+    assert cfg.llm.enable_context_intelligence is True
+    assert cfg.llm.group_context_enabled is True
+
+
+def test_load_thread_on_address_settings(tmp_path):
+    cfg_path = tmp_path / "cfg.yaml"
+    cfg_path.write_text(
+        """
+discord:
+  token: "file_token"
+  guild_id: 1
+  presence_role_filter: []
+  board_channel_ids: []
+app:
+  db_path: "xyz.sqlite3"
+  log_path: "x.log"
+  theme:
+    font_mono: "mono"
+    base_bg: "#000"
+    base_fg: "#fff"
+    accent1: "#0ff"
+    accent2: "#f0f"
+llm:
+  admin_user_ids: []
+thread_on_address:
+  enabled: true
+  channel_ids: [123, 456]
+  category_ids: [789]
+  reply_in_parent_on_create: true
+        """,
+        encoding="utf-8",
+    )
+
+    cfg = AppConfig.load(str(cfg_path))
+
+    assert cfg.thread_on_address.enabled is True
+    assert cfg.thread_on_address.channel_ids == ["123", "456"]
+    assert cfg.thread_on_address.category_ids == ["789"]
+    assert cfg.thread_on_address.reply_in_parent_on_create is True
+
+
+_MINIMAL = """
+discord:
+  token: "file_token"
+  guild_id: 1
+  presence_role_filter: []
+  board_channel_ids: []
+app:
+  db_path: "xyz.sqlite3"
+  log_path: "x.log"
+  theme:
+    font_mono: "mono"
+    base_bg: "#000"
+    base_fg: "#fff"
+    accent1: "#0ff"
+    accent2: "#f0f"
+"""
+
+
+def test_feedback_section_parsed(tmp_path):
+    cfg_path = tmp_path / "cfg.yaml"
+    cfg_path.write_text(
+        _MINIMAL
+        + """
+feedback:
+  enabled: true
+  ingest_url: "https://example.com/api/suggestions/ingest"
+""",
+        encoding="utf-8",
+    )
+    cfg = AppConfig.load(str(cfg_path))
+    assert cfg.feedback is not None
+    assert cfg.feedback.enabled is True
+    assert cfg.feedback.ingest_url == "https://example.com/api/suggestions/ingest"
+
+
+def test_feedback_absent_or_disabled_is_none(tmp_path):
+    cfg_path = tmp_path / "cfg.yaml"
+    cfg_path.write_text(_MINIMAL, encoding="utf-8")
+    assert AppConfig.load(str(cfg_path)).feedback is None
+
+    cfg_path.write_text(_MINIMAL + "\nfeedback:\n  enabled: false\n", encoding="utf-8")
+    assert AppConfig.load(str(cfg_path)).feedback is None
+
+
+def test_feedback_model_defaults_to_registry(tmp_path):
+    cfg_path = tmp_path / "cfg.yaml"
+    cfg_path.write_text(_MINIMAL, encoding="utf-8")
+    cfg = AppConfig.load(str(cfg_path))
+    assert isinstance(cfg.llm.feedback_model, str) and cfg.llm.feedback_model

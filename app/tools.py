@@ -1,0 +1,2768 @@
+"""Tool calling support for LLM chatbots.
+
+Provides universal web search via third-party APIs (Serper, Bing, etc.)
+that work with any LLM model.
+
+Also supports file generation via create_file tool and GitHub repository access.
+"""
+from __future__ import annotations
+import json
+import logging
+import os
+import time
+from typing import Any, Dict, List, Optional, Tuple
+
+from app.repo_cache import RepoCacheManager
+from app.repo_security import RepoSecurityFilter
+from app.retrieval_service import RetrievalService, RetrievalContext, SearchResult
+from app.time_utils import parse_stored_timestamp, utcnow
+from app.tool_pipeline import ToolContext, ToolRegistry, ToolResult
+
+log = logging.getLogger("llm.tools")
+
+# SQLite path used by tool handlers; set from the app config at bot startup so
+# a custom app.db_path doesn't silently fail-closed repo tools. Env var is the
+# fallback for standalone/script use.
+_default_db_path: Optional[str] = None
+
+
+def configure_db_path(db_path: str) -> None:
+    global _default_db_path
+    _default_db_path = db_path
+
+
+def _resolve_db_path() -> str:
+    return _default_db_path or os.getenv("DB_PATH", "bbs_app.sqlite3")
+
+
+# Whether the bot's slash commands are offered in direct messages: False when
+# they are registered in one server only (command_scope "guild" with a
+# guild_id, see BBSBot.setup_hook). A global row is re-indexed and granted
+# from a direct message, so the advice for it depends on this (#132 review).
+_dm_commands_available: bool = True
+
+
+def configure_command_scope(scope: Optional[str], guild_id: Any) -> None:
+    """Record the command registration mode (set by BBSBot.setup_hook)."""
+    global _dm_commands_available
+    _dm_commands_available = not (
+        (scope or "guild").lower() == "guild" and bool(guild_id)
+    )
+
+
+def _dm_command_hint() -> str:
+    """Empty when commands are offered in direct messages; otherwise how a
+    bot administrator makes them available there first (#132 review)."""
+    if _dm_commands_available:
+        return ""
+    return (
+        ". This bot registers its commands in one server only, so a direct message "
+        "offers none: a global index can be handled from a direct message only "
+        "once commands are registered globally (set `command_scope: global` in "
+        "config.yaml, or start the bot with `python main.py --scope global`)"
+    )
+
+
+async def _resolve_member(guild, user_id):
+    """Resolve a guild member, falling back to an API fetch when the member
+    cache is cold. Returns None (fail closed) when the member can't be found."""
+    if not guild or not user_id:
+        return None
+    member = guild.get_member(user_id)
+    if member is not None:
+        return member
+    try:
+        return await guild.fetch_member(user_id)
+    except Exception:
+        return None
+
+
+# Shared security filter for repository tool output (redaction + query policy)
+_repo_security_filter = RepoSecurityFilter()
+
+# Bot IDs allowed to interact with ChatMaster (mirrors discord_client.ALLOWED_BOT_IDS)
+ALLOWED_BOT_IDS: set[int] = {
+    1492196268208816378,  # Hermes
+}
+
+# Global cache manager instance
+_cache_manager: Optional[RepoCacheManager] = None
+
+# Attachment content cache for lazy loading
+# Key: (channel_id, filename) -> (file_data, mime_type, timestamp)
+_attachment_cache: Dict[Tuple[int, str], Tuple[bytes, str, float]] = {}
+ATTACHMENT_CACHE_TTL = 300  # 5 minutes
+
+
+def get_cache_manager() -> RepoCacheManager:
+    """Get or create the global cache manager instance."""
+    global _cache_manager
+    if _cache_manager is None:
+        # Load config from environment or use defaults
+        cache_dir = os.getenv("REPO_CACHE_DIR", ".repo_cache")
+        cache_ttl = int(os.getenv("REPO_CACHE_TTL_SECONDS", "3600"))
+        _cache_manager = RepoCacheManager(cache_dir=cache_dir, default_ttl_seconds=cache_ttl)
+    return _cache_manager
+
+
+def cache_attachment(channel_id: int, filename: str, file_data: bytes, mime_type: str) -> None:
+    """Cache attachment data for later retrieval by LLM tool."""
+    global _attachment_cache
+    # Clean up expired entries (lazy cleanup)
+    now = time.time()
+    expired = [k for k, v in _attachment_cache.items() if now - v[2] > ATTACHMENT_CACHE_TTL]
+    for k in expired:
+        del _attachment_cache[k]
+
+    # Add new entry
+    _attachment_cache[(channel_id, filename)] = (file_data, mime_type, now)
+    log.debug(f"Cached attachment {filename} for channel {channel_id} ({len(file_data)} bytes)")
+
+
+def get_cached_attachment(channel_id: int, filename: str) -> Optional[Tuple[bytes, str]]:
+    """Retrieve cached attachment data."""
+    key = (channel_id, filename)
+    if key in _attachment_cache:
+        data, mime_type, ts = _attachment_cache[key]
+        if time.time() - ts <= ATTACHMENT_CACHE_TTL:
+            return data, mime_type
+        else:
+            del _attachment_cache[key]
+    return None
+
+
+def list_cached_attachments(channel_id: int) -> List[str]:
+    """List filenames of cached attachments for a channel."""
+    now = time.time()
+    return [
+        filename for (cid, filename), (_, _, ts) in _attachment_cache.items()
+        if cid == channel_id and now - ts <= ATTACHMENT_CACHE_TTL
+    ]
+
+
+class ToolExecutionError(Exception):
+    """Raised when a tool fails to execute."""
+
+
+class FileGenerationRequest:
+    """Container for file generation requests from LLM."""
+    def __init__(self, filename: str, content: str, description: str = ""):
+        self.filename = filename
+        self.content = content
+        self.description = description
+
+
+class ChannelSearchRequest:
+    """Container for channel message search requests that need Discord context."""
+    def __init__(self, query: str, scope: str = "current_channel",
+                 from_user: str | None = None, max_results: int = 10,
+                 since_date: str | None = None, until_date: str | None = None,
+                 channel_name: str | None = None,
+                 search_type: str = "keyword"):
+        self.query = query  # Can be "*" to match all messages
+        self.scope = scope  # "current_channel", "all_channels", or "specific"
+        self.from_user = from_user
+        self.max_results = min(max_results, 50)  # Cap at 50 for date-based retrieval
+        self.since_date = since_date  # ISO date string like "2025-12-25"
+        self.until_date = until_date  # ISO date string upper bound
+        self.channel_name = channel_name  # Specific channel name to search
+        self.search_type = search_type  # "keyword" or "semantic" (prep for Phase 3)
+
+
+class ReportCreationRequest:
+    """Container for report creation requests that need Discord context (guild_id, user_id)."""
+    def __init__(self, project: str, category: str, title: str, details: str,
+                 extra_labels: list[str] | None = None):
+        self.project = project  # Project/repo display name (e.g., "ImageAI", "ChatMaster")
+        self.category = category.lower()  # "error", "suggestion", or "other"
+        self.title = title[:200]  # Truncate to 200 chars
+        self.details = details[:3000]  # Truncate to 3000 chars
+        self.extra_labels = extra_labels  # Optional user-selected labels (e.g., priority)
+
+        # Validate category
+        if self.category not in ("error", "suggestion", "other"):
+            self.category = "other"
+
+
+async def web_search(query: str, max_results: int = 3) -> List[str]:
+    """Perform web search using Serper API and return text snippets.
+
+    Args:
+        query: Search query
+        max_results: Maximum number of results to return
+
+    Returns:
+        List of text snippets from search results
+
+    Raises:
+        ToolExecutionError: If search fails
+    """
+    import aiohttp
+
+    api_key = os.getenv("SERPER_API_KEY")
+    if not api_key:
+        raise ToolExecutionError("SERPER_API_KEY not configured")
+
+    url = "https://google.serper.dev/search"
+    headers = {
+        "X-API-KEY": api_key,
+        "Content-Type": "application/json"
+    }
+    payload = {
+        "q": query,
+        "num": max_results
+    }
+
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.post(url, json=payload, headers=headers) as response:
+                response.raise_for_status()
+                data = await response.json()
+
+        snippets = []
+        for item in data.get("organic", [])[:max_results]:
+            title = item.get("title", "")
+            snippet = item.get("snippet", "")
+            link = item.get("link", "")
+            if title and snippet:
+                snippets.append(f"**{title}**\n{snippet}\nSource: {link}")
+
+        return snippets
+    except Exception as e:
+        log.error("Web search failed: %s", e, exc_info=True)
+        raise ToolExecutionError(f"Search failed: {e}")
+
+
+def validate_repo_url(repo_url: str) -> tuple[str, str]:
+    """Validate and parse GitHub repository URL.
+
+    Args:
+        repo_url: Repository URL in format 'https://github.com/owner/repo' or 'owner/repo'
+
+    Returns:
+        Tuple of (owner, repo) strings
+
+    Raises:
+        ToolExecutionError: If URL format is invalid
+    """
+    import re
+
+    # Support both full URLs and short format. Match the scheme, not an
+    # "http" prefix: an owner may be named "http-tools".
+    if re.match(r"https?://", repo_url, re.IGNORECASE):
+        # The whole URL: owner/repo with an optional trailing slash, never a
+        # subpage such as /tree/main (#132 review).
+        match = re.fullmatch(r"https?://github\.com/([^/]+)/([^/]+?)/?", repo_url, re.IGNORECASE)
+        if not match:
+            raise ToolExecutionError("Invalid GitHub repository URL format")
+        owner, repo = match.groups()
+    else:
+        # Support 'owner/repo' format
+        parts = repo_url.split("/")
+        if len(parts) != 2:
+            raise ToolExecutionError("Repository must be in format 'owner/repo' or full GitHub URL")
+        owner, repo = parts
+
+    # Clean up repo name
+    repo = repo.removesuffix('.git')
+
+    # Validate owner and repo names
+    if not re.match(r'^[a-zA-Z0-9_.-]+$', owner):
+        raise ToolExecutionError(f"Invalid repository owner: {owner}")
+    if not re.match(r'^[a-zA-Z0-9_.-]+$', repo):
+        raise ToolExecutionError(f"Invalid repository name: {repo}")
+
+    return owner, repo
+
+
+def _repo_is_restricted(repo_info: Dict[str, Any]) -> bool:
+    """True when a repo row needs a per-user ACL entry (not verified public)."""
+    return bool(repo_info.get("is_private")) or repo_info.get("access_level") != "public"
+
+
+def _shared_cache_ok(repo_info: Dict[str, Any]) -> bool:
+    """True when results for this repo may go in, and come from, the shared
+    cache. That cache is keyed by owner/repo only, so content fetched while a
+    row needs a per-user grant must never land there: it would be served to
+    everyone once the row is public (#128)."""
+    # A public row with no recorded GitHub id cannot pass the fresh check a
+    # cache hit needs (_confirm_still_public), so its reads go to GitHub
+    # live and are not cached (#132 review).
+    return not _repo_is_restricted(repo_info) and _recorded_github_id(repo_info) is not None
+
+
+def _split_lines(text: str) -> List[str]:
+    """``text`` split at LF only, a CRLF counting as one break, as the
+    local search counts lines (form feeds and other separators that
+    str.splitlines() breaks at do not split). An unterminated last line is
+    kept (#132 review)."""
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    return [s[:-1] if s.endswith("\r") else s for s in lines]
+
+
+# Fail-closed demotion of one public row: restricted, unverified, no proof.
+_DEMOTE_PUBLIC_ROW_SQL = """
+UPDATE repo_index
+SET is_private = 1,
+    access_level = 'private_filtered',
+    metadata_json = CASE
+        WHEN json_valid(metadata_json) AND json_type(metadata_json) = 'object'
+        THEN json_remove(
+            json_set(metadata_json, '$.private', json('true'),
+                     '$.visibility_verified', json('false'),
+                     '$.visibility_version', lower(hex(randomblob(16)))),
+            '$.public_proof', '$.visibility_check_failed')
+        ELSE json_object('private', json('true'), 'visibility_verified', json('false'),
+                         'visibility_version', lower(hex(randomblob(16))))
+    END
+WHERE id = ? AND (is_private = 0 OR access_level = 'public')
+  AND commit_sha IS ? AND indexed_at IS ? AND last_updated IS ?
+  AND (CASE WHEN json_valid(metadata_json) AND json_type(metadata_json) = 'object'
+       THEN json_extract(metadata_json, '$.visibility_version') END) IS ?
+"""
+
+
+def _visibility_version(repo_info: Dict[str, Any]) -> Optional[str]:
+    """The row's visibility version token as read (None when absent)."""
+    from app.repo_metadata import VISIBILITY_VERSION_KEY, metadata_dict
+
+    value = metadata_dict(repo_info.get("metadata")).get(VISIBILITY_VERSION_KEY)
+    return value if isinstance(value, str) else None
+
+
+def _is_global_row(repo_info: Dict[str, Any]) -> bool:
+    """A global row (guild_id NULL): the fallback for every server."""
+    return "guild_id" in repo_info and repo_info["guild_id"] is None
+
+
+def _rebuild_scope(repo_info: Dict[str, Any]) -> Tuple[str, str]:
+    """Who can re-index ``repo_info``'s row, and where. `/repo index` (and
+    `/repo access`) in a server reach only that server's row, so a global
+    row is handled from a direct message with the bot, by a bot
+    administrator (#132 review). When commands are registered in one server
+    only, the advice says how to make them available in a direct message."""
+    if _is_global_row(repo_info):
+        return (
+            "a bot administrator",
+            "in a direct message with the bot (it is indexed for every server; the "
+            "same command in a server reaches only that server's copy)"
+            + _dm_command_hint(),
+        )
+    return "a moderator", "in the server that indexed it"
+
+
+def _grant_handoff(repo_info: Dict[str, Any]) -> str:
+    """Who can grant access to ``repo_info``'s row, and where. `/repo access`
+    needs a bot administrator (not a moderator), and in a server reaches only
+    that server's row, so a global row's grants are made from a direct
+    message with the bot (#132 review)."""
+    if _is_global_row(repo_info):
+        return (
+            "A bot administrator can grant access with `/repo access` in a direct "
+            f"message with the bot (it is indexed for every server){_dm_command_hint()}."
+        )
+    return (
+        "A bot administrator can grant access with `/repo access` in the server "
+        "that indexed it."
+    )
+
+
+async def _deny_stale_public(repo_info: Dict[str, Any], owner: str, repo: str) -> None:
+    """Refuse a read of a public row that GitHub no longer shows anonymously.
+
+    Demotes the row to restricted and unverified in one conditional UPDATE
+    (demotion only ever narrows access, so it needs no read-then-write
+    state check, and it cannot race another connection into publishing
+    anything), then always raises. The startup heal, or a
+    `/repo index ... rebuild:True` (a plain re-index returns a verified row
+    as stored), re-checks the row. A refused read reports the row as now
+    private only when the demotion matched it. Only the row version that authorized this read is
+    demoted: a re-index or visibility refresh that committed since (new
+    commit, index or update time, or visibility version token) is left as
+    it is, and the read is still refused (#128 review).
+    """
+    log.warning(
+        "Repository %s/%s (row %s) is stored as public but GitHub no longer shows it "
+        "publicly; "
+        "denying the read and re-checking the row",
+        owner, repo, repo_info.get("id"),
+    )
+    repo_id = repo_info.get("id")
+    # None: the demotion was not attempted or failed; False: it matched no
+    # row (the row changed since this read, or is already restricted). Only
+    # a matched UPDATE confirms the stored state changed (#132 review).
+    demoted: Optional[bool] = None
+    if repo_id is not None:
+        from app.storage import Storage
+
+        storage = Storage(_resolve_db_path())
+        try:
+            async with storage.get_connection() as db:
+                cur = await db.execute(
+                    _DEMOTE_PUBLIC_ROW_SQL,
+                    (
+                        int(repo_id),
+                        repo_info.get("commit_sha"),
+                        repo_info.get("indexed_at"),
+                        repo_info.get("last_updated"),
+                        _visibility_version(repo_info),
+                    ),
+                )
+                await db.commit()
+                demoted = cur.rowcount > 0
+        except Exception:
+            log.exception("Could not demote %s/%s (row %s)", owner, repo, repo_id)
+            demoted = None
+        finally:
+            # Per-request cleanup: no database-wide WAL checkpoint, which
+            # could wait on an index writer (#132 review); shutdown keeps it.
+            await storage.close_all_connections(checkpoint=False)
+    if demoted and _recorded_github_id(repo_info) is None:
+        # A grant cannot apply to a restricted row without a confirmed id
+        # (authorize_indexed_repo refuses it first): the identity has to be
+        # re-checked in the scope that owns the row (#132 review).
+        who, where = _rebuild_scope(repo_info)
+        raise ToolExecutionError(
+            f"'{owner}/{repo}' is no longer publicly available on GitHub, so it is now "
+            "treated as private. Access denied. It has no confirmed GitHub repository "
+            f"id, so access grants cannot apply to it yet; {who} can confirm it "
+            f"by running `/repo index repo_url:{owner}/{repo} rebuild:True` {where}."
+        )
+    if demoted:
+        # `/repo access` needs a bot administrator and, in a server, finds
+        # only that server's row (see _grant_handoff).
+        grant = _grant_handoff(repo_info)
+        raise ToolExecutionError(
+            f"'{owner}/{repo}' is no longer publicly available on GitHub, so it is now "
+            f"treated as private. Access denied. {grant}"
+        )
+    if demoted is False:
+        log.info(
+            "Stale-public demotion of %s/%s (row %s) matched no row: it changed since "
+            "this read", owner, repo, repo_id,
+        )
+    if _is_global_row(repo_info):
+        # A global row (the fallback for every server): `/repo index` in a
+        # server indexes only that server's row and would leave this one as
+        # it is; the global row is rebuilt from a direct message with the
+        # bot, by a bot administrator (#132 review).
+        raise ToolExecutionError(
+            f"'{owner}/{repo}' is not publicly available on GitHub right now, so this "
+            "read was refused. Its stored access was not confirmed as changed. It is "
+            "indexed for every server (a global index): a bot administrator can "
+            "re-check it on GitHub by running "
+            f"`/repo index repo_url:{owner}/{repo} rebuild:True` in a direct message "
+            "with the bot (the same command in a server re-checks only that "
+            f"server's copy){_dm_command_hint()}."
+        )
+    raise ToolExecutionError(
+        f"'{owner}/{repo}' is not publicly available on GitHub right now, so this read "
+        "was refused. Its stored access was not confirmed as changed; a moderator can "
+        "re-check it on GitHub by rebuilding its index: "
+        f"`/repo index repo_url:{owner}/{repo} rebuild:True`."
+    )
+
+
+async def _confirm_still_public(repo_info: Dict[str, Any], owner: str, repo: str) -> None:
+    """Before content of a public row is returned without a live GitHub read
+    (a shared-cache hit, a symbol listing, a search of a reused checkout):
+    confirm that the row's repository, looked up by its recorded GitHub id,
+    is still public (#132 review).
+
+    A fresh anonymous GET /repositories/{id} on every such read, with no
+    token and no reuse of an earlier answer, so a repository made private is
+    withheld from the very next read (#132 review):
+    - 200 naming the recorded id with ``private: false``: allowed;
+    - ``private: true``, another id, or a 404: the repository is not public,
+      so the row is demoted through _deny_stale_public (which raises);
+    - anything else (network error, timeout, 403/429 including an exhausted
+      anonymous rate limit, 5xx, unreadable answer): the content is withheld
+      with a retryable error, and nothing is demoted.
+    A row with no recorded id cannot be looked up by id and is refused (a
+    lookup by name could find another repository that took the name). A
+    restricted row needs no check: its reads are authorized by a grant.
+    Raises ToolExecutionError whenever the read must not proceed."""
+    import aiohttp
+
+    if _repo_is_restricted(repo_info):
+        return
+    gh_id = _recorded_github_id(repo_info)
+    if gh_id is None:
+        who, where = _rebuild_scope(repo_info)
+        raise ToolExecutionError(
+            f"'{owner}/{repo}' has no confirmed GitHub repository id, so its stored "
+            f"content cannot be checked against GitHub and was not returned. {who[0].upper()}"
+            f"{who[1:]} can record it with `/repo index repo_url:{owner}/{repo} "
+            f"rebuild:True` {where}."
+        )
+    url = f"https://api.github.com/repositories/{gh_id}"
+    # Anonymous on purpose: the answer must be what anyone would see.
+    headers = {"Accept": "application/vnd.github.v3+json"}
+    status: Optional[int] = None
+    data: Any = None
+    try:
+        async with aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(total=30),
+        ) as session:
+            async with session.get(url, headers=headers) as response:
+                status = response.status
+                data = await response.json() if status == 200 else None
+    except Exception as e:
+        log.warning("Could not confirm that %s/%s (id %s) is still public: %s",
+                    owner, repo, gh_id, e)
+        status, data = None, None
+    if status == 200 and isinstance(data, dict):
+        found = data.get("id")
+        private = data.get("private")
+        # Only a positive integer names a repository; 0, a negative id or a
+        # bool is inconclusive, never "another repository" (#132 review).
+        found_ok = isinstance(found, int) and not isinstance(found, bool) and found > 0
+        if found_ok and found == gh_id and private is False:
+            return
+        if (found_ok and found != gh_id) or private is True:
+            await _deny_stale_public(repo_info, owner, repo)
+    elif status == 404:
+        await _deny_stale_public(repo_info, owner, repo)
+    raise ToolExecutionError(
+        f"Could not confirm with GitHub that '{owner}/{repo}' is still public "
+        f"({'HTTP ' + str(status) if status is not None else 'no answer'}), so its "
+        "stored content was not returned. Try again in a few minutes."
+    )
+
+
+async def _publicly_visible(
+    session: Any, owner: str, repo: str, api_url: Optional[str] = None,
+    expected_id: Optional[int] = None,
+) -> Optional[bool]:
+    """What an anonymous lookup of the repository shows, classified as
+    _confirm_still_public does (#132 review): True only for HTTP 200 naming
+    a repository (``expected_id`` when the row records one) with
+    ``private: false``; False when it is definitely not public (HTTP 404,
+    which GitHub also answers for a private repository, ``private: true``,
+    or another repository's id); None when the answer is inconclusive (a
+    rate limit, a 5xx, a network error, a body without that information):
+    the caller then neither reports a missing file nor demotes the row.
+    ``api_url``: the repository's API URL (by id) when the read used one."""
+    try:
+        async with session.get(
+            api_url or f"https://api.github.com/repos/{owner}/{repo}",
+            headers={"Accept": "application/vnd.github.v3+json"},
+        ) as response:
+            if response.status == 404:
+                return False
+            if response.status != 200:
+                return None
+            data = await response.json()
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    found = data.get("id")
+    private = data.get("private")
+    found_ok = isinstance(found, int) and not isinstance(found, bool) and found > 0
+    if private is True or (found_ok and expected_id is not None and found != expected_id):
+        return False
+    if found_ok and private is False and (expected_id is None or found == expected_id):
+        return True
+    return None
+
+
+def _check_bound_repo(repo_info: Dict[str, Any], repo_data: Any, owner: str, repo: str) -> None:
+    """For a restricted row: the repository GitHub returned for this name
+    must be the one the row (and so its grants) is recorded for. Names can
+    be reused by another repository, which the server token may also be
+    able to read (#128 review). Raises ToolExecutionError otherwise."""
+    if not _repo_is_restricted(repo_info):
+        return
+    returned = repo_data.get("id") if isinstance(repo_data, dict) else None
+    # A valid id only, as the public probe requires: 4242.0 == 4242 and
+    # True == 1 in Python, so a bare comparison would accept a reply that
+    # names no repository (#132 review).
+    returned_ok = (
+        isinstance(returned, int) and not isinstance(returned, bool) and returned > 0
+    )
+    if not returned_ok or returned != repo_info.get("github_id"):
+        log.warning(
+            "Refusing a read of %s/%s (row %s): GitHub repository id %s is not the "
+            "recorded id %s",
+            owner, repo, repo_info.get("id"), returned, repo_info.get("github_id"),
+        )
+        who, where = _rebuild_scope(repo_info)
+        raise ToolExecutionError(
+            f"'{owner}/{repo}' on GitHub is no longer the repository your access was "
+            f"granted for. Access denied. {who[0].upper()}{who[1:]} can re-check it with "
+            f"`/repo index repo_url:{owner}/{repo} rebuild:True` {where}."
+        )
+
+
+def _contents_path(file_path: str) -> str:
+    """``file_path`` as a URL path under a repository's Contents API
+    endpoint: repository-relative, no empty, '.' or '..' segments, and each
+    segment percent-encoded as data, so the request (which may carry the
+    token) cannot be normalized out of the granted repository (#128 review).
+    Raises ToolExecutionError otherwise."""
+    from urllib.parse import quote
+
+    if not isinstance(file_path, str):
+        raise ToolExecutionError("Invalid file path.")
+    segments = file_path.split("/")
+    if (
+        not file_path
+        or len(file_path) > 1024
+        or any(seg in ("", ".", "..") for seg in segments)
+        or any("\\" in seg or any(ord(ch) < 32 or ord(ch) == 127 for ch in seg)
+               for seg in segments)
+    ):
+        raise ToolExecutionError(
+            f"Invalid file path '{file_path}': give a path inside the repository, "
+            "such as src/main.py, without '.' or '..' parts."
+        )
+    return "/".join(quote(seg, safe="") for seg in segments)
+
+
+def _github_repo_api_base(repo_info: Dict[str, Any], owner: str, repo: str) -> str:
+    """API base URL for reads of an authorized repository. A restricted row
+    is read by its recorded numeric id (/repositories/{id}), so every
+    request reaches the repository its grants were issued for even if the
+    name now belongs to another one (#128 review). A public row is read
+    anonymously, by its confirmed id when it has one, so every request of
+    one read reaches the same repository (#132 review); a row with no
+    confirmed id is read by name (fetch_github_info then binds its later
+    requests to the id the first one returns)."""
+    if _repo_is_restricted(repo_info):
+        return f"https://api.github.com/repositories/{int(repo_info['github_id'])}"
+    gh_id = _recorded_github_id(repo_info)
+    if gh_id is not None:
+        return f"https://api.github.com/repositories/{gh_id}"
+    return f"https://api.github.com/repos/{owner}/{repo}"
+
+
+def _cache_binding(repo_info: Dict[str, Any]) -> str:
+    """The repository generation a shared-cache entry is read and written
+    for: the row's confirmed GitHub id, visibility version token and indexed
+    commit. Every index write and visibility change stamps a new version
+    token, so an entry written by a read that began before a rebuild or
+    purge never satisfies a read authorized against the newer row
+    (#132 review)."""
+    return json.dumps(
+        [_recorded_github_id(repo_info), _visibility_version(repo_info),
+         repo_info.get("commit_sha")],
+        separators=(",", ":"),
+    )
+
+
+def _github_read_headers(
+    repo_info: Dict[str, Any], owner: str, repo: str
+) -> Dict[str, str]:
+    """Headers for a GitHub API read of an authorized repository.
+
+    The server token goes only with reads of restricted rows, which a
+    per-user grant authorizes. A public row is read anonymously: it is
+    authorized only because the repo is public, and an anonymous read can
+    only ever see public content, so a repo made private since it was indexed
+    is never read with the bot's credentials (#128). A separate "still
+    public?" check before a credentialed read would race with the change.
+
+    The token is the owner's (resolve_github_token), the same one
+    `/repo index` and repository search use, so a private repository that
+    indexes also reads (#132 deep review).
+    """
+    from app.github_issues import resolve_github_token
+
+    headers = {"Accept": "application/vnd.github.v3+json"}
+    github_token = resolve_github_token(f"{owner}/{repo}")
+    if github_token and _repo_is_restricted(repo_info):
+        headers["Authorization"] = f"token {github_token}"
+    return headers
+
+
+def _acl_entry_current(access: Dict[str, Any]) -> bool:
+    """True when an ACL entry has not expired (no expiry means current)."""
+    expires_at = access.get("expires_at")
+    if not expires_at:
+        return True
+    expiry = parse_stored_timestamp(expires_at)
+    return expiry is not None and expiry > utcnow()
+
+
+def _recorded_github_id(repo_info: Dict[str, Any]) -> Optional[int]:
+    """The row's confirmed numeric GitHub repository id, or None. A
+    restricted row is read under a grant only with one (#128 review)."""
+    from app.repo_metadata import metadata_dict
+
+    gh_id = metadata_dict(repo_info.get("metadata")).get("id")
+    if not isinstance(gh_id, int) or isinstance(gh_id, bool) or gh_id <= 0:
+        return None
+    return gh_id
+
+
+async def usable_indexed_repos(
+    storage: Any, repos: List[Dict[str, Any]], user_id: Optional[Any]
+) -> List[Dict[str, Any]]:
+    """Filter indexed repo rows to the ones ``user_id`` may use (#128).
+
+    Mirrors authorize_indexed_repo: public rows always pass; restricted rows
+    need a confirmed GitHub id and a current, non-'none' ACL entry for the
+    user.
+    """
+    usable: List[Dict[str, Any]] = []
+    for repo in repos:
+        if not _repo_is_restricted(repo):
+            usable.append(repo)
+            continue
+        gh_id = _recorded_github_id(repo)
+        if user_id is None or gh_id is None:
+            continue
+        # Only a grant issued while the row names this GitHub id (#132 review).
+        access = await storage.get_repo_access(
+            repo["id"], str(user_id), expected_github_id=gh_id
+        )
+        if (
+            access
+            and (access.get("access_level") or "none") != "none"
+            and _acl_entry_current(access)
+        ):
+            usable.append(repo)
+    return usable
+
+
+async def authorize_indexed_repo(
+    repo_url: str,
+    guild_id: Optional[Any] = None,
+    user_id: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Authorize a repository tool call against the indexed-repo registry.
+
+    Only repositories indexed for the current guild (or indexed globally)
+    may be accessed with the server's GitHub credentials. Private or
+    non-public repositories additionally require an explicit, unexpired
+    ACL entry for the requesting user; absent or expired entries are
+    denied.
+
+    Args:
+        repo_url: Repository URL or 'owner/repo' as supplied by the LLM
+        guild_id: Guild the request originates from (None for DMs)
+        user_id: Discord user ID of the requester (None if unknown)
+
+    Returns:
+        The repo_index row dict for the authorized repository, with a
+        'user_access' key ('full' or 'filtered') describing the
+        requester's effective access level
+
+    Raises:
+        ToolExecutionError: If the repository is not indexed for this
+            guild or the requester lacks access
+    """
+    from app.storage import Storage
+
+    owner, repo = validate_repo_url(repo_url)
+    normalized_url = f"https://github.com/{owner}/{repo}"
+
+    storage = Storage(_resolve_db_path())
+    try:
+        repo_info = None
+        if guild_id is not None:
+            repo_info = await storage.get_repository_by_url(
+                normalized_url, guild_id=str(guild_id)
+            )
+        if repo_info is None:
+            repo_info = await storage.get_repository_by_url(
+                normalized_url, guild_id=None
+            )
+        if repo_info is None:
+            raise ToolExecutionError(
+                f"Repository '{owner}/{repo}' is not indexed for this server. "
+                f"Ask a moderator to index it first with `/repo index {owner}/{repo}`."
+            )
+
+        if _repo_is_restricted(repo_info):
+            # Issue #128: only call the repo private when GitHub confirmed it.
+            from app.repo_metadata import metadata_dict
+            verified = bool(metadata_dict(repo_info.get("metadata")).get("visibility_verified"))
+            if verified:
+                subject = f"the private repository '{owner}/{repo}'"
+                hint = ""
+            else:
+                subject = f"'{owner}/{repo}'"
+                # Scoped like the no-id advice below: in a server, the
+                # commands reach only that server's row, so a global row
+                # (reached as a fallback) is for a bot administrator in a
+                # direct message (#132 review).
+                who, where = _rebuild_scope(repo_info)
+                # Who can re-check (who, where) is not who can grant: a
+                # moderator can run /repo index, only a bot administrator
+                # /repo access (#132 review).
+                grant = _grant_handoff(repo_info)
+                hint = (
+                    " Its GitHub visibility could not be confirmed, so it is treated as "
+                    f"private. {who[0].upper()}{who[1:]} can re-check it with "
+                    f"`/repo index {owner}/{repo}` {where}. If it stays private, "
+                    f"{grant[0].lower()}{grant[1:]}"
+                )
+            gh_id = _recorded_github_id(repo_info)
+            if gh_id is None:
+                # Reads go to GitHub by name; with no recorded id they cannot
+                # be tied to the repository the grant was issued for (#128
+                # review). The advice names the row's scope, and leaves out
+                # the grant hint: no grant applies before the id is confirmed
+                # (#132 review).
+                who, where = _rebuild_scope(repo_info)
+                unverified = "" if verified else (
+                    " Its GitHub visibility could not be confirmed, so it is treated "
+                    "as private."
+                )
+                raise ToolExecutionError(
+                    f"You do not have access to {subject}: it has no confirmed GitHub "
+                    f"repository id, so no grant can be tied to it.{unverified} "
+                    f"{who[0].upper()}{who[1:]} can confirm it with `/repo index "
+                    f"repo_url:{owner}/{repo} rebuild:True` {where}."
+                )
+            # Checked after the id: a row with no confirmed id gets the
+            # no-id recovery advice above, never grant advice (#132 review).
+            if user_id is None:
+                raise ToolExecutionError(
+                    f"Access to {subject} needs a per-user grant and the requester "
+                    f"identity is unavailable. Access denied.{hint}"
+                )
+            # The grant is read for the GitHub id this row named when it was
+            # read, which is the id the content read uses: a grant issued
+            # for a replacement repository after the row was rebound does
+            # not match it (#132 review).
+            access = await storage.get_repo_access(
+                repo_info["id"], str(user_id), expected_github_id=gh_id
+            )
+            if not access or (access.get("access_level") or "none") == "none":
+                raise ToolExecutionError(f"You do not have access to {subject}.{hint}")
+            if not _acl_entry_current(access):
+                raise ToolExecutionError(f"Your access to {subject} has expired.{hint}")
+            repo_info["github_id"] = gh_id
+            repo_info["user_access"] = access.get("access_level") or "filtered"
+        else:
+            repo_info["user_access"] = "full"
+        return repo_info
+    finally:
+        # Per-request cleanup: no database-wide WAL checkpoint (#132 review).
+        await storage.close_all_connections(checkpoint=False)
+
+
+def _filter_repo_content(content: str, repo_info: Dict[str, Any]) -> str:
+    """Redact sensitive patterns from repository content for filtered access.
+
+    Users holding a 'filtered' grant on a non-public repository get
+    security-filtered output; 'full' grants and public repositories
+    receive the content unchanged.
+    """
+    access_level = repo_info.get("access_level") or "public"
+    user_access = repo_info.get("user_access") or "none"
+    if _repo_security_filter.should_filter_content(access_level, user_access):
+        return _repo_security_filter.filter_content(content, access_level)
+    return content
+
+
+def _enforce_repo_query_policy(query: str, repo_info: Dict[str, Any]) -> None:
+    """Block credential-fishing queries against non-public repositories.
+
+    Raises:
+        ToolExecutionError: If the query is disallowed for this repository
+    """
+    access_level = repo_info.get("access_level") or "public"
+    should_block, reason = _repo_security_filter.should_block_query(query, access_level)
+    if should_block:
+        raise ToolExecutionError(_repo_security_filter.get_block_message(reason))
+
+
+def _github_forbidden_message(headers: Dict[str, str]) -> str:
+    """The user-facing text for a GitHub 403. A public row is read without
+    the token whatever is configured, so token advice applies only to a
+    request that carried one (#128 review)."""
+    if "Authorization" in headers:
+        return (
+            "GitHub API rate limit exceeded or access forbidden. "
+            "Try again later or check the GITHUB_TOKEN setting."
+        )
+    return (
+        "GitHub refused the anonymous request (rate limit or access). "
+        "Try again in a few minutes."
+    )
+
+
+def _github_header_attempts(headers: Dict[str, str]):
+    """Request headers to try, in order: as configured, then, when a token is
+    set, the same without it. Callers move on only on HTTP 401: a stale or
+    revoked GITHUB_TOKEN must not lock the bot out of public repos (#128).
+    The token only ever goes to api.github.com (the callers' fixed URLs)."""
+    yield headers
+    if "Authorization" in headers:
+        yield {k: v for k, v in headers.items() if k != "Authorization"}
+
+
+def _retry_without_token(status: int, headers: Dict[str, str]) -> bool:
+    """True when GitHub rejected the token (401) and a tokenless retry is left."""
+    if status == 401 and "Authorization" in headers:
+        log.warning("GitHub rejected GITHUB_TOKEN (HTTP 401); retrying without a token")
+        return True
+    return False
+
+
+def _token_rejected_error(owner: str, repo: str) -> "ToolExecutionError":
+    """The error for a read whose token GitHub rejected (401) and whose
+    anonymous retry then got 404. Only restricted rows send the token, and
+    GitHub answers 404 for a private repository it will not show
+    anonymously, so "not found" would hide the credential failure
+    (#132 review)."""
+    log.warning(
+        "GitHub rejected the token for %s/%s (HTTP 401) and the anonymous retry "
+        "returned 404", owner, repo,
+    )
+    return ToolExecutionError(
+        f"GitHub rejected the bot's token for '{owner}/{repo}' (HTTP 401), so the "
+        "repository could not be read. The bot owner needs to renew the GitHub token."
+    )
+
+
+async def check_github_rate_limit(headers: Dict[str, str]) -> Dict[str, Any]:
+    """Check GitHub API rate limit from response headers.
+
+    Args:
+        headers: Response headers containing X-RateLimit-* fields
+
+    Returns:
+        Dict with rate limit info: remaining, limit, reset_time
+    """
+    rate_info = {
+        "limit": int(headers.get("X-RateLimit-Limit", 0)),
+        "remaining": int(headers.get("X-RateLimit-Remaining", 0)),
+        "reset": int(headers.get("X-RateLimit-Reset", 0)),
+    }
+
+    # Warn if running low on API quota
+    threshold = int(os.getenv("GITHUB_RATE_LIMIT_THRESHOLD", "10"))
+    if 0 < rate_info["remaining"] < threshold:
+        log.warning(
+            f"GitHub API rate limit low: {rate_info['remaining']}/{rate_info['limit']} requests remaining. "
+            f"Resets at {rate_info['reset']}"
+        )
+
+    return rate_info
+
+
+def _retryable_status(status: int) -> bool:
+    """A GitHub answer that says nothing about the resource: a rejected token
+    (401, e.g. revoked after the metadata request), a rate limit or refusal
+    (403/429) or a server error. A missing README (404) is an ordinary
+    answer (#132 review)."""
+    return status in (401, 403, 429) or status >= 500
+
+
+async def _fetch_readme_and_tree(
+    session: Any, api_base: str, headers: Dict[str, str]
+) -> Tuple[str, List[str], bool]:
+    """The README text and the first files of the tree of the repository at
+    ``api_base`` (empty when GitHub has none), and whether both answers were
+    conclusive. A rejected (401), rate-limited (403/429) or failed (5xx) request leaves its
+    part empty and the result incomplete, so the caller does not cache it as
+    the overview; a missing README stays an ordinary, complete answer (#132
+    review)."""
+    import base64
+
+    complete = True
+    readme_content = ""
+    async with session.get(f"{api_base}/readme", headers=headers) as response:
+        if _retryable_status(response.status):
+            complete = False
+        if response.status == 200:
+            readme_data = await response.json()
+            # Decode base64 content
+            content = readme_data.get("content", "")
+            if content:
+                readme_content = base64.b64decode(content).decode("utf-8", errors="ignore")
+
+    # Get repository tree (file structure)
+    tree_data: List[str] = []
+    async with session.get(f"{api_base}/git/trees/HEAD?recursive=1", headers=headers) as response:
+        if _retryable_status(response.status):
+            complete = False
+        if response.status == 200:
+            data = await response.json()
+            tree = data.get("tree", [])
+            # First 30 files for the overview: directories are skipped
+            # before the limit, so they never use up its slots (#132 review).
+            for item in tree:
+                if len(tree_data) >= 30:
+                    break
+                if item["type"] == "blob":
+                    tree_data.append(item["path"])
+    return readme_content, tree_data, complete
+
+
+async def fetch_github_info(
+    repo_url: str,
+    guild_id: Optional[Any] = None,
+    user_id: Optional[Any] = None,
+) -> str:
+    """Fetch information about a GitHub repository with caching.
+
+    Args:
+        repo_url: GitHub repository URL (e.g., https://github.com/owner/repo or owner/repo)
+        guild_id: Guild the request originates from (for authorization)
+        user_id: Discord user ID of the requester (for authorization)
+
+    Returns:
+        Repository information including README content and structure
+
+    Raises:
+        ToolExecutionError: If fetch fails or access is denied
+    """
+    import aiohttp
+
+    # Authorize against the indexed-repo registry before touching GitHub
+    repo_info = await authorize_indexed_repo(repo_url, guild_id=guild_id, user_id=user_id)
+
+    # Validate and parse repository URL
+    owner, repo = validate_repo_url(repo_url)
+
+    # Try to get from cache first
+    cache = get_cache_manager()
+    # Separate cache entry from the indexer's visibility metadata (#128):
+    # sharing one key made this read the indexer's entry and return "".
+    use_cache = _shared_cache_ok(repo_info)
+    binding = _cache_binding(repo_info)
+    cached_data = (
+        await cache.get_overview(owner, repo, binding=binding) if use_cache else None
+    )
+    if cached_data and cached_data.get("formatted_output"):
+        # The entry was written while the repository was public; it is
+        # served only while GitHub, asked by the row's recorded id, still
+        # says so. A row with no recorded id cannot be confirmed, so its hit
+        # is refused (#132 review).
+        await _confirm_still_public(repo_info, owner, repo)
+        log.info(f"Using cached data for {owner}/{repo}")
+        return _filter_repo_content(cached_data["formatted_output"], repo_info)
+
+    try:
+        async with aiohttp.ClientSession() as session:
+            # Fetch repository info using GitHub API
+            api_base = _github_repo_api_base(repo_info, owner, repo)
+            api_url = api_base
+            headers = _github_read_headers(repo_info, owner, repo)
+
+            # Get repo info (without the token if GitHub rejects it, #128)
+            token_rejected = False
+            for attempt_headers in _github_header_attempts(headers):
+                async with session.get(api_url, headers=attempt_headers) as response:
+                    if _retry_without_token(response.status, attempt_headers):
+                        token_rejected = True
+                        continue
+                    if response.status == 404 and token_rejected:
+                        # The anonymous retry cannot see a private
+                        # repository: report the rejected token, not a
+                        # missing repository (#132 review).
+                        raise _token_rejected_error(owner, repo)
+                    if response.status == 404:
+                        if not _repo_is_restricted(repo_info):
+                            # Read anonymously: gone private, renamed or deleted
+                            await _deny_stale_public(repo_info, owner, repo)
+                        raise ToolExecutionError("Repository not found")
+                    elif response.status == 403:
+                        raise ToolExecutionError(_github_forbidden_message(attempt_headers))
+                    response.raise_for_status()
+                    repo_data = await response.json()
+
+                    # Check rate limit
+                    await check_github_rate_limit(response.headers)
+                headers = attempt_headers
+                break
+
+            # A public row authorizes only a public repo (#128). Only an
+            # answer that says "private" demotes the row; an unreadable one
+            # (no dict, no boolean ``private``) withholds the content with a
+            # retryable error and leaves the row alone, as the warm-cache
+            # check does (#132 review).
+            if not _repo_is_restricted(repo_info):
+                if isinstance(repo_data, dict) and repo_data.get("private") is True:
+                    await _deny_stale_public(repo_info, owner, repo)
+                # A row bound to an id: the answer must name that id, as on
+                # the warm path (_confirm_still_public). Another valid id
+                # demotes the row; a missing or invalid one is inconclusive.
+                # A legacy row with no id stays a live, uncached read
+                # (#132 review).
+                bound_id = _recorded_github_id(repo_info)
+                found = repo_data.get("id") if isinstance(repo_data, dict) else None
+                found_ok = isinstance(found, int) and not isinstance(found, bool) and found > 0
+                if bound_id is not None and found_ok and found != bound_id:
+                    await _deny_stale_public(repo_info, owner, repo)
+                if (not isinstance(repo_data, dict) or repo_data.get("private") is not False
+                        or (bound_id is not None and not found_ok)):
+                    raise ToolExecutionError(
+                        f"Could not confirm with GitHub that '{owner}/{repo}' is still public "
+                        "(the answer was incomplete), so its stored content was not returned. "
+                        "Try again in a few minutes."
+                    )
+            # A restricted row only the repository its grants were issued for.
+            _check_bound_repo(repo_info, repo_data, owner, repo)
+            if api_base.startswith("https://api.github.com/repos/"):
+                # Read by name (a public row with no confirmed id): the README
+                # and tree requests go to the id this answer names, so all
+                # three describe one repository even if the name changes
+                # hands meanwhile (#132 review).
+                found_id = repo_data.get("id") if isinstance(repo_data, dict) else None
+                # A positive id only: /repositories/0 names no repository
+                # (#132 review).
+                if isinstance(found_id, int) and not isinstance(found_id, bool) and found_id > 0:
+                    api_base = f"https://api.github.com/repositories/{found_id}"
+                else:
+                    # No id to bind to: the overview is the metadata alone.
+                    log.warning(
+                        "GitHub metadata for %s/%s has no repository id; skipping "
+                        "its README and file tree", owner, repo,
+                    )
+                    api_base = None
+
+            # Get README content
+            readme_content = ""
+            tree_data = []
+            complete = True
+            if api_base is not None:
+                readme_content, tree_data, complete = await _fetch_readme_and_tree(
+                    session, api_base, headers
+                )
+
+            # Format the response
+            result = f"# GitHub Repository: {owner}/{repo}\n\n"
+            result += f"**Description:** {repo_data.get('description', 'No description')}\n"
+            result += f"**Language:** {repo_data.get('language', 'Unknown')}\n"
+            result += f"**Stars:** {repo_data.get('stargazers_count', 0)}\n"
+            result += f"**Forks:** {repo_data.get('forks_count', 0)}\n"
+            result += f"**Last Updated:** {repo_data.get('updated_at', 'Unknown')}\n\n"
+
+            if readme_content:
+                # Truncate README if too long
+                if len(readme_content) > 3000:
+                    readme_content = readme_content[:3000] + "\n\n[README truncated...]"
+                result += f"## README Content\n\n{readme_content}\n\n"
+
+            if tree_data:
+                result += f"## Repository Structure (first 30 files)\n\n"
+                result += "```\n"
+                for path in tree_data:
+                    result += f"{path}\n"
+                result += "```\n"
+
+            # Cache the result
+            cache_data = {
+                "repo_data": repo_data,
+                "readme_content": readme_content,
+                "tree_data": tree_data,
+                "formatted_output": result,
+            }
+            if use_cache and not complete:
+                # A rate-limited README or tree: the partial overview is
+                # returned but not cached, so a later read fetches it whole.
+                log.warning(
+                    "README or file tree of %s/%s was rate-limited or failed; "
+                    "not caching the partial overview", owner, repo,
+                )
+            elif use_cache:
+                await cache.set_overview(owner, repo, cache_data, binding=binding)
+                log.info(f"Cached repository info for {owner}/{repo}")
+            if not complete:
+                # Say so: an empty README or tree section would otherwise
+                # read as a repository without one (#132 review).
+                result += (
+                    "\n_Note: GitHub did not return the README or the file tree "
+                    "(rate limit or server error), so this overview may be incomplete. "
+                    "Try again in a few minutes._\n"
+                )
+
+            return _filter_repo_content(result, repo_info)
+
+    except ToolExecutionError:
+        raise
+    except Exception as e:
+        log.error("GitHub fetch failed: %s", e, exc_info=True)
+        raise ToolExecutionError(f"Failed to fetch repository: {e}")
+
+
+async def get_github_file_content(
+    repo_url: str,
+    file_path: str,
+    line_start: Optional[int] = None,
+    line_end: Optional[int] = None,
+    guild_id: Optional[Any] = None,
+    user_id: Optional[Any] = None,
+) -> str:
+    """Fetch specific file content from a GitHub repository with caching.
+
+    Args:
+        repo_url: GitHub repository URL (e.g., https://github.com/owner/repo or owner/repo)
+        file_path: Path to file in repository (e.g., 'src/main.py')
+        line_start: Optional starting line number for partial retrieval (1-indexed)
+        line_end: Optional ending line number for partial retrieval (inclusive)
+        guild_id: Guild the request originates from (for authorization)
+        user_id: Discord user ID of the requester (for authorization)
+
+    Returns:
+        File content with line numbers
+
+    Raises:
+        ToolExecutionError: If fetch fails, file is too large, or access is denied
+    """
+    import aiohttp
+    import base64
+
+    # Authorize against the indexed-repo registry before touching GitHub
+    repo_info = await authorize_indexed_repo(repo_url, guild_id=guild_id, user_id=user_id)
+
+    # Validate and parse repository URL
+    owner, repo = validate_repo_url(repo_url)
+    contents_path = _contents_path(file_path)
+
+    # Get max file size from config
+    max_file_size_kb = int(os.getenv("MAX_FILE_SIZE_KB", "100"))
+
+    # Try to get from cache first
+    cache = get_cache_manager()
+    use_cache = _shared_cache_ok(repo_info)
+    binding = _cache_binding(repo_info)
+    cached_content = (
+        await cache.get_file_content(owner, repo, file_path, binding=binding)
+        if use_cache else None
+    )
+    if cached_content:
+        # Served only while GitHub still shows the repository publicly (as
+        # in fetch_github_info, #132 review).
+        await _confirm_still_public(repo_info, owner, repo)
+        log.info(f"Using cached file content: {owner}/{repo}/{file_path}")
+        cached_content = _filter_repo_content(cached_content, repo_info)
+        # Apply line range if specified
+        if line_start or line_end:
+            lines = _split_lines(cached_content)
+            start_idx = (line_start - 1) if line_start else 0
+            end_idx = line_end if line_end else len(lines)
+            lines = lines[start_idx:end_idx]
+            # Add line numbers
+            numbered_lines = [f"{i + start_idx + 1:5d}→{line}" for i, line in enumerate(lines)]
+            return "\n".join(numbered_lines)
+        return cached_content
+
+    try:
+        async with aiohttp.ClientSession() as session:
+            # Fetch file content using GitHub API
+            repo_api = _github_repo_api_base(repo_info, owner, repo)
+            contents_base = f"{repo_api}/contents/"
+            api_url = f"{contents_base}{contents_path}"
+            from yarl import URL
+
+            if not URL(api_url).path.startswith(URL(contents_base).path):
+                raise ToolExecutionError(f"Invalid file path '{file_path}'.")
+            headers = _github_read_headers(repo_info, owner, repo)
+
+            # Without the token if GitHub rejects it (#128)
+            token_rejected = False
+            for attempt_headers in _github_header_attempts(headers):
+                async with session.get(api_url, headers=attempt_headers) as response:
+                    if _retry_without_token(response.status, attempt_headers):
+                        token_rejected = True
+                        continue
+                    if response.status == 404 and token_rejected:
+                        # The anonymous retry cannot see a private file:
+                        # report the rejected token, not a missing file.
+                        raise _token_rejected_error(owner, repo)
+                    if response.status == 404:
+                        if not _repo_is_restricted(repo_info):
+                            visible = await _publicly_visible(
+                                session, owner, repo, api_url=repo_api,
+                                expected_id=_recorded_github_id(repo_info),
+                            )
+                            if visible is False:
+                                # GitHub answers 404 for a private repo too
+                                await _deny_stale_public(repo_info, owner, repo)
+                            if visible is None:
+                                # The 404 may hide a repository that is no
+                                # longer public: neither "not found" nor a
+                                # demotion, a retry (#132 review).
+                                raise ToolExecutionError(
+                                    f"GitHub did not return '{file_path}' from '{owner}/{repo}' "
+                                    "and could not confirm that the repository is still "
+                                    "public. Try again in a few minutes."
+                                )
+                        raise ToolExecutionError(f"File not found: {file_path}")
+                    elif response.status == 403:
+                        raise ToolExecutionError(_github_forbidden_message(attempt_headers))
+                    response.raise_for_status()
+                    file_data = await response.json()
+
+                    # Check rate limit
+                    await check_github_rate_limit(response.headers)
+
+                    # Check if it's a file (not directory)
+                    if file_data.get("type") != "file":
+                        raise ToolExecutionError(f"Path is not a file: {file_path}")
+
+                    # Check file size
+                    file_size_kb = file_data.get("size", 0) / 1024
+                    if file_size_kb > max_file_size_kb:
+                        raise ToolExecutionError(
+                            f"File too large: {file_size_kb:.1f}KB (max: {max_file_size_kb}KB). "
+                            "Use smaller line range or increase max_file_size_kb."
+                        )
+
+                    # Decode base64 content
+                    content = file_data.get("content", "")
+                    if not content:
+                        raise ToolExecutionError("File has no content")
+
+                    # UTF-16 with a byte-order mark is decoded as the
+                    # repository search reads it, so line ranges match its
+                    # line numbers (#132 review).
+                    from app.repo_search import decode_file_text
+                    file_content = decode_file_text(
+                        base64.b64decode(content), errors="ignore")
+                    content_hash = file_data.get("sha")
+
+                    # Cache the full file content
+                    if use_cache:
+                        await cache.set_file_content(
+                            owner, repo, file_path, file_content, content_hash,
+                            binding=binding,
+                        )
+                        log.info(f"Cached file content: {owner}/{repo}/{file_path}")
+
+                    file_content = _filter_repo_content(file_content, repo_info)
+
+                    # Apply line range if specified
+                    if line_start or line_end:
+                        lines = _split_lines(file_content)
+                        start_idx = (line_start - 1) if line_start else 0
+                        end_idx = line_end if line_end else len(lines)
+                        lines = lines[start_idx:end_idx]
+                        # Add line numbers
+                        numbered_lines = [f"{i + start_idx + 1:5d}→{line}" for i, line in enumerate(lines)]
+                        return "\n".join(numbered_lines)
+
+                    # Return with line numbers
+                    lines = _split_lines(file_content)
+                    numbered_lines = [f"{i + 1:5d}→{line}" for i, line in enumerate(lines)]
+                    return "\n".join(numbered_lines)
+
+    except ToolExecutionError:
+        raise
+    except Exception as e:
+        log.error("GitHub file fetch failed: %s", e, exc_info=True)
+        raise ToolExecutionError(f"Failed to fetch file: {e}")
+
+
+async def search_repository(
+    repo_url: str,
+    query: str,
+    file_pattern: str = "*",
+    search_type: str = "code",
+    max_results: int = 5,
+    guild_id: Optional[Any] = None,
+    user_id: Optional[Any] = None,
+) -> str:
+    """Search code in a GitHub repository with caching.
+
+    Args:
+        repo_url: GitHub repository URL (e.g., https://github.com/owner/repo or owner/repo)
+        query: Search query (code snippet, function name, pattern, etc.)
+        file_pattern: File pattern filter (e.g., '*.py', 'src/**/*.ts')
+        search_type: Type of search ('code', 'symbols', 'docs')
+        max_results: Maximum number of results to return
+        guild_id: Guild the request originates from (for authorization)
+        user_id: Discord user ID of the requester (for authorization)
+
+    Returns:
+        Formatted search results as markdown
+
+    Raises:
+        ToolExecutionError: If search fails or access is denied
+    """
+    from app.repo_search import LOWER_BOUND_NOTES, RepoSearchManager, RepositoryIdentityError
+
+    # Authorize against the indexed-repo registry before touching GitHub
+    repo_info = await authorize_indexed_repo(repo_url, guild_id=guild_id, user_id=user_id)
+    _enforce_repo_query_policy(query, repo_info)
+    from app.repo_search import validate_file_pattern
+    try:
+        validate_file_pattern(file_pattern)
+    except ValueError as e:
+        raise ToolExecutionError(str(e))
+
+    # Validate and parse repository URL
+    owner, repo = validate_repo_url(repo_url)
+    if not _repo_is_restricted(repo_info) and _recorded_github_id(repo_info) is None:
+        # Its results would be refused after the search anyway (no id to
+        # confirm it is still public): refuse before cloning or scanning
+        # (#132 review). Raises.
+        await _confirm_still_public(repo_info, owner, repo)
+
+    try:
+        # Initialize search manager
+        cache = get_cache_manager()
+        # No explicit token: let RepoSearchManager resolve a per-owner
+        # fine-grained token per request (it falls back to GITHUB_TOKEN).
+        search_manager = RepoSearchManager(cache)
+
+        # Perform search
+        result = await search_manager.search_codebase(
+            repo_owner=owner,
+            repo_name=repo,
+            query=query,
+            file_pattern=file_pattern,
+            search_type=search_type,
+            max_results=max_results,
+            context_lines=3,
+            use_cache=_shared_cache_ok(repo_info),
+            require_public=not _repo_is_restricted(repo_info),
+            # GitHub code search goes by name: every result of a restricted
+            # row must come from the repository its grants were issued for.
+            expected_repo_id=(
+                repo_info.get("github_id") if _repo_is_restricted(repo_info) else None
+            ),
+            # The shared cache key carries the row's generation, so a search
+            # in flight during a cleanup writes under a key no later read
+            # uses (#132 review).
+            cache_binding=_cache_binding(repo_info),
+            # A new anonymous search clone must be the indexed repository.
+            indexed_repo_id=(
+                None if _repo_is_restricted(repo_info) else _recorded_github_id(repo_info)
+            ),
+        )
+        # A public row's results may come from the shared cache or a reused
+        # checkout, neither of which asks GitHub: they are returned only
+        # while GitHub still shows the repository publicly (#132 review).
+        await _confirm_still_public(repo_info, owner, repo)
+
+        # Format results as markdown
+        output = []
+        output.append(f"# Search Results for '{query}' in {owner}/{repo}\n")
+        output.append(f"**Method:** {result.search_method}")
+        notes = list(getattr(result, "notes", None) or [])
+        for note in notes:
+            output.append(f"⚠️ {note}")
+        # GitHub stopped early, only its first page was filtered, ripgrep
+        # output was skipped, or the built-in search skipped a large file:
+        # the count is what was seen, a lower bound (#132 review).
+        lower_bound = any(note in LOWER_BOUND_NOTES for note in notes)
+        is_local = str(result.search_method or "").startswith("local")
+        # GitHub's total_count counts matching files; one file can give
+        # several snippets, or none (#132 review).
+        count_label = "Total matches" if is_local else "Matching files"
+        unit = "results" if is_local else "snippets"
+        shown = len(result.results)
+        if result.truncated and is_local:
+            # A local search stops at the cap: the true total is unknown
+            # (#132 review).
+            output.append(f"**{count_label}:** more than {result.total_count}")
+        elif lower_bound:
+            output.append(f"**{count_label}:** at least {result.total_count}")
+        else:
+            output.append(f"**{count_label}:** {result.total_count}")
+        # The cap message only when the cap itself dropped a result; a page
+        # cut short by pagination or an incomplete search gets the partial
+        # message. A local search stops only at the cap (#132 review).
+        capped = (result.truncated and shown >= max_results) if is_local else bool(
+            getattr(result, "capped", False))
+        if capped:
+            output.append(f"⚠️ Results truncated to {max_results} {unit}")
+        elif result.truncated:
+            # Cut short before the snippet limit (an incomplete or filtered
+            # page), not by it.
+            output.append("⚠️ Only part of the results could be shown; more may exist.")
+        output.append(f"**Showing:** {shown} {unit}\n")
+
+        if not result.results:
+            if lower_bound:
+                if result.search_method == "local_builtin":
+                    source = "the files the built-in search could read"
+                elif is_local:
+                    source = "the output ripgrep could read"
+                else:
+                    source = "the results GitHub returned"
+                output.append(
+                    f"\n❌ No matches in {source}; the search was "
+                    "incomplete, so matches may still exist.")
+            elif not is_local and result.total_count:
+                output.append(
+                    f"\n❌ GitHub reported {result.total_count} matching file(s), but "
+                    "no snippet of them could be shown.")
+            elif not is_local:
+                # GitHub searches only the default branch and skips files
+                # above its size limit, without saying so: a zero is a zero
+                # for what it searched, not for the repository (#132 review).
+                output.append(
+                    "\n❌ No matches in GitHub's searchable files (the default branch; "
+                    "files above GitHub's size limit are not searched).")
+            else:
+                output.append("\n❌ No matches found.")
+            return "\n".join(output)
+
+        output.append("\n---\n")
+
+        for i, match in enumerate(result.results, 1):
+            if is_local:
+                output.append(f"## Result {i}: `{match.file_path}:{match.line_number}`\n")
+            else:
+                # GitHub code search gives offsets within its fragment, not
+                # the line in the file: no line number is shown (#132 review).
+                output.append(
+                    f"## Result {i}: `{match.file_path}` (line unknown: GitHub "
+                    "search snippet)\n")
+            output.append("```")
+
+            # Show context before
+            if match.context_before:
+                for ctx_line in match.context_before[-2:]:  # Show last 2 lines
+                    output.append(f"  {ctx_line}")
+
+            # Show matching line (highlighted)
+            output.append(f"→ {match.line_content}")
+
+            # Show context after
+            if match.context_after:
+                for ctx_line in match.context_after[:2]:  # Show first 2 lines
+                    output.append(f"  {ctx_line}")
+
+            output.append("```\n")
+
+        output.append("---")
+        output.append(f"\n💡 Use `get_file_content` tool to see full file content")
+
+        return _filter_repo_content("\n".join(output), repo_info)
+
+    except ToolExecutionError:
+        raise
+    except RepositoryIdentityError as e:
+        log.warning("Refusing search results for %s/%s: %s", owner, repo, e)
+        # Named by the authorized row's scope: a rebuild in a server would
+        # leave an inherited global row unreconciled (#132 review).
+        who, where = _rebuild_scope(repo_info)
+        who = who[0].upper() + who[1:]
+        if not _repo_is_restricted(repo_info):
+            raise ToolExecutionError(
+                f"'{owner}/{repo}' on GitHub is no longer the repository that was "
+                f"indexed, so it was not searched. {who} can re-index it with "
+                f"`/repo index repo_url:{owner}/{repo} rebuild:True` {where}."
+            )
+        raise ToolExecutionError(
+            f"'{owner}/{repo}' on GitHub is no longer the repository your access was "
+            f"granted for. Access denied. {who} can re-check it with "
+            f"`/repo index repo_url:{owner}/{repo} rebuild:True` {where}."
+        )
+    except Exception as e:
+        log.error("Repository search failed: %s", e, exc_info=True)
+        raise ToolExecutionError(f"Failed to search repository: {e}")
+
+
+# ============================================================================
+# Repository tool schemas (shared by the pipeline registry and the legacy
+# litellm tool path so both expose identical definitions)
+# ============================================================================
+
+FETCH_GITHUB_REPO_TOOL: Dict[str, Any] = {
+    "name": "fetch_github_repo",
+    "description": "Fetch and analyze a GitHub repository. Use this when the user shares a GitHub URL or asks you to review, explain, or analyze a GitHub project. Returns README, file structure, and repo metadata.",
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "repo_url": {
+                "type": "string",
+                "description": "GitHub repository URL (e.g., 'https://github.com/owner/repo' or 'owner/repo')"
+            }
+        },
+        "required": ["repo_url"]
+    }
+}
+
+GET_FILE_CONTENT_TOOL: Dict[str, Any] = {
+    "name": "get_file_content",
+    "description": "Retrieve the content of a specific file from a GitHub repository. Use this when you need to see the full content of a file or specific lines of code.",
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "repo_url": {
+                "type": "string",
+                "description": "GitHub repository URL (e.g., 'https://github.com/owner/repo' or 'owner/repo')"
+            },
+            "file_path": {
+                "type": "string",
+                "description": "Path to the file within the repository (e.g., 'src/main.py', 'README.md')"
+            },
+            "line_start": {
+                "type": "integer",
+                "description": "Optional: Starting line number for partial file retrieval (1-indexed)"
+            },
+            "line_end": {
+                "type": "integer",
+                "description": "Optional: Ending line number for partial file retrieval (inclusive)"
+            }
+        },
+        "required": ["repo_url", "file_path"]
+    }
+}
+
+SEARCH_CODEBASE_TOOL: Dict[str, Any] = {
+    "name": "search_codebase",
+    "description": "Search code in a GitHub repository. Use this when users ask about specific code, functions, classes, or patterns in a project. Searches using GitHub API (with token) or local ripgrep (fallback).",
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "repo_url": {
+                "type": "string",
+                "description": "GitHub repository URL (e.g., 'https://github.com/owner/repo' or 'owner/repo')"
+            },
+            "query": {
+                "type": "string",
+                "description": "Search query (code snippet, function name, class name, pattern, etc.)"
+            },
+            "file_pattern": {
+                "type": "string",
+                "description": "File pattern filter (e.g., '*.py', 'src/**/*.ts'). Default: all files (*)"
+            },
+            "search_type": {
+                "type": "string",
+                "enum": ["code", "symbols", "docs"],
+                "description": "Type of search: 'code' (default) for code content, 'symbols' for functions/classes, 'docs' for documentation"
+            },
+            "max_results": {
+                "type": "integer",
+                "description": "Maximum number of results to return (default: 5, max: 20)"
+            }
+        },
+        "required": ["repo_url", "query"]
+    }
+}
+
+LIST_SYMBOLS_TOOL: Dict[str, Any] = {
+    "name": "list_symbols",
+    "description": "List all functions, classes, or methods in an indexed repository. Use this for API discovery and understanding code structure. Requires repository to be indexed first with /repo index.",
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "repo_url": {
+                "type": "string",
+                "description": "GitHub repository URL (e.g., 'https://github.com/owner/repo' or 'owner/repo')"
+            },
+            "symbol_type": {
+                "type": "string",
+                "enum": ["all", "function", "class", "method"],
+                "description": "Type of symbols to list: 'all' (default), 'function', 'class', or 'method'"
+            },
+            "symbol_name": {
+                "type": "string",
+                "description": "Optional: Filter symbols by name pattern (supports wildcards with %)"
+            },
+            "limit": {
+                "type": "integer",
+                "description": "Maximum number of symbols to return (default: 50, max: 200)"
+            }
+        },
+        "required": ["repo_url"]
+    }
+}
+
+_REPO_TOOL_SPECS: List[Dict[str, Any]] = [
+    FETCH_GITHUB_REPO_TOOL,
+    GET_FILE_CONTENT_TOOL,
+    SEARCH_CODEBASE_TOOL,
+    LIST_SYMBOLS_TOOL,
+]
+
+
+# ============================================================================
+# Pipeline Tool Registry (new tool pipeline)
+# ============================================================================
+
+
+def get_pipeline_registry() -> ToolRegistry:
+    """Create a fresh ToolRegistry with all migrated pipeline tools registered.
+
+    Returns a registry containing:
+    - web_search (inline): Web search via Serper API
+    - search_channel_messages (inline): Search current Discord channel history
+    - create_file (deferred): Generate a file attachment
+    - read_attachment_content (inline): Read a cached attachment
+    - create_report (deferred): Create a bug report / feature suggestion
+    - search_thread_messages / search_support_history / update_thread_status
+      (inline): Support modernization tools
+    - fetch_github_repo / get_file_content / search_codebase / list_symbols
+      (inline): Repository tools with authorization bound to the ToolContext
+      requester and guild
+    """
+    registry = ToolRegistry()
+
+    # ------------------------------------------------------------------
+    # 1. web_search (inline)
+    # ------------------------------------------------------------------
+    @registry.register(
+        name="web_search",
+        description=(
+            "Search the web for current information. Returns text snippets "
+            "from top search results. Useful for recent events, documentation, "
+            "or anything not in the conversation context."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "The search query to look up on the web",
+                },
+                "max_results": {
+                    "type": "integer",
+                    "description": "Maximum number of results to return (default: 3)",
+                },
+            },
+            "required": ["query"],
+        },
+        execution_mode="inline",
+    )
+    async def _web_search_handler(
+        *, query: str, max_results: int = 3, ctx: ToolContext
+    ) -> ToolResult:
+        api_key = os.getenv("SERPER_API_KEY")
+        if not api_key:
+            return ToolResult(
+                content="Web search is not configured (SERPER_API_KEY missing).",
+                status="error",
+            )
+        try:
+            snippets = await web_search(query, max_results=max_results)
+            if not snippets:
+                return ToolResult(
+                    content=f"No results found for: {query}", status="success"
+                )
+            return ToolResult(content="\n\n".join(snippets), status="success")
+        except ToolExecutionError as exc:
+            return ToolResult(content=str(exc), status="error")
+
+    # ------------------------------------------------------------------
+    # 2. search_channel_messages (inline)
+    # ------------------------------------------------------------------
+    @registry.register(
+        name="search_channel_messages",
+        description=(
+            "Search or retrieve Discord channel message history. Use for finding "
+            "specific messages OR summarizing conversations. Searches the current "
+            "channel by keyword matching."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": (
+                        "Keywords to search for in channel messages"
+                    ),
+                },
+                "max_results": {
+                    "type": "integer",
+                    "description": "Maximum number of results to return (default: 10, max: 50)",
+                },
+            },
+            "required": ["query"],
+        },
+        execution_mode="inline",
+    )
+    async def _search_channel_messages_handler(
+        *, query: str, max_results: int = 10, ctx: ToolContext
+    ) -> ToolResult:
+        channel = ctx.discord_channel
+        if channel is None:
+            return ToolResult(
+                content="No Discord channel available for message search.",
+                status="error",
+            )
+
+        max_results = min(max(1, max_results), 50)
+        keywords = query.lower().split()
+        matches: list[str] = []
+
+        try:
+            async for msg in channel.history(limit=200):
+                if msg.author.bot and msg.author.id not in ALLOWED_BOT_IDS:
+                    continue
+                content_lower = msg.content.lower()
+                if any(kw in content_lower for kw in keywords):
+                    ts = msg.created_at.strftime("%Y-%m-%d %H:%M")
+                    display = msg.author.display_name
+                    snippet = msg.content[:300]
+                    matches.append(f"[{ts}] {display}: {snippet}")
+                    if len(matches) >= max_results:
+                        break
+        except Exception as exc:
+            log.error("search_channel_messages failed: %s", exc, exc_info=True)
+            return ToolResult(
+                content=f"Failed to search channel: {exc}", status="error"
+            )
+
+        if not matches:
+            return ToolResult(
+                content=f"No messages found matching: {query}", status="success"
+            )
+        return ToolResult(content="\n".join(matches), status="success")
+
+    # ------------------------------------------------------------------
+    # 3. create_file (deferred)
+    # ------------------------------------------------------------------
+    @registry.register(
+        name="create_file",
+        description=(
+            "Create a file attachment to send to the user. Use this to generate "
+            "code files, config files, scripts, or any other text-based files the "
+            "user requests."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "filename": {
+                    "type": "string",
+                    "description": (
+                        "Name of the file including extension "
+                        "(e.g., 'script.py', 'config.json', 'README.md')"
+                    ),
+                },
+                "content": {
+                    "type": "string",
+                    "description": (
+                        "Full content of the file. This should be the complete, "
+                        "working file content."
+                    ),
+                },
+                "description": {
+                    "type": "string",
+                    "description": (
+                        "Brief description of what the file contains and how to "
+                        "use it (1-2 sentences)"
+                    ),
+                },
+            },
+            "required": ["filename", "content"],
+        },
+        execution_mode="deferred",
+    )
+    async def _create_file_handler(
+        *, filename: str, content: str, description: str = "", ctx: ToolContext
+    ) -> ToolResult:
+        request = FileGenerationRequest(
+            filename=filename, content=content, description=description
+        )
+        return ToolResult(
+            content=f"File '{filename}' ready to send.",
+            status="success",
+            deferred_action=request,
+        )
+
+    # ------------------------------------------------------------------
+    # 4. read_attachment_content (inline)
+    # ------------------------------------------------------------------
+    @registry.register(
+        name="read_attachment_content",
+        description=(
+            "Read the full content of a file attachment that was previously "
+            "shown as a preview. Use this when you need to see the complete "
+            "content of a file that was truncated or shown as metadata only."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "filename": {
+                    "type": "string",
+                    "description": (
+                        "Name of the file to read (exactly as shown in the "
+                        "preview, e.g., 'script.py', 'data.json')"
+                    ),
+                },
+            },
+            "required": ["filename"],
+        },
+        execution_mode="inline",
+    )
+    async def _read_attachment_handler(
+        *, filename: str, ctx: ToolContext
+    ) -> ToolResult:
+        cache = ctx.attachment_cache
+        if cache is None:
+            return ToolResult(
+                content=f"File '{filename}' not found. No attachment cache available.",
+                status="error",
+            )
+        if filename not in cache:
+            available = list(cache.keys())
+            if available:
+                return ToolResult(
+                    content=(
+                        f"File '{filename}' not found in cache. "
+                        f"Available files: {', '.join(available)}"
+                    ),
+                    status="error",
+                )
+            return ToolResult(
+                content=f"File '{filename}' not found. No attachments are cached.",
+                status="error",
+            )
+        return ToolResult(content=cache[filename], status="success")
+
+    # ------------------------------------------------------------------
+    # 5. create_report (deferred)
+    # ------------------------------------------------------------------
+    @registry.register(
+        name="create_report",
+        description=(
+            "File a bug report or feature suggestion for a project as a "
+            "GitHub issue. Call it when the user has asked to report a bug, "
+            "error or issue, or to suggest a feature, in this message or "
+            "earlier in the same report conversation (for example, they "
+            "asked to file a bug and are now answering your question about "
+            "it). Do not call it for problems the user only mentions in "
+            "passing. Once you know the project, category, title and "
+            "details, call it right away instead of only saying that you "
+            "filed it: the report is not filed unless you call this tool. "
+            "The user usually sees a confirmation before it is submitted; "
+            "a complete quick report is filed directly. "
+            "Call it once per report."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "project": {
+                    "type": "string",
+                    "description": (
+                        "Name of the project to report for "
+                        "(e.g., 'ImageAI', 'ChatMaster', 'RealtyShield', 'QuickStock'). "
+                        "Ask the user which project if not specified."
+                    ),
+                },
+                "category": {
+                    "type": "string",
+                    "enum": ["error", "suggestion", "other"],
+                    "description": (
+                        "Type of report: 'error' for bugs/issues, "
+                        "'suggestion' for feature requests, 'other' for general feedback."
+                    ),
+                },
+                "title": {
+                    "type": "string",
+                    "description": "Brief summary title for the report (max 200 chars).",
+                },
+                "details": {
+                    "type": "string",
+                    "description": (
+                        "The full description of the issue or suggestion in the "
+                        "user's own words: everything they said about it, not "
+                        "just the title (max 3000 chars)."
+                    ),
+                },
+                "extra_labels": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional extra labels to apply (e.g., priority labels).",
+                },
+            },
+            "required": ["project", "category", "title", "details"],
+        },
+        execution_mode="deferred",
+    )
+    async def _create_report_handler(
+        *,
+        project: str,
+        category: str,
+        title: str,
+        details: str,
+        extra_labels: list[str] | None = None,
+        ctx: ToolContext,
+    ) -> ToolResult:
+        request = ReportCreationRequest(
+            project=project,
+            category=category,
+            title=title,
+            details=details,
+            extra_labels=extra_labels,
+        )
+        return ToolResult(
+            content=(
+                f"Report '{request.title}' for {project} is queued for "
+                "filing. Do not call create_report again for this report."
+            ),
+            status="success",
+            deferred_action=request,
+        )
+
+    # ------------------------------------------------------------------
+    # 6. search_thread_messages (inline) — Support Modernization
+    # ------------------------------------------------------------------
+    @registry.register(
+        name="search_thread_messages",
+        description=(
+            "Search messages in the current Discord thread using the indexed "
+            "message store. Returns matching messages with author, timestamp, "
+            "and content. Use this before search_channel_messages for thread context."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Keywords to search for in thread messages",
+                },
+                "max_results": {
+                    "type": "integer",
+                    "description": "Maximum results to return (default: 10)",
+                },
+            },
+            "required": ["query"],
+        },
+        execution_mode="inline",
+    )
+    async def _search_thread_messages_handler(
+        *, query: str, max_results: int = 10, ctx: ToolContext
+    ) -> ToolResult:
+        if not ctx.storage:
+            return ToolResult(content="Storage not available.", status="error")
+        channel = ctx.discord_channel
+        if channel is None:
+            return ToolResult(content="No channel context available.", status="error")
+
+        import discord
+        thread_id = str(channel.id) if isinstance(channel, discord.Thread) else None
+        if not thread_id:
+            return ToolResult(
+                content="Not in a thread. Use search_channel_messages instead.",
+                status="error",
+            )
+
+        try:
+            results = await ctx.storage.search_message_index(
+                query=query,
+                guild_id=str(ctx.guild_id) if ctx.guild_id else "0",
+                thread_id=thread_id,
+                limit=min(max(1, max_results), 30),
+            )
+            if not results:
+                return ToolResult(
+                    content=f"No thread messages found matching: {query}",
+                    status="success",
+                )
+            lines = []
+            for row in results:
+                author = row.get("author_id", "unknown")
+                ts = row.get("timestamp", "")
+                content = (row.get("content", ""))[:300]
+                lines.append(f"[{ts}] {author}: {content}")
+            return ToolResult(content="\n".join(lines), status="success")
+        except Exception as exc:
+            log.error("search_thread_messages failed: %s", exc, exc_info=True)
+            return ToolResult(content=f"Search failed: {exc}", status="error")
+
+    # ------------------------------------------------------------------
+    # 7. search_support_history (inline) — Support Modernization
+    # ------------------------------------------------------------------
+    @registry.register(
+        name="search_support_history",
+        description=(
+            "Search past support threads and conversations across the guild. "
+            "Use this to find previous discussions, similar issues, prior "
+            "workarounds, or what was decided about a topic."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Keywords to search for in support history",
+                },
+                "max_results": {
+                    "type": "integer",
+                    "description": "Maximum results to return (default: 5)",
+                },
+            },
+            "required": ["query"],
+        },
+        execution_mode="inline",
+    )
+    async def _search_support_history_handler(
+        *, query: str, max_results: int = 5, ctx: ToolContext
+    ) -> ToolResult:
+        if not ctx.storage:
+            return ToolResult(content="Storage not available.", status="error")
+        if not ctx.guild_id:
+            return ToolResult(
+                content="Support history search is only available inside a server.",
+                status="error",
+            )
+
+        guild = getattr(ctx.discord_channel, "guild", None)
+        member = await _resolve_member(guild, ctx.user_id)
+        if member is None:
+            return ToolResult(
+                content="Cannot verify your channel access; support history search denied.",
+                status="error",
+            )
+
+        def _requester_can_view(row: Dict[str, Any]) -> bool:
+            for key in ("thread_id", "channel_id"):
+                raw_id = row.get(key)
+                if not raw_id:
+                    continue
+                try:
+                    channel = guild.get_channel_or_thread(int(raw_id))
+                except (TypeError, ValueError):
+                    return False
+                if channel is not None:
+                    return bool(channel.permissions_for(member).view_channel)
+            return False
+
+        max_results = min(max(1, max_results), 20)
+        try:
+            results = await ctx.storage.search_message_index(
+                query=query,
+                guild_id=str(ctx.guild_id),
+                limit=50,
+            )
+            visible = [row for row in results if _requester_can_view(row)]
+            visible = visible[:max_results]
+            if not visible:
+                return ToolResult(
+                    content=f"No support history found matching: {query}",
+                    status="success",
+                )
+            lines = []
+            for row in visible:
+                thread_id = row.get("thread_id", "")
+                author = row.get("author_id", "unknown")
+                ts = row.get("timestamp", "")
+                content = (row.get("content", ""))[:200]
+                jump = row.get("jump_url", "")
+                line = f"[{ts}] {author}: {content}"
+                if jump:
+                    line += f"\n  Link: {jump}"
+                if thread_id:
+                    line += f"\n  Thread: {thread_id}"
+                lines.append(line)
+            return ToolResult(content="\n\n".join(lines), status="success")
+        except Exception as exc:
+            log.error("search_support_history failed: %s", exc, exc_info=True)
+            return ToolResult(content=f"Search failed: {exc}", status="error")
+
+    # ------------------------------------------------------------------
+    # 8. update_thread_status (inline) — Support Modernization
+    # ------------------------------------------------------------------
+    @registry.register(
+        name="update_thread_status",
+        description=(
+            "Update the status of a support thread. Use when a moderator or "
+            "the bot determines the thread status should change (e.g., from "
+            "'open' to 'investigating', 'waiting', 'resolved', or 'closed')."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "thread_id": {
+                    "type": "string",
+                    "description": "Discord thread ID to update",
+                },
+                "status": {
+                    "type": "string",
+                    "enum": ["open", "investigating", "waiting", "resolved", "closed"],
+                    "description": "New status for the thread",
+                },
+                "summary": {
+                    "type": "string",
+                    "description": "Optional updated summary of the thread",
+                },
+            },
+            "required": ["thread_id", "status"],
+        },
+        execution_mode="inline",
+    )
+    async def _update_thread_status_handler(
+        *, thread_id: str, status: str, summary: Optional[str] = None, ctx: ToolContext
+    ) -> ToolResult:
+        if not ctx.storage:
+            return ToolResult(content="Storage not available.", status="error")
+
+        valid_statuses = {"open", "investigating", "waiting", "resolved", "closed"}
+        if status not in valid_statuses:
+            return ToolResult(
+                content=f"Invalid status '{status}'. Must be one of: {', '.join(sorted(valid_statuses))}",
+                status="error",
+            )
+
+        if not ctx.guild_id or not ctx.user_id:
+            return ToolResult(
+                content="Thread status can only be updated from inside a server.",
+                status="error",
+            )
+
+        try:
+            thread_record = await ctx.storage.get_support_thread(thread_id)
+        except Exception as exc:
+            log.error("update_thread_status lookup failed: %s", exc, exc_info=True)
+            return ToolResult(content=f"Update failed: {exc}", status="error")
+
+        if not thread_record or str(thread_record.get("guild_id")) != str(ctx.guild_id):
+            return ToolResult(
+                content=f"Thread {thread_id} was not found in this server.",
+                status="error",
+            )
+
+        guild = getattr(ctx.discord_channel, "guild", None)
+        member = await _resolve_member(guild, ctx.user_id)
+        perms = getattr(member, "guild_permissions", None)
+        is_moderator = bool(
+            perms
+            and (perms.administrator or perms.manage_roles or perms.manage_channels)
+        )
+        is_owner = str(thread_record.get("author_id")) == str(ctx.user_id)
+        if not (is_moderator or is_owner):
+            return ToolResult(
+                content=(
+                    "Only moderators or the thread owner can update this "
+                    "thread's status."
+                ),
+                status="error",
+            )
+
+        try:
+            kwargs = {"status": status}
+            if summary:
+                kwargs["summary"] = summary
+            await ctx.storage.update_support_thread(thread_id, **kwargs)
+            return ToolResult(
+                content=f"Thread {thread_id} status updated to '{status}'.",
+                status="success",
+            )
+        except Exception as exc:
+            log.error("update_thread_status failed: %s", exc, exc_info=True)
+            return ToolResult(content=f"Update failed: {exc}", status="error")
+
+    # ------------------------------------------------------------------
+    # 9. fetch_github_repo (inline) — repository tools bind authorization
+    #    to the requesting user and guild from the ToolContext
+    # ------------------------------------------------------------------
+    @registry.register(
+        name=FETCH_GITHUB_REPO_TOOL["name"],
+        description=FETCH_GITHUB_REPO_TOOL["description"],
+        parameters=FETCH_GITHUB_REPO_TOOL["parameters"],
+        execution_mode="inline",
+    )
+    async def _fetch_github_repo_handler(
+        *, repo_url: str, ctx: ToolContext
+    ) -> ToolResult:
+        try:
+            result = await fetch_github_info(
+                repo_url, guild_id=ctx.guild_id, user_id=ctx.user_id
+            )
+            return ToolResult(content=result, status="success")
+        except ToolExecutionError as exc:
+            return ToolResult(content=str(exc), status="error")
+
+    # ------------------------------------------------------------------
+    # 10. get_file_content (inline)
+    # ------------------------------------------------------------------
+    @registry.register(
+        name=GET_FILE_CONTENT_TOOL["name"],
+        description=GET_FILE_CONTENT_TOOL["description"],
+        parameters=GET_FILE_CONTENT_TOOL["parameters"],
+        execution_mode="inline",
+    )
+    async def _get_file_content_handler(
+        *,
+        repo_url: str,
+        file_path: str,
+        line_start: Optional[int] = None,
+        line_end: Optional[int] = None,
+        ctx: ToolContext,
+    ) -> ToolResult:
+        try:
+            result = await get_github_file_content(
+                repo_url, file_path, line_start, line_end,
+                guild_id=ctx.guild_id, user_id=ctx.user_id,
+            )
+            return ToolResult(content=result, status="success")
+        except ToolExecutionError as exc:
+            return ToolResult(content=str(exc), status="error")
+
+    # ------------------------------------------------------------------
+    # 11. search_codebase (inline)
+    # ------------------------------------------------------------------
+    @registry.register(
+        name=SEARCH_CODEBASE_TOOL["name"],
+        description=SEARCH_CODEBASE_TOOL["description"],
+        parameters=SEARCH_CODEBASE_TOOL["parameters"],
+        execution_mode="inline",
+    )
+    async def _search_codebase_handler(
+        *,
+        repo_url: str,
+        query: str,
+        file_pattern: str = "*",
+        search_type: str = "code",
+        max_results: int = 5,
+        ctx: ToolContext,
+    ) -> ToolResult:
+        max_results = min(max(1, max_results), 20)
+        try:
+            result = await search_repository(
+                repo_url, query, file_pattern, search_type, max_results,
+                guild_id=ctx.guild_id, user_id=ctx.user_id,
+            )
+            return ToolResult(content=result, status="success")
+        except ToolExecutionError as exc:
+            return ToolResult(content=str(exc), status="error")
+
+    # ------------------------------------------------------------------
+    # 12. list_symbols (inline)
+    # ------------------------------------------------------------------
+    @registry.register(
+        name=LIST_SYMBOLS_TOOL["name"],
+        description=LIST_SYMBOLS_TOOL["description"],
+        parameters=LIST_SYMBOLS_TOOL["parameters"],
+        execution_mode="inline",
+    )
+    async def _list_symbols_handler(
+        *,
+        repo_url: str,
+        symbol_type: str = "all",
+        symbol_name: Optional[str] = None,
+        limit: int = 50,
+        ctx: ToolContext,
+    ) -> ToolResult:
+        limit = min(max(1, limit), 200)
+        try:
+            result = await list_repository_symbols(
+                repo_url, symbol_type, symbol_name, limit,
+                guild_id=ctx.guild_id, user_id=ctx.user_id,
+            )
+            return ToolResult(content=result, status="success")
+        except ToolExecutionError as exc:
+            return ToolResult(content=str(exc), status="error")
+
+    return registry
+
+
+# ============================================================================
+# Legacy Tool Definitions (for litellm native tool calling)
+# ============================================================================
+
+def get_available_tools() -> List[Dict[str, Any]]:
+    """Return legacy tool definitions for litellm (non-migrated tools only).
+
+    These are OpenAI-style function definitions that litellm will pass to
+    the LLM. When the LLM wants to use a tool, it returns a tool_call in
+    the response.
+
+    NOTE: create_file, search_channel_messages, read_attachment_content, and
+    create_report have been migrated to the pipeline registry. Use
+    get_pipeline_registry() for those tools.
+    """
+    return [{"type": "function", "function": spec} for spec in _REPO_TOOL_SPECS]
+
+
+async def execute_tool(
+    tool_name: str,
+    tool_args: Dict[str, Any],
+    channel_id: Optional[int] = None,
+    guild_id: Optional[int] = None,
+    user_id: Optional[int] = None,
+) -> Any:
+    """Execute a tool call from the LLM.
+
+    Args:
+        tool_name: Name of the tool to execute
+        tool_args: Arguments passed by the LLM
+        channel_id: Optional channel ID for context-aware tools
+        guild_id: Optional guild ID binding repository authorization
+        user_id: Optional requester ID binding repository authorization
+
+    Returns:
+        Tool execution result (varies by tool)
+
+    Raises:
+        ToolExecutionError: If tool execution fails
+    """
+    if tool_name == "create_file":
+        # Validate arguments
+        filename = tool_args.get("filename", "").strip()
+        content = tool_args.get("content", "")
+        description = tool_args.get("description", "")
+
+        if not filename:
+            raise ToolExecutionError("Filename is required")
+        if not content:
+            raise ToolExecutionError("File content cannot be empty")
+
+        # Sanitize filename (prevent path traversal)
+        import re
+        # Remove path separators and dangerous characters
+        safe_filename = re.sub(r'[/\\:*?"<>|]', '_', filename)
+        if safe_filename != filename:
+            log.warning(f"Sanitized filename: {filename} -> {safe_filename}")
+
+        # Check file size (Discord limit: 25MB for nitro, 8MB standard)
+        max_size_kb = 1024  # 1MB limit for safety
+        content_size_kb = len(content.encode('utf-8')) / 1024
+        if content_size_kb > max_size_kb:
+            raise ToolExecutionError(f"File too large ({content_size_kb:.1f}KB > {max_size_kb}KB limit)")
+
+        # Return FileGenerationRequest for Discord client to handle
+        log.info(f"File generation request: {safe_filename} ({content_size_kb:.1f}KB)")
+        return FileGenerationRequest(safe_filename, content, description)
+
+    elif tool_name == "fetch_github_repo":
+        # Validate arguments
+        repo_url = tool_args.get("repo_url", "").strip()
+        if not repo_url:
+            raise ToolExecutionError("Repository URL is required")
+
+        # Call the fetch function
+        log.info(f"Fetching GitHub repository: {repo_url}")
+        result = await fetch_github_info(repo_url, guild_id=guild_id, user_id=user_id)
+        return result
+
+    elif tool_name == "get_file_content":
+        # Validate arguments
+        repo_url = tool_args.get("repo_url", "").strip()
+        file_path = tool_args.get("file_path", "").strip()
+        line_start = tool_args.get("line_start")
+        line_end = tool_args.get("line_end")
+
+        if not repo_url:
+            raise ToolExecutionError("Repository URL is required")
+        if not file_path:
+            raise ToolExecutionError("File path is required")
+
+        # Call the fetch function
+        log.info(f"Fetching file content: {repo_url}/{file_path}")
+        result = await get_github_file_content(
+            repo_url, file_path, line_start, line_end,
+            guild_id=guild_id, user_id=user_id,
+        )
+        return result
+
+    elif tool_name == "search_codebase":
+        # Validate arguments
+        repo_url = tool_args.get("repo_url", "").strip()
+        query = tool_args.get("query", "").strip()
+        file_pattern = tool_args.get("file_pattern", "*")
+        search_type = tool_args.get("search_type", "code")
+        max_results = tool_args.get("max_results", 5)
+
+        if not repo_url:
+            raise ToolExecutionError("Repository URL is required")
+        if not query:
+            raise ToolExecutionError("Search query is required")
+
+        # Validate max_results
+        max_results = min(max(1, max_results), 20)  # Clamp between 1-20
+
+        # Call the search function
+        log.info(f"Searching codebase: {repo_url} for '{query}' (pattern: {file_pattern}, type: {search_type})")
+        result = await search_repository(
+            repo_url, query, file_pattern, search_type, max_results,
+            guild_id=guild_id, user_id=user_id,
+        )
+        return result
+
+    elif tool_name == "list_symbols":
+        # Validate arguments
+        repo_url = tool_args.get("repo_url", "").strip()
+        symbol_type = tool_args.get("symbol_type", "all")
+        symbol_name = tool_args.get("symbol_name")
+        limit = tool_args.get("limit", 50)
+
+        if not repo_url:
+            raise ToolExecutionError("Repository URL is required")
+
+        # Validate limit
+        limit = min(max(1, limit), 200)  # Clamp between 1-200
+
+        # Call the list symbols function
+        log.info(f"Listing symbols in repository: {repo_url} (type: {symbol_type}, limit: {limit})")
+        result = await list_repository_symbols(
+            repo_url, symbol_type, symbol_name, limit,
+            guild_id=guild_id, user_id=user_id,
+        )
+        return result
+
+    elif tool_name == "search_channel_messages":
+        # This tool requires Discord context - return a request object
+        # that the Discord client will handle
+        query = tool_args.get("query", "").strip()
+        since_date = tool_args.get("since_date", "").strip()
+        until_date = tool_args.get("until_date", "").strip()
+        channel_name = tool_args.get("channel_name", "").strip()
+        search_type = tool_args.get("search_type", "keyword").strip()
+
+        # Require either a query or since_date
+        if not query and not since_date:
+            return "I'd like to search messages for you, but I need either keywords to search for OR a date to retrieve messages since. What would you like me to look for?"
+
+        # Default to "*" (all messages) when only since_date is provided
+        if not query and since_date:
+            query = "*"
+
+        # If channel_name specified, use "specific" scope
+        scope = tool_args.get("scope", "current_channel")
+        if channel_name:
+            scope = "specific"
+
+        from_user = tool_args.get("from_user")
+        # Increase default max when doing date-based retrieval
+        default_max = 30 if since_date else 10
+        max_results = tool_args.get("max_results", default_max)
+
+        log.info(f"Channel search request: query='{query}', since={since_date}, until={until_date}, "
+                 f"channel={channel_name}, scope={scope}, type={search_type}, max={max_results}")
+        return ChannelSearchRequest(
+            query=query,
+            scope=scope,
+            from_user=from_user,
+            max_results=max_results,
+            since_date=since_date if since_date else None,
+            until_date=until_date if until_date else None,
+            channel_name=channel_name if channel_name else None,
+            search_type=search_type,
+        )
+
+    elif tool_name == "read_attachment_content":
+        # Read full content of a cached attachment
+        filename = tool_args.get("filename", "").strip()
+        start_line = tool_args.get("start_line")
+        end_line = tool_args.get("end_line")
+
+        if not filename:
+            raise ToolExecutionError("Filename is required")
+
+        if not channel_id:
+            raise ToolExecutionError("Channel context not available for attachment retrieval")
+
+        # Try to get from cache
+        cached = get_cached_attachment(channel_id, filename)
+        if not cached:
+            # List available attachments
+            available = list_cached_attachments(channel_id)
+            if available:
+                raise ToolExecutionError(
+                    f"File '{filename}' not found in cache. Available files: {', '.join(available)}"
+                )
+            else:
+                raise ToolExecutionError(
+                    f"File '{filename}' not found. No attachments are cached for this channel."
+                )
+
+        file_data, mime_type = cached
+
+        # For ODT/DOCX: extract text instead of raw decoding
+        if mime_type == 'application/vnd.oasis.opendocument.text':
+            from app.image_utils import extract_odt_text
+            try:
+                content = extract_odt_text(file_data)
+            except Exception as e:
+                raise ToolExecutionError(f"Could not extract text from ODT file: {e}")
+        elif mime_type == 'application/vnd.openxmlformats-officedocument.wordprocessingml.document':
+            from app.image_utils import extract_docx_text
+            try:
+                content = extract_docx_text(file_data)
+            except Exception as e:
+                raise ToolExecutionError(f"Could not extract text from DOCX file: {e}")
+        else:
+            # Decode text content
+            try:
+                content = file_data.decode('utf-8')
+            except UnicodeDecodeError:
+                try:
+                    content = file_data.decode('latin-1')
+                except Exception as e:
+                    raise ToolExecutionError(f"Could not decode file content: {e}")
+
+        # Apply line range if specified
+        if start_line or end_line:
+            lines = content.split('\n')
+            start_idx = (start_line - 1) if start_line else 0
+            end_idx = end_line if end_line else len(lines)
+            start_idx = max(0, start_idx)
+            end_idx = min(len(lines), end_idx)
+            content = '\n'.join(lines[start_idx:end_idx])
+            line_info = f" (lines {start_idx + 1}-{end_idx} of {len(lines)})"
+        else:
+            line_info = ""
+
+        log.info(f"Read attachment: {filename}{line_info} ({len(content)} chars)")
+        return f"📄 **Full content of {filename}**{line_info}:\n```\n{content}\n```"
+
+    elif tool_name == "create_report":
+        # Create a report/issue for a project
+        project = tool_args.get("project", "").strip()
+        category = tool_args.get("category", "other").lower().strip()
+        title = tool_args.get("title", "").strip()
+        details = tool_args.get("details", "").strip()
+
+        if not project:
+            raise ToolExecutionError("Project name is required. Ask the user which project this report is for.")
+        if not title:
+            raise ToolExecutionError("Report title is required. Ask the user for a brief summary of the issue or suggestion.")
+        if not details:
+            raise ToolExecutionError("Report details are required. Ask the user to describe the issue or suggestion in more detail.")
+
+        log.info(f"Report creation request: project={project}, category={category}, title={title[:50]}...")
+        return ReportCreationRequest(
+            project=project,
+            category=category,
+            title=title,
+            details=details
+        )
+
+    else:
+        raise ToolExecutionError(f"Unknown tool: {tool_name}")
+
+
+async def list_repository_symbols(
+    repo_url: str,
+    symbol_type: str = "all",
+    symbol_name: Optional[str] = None,
+    limit: int = 50,
+    guild_id: Optional[Any] = None,
+    user_id: Optional[Any] = None,
+) -> str:
+    """List symbols from an indexed repository.
+
+    Args:
+        repo_url: GitHub repository URL
+        symbol_type: Symbol type filter ('all', 'function', 'class', 'method')
+        symbol_name: Optional name pattern filter
+        limit: Maximum number of results
+        guild_id: Guild the request originates from (for authorization)
+        user_id: Discord user ID of the requester (for authorization)
+
+    Returns:
+        Formatted string with symbol listing
+
+    Raises:
+        ToolExecutionError: If repository not indexed, access denied, or error occurs
+    """
+    from app.storage import Storage
+    import os
+
+    try:
+        # Authorize against the indexed-repo registry
+        repo_info = await authorize_indexed_repo(
+            repo_url, guild_id=guild_id, user_id=user_id
+        )
+        owner, repo = repo_info["repo_owner"], repo_info["repo_name"]
+
+        # Get database connection; closed on every return and error below
+        # (#132 review)
+        storage = Storage(_resolve_db_path())
+        try:
+            return await _list_symbols_with(
+                storage, repo_info, owner, repo, symbol_type, symbol_name, limit
+            )
+        finally:
+            # No WAL checkpoint: a database-wide TRUNCATE would wait on any
+            # running writer (an index) for up to the busy timeout on every
+            # listing. The shutdown close still checkpoints (#132 review).
+            await storage.close_all_connections(checkpoint=False)
+
+    except ToolExecutionError:
+        raise
+    except Exception as e:
+        log.error(f"Error listing symbols: {e}", exc_info=True)
+        raise ToolExecutionError(f"Failed to list symbols: {e}")
+
+
+async def _list_symbols_with(
+    storage: Any,
+    repo_info: Dict[str, Any],
+    owner: str,
+    repo: str,
+    symbol_type: str,
+    symbol_name: Optional[str],
+    limit: int,
+) -> str:
+    """list_repository_symbols' body, with a storage the caller closes."""
+    # Get repository knowledge manager
+    repo_knowledge = await storage.get_repo_knowledge()
+
+    # Search symbols
+    type_filter = None if symbol_type == "all" else symbol_type
+    symbols = await repo_knowledge.search_symbols(
+        repo_id=repo_info['id'],
+        symbol_name=symbol_name,
+        symbol_type=type_filter,
+        limit=limit,
+        # Read only while the row is still what was authorized (#128)
+        commit_sha=repo_info.get("commit_sha"),
+        require_public=not _repo_is_restricted(repo_info),
+        # ...and still bound to the GitHub repository and visibility
+        # version it was authorized under, checked in the same SELECT
+        # (#132 review)
+        bind_row=True,
+        github_id=_recorded_github_id(repo_info),
+        visibility_version=_visibility_version(repo_info),
+    )
+    # Symbols are read from the local index only: for a public row, nothing
+    # is returned unless GitHub still shows the repository publicly; a
+    # repository that is no longer public has its row demoted here, with no
+    # checkout needed (#132 review).
+    await _confirm_still_public(repo_info, owner, repo)
+
+    if not symbols:
+        filter_desc = f" matching '{symbol_name}'" if symbol_name else ""
+        type_desc = f" of type '{symbol_type}'" if symbol_type != "all" else ""
+        return f"No symbols found{type_desc}{filter_desc} in {owner}/{repo}"
+
+    # Format results
+    result_lines = [f"# Symbols in {owner}/{repo}\n"]
+    if symbol_type != "all":
+        result_lines.append(f"**Type:** {symbol_type}")
+    if symbol_name:
+        result_lines.append(f"**Filter:** {symbol_name}")
+    result_lines.append(f"**Found:** {len(symbols)} symbol{'s' if len(symbols) != 1 else ''}\n")
+
+    # Group by file. Each symbol carries its file's path from the same
+    # SELECT, so a purge after that read cannot leave a group without its
+    # path, and no per-file query is needed (#132 review).
+    from collections import defaultdict
+    by_file = defaultdict(list)
+    file_cache: Dict[int, str] = {}
+    for symbol in symbols:
+        by_file[symbol.file_id].append(symbol)
+        if symbol.file_path is not None:
+            file_cache[symbol.file_id] = symbol.file_path
+
+    # Format symbols grouped by file
+    for file_id, file_symbols in sorted(by_file.items(), key=lambda x: file_cache.get(x[0], "")):
+        file_path = file_cache.get(file_id, "unknown")
+        result_lines.append(f"\n## {file_path}")
+
+        for sym in sorted(file_symbols, key=lambda s: s.line_start):
+            # Format symbol entry
+            type_icon = {"function": "ƒ", "class": "C", "method": "m", "property": "p"}.get(sym.symbol_type, "•")
+            line_range = f"{sym.line_start}"
+            if sym.line_end and sym.line_end != sym.line_start:
+                line_range += f"-{sym.line_end}"
+
+            # Use qualified name if available
+            name = sym.qualified_name or sym.symbol_name
+
+            result_lines.append(f"- **{type_icon} {name}** (line {line_range})")
+
+            # Add signature if available
+            if sym.signature:
+                result_lines.append(f"  ```\n  {sym.signature}\n  ```")
+
+            # Add docstring if available (truncated)
+            if sym.docstring:
+                docstring_preview = sym.docstring[:100]
+                if len(sym.docstring) > 100:
+                    docstring_preview += "..."
+                result_lines.append(f"  _{docstring_preview}_")
+
+    if len(symbols) >= limit:
+        result_lines.append(f"\n_Showing first {limit} results. Refine your search for more specific results._")
+
+    return _filter_repo_content("\n".join(result_lines), repo_info)

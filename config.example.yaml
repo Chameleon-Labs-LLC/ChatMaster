@@ -1,0 +1,525 @@
+# Discord bot settings
+discord:
+  # Bot Token (secret). Copy from Developer Portal → Bot tab → Reset Token.
+  token: "YOUR_DISCORD_BOT_TOKEN_HERE"
+
+  # Guild ID (server ID). Right-click server with Developer Mode → Copy Server ID.
+  guild_id: YOUR_GUILD_ID_HERE
+
+  # Optional: Only show presence for these role IDs. Leave empty to show all members.
+  presence_role_filter: []
+
+  # Optional: Pre-bind these channels as “boards” (list of channel IDs).
+  board_channel_ids: []
+
+  # Access role used by PrivateAccess features (toggle, private channels).
+  access_role_id: 0
+
+  # Optional: Role to assign users while chatting with the LLM bot.
+  # Creates/uses a blue role "🤖 Chatting with Bot" if ID is 0 (auto-create).
+  # Set to null to disable the chatting indicator feature.
+  chatting_role_id: 0
+
+  # Role allowed to see the Moderator docs link in /help. Users with the
+  # Discord Administrator permission always see Moderator + Admin links.
+  # Omit, or set to 0 or null, to show elevated links to Administrators only.
+  help_moderator_role_id: 0
+
+  # Default category to place private channels under (optional).
+  private_category_id: 0
+
+  # Welcome channel for new member announcements (optional).
+  # Set to 0 to disable welcome messages.
+  welcome_channel_id: 0
+
+  # Slash command registration scope: "guild" or "global".
+  command_scope: "guild"
+
+  # Name of the user key that grants ANSI upload permission
+  ansi_key_name: "ansi"
+
+  # Allow approved bots (such as Hermes) to invoke bridge-compatible slash commands
+  # by mentioning ChatMaster in an allowlisted channel/thread.
+  #
+  # `allowed_commands` accepts either an explicit allowlist or `"*"` to allow every
+  # bridge-compatible non-admin command. Admin commands are still blocked by code.
+  bot_command_bridge:
+    enabled: false
+    allowed_bot_ids: []
+    allowed_channel_ids: []
+    # Optional extra gate: ChatMaster will only honor relayed requests that include
+    # requester_id=<discord user id> for one of these approved humans.
+    allowed_requester_ids: []
+    require_mention: true
+    allow_prefix_without_mention_for_allowed_bots: false
+    prefix: "cmd"
+    allowed_commands:
+      - "*"
+
+  # Mirror selected ephemeral command outputs into an allowlisted channel/thread so
+  # Hermes can read them. Mirrored messages are normal visible Discord messages.
+  ephemeral_mirror:
+    enabled: false
+    allowed_bot_ids: []
+    allowed_channel_ids: []
+    allowed_commands:
+      - "ping"
+      - "context"
+      - "help"
+      - "help_inline"
+      - "llm stats"
+      - "llm models"
+      - "semantic status"
+      - "admin_resync_commands"
+      - "toolconfig"
+      - "emulate"
+
+# Local app settings
+app:
+  # SQLite database path. Stores user profiles, board bindings.
+  db_path: "bbs_app.sqlite3"
+
+  # Log file path. Rotates automatically.
+  log_path: "bbs_app.log"
+
+  # Theme colors/fonts (MajorBBS style)
+  theme:
+    # Monospace font list, first available is used.
+    font_mono: "Cascadia Mono, Consolas, Menlo, monospace"
+
+    # Background color (black).
+    base_bg: "#0b0b0b"
+
+    # Foreground text color (cyan/white look).
+    base_fg: "#c7f0f7"
+
+    # Accent 1: neon cyan.
+    accent1: "#00ffff"
+
+    # Accent 2: neon magenta.
+    accent2: "#ff00ff"
+
+# LLM settings (optional). If omitted, the chatbot is disabled.
+llm:
+  # Model identifier understood by litellm. Examples:
+  # - Gemini (recommended - $100/mo free tier):
+  #   - gemini/gemini-3-flash-preview (Flash - fast & cost-effective, 1M context)
+  #   - gemini/gemini-3.1-pro-preview (Pro - advanced reasoning, 1M context)
+  #   - gemini/gemini-3 (Gemini 3 Pro)
+  # - OpenAI: gpt-5-chat-latest, gpt-5.2-chat-latest
+  # - Anthropic: claude-opus-4-6, claude-sonnet-4-6
+  model: "gemini/gemini-3-flash-preview"
+
+  # Optional API base (e.g., Azure/OpenRouter). Leave null for default.
+  api_base: null
+
+  # API keys may be placed here or set via environment variables:
+  # - OPENAI_API_KEY: OpenAI API key
+  # - ANTHROPIC_API_KEY: Anthropic Console API key (sk-ant-xxx...)
+  # - GEMINI_API_KEY: Google Gemini API key (AIzaxxxx...)
+  # - SERPER_API_KEY: Serper.dev search API key (for web search feature)
+  openai_api_key: ""
+  anthropic_api_key: ""
+  gemini_api_key: ""
+  serper_api_key: ""
+
+  # Request timeout in seconds
+  timeout_s: 30
+
+  # System prompt to steer behavior
+  system_prompt: "You are ChatMaster, a helpful Discord assistant for the Chameleon Labs community. Be concise."
+
+  # Maximum tokens for LLM responses (default 800)
+  max_tokens: 800
+
+  # Chat rate limit per minute (per user). Default 4.
+  per_minute_limit: 4
+
+  # Admin Discord user IDs to notify on safety/policy violations
+  admin_user_ids: []
+
+  # Only respond if the user is online (presence not Offline). Set to false to reply regardless of presence.
+  require_online: false
+
+  # Logging controls
+  # Write every prompt/reply to a separate LLM log file (…_llm.log). Off by default to reduce noise.
+  log_interactions_to_file: true
+  # Max characters to log per message (DB and file). Longer content is truncated with an ellipsis (0 = no limit).
+  max_log_chars: 0
+  # Fraction of messages to log to file (0.0–1.0). 1.0 = log all.
+  log_sample_rate: 1.0
+  # Max characters per message in LLM conversation history. Prevents memory bloat with large messages.
+  max_history_chars: 4000
+  # Max Discord messages to fetch from channel.history() for conversation context.
+  # Higher values provide more context but use more tokens. Default 150.
+  channel_history_fetch_limit: 150
+
+  # Multi-LLM Settings
+  # Thread pool size for concurrent LLM requests (default 10)
+  pool_size: 10
+  # Context compression threshold: number of messages before auto-compression (default 10)
+  context_compression_threshold: 10
+  # Maximum context messages to keep after compression (default 20)
+  # Actual kept = min(max_context_messages, num_personalities + num_active_users + 2)
+  max_context_messages: 20
+
+  # Memory System Settings
+  # Enable conversation memory system (stores and recalls conversation history)
+  enable_memory: true
+  # Maximum cache size in KB before flushing to database (default 1024 KB = 1 MB)
+  max_cache_size_kb: 1024.0
+  # Session timeout in minutes (user considered offline after this period of inactivity)
+  # Use both presence status and this timeout to determine online state (default 30)
+  session_timeout_minutes: 30
+
+  # Tool Calling Settings (Global Defaults - Can be overridden per personality)
+  # Enable web search tools for LLM chatbots
+  enable_tools: true
+
+  # Maximum tool call iterations to prevent infinite loops (default 5)
+  # Only applies to Claude's tool-calling search method
+  max_tool_iterations: 5
+
+  # ─────────────────────────────────────────────────────────────────────
+  # Context Intelligence (Human-like memory retrieval)
+  # ─────────────────────────────────────────────────────────────────────
+  # Uses a fast mini-LLM to intelligently detect when users reference past
+  # conversations and retrieve relevant context to make the bot more human-like.
+
+  # Enable context intelligence (default false; opt in explicitly to allow
+  # broader cross-conversation memory retrieval)
+  enable_context_intelligence: false
+
+  # Mini model for context analysis (gemini/gemini-3-flash-preview, gpt-4o-mini, gpt-5-mini)
+  # Gemini 3 Flash recommended - fast, 1M context, and included in free tier
+  context_mini_model: "gemini/gemini-3-flash-preview"
+
+  # Model used for /feedback classification (default: registry anthropic/haiku)
+  # feedback_model: claude-haiku-4-5   # default: registry anthropic/haiku
+
+  # Cache TTL in seconds for query results (reduces API calls)
+  context_cache_ttl: 300
+
+  # Maximum characters for context injection
+  context_max_chars: 1500
+
+  # ─────────────────────────────────────────────────────────────────────
+  # Group Conversation Awareness
+  # ─────────────────────────────────────────────────────────────────────
+  # When multiple users chat in the same channel, the bot maintains a
+  # rolling buffer of recent messages so it can follow cross-references,
+  # address people by name, and track who said what.
+
+  # Enable group conversation context in EVERY channel (default false; opt in
+  # explicitly to buffer other users' messages for cross-referencing).
+  # Leave this off and use `/channel group_context mode:on` to turn it on for
+  # individual channels instead. Threads always share one conversation.
+  group_context_enabled: false
+
+  # Maximum messages to keep in the per-channel rolling buffer (default 30)
+  group_context_buffer_size: 30
+
+  # Minutes of inactivity before clearing a channel's context buffer (default 20)
+  group_context_timeout_minutes: 20
+
+  # ─────────────────────────────────────────────────────────────────────
+  # Response Actions (react instead of echo)
+  # ─────────────────────────────────────────────────────────────────────
+  # When a chat message contains no clear request, let the LLM add an emoji
+  # reaction to the message or stay silent instead of replying with text.
+  # Reactions only happen for users the bot is actively chatting with.
+  enable_response_actions: true
+
+  # ─────────────────────────────────────────────────────────────────────
+  # Report Model (Cost Optimization)
+  # ─────────────────────────────────────────────────────────────────────
+  # Use a cheaper/faster model for report conversations to reduce costs.
+  # Report conversations (bug reports, suggestions) don't need expensive
+  # reasoning models - they just need to parse intent and gather info.
+  #
+  # Recommended models (fast & cheap):
+  #   - gemini/gemini-3-flash-preview (Gemini 3 Flash - fast, included in free tier)
+  #   - gpt-5.2-chat-latest (GPT-5.2 Instant - very fast, very cheap)
+  #   - gpt-4o-mini (fast, affordable)
+  #
+  # Set to null to use the default model for all conversations.
+  report_model: "gemini/gemini-3-flash-preview"
+
+  # ─────────────────────────────────────────────────────────────────────
+  # Web Search Methods (Configured per personality via /personality_edit)
+  # ─────────────────────────────────────────────────────────────────────
+  #
+  # ChatMaster uses a universal web search approach that works with ANY LLM model.
+  # Search results are fetched via Serper.dev API and injected as context.
+  #
+  # Available search methods:
+  #
+  # 1. 'none' (default)
+  #    - No web search capabilities
+  #    - Free, no API key required
+  #    - Best for: General chatbot use without needing current information
+  #
+  # 2. 'serper' (universal - works with ANY model)
+  #    - Web search via Serper.dev API
+  #    - Works with: OpenAI, Claude, Gemini, or any LLM model
+  #    - Requires: SERPER_API_KEY (get free key at serper.dev - 2,500 searches/month free)
+  #    - Cost: Free tier (2,500/month), then $50/month for 5,000 searches
+  #    - Best for: Universal search across all models
+  #    - ToS: ✅ Explicitly allows ML/AI use cases
+  #    - Auto-detects when searches are needed based on query keywords
+  #
+  # Setup:
+  #   1. Get API key from https://serper.dev/
+  #   2. Set SERPER_API_KEY in config.yaml or as environment variable
+  #   3. Enable search: /personality_edit personality:ChatMaster search_method:serper enable_search:true
+  #
+  # Example usage:
+  #   /personality_create name:Researcher description:"Research assistant" \
+  #     system_prompt:"You research topics thoroughly" \
+  #     search_method:serper enable_search:true
+  #
+  #   /personality_edit personality:ChatMaster search_method:serper enable_search:true
+
+# Report automation for Hermes relay / follow-up workflows
+report_automation:
+  # Enable relaying verified software report starts to Hermes
+  enabled: false
+
+  # Channel where ChatMaster should notify Hermes about report starts
+  relay_channel_id: 0
+
+  # Optional thread ID inside the relay channel; null or 0 disables thread targeting
+  relay_thread_id: 0
+
+  # Optional Hermes Discord user/bot ID to mention in relay messages
+  hermes_user_id: 0
+
+  # Use America/Chicago for CST/CDT issue coordination unless overridden
+  timezone: "America/Chicago"
+
+  # When true, only notify Hermes after the first user message is verified as software-related
+  notify_only_verified_software_reports: true
+
+# /feedback → ChameleonLabs VOC pipeline (secret comes from env VOC_INGEST_SECRET)
+feedback:
+  enabled: false
+  ingest_url: "https://chameleonlabs.ai/api/suggestions/ingest"
+
+# ─────────────────────────────────────────────────────────────────────
+# Semantic Search (Embedding-based)
+# ─────────────────────────────────────────────────────────────────────
+# Adds meaning-based search alongside keyword search (FTS5).
+# Requires an OpenAI API key for embedding generation.
+# Admin commands: /semantic status, /semantic reindex, /semantic toggle
+semantic_search:
+  # Enable semantic search (default false — opt-in)
+  enabled: false
+
+  # Embedding model (OpenAI text-embedding-3-small recommended)
+  embedding_model: "text-embedding-3-small"
+
+  # Embedding vector dimensions (1536 for text-embedding-3-small)
+  embedding_dimensions: 1536
+
+  # Minimum cosine similarity for results (0.0-1.0, higher = stricter)
+  similarity_threshold: 0.7
+
+  # Batch size for embedding API calls
+  batch_size: 50
+
+  # Auto-index new messages as they're stored
+  index_on_store: true
+
+  # Combine FTS5 keyword search with semantic search (Reciprocal Rank Fusion)
+  hybrid_search: true
+
+  # Use mini-LLM to re-rank top results (costs extra API calls)
+  rerank_with_llm: false
+
+# Compliance settings (SB-243, AB-489, EU AI Act, GDPR, etc.)
+compliance:
+  # Enable compliance features globally
+  enabled: true
+
+  # AI Identity Disclosure (SB-243, BOT Act, EU AI Act)
+  ai_disclosure:
+    enabled: true
+    # Default language for disclosures (ISO 639-1: en, es, fr, de, pt)
+    default_language: "en"
+    # Show disclosure on first DM interaction
+    show_on_first_dm: true
+    # Show disclosure on first guild interaction (per user)
+    show_on_first_guild: true
+    # Show disclosure when switching personas
+    show_on_persona_switch: false
+    # Include disclosure notice in /help command output
+    include_in_help: true
+
+  # Crisis Detection & Response (SB-243, UK Online Safety Act)
+  crisis_protocol:
+    enabled: true
+    # Enable keyword-based detection (fast, baseline)
+    enable_keyword_detection: true
+    # Enable LLM-based risk classification (slower, more accurate)
+    enable_llm_classification: true
+    # Risk score thresholds (0.0-1.0)
+    thresholds:
+      low: 0.2      # Mild distress
+      medium: 0.4   # Moderate concern
+      high: 0.7     # Serious concern - triggers escalation
+    # Auto-escalate to moderators for high-risk events
+    auto_escalate: true
+    # Default user region for hotline selection (us, ca, uk, au, eu, intl)
+    default_region: "us"
+    # Admin/moderator Discord user IDs to notify on crisis escalation
+    # These users will receive DMs when high-risk events are detected
+    escalation_admin_ids: []
+    # Block discussion of self-harm methods
+    block_forbidden_methods: true
+
+  # Healthcare Impersonation Prevention (AB-489)
+  health_filter:
+    enabled: true
+    # Block healthcare titles in persona names/descriptions
+    block_health_titles: true
+    # Show medical disclaimer when health topics detected
+    auto_show_disclaimer: true
+    # Validate system prompts for healthcare claims
+    validate_system_prompts: true
+    # Block AI responses claiming to be healthcare professionals
+    block_impersonation_responses: true
+
+  # Minor Protection (AB-56, AB-1043, UK Online Safety Act)
+  minor_protection:
+    enabled: false  # Disabled by default - enable when age verification available
+    # Show daily warning on first use (for users under 18)
+    show_daily_warning: true
+    # Show break reminders after long sessions
+    break_reminder_minutes: 45
+    # Show warning after extended session
+    long_session_warning_minutes: 90
+    # Block adult content for minors
+    filter_adult_content: true
+
+  # Privacy Controls (GDPR, CCPA/CPRA)
+  privacy:
+    # Enable Global Privacy Control (GPC) detection
+    enable_gpc: true
+    # Data retention period in days (messages, logs)
+    data_retention_days: 30
+    # Auto-anonymize logs after this many days
+    log_anonymization_days: 7
+    # DPO contact email (required for GDPR); shown in /privacy when set.
+    # Empty hides it. Example: dpo_email: "dpo@your-domain.example"
+    dpo_email: ""
+    # Privacy policy URL
+    privacy_policy_url: "https://example.com/privacy"
+
+  # Metrics & Reporting
+  metrics:
+    # Enable compliance metrics collection
+    enabled: true
+    # Record all disclosure events
+    track_disclosures: true
+    # Record all crisis events
+    track_crisis_events: true
+    # Record health filter blocks
+    track_health_filters: true
+    # Generate monthly compliance reports
+    monthly_reports: true
+    # Export metrics for external analysis
+    enable_export: true
+
+# Heimdallr Alert API
+# Receives service-down alerts from Heimdallr installations and sends Discord DMs
+alert_api:
+  # Enable the Alert API server
+  enabled: false
+  # Host to bind to (0.0.0.0 for all interfaces)
+  host: "0.0.0.0"
+  # Port to listen on
+  port: 8080
+
+  # Rate limits (per hour)
+  limits:
+    per_key_hourly: 100       # Max requests per API key
+    per_user_hourly: 200      # Max requests per user (across all keys)
+    per_service_hourly: 10    # Max alerts for same service name
+    per_guild_hourly: 500     # Max requests from all users in a guild
+    global_hourly: 5000       # System-wide maximum
+
+  # API key settings
+  keys:
+    default_expiry_days: 30   # Default key expiration
+    max_expiry_days: 365      # Maximum allowed expiration
+    max_keys_per_user: 5      # Maximum keys per user
+
+  # Alert settings
+  alerts:
+    dedup_window_minutes: 60  # Suppress duplicate alerts within this window
+    max_message_length: 2000  # Maximum alert message length
+    allowed_priorities:       # Valid priority levels
+      - "P1"
+      - "P2"
+      - "P3"
+      - "P4"
+
+# ChameleonLabs integration (optional)
+# chameleon_labs:
+#   database_url: ""
+#   customer_channel_id: 0
+#   customer_key: "customer"
+#   registration_url: "https://chameleonlabs.ai/auth/signin"
+#   help_docs_url: "https://docs.chameleonlabs.ai"
+
+# Support Bot Settings (auto-threading, intent classification)
+support:
+  enabled: false
+  support_channels: []           # Add channel IDs where support auto-threading should activate
+  support_categories: []         # Or category IDs (all child channels included)
+  confidence_threshold: 0.7      # Min confidence for auto-thread creation
+  classifier_model: "gpt-5.4-mini"  # Fast model for intent classification
+  debounce_seconds: 120          # Min gap between thread creations per user
+  thread_name_prefix: true       # Prepend [BUG]/[HELP]/[FEAT]/[Q] to thread names
+  auto_similar_search: true      # Post related threads when creating new ones
+  max_similar_results: 3
+  projects:                      # Known project names for classification
+    - ChatMaster
+    - QuickStock
+    - HealthCheck
+    - RealtyShield
+
+# Mention-driven thread handoff for normal addressed conversations.
+# Leave both lists empty to thread in every guild text channel where ChatMaster is addressed.
+thread_on_address:
+  enabled: false
+  channel_ids: []
+  category_ids: []
+  reply_in_parent_on_create: false
+
+# Retrieval Settings (unified search across threads, channels, index)
+retrieval:
+  enabled: true
+  min_results_before_next_layer: 3  # Early exit when enough results found
+  max_results: 10
+  index_support_messages: true   # Auto-index messages in support channels
+  index_all_messages: false      # Set true to index all channels
+  semantic_enabled: false        # Requires semantic_search to also be enabled
+  discord_fallback_enabled: true # Use live Discord history as last resort
+  discord_fallback_limit: 200
+  retrieval_model: "gpt-5.4-mini"
+
+# Anti-spam/Anti-raid Settings
+anti_spam:
+  enabled: true
+  window_seconds: 1
+  cross_channel_min_channels: 3
+  single_channel_min_messages: 5
+  similarity_threshold: 0.9
+  coordination_window_seconds: 10
+  buffer_retention_minutes: 10
+  timeout_days: 7
+  ban_delete_history_days: 7
+  # Channel for spam reports; 0 = none. A guild can override it.
+  alert_channel_id: 0
+  trusted_bot_ids: []

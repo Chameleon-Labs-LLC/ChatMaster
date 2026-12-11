@@ -1,0 +1,402 @@
+"""Attachment memory system for recalling images/files from conversation history.
+
+This module searches Discord message history to find previously shared attachments
+when users reference them in follow-up messages (e.g., "change the background on that image").
+"""
+
+import logging
+import re
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import List, Optional, Tuple, Any
+
+import discord
+
+log = logging.getLogger(__name__)
+
+# Patterns that suggest user is referencing a previous attachment
+# NOTE: Be careful with overly broad patterns - they cause false positives
+REFERENCE_PATTERNS = [
+    # Direct references to files/images (requires file-related noun)
+    r"\b(that|the|this)\s+(image|picture|photo|file|document|pdf|attachment|screenshot|diagram|chart)\b",
+    # Action verbs + "it" in context of file operations (more specific than bare "\bit\b")
+    r"\b(change|modify|edit|update|crop|resize|rotate|flip|convert|compress)\s+it\b",
+    r"\b(what('s| is| does))\s+(in\s+)?(it|that)\b",  # "what's in it", "what is that"
+    # Previous/earlier references
+    r"\b(previous|earlier|last|above|before|my)\s+(image|picture|photo|file|document|attachment)\b",
+    r"\bimage\s+(i|we)\s+(sent|shared|uploaded|posted)\b",
+    # Explicit file references
+    r"\bthe\s+\w+\.(png|jpg|jpeg|gif|pdf|txt|py|js|json|csv|md)\b",  # "the file.png"
+]
+
+# Short responses that likely indicate continuation of a previous topic
+# These trigger attachment search if there's a recent attachment in conversation
+CONTINUATION_PATTERNS = [
+    r"^[1-9]$",  # Single digit choice: "1", "2", etc.
+    r"^(option|choice|number)\s*[1-9]$",  # "option 1", "choice 2"
+    r"^(the\s+)?(first|second|third|fourth|fifth)\s*(one)?$",  # "first", "the second one"
+    r"^(yes|yeah|yep|sure|ok|okay|go|do it|please|thanks)$",  # Confirmations
+    r"^(no|nope|nah|cancel|stop|nevermind)$",  # Rejections (still might need context)
+]
+
+# Maximum message length to consider as a "short continuation"
+MAX_CONTINUATION_LENGTH = 30
+
+# How many recent messages to check for attachments before committing to a full
+# continuation search.  If no attachments exist in this window, a bare "yes" or
+# "ok" almost certainly refers to the conversational topic, not a file.
+CONTINUATION_PRE_CHECK_LIMIT = 5
+
+# Patterns that indicate user wants to search ALL channels
+CROSS_CHANNEL_PATTERNS = [
+    r"\ball\s+(messages?|channels?|images?|files?)\b",
+    r"\beverywhere\b",
+    r"\bany\s+channel\b",
+    r"\bacross\s+channels?\b",
+    r"\bsearch\s+everything\b",
+]
+
+
+@dataclass
+class AttachmentRef:
+    """Reference to a previously shared attachment."""
+    url: str
+    filename: str
+    content_type: Optional[str]
+    size: int
+    message_id: int
+    channel_id: int
+    author_id: int
+    timestamp: Any  # datetime
+
+
+def message_references_attachment(content: str) -> bool:
+    """Check if message content suggests user is referencing a previous attachment."""
+    if not content:
+        return False
+    content_lower = content.lower()
+    for pattern in REFERENCE_PATTERNS:
+        if re.search(pattern, content_lower):
+            return True
+    return False
+
+
+def is_continuation_message(content: str) -> bool:
+    """Check if message is a short continuation/choice that might relate to a previous attachment."""
+    if not content:
+        return False
+    # Must be short
+    if len(content) > MAX_CONTINUATION_LENGTH:
+        return False
+    content_lower = content.lower().strip()
+    for pattern in CONTINUATION_PATTERNS:
+        if re.search(pattern, content_lower):
+            return True
+    return False
+
+
+def wants_cross_channel_search(content: str) -> bool:
+    """Check if user wants to search across all channels."""
+    if not content:
+        return False
+    content_lower = content.lower()
+    for pattern in CROSS_CHANNEL_PATTERNS:
+        if re.search(pattern, content_lower):
+            return True
+    return False
+
+
+async def _has_recent_attachments(
+    channel: discord.abc.Messageable,
+    limit: int = CONTINUATION_PRE_CHECK_LIMIT,
+    since: Optional[datetime] = None,
+) -> bool:
+    """Quick check whether any of the last *limit* messages have attachments.
+
+    Used as a gate before running the heavier continuation-mode search so that
+    bare confirmations like "yes" or "ok" don't trigger a deep history scan
+    when the conversation isn't about files at all.
+
+    Args:
+        channel: Discord channel to check
+        limit: How many recent messages to inspect
+        since: If set, ignore messages created before this cutoff
+    """
+    try:
+        async for msg in channel.history(limit=limit):
+            if since is not None and msg.created_at < since:
+                break
+            if msg.attachments:
+                return True
+    except Exception:
+        pass
+    return False
+
+
+async def find_recent_attachments(
+    channel: discord.abc.Messageable,
+    user_id: int,
+    limit: int = 50,
+    max_attachments: int = 5,
+    include_all_users: bool = False,
+    since: Optional[datetime] = None,
+) -> List[AttachmentRef]:
+    """
+    Search recent channel messages for attachments.
+
+    Args:
+        channel: Discord channel to search
+        user_id: User ID to filter by (only their attachments)
+        limit: How many messages to search through
+        max_attachments: Maximum attachments to return
+        include_all_users: If True, include attachments from any user
+        since: If set, only consider messages created at/after this cutoff
+            (typically the active conversation's start time)
+
+    Returns:
+        List of AttachmentRef objects, most recent first
+    """
+    from app.image_utils import is_supported_file, get_mime_type
+
+    attachments = []
+    try:
+        async for msg in channel.history(limit=limit):
+            # History is newest-first: stop at the conversation boundary
+            if since is not None and msg.created_at < since:
+                break
+            # Filter by user unless including all
+            if not include_all_users and msg.author.id != user_id:
+                continue
+
+            for att in msg.attachments:
+                mime_type = get_mime_type(att.filename)
+                if is_supported_file(mime_type):
+                    attachments.append(AttachmentRef(
+                        url=att.url,
+                        filename=att.filename,
+                        content_type=att.content_type,
+                        size=att.size,
+                        message_id=msg.id,
+                        channel_id=channel.id,
+                        author_id=msg.author.id,
+                        timestamp=msg.created_at
+                    ))
+                    if len(attachments) >= max_attachments:
+                        return attachments
+    except discord.Forbidden:
+        log.warning(f"No permission to read history in channel {channel.id}")
+    except Exception as e:
+        log.error(f"Error searching channel history: {e}")
+
+    return attachments
+
+
+async def find_attachments_cross_channel(
+    guild: discord.Guild,
+    user_id: int,
+    current_channel_id: int,
+    limit_per_channel: int = 20,
+    max_channels: int = 10,
+    max_attachments: int = 10,
+    since: Optional[datetime] = None,
+) -> List[AttachmentRef]:
+    """
+    Search across multiple channels in a guild for user's attachments.
+
+    Prioritizes:
+    1. Current channel
+    2. Channels user has recently sent messages in
+    3. Other accessible text channels
+
+    Args:
+        guild: Discord guild to search
+        user_id: User to filter by
+        current_channel_id: Current channel (searched first)
+        limit_per_channel: Messages to check per channel
+        max_channels: Maximum channels to search
+        max_attachments: Maximum total attachments to return
+        since: If set, only consider messages created at/after this cutoff
+
+    Returns:
+        List of AttachmentRef, most recent first, deduplicated
+    """
+    all_attachments = []
+    searched_channels = set()
+
+    # Get text channels accessible to the user
+    text_channels = [
+        ch for ch in guild.text_channels
+        if ch.permissions_for(guild.me).read_message_history
+    ]
+
+    # Prioritize current channel
+    current = guild.get_channel(current_channel_id)
+    if current and current in text_channels:
+        text_channels.remove(current)
+        text_channels.insert(0, current)
+
+    for channel in text_channels[:max_channels]:
+        if channel.id in searched_channels:
+            continue
+        searched_channels.add(channel.id)
+
+        try:
+            channel_attachments = await find_recent_attachments(
+                channel,
+                user_id,
+                limit=limit_per_channel,
+                max_attachments=max_attachments - len(all_attachments),
+                since=since,
+            )
+            all_attachments.extend(channel_attachments)
+
+            if len(all_attachments) >= max_attachments:
+                break
+        except Exception as e:
+            log.debug(f"Could not search channel {channel.name}: {e}")
+            continue
+
+    # Sort by timestamp, most recent first
+    all_attachments.sort(key=lambda a: a.timestamp, reverse=True)
+
+    return all_attachments[:max_attachments]
+
+
+async def get_conversation_started_at(
+    storage: Any,
+    conversation_id: str,
+) -> Optional[datetime]:
+    """Look up the persisted start time of a conversation track.
+
+    Uses the llm_sessions rows recorded for this conversation ID so attachment
+    recall can be bounded to the active conversation instance.
+
+    Args:
+        storage: Storage instance
+        conversation_id: Unique ID for the isolated conversation track
+
+    Returns:
+        Timezone-aware UTC datetime of the conversation start, or None.
+    """
+    try:
+        async with storage.get_connection() as db:
+            cur = await db.execute(
+                "SELECT MIN(started_at) FROM llm_sessions WHERE conversation_id = ?",
+                (conversation_id,),
+            )
+            row = await cur.fetchone()
+        raw = row[0] if row else None
+        if not raw:
+            return None
+        started = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        if started.tzinfo is None:
+            started = started.replace(tzinfo=timezone.utc)
+        return started
+    except Exception as e:
+        log.error(f"Error looking up conversation start for '{conversation_id}': {e}")
+        return None
+
+
+async def get_referenced_attachments(
+    message: discord.Message,
+    storage: Any = None,
+    max_attachments: int = 5,
+    search_limit: int = 50,
+    conversation_id: str | None = None,
+    session_started_at: Optional[datetime] = None,
+) -> Tuple[List[AttachmentRef], bool]:
+    """
+    Get attachments that user is likely referencing in their message.
+
+    This is the main entry point for attachment memory. It:
+    1. Checks if the message references previous attachments
+    2. Searches appropriate scope (channel or cross-channel)
+    3. Returns found attachments
+
+    Args:
+        message: The Discord message to analyze
+        storage: Optional storage instance for additional context
+        max_attachments: Maximum attachments to return
+        search_limit: How many messages to search
+        conversation_id: Unique ID for isolated conversation track
+        session_started_at: Start of the active conversation; attachments older
+            than this are not recalled. Falls back to the persisted conversation
+            start when not provided.
+
+    Returns:
+        Tuple of (list of AttachmentRef, bool indicating cross-channel search was used)
+    """
+    content = message.content or ""
+
+    # Check if message already has attachments - no need to search
+    if message.attachments:
+        return [], False
+
+    # Check if message explicitly references a previous attachment
+    explicit_reference = message_references_attachment(content)
+
+    # Check if message is a short continuation (like "1", "yes", "do it")
+    continuation = is_continuation_message(content)
+
+    if not explicit_reference and not continuation:
+        return [], False
+
+    if explicit_reference:
+        log.info(f"Detected explicit attachment reference in message from {message.author.id} (conv={conversation_id})")
+    else:
+        log.info(f"Detected continuation message from {message.author.id}: '{content[:30]}' (conv={conversation_id})")
+
+    # ── Session boundary ────────────────────────────────────────────────
+    # Bound recall to the active conversation so "that image" can never pull
+    # a file from an older conversation on the same route.
+    since = session_started_at
+    if since is None and storage is not None and conversation_id:
+        since = await get_conversation_started_at(storage, conversation_id)
+
+    # ── Continuation pre-check ──────────────────────────────────────────
+    # For short continuation messages ("yes", "ok", "1"), only proceed if
+    # there are actual attachments in the very recent messages.
+    if continuation and not explicit_reference:
+        has_nearby = await _has_recent_attachments(message.channel, since=since)
+        if not has_nearby:
+            log.info(
+                f"Continuation pre-check: no attachments in last "
+                f"{CONTINUATION_PRE_CHECK_LIMIT} messages, skipping search"
+            )
+            return [], False
+
+    # Determine search scope
+    cross_channel = wants_cross_channel_search(content) and message.guild is not None
+
+    if cross_channel and message.guild:
+        # Explicit "search everywhere" request — user-scoped and permission
+        # checked in find_attachments_cross_channel, not session-bounded.
+        log.info(f"Performing cross-channel attachment search for user {message.author.id}")
+        attachments = await find_attachments_cross_channel(
+            message.guild,
+            message.author.id,
+            message.channel.id,
+            limit_per_channel=search_limit // 3,
+            max_attachments=max_attachments
+        )
+    else:
+        # Continuation or explicit reference: only the requester's own
+        # attachments, within the active conversation window.
+        if continuation:
+            log.info("Searching recent conversation for attachments (continuation mode)")
+        attachments = await find_recent_attachments(
+            message.channel,
+            message.author.id,
+            limit=search_limit,
+            max_attachments=max_attachments,
+            since=since,
+        )
+
+    if attachments:
+        log.info(f"Found {len(attachments)} referenced attachment(s) for user {message.author.id}")
+        for att in attachments:
+            log.debug(f"  - {att.filename} from message {att.message_id}")
+    else:
+        log.info(f"No attachments found in history for user {message.author.id}")
+
+    return attachments, cross_channel

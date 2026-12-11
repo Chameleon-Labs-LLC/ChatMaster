@@ -1,0 +1,49 @@
+# ChatMaster — SQLite schema and multi-guild data isolation
+
+Reference material moved out of `AGENTS.md` on 2026-08-29. The live schema is
+defined in `app/storage.py`; treat this file as an orientation map, not the
+source of truth.
+
+## Database Schema
+
+The SQLite database (`bbs_app.sqlite3`) contains:
+- `profiles`: User locations and metadata (per-guild)
+- `boards`: Bound Discord channels
+- `private_channels`: Channel ownership records
+- `settings`: Per-guild configuration
+- `user_keys`: Temporary capability keys
+- `llm_sessions`: Chat session tracking
+- `llm_messages`: Message history
+- `bot_interactions`: Command usage logs
+- `rate_limits`: Per-user per-guild rate limiting
+- `report_issue_log`: GitHub issues filed from reports, for the per-user and per-guild daily caps (`guild_id` is `'0'` for DMs)
+- `fortune_cache`: Daily fortune per user per guild
+- `polls`: Poll definitions (title, type, dates, settings)
+- `poll_options`: Poll options with optional images
+- `poll_votes`: User votes with rank support for ranked choice
+- `feedback_outbox`: Queued /feedback submissions awaiting VOC delivery
+
+## Multi-Guild Data Isolation
+
+The bot supports running on multiple Discord servers with isolated data.
+The hard rule (every guild-scoped table and query must preserve isolation)
+lives in `AGENTS.md`. This section lists which column carries the scope.
+
+### Isolated by guild_id
+Most tables include a `guild_id` column to separate data:
+- `profiles`, `settings`, `user_keys`, `user_plans`, `user_away`
+- `news_items`, `personality_profiles`, `bbs_stats`, `contest_events`
+- `rate_limits`, `fortune_cache`, `polls`, `poll_votes`, `report_issue_log`
+- `feedback_outbox` (`guild_id` is nullable — DM feedback has none; the
+  rate-limit and duplicate-guard queries are deliberately keyed per `user_id`
+  across guilds)
+
+### Isolated by scope_id
+Tables using `scope_id` (equivalent to guild_id):
+- `llm_sessions`, `llm_messages`, `bot_interactions`
+- `memories`, `user_preferences`
+
+### Isolated by channel_id
+Tables keyed by Discord channel (inherently guild-scoped):
+- `boards`, `private_channels`, `channel_requirements`
+- `multi_llm_channels`, `multi_llm_conversations`
