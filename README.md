@@ -20,7 +20,7 @@ A Discord bot that combines retro BBS features, private channel management, and 
 - Scopes: `bot`, `applications.commands`.
 - Permissions: Manage Roles, Manage Channels, Send Messages, Read Message History, Use Application Commands.
 - Role hierarchy: the bot’s role must be above the access role (`discord.access_role_id`).
-- See `Docs/Discord_Bot_Admin_Guide.md` for role/channel setup and troubleshooting. The old PrivateAccess bot is deprecated.
+- The old PrivateAccess bot is deprecated.
 
 ## Private Channels (`/private` group) Configuration
 - What it does
@@ -959,8 +959,6 @@ repo_security:
 ### Related Documentation
 
 - **Whitelist Guide**: `Docs/Repository_Whitelist_Guide.md` - The planned whitelist (not implemented) and today's `/repo` commands
-- **Security Guide**: `Docs/Repository_Security_Guide.md` - Trade secret protection details
-- **Implementation Plan**: `Plans/Repository_Support_Implementation.md` - Technical architecture
 
 ### Requirements
 

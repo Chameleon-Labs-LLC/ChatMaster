@@ -15190,7 +15190,7 @@ class BBSBot(commands.Bot):
                         name="📚 Full Guide",
                         value=(
                             "For the **complete interactive Markdown guide** with examples:\n"
-                            "[View on GitHub](https://github.com/LelandGreen/ChatMaster/blob/main/Docs/The%20Friendly%20Guide%20to%20Markdown.html)\n"
+                            "[View on GitHub](https://github.com/Chameleon-Labs-LLC/ChatMaster/blob/main/Docs/The%20Friendly%20Guide%20to%20Markdown.html)\n"
                             "Download and open locally for best experience!"
                         ),
                         inline=False,

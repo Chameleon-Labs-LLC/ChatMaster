@@ -1,5 +1,5 @@
 # Dependabot: free, GitHub-side dependency and advisory monitoring.
-# Guide: docs/security-setup.md, step 4.
+# Guide: Docs/security-setup.md, step 4.
 #
 # This file controls VERSION updates. Two other switches live in the repo's
 # Settings -> Code security, and a config file cannot turn them on:

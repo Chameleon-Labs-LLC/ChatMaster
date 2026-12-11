@@ -248,3 +248,10 @@ majorbbs-console/
 .claude/scheduled_tasks.lock
 .remember/
 .superpowers/
+
+# From secure-repo-template
+node_modules/
+.venv/
+*.pyc
+coverage/
+Scripts/githooks/usage/
