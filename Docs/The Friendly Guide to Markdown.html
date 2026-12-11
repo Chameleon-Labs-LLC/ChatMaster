@@ -1,0 +1,1603 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>The Friendly Guide to Markdown</title>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+
+        :root {
+            --bg-primary: #ffffff;
+            --bg-secondary: #f8f9fa;
+            --bg-code: #f6f8fa;
+            --text-primary: #24292f;
+            --text-secondary: #57606a;
+            --border: #d0d7de;
+            --accent: #0969da;
+            --accent-hover: #0550ae;
+            --shadow: rgba(0, 0, 0, 0.1);
+            --header-gradient: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+        }
+
+        [data-theme="dark"] {
+            --bg-primary: #0d1117;
+            --bg-secondary: #161b22;
+            --bg-code: #1c2128;
+            --text-primary: #e6edf3;
+            --text-secondary: #8b949e;
+            --border: #30363d;
+            --accent: #58a6ff;
+            --accent-hover: #79c0ff;
+            --shadow: rgba(0, 0, 0, 0.4);
+            --header-gradient: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+        }
+
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif;
+            line-height: 1.6;
+            background: var(--bg-primary);
+            color: var(--text-primary);
+            transition: background 0.3s ease, color 0.3s ease;
+        }
+
+        .header {
+            background: var(--header-gradient);
+            color: white;
+            padding: 3rem 2rem;
+            text-align: center;
+            box-shadow: 0 4px 6px var(--shadow);
+        }
+
+        .header h1 {
+            font-size: 3rem;
+            margin-bottom: 0.5rem;
+            font-weight: 700;
+        }
+
+        .header p {
+            font-size: 1.2rem;
+            opacity: 0.95;
+        }
+
+        .theme-toggle {
+            position: fixed;
+            top: 1rem;
+            right: 1rem;
+            z-index: 1000;
+            background: var(--bg-secondary);
+            border: 2px solid var(--border);
+            border-radius: 50px;
+            padding: 0.5rem 1rem;
+            cursor: pointer;
+            font-size: 1.5rem;
+            box-shadow: 0 2px 8px var(--shadow);
+            transition: all 0.3s ease;
+        }
+
+        .theme-toggle:hover {
+            transform: scale(1.1);
+            box-shadow: 0 4px 12px var(--shadow);
+        }
+
+        .container {
+            max-width: 1200px;
+            margin: 0 auto;
+            padding: 2rem;
+        }
+
+        .nav {
+            background: var(--bg-secondary);
+            border: 1px solid var(--border);
+            border-radius: 12px;
+            padding: 1.5rem;
+            margin-bottom: 2rem;
+            box-shadow: 0 2px 4px var(--shadow);
+        }
+
+        .nav h2 {
+            margin-bottom: 1rem;
+            color: var(--accent);
+        }
+
+        .nav ul {
+            list-style: none;
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+            gap: 0.5rem;
+        }
+
+        .nav a {
+            color: var(--text-primary);
+            text-decoration: none;
+            padding: 0.5rem;
+            display: block;
+            border-radius: 6px;
+            transition: all 0.2s ease;
+        }
+
+        .nav a:hover {
+            background: var(--bg-code);
+            color: var(--accent);
+            padding-left: 1rem;
+        }
+
+        .section {
+            background: var(--bg-secondary);
+            border: 1px solid var(--border);
+            border-radius: 12px;
+            padding: 2rem;
+            margin-bottom: 2rem;
+            box-shadow: 0 2px 4px var(--shadow);
+        }
+
+        .section h2 {
+            color: var(--accent);
+            margin-bottom: 1rem;
+            font-size: 2rem;
+            border-bottom: 2px solid var(--border);
+            padding-bottom: 0.5rem;
+        }
+
+        .section h3 {
+            color: var(--text-primary);
+            margin-top: 1.5rem;
+            margin-bottom: 0.75rem;
+            font-size: 1.5rem;
+        }
+
+        .example {
+            margin: 1rem 0;
+        }
+
+        .example-grid {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 1rem;
+            margin: 1rem 0;
+        }
+
+        @media (max-width: 768px) {
+            .example-grid {
+                grid-template-columns: 1fr;
+            }
+        }
+
+        .code-block {
+            background: var(--bg-code);
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            padding: 1rem;
+            overflow-x: auto;
+            position: relative;
+        }
+
+        .code-label {
+            font-size: 0.85rem;
+            color: var(--text-secondary);
+            margin-bottom: 0.5rem;
+            font-weight: 600;
+            text-transform: uppercase;
+        }
+
+        pre {
+            margin: 0;
+            font-family: 'Consolas', 'Monaco', 'Courier New', monospace;
+            font-size: 0.9rem;
+            line-height: 1.5;
+        }
+
+        code {
+            background: var(--bg-code);
+            padding: 0.2rem 0.4rem;
+            border-radius: 4px;
+            font-family: 'Consolas', 'Monaco', 'Courier New', monospace;
+            font-size: 0.9em;
+        }
+
+        .result {
+            background: var(--bg-primary);
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            padding: 1rem;
+        }
+
+        .result h1, .result h2, .result h3, .result h4 {
+            margin-top: 0.5rem;
+            margin-bottom: 0.5rem;
+        }
+
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            margin: 1rem 0;
+        }
+
+        th, td {
+            border: 1px solid var(--border);
+            padding: 0.75rem;
+            text-align: left;
+        }
+
+        th {
+            background: var(--bg-code);
+            font-weight: 600;
+        }
+
+        blockquote {
+            border-left: 4px solid var(--accent);
+            padding-left: 1rem;
+            margin: 1rem 0;
+            color: var(--text-secondary);
+            font-style: italic;
+        }
+
+        .badge {
+            display: inline-block;
+            background: var(--accent);
+            color: white;
+            padding: 0.25rem 0.75rem;
+            border-radius: 20px;
+            font-size: 0.85rem;
+            margin: 0.25rem;
+        }
+
+        .tip {
+            background: rgba(102, 126, 234, 0.1);
+            border-left: 4px solid var(--accent);
+            padding: 1rem;
+            margin: 1rem 0;
+            border-radius: 4px;
+        }
+
+        .tip::before {
+            content: "💡 Pro Tip: ";
+            font-weight: 600;
+            color: var(--accent);
+        }
+
+        ul, ol {
+            margin-left: 1.5rem;
+            margin-bottom: 1rem;
+        }
+
+        a {
+            color: var(--accent);
+            transition: color 0.2s ease;
+        }
+
+        a:hover {
+            color: var(--accent-hover);
+        }
+
+        .footer {
+            text-align: center;
+            padding: 2rem;
+            color: var(--text-secondary);
+            border-top: 1px solid var(--border);
+            margin-top: 2rem;
+        }
+
+        /* Syntax highlighting colors */
+        .keyword { color: #d73a49; }
+        .string { color: #032f62; }
+        .comment { color: #6a737d; font-style: italic; }
+        .function { color: #6f42c1; }
+
+        [data-theme="dark"] .keyword { color: #ff7b72; }
+        [data-theme="dark"] .string { color: #a5d6ff; }
+        [data-theme="dark"] .comment { color: #8b949e; }
+        [data-theme="dark"] .function { color: #d2a8ff; }
+    </style>
+</head>
+<body>
+    <div class="theme-toggle" onclick="toggleTheme()" title="Toggle theme">
+        <span id="theme-icon">🌙</span>
+    </div>
+
+    <div class="header">
+        <h1>📝 The Friendly Guide to Markdown</h1>
+        <p>From basics to advanced - Your comprehensive reference</p>
+    </div>
+
+    <div class="container">
+        <nav class="nav">
+            <h2>📑 Quick Navigation</h2>
+            <ul>
+                <li><a href="#basics">Basics</a></li>
+                <li><a href="#formatting">Text Formatting</a></li>
+                <li><a href="#lists">Lists</a></li>
+                <li><a href="#links">Links & Images</a></li>
+                <li><a href="#tables">Tables</a></li>
+                <li><a href="#advanced">Advanced</a></li>
+                <li><a href="#discord">Discord Formatting</a></li>
+                <li><a href="#code">Code & Syntax</a></li>
+                <li><a href="#languages">Language Examples</a></li>
+            </ul>
+        </nav>
+
+        <!-- BASICS -->
+        <section id="basics" class="section">
+            <h2>🎯 The Basics</h2>
+
+            <h3>Headings</h3>
+            <div class="example-grid">
+                <div class="code-block">
+                    <div class="code-label">Markdown</div>
+                    <pre># Heading 1
+## Heading 2
+### Heading 3
+#### Heading 4
+##### Heading 5
+###### Heading 6</pre>
+                </div>
+                <div class="result">
+                    <div class="code-label">Result</div>
+                    <h1>Heading 1</h1>
+                    <h2>Heading 2</h2>
+                    <h3>Heading 3</h3>
+                    <h4>Heading 4</h4>
+                    <h5>Heading 5</h5>
+                    <h6>Heading 6</h6>
+                </div>
+            </div>
+
+            <h3>Paragraphs</h3>
+            <div class="code-block">
+                <div class="code-label">Markdown</div>
+                <pre>This is a paragraph. Just write text normally.
+
+Leave a blank line for a new paragraph.</pre>
+            </div>
+            <div class="tip">Markdown treats consecutive lines as a single paragraph. Use a blank line to separate paragraphs.</div>
+        </section>
+
+        <!-- FORMATTING -->
+        <section id="formatting" class="section">
+            <h2>✨ Text Formatting</h2>
+
+            <div class="example-grid">
+                <div class="code-block">
+                    <div class="code-label">Markdown</div>
+                    <pre>**Bold text**
+*Italic text*
+***Bold and italic***
+~~Strikethrough~~
+`inline code`</pre>
+                </div>
+                <div class="result">
+                    <div class="code-label">Result</div>
+                    <p><strong>Bold text</strong></p>
+                    <p><em>Italic text</em></p>
+                    <p><strong><em>Bold and italic</em></strong></p>
+                    <p><del>Strikethrough</del></p>
+                    <p><code>inline code</code></p>
+                </div>
+            </div>
+
+            <h3>Blockquotes</h3>
+            <div class="example-grid">
+                <div class="code-block">
+                    <div class="code-label">Markdown</div>
+                    <pre>> This is a blockquote.
+> It can span multiple lines.
+>
+> > Nested quotes work too!</pre>
+                </div>
+                <div class="result">
+                    <div class="code-label">Result</div>
+                    <blockquote>
+                        This is a blockquote.<br>
+                        It can span multiple lines.
+                        <blockquote>Nested quotes work too!</blockquote>
+                    </blockquote>
+                </div>
+            </div>
+        </section>
+
+        <!-- LISTS -->
+        <section id="lists" class="section">
+            <h2>📋 Lists</h2>
+
+            <h3>Unordered Lists</h3>
+            <div class="example-grid">
+                <div class="code-block">
+                    <div class="code-label">Markdown</div>
+                    <pre>- First item
+- Second item
+  - Nested item
+  - Another nested item
+- Third item
+
+* Alternative syntax
++ Also works</pre>
+                </div>
+                <div class="result">
+                    <div class="code-label">Result</div>
+                    <ul>
+                        <li>First item</li>
+                        <li>Second item
+                            <ul>
+                                <li>Nested item</li>
+                                <li>Another nested item</li>
+                            </ul>
+                        </li>
+                        <li>Third item</li>
+                    </ul>
+                </div>
+            </div>
+
+            <h3>Ordered Lists</h3>
+            <div class="example-grid">
+                <div class="code-block">
+                    <div class="code-label">Markdown</div>
+                    <pre>1. First item
+2. Second item
+3. Third item
+   1. Nested item
+   2. Another nested</pre>
+                </div>
+                <div class="result">
+                    <div class="code-label">Result</div>
+                    <ol>
+                        <li>First item</li>
+                        <li>Second item</li>
+                        <li>Third item
+                            <ol>
+                                <li>Nested item</li>
+                                <li>Another nested</li>
+                            </ol>
+                        </li>
+                    </ol>
+                </div>
+            </div>
+
+            <h3>Task Lists (GitHub Flavored Markdown)</h3>
+            <div class="example-grid">
+                <div class="code-block">
+                    <div class="code-label">Markdown</div>
+                    <pre>- [x] Completed task
+- [ ] Incomplete task
+- [ ] Another task
+  - [x] Nested completed
+  - [ ] Nested incomplete</pre>
+                </div>
+                <div class="result">
+                    <div class="code-label">Result</div>
+                    <ul style="list-style: none; margin-left: 0;">
+                        <li><input type="checkbox" checked disabled style="margin-right: 0.5rem;"> Completed task</li>
+                        <li><input type="checkbox" disabled style="margin-right: 0.5rem;"> Incomplete task</li>
+                        <li><input type="checkbox" disabled style="margin-right: 0.5rem;"> Another task
+                            <ul style="list-style: none; margin-left: 1.5rem;">
+                                <li><input type="checkbox" checked disabled style="margin-right: 0.5rem;"> Nested completed</li>
+                                <li><input type="checkbox" disabled style="margin-right: 0.5rem;"> Nested incomplete</li>
+                            </ul>
+                        </li>
+                    </ul>
+                </div>
+            </div>
+        </section>
+
+        <!-- LINKS AND IMAGES -->
+        <section id="links" class="section">
+            <h2>🔗 Links & Images</h2>
+
+            <h3>Links</h3>
+            <div class="example-grid">
+                <div class="code-block">
+                    <div class="code-label">Markdown</div>
+                    <pre>[Visit my website](https://lelandgreen.com)
+[Link with title](https://lelandgreen.com "Hover me!")
+
+&lt;https://lelandgreen.com&gt;
+
+[Reference link][ref]
+[ref]: https://lelandgreen.com</pre>
+                </div>
+                <div class="result">
+                    <div class="code-label">Result</div>
+                    <p><a href="https://lelandgreen.com" target="_blank">Visit my website</a></p>
+                    <p><a href="https://lelandgreen.com" title="Hover me!" target="_blank">Link with title</a></p>
+                    <p><a href="https://lelandgreen.com" target="_blank">https://lelandgreen.com</a></p>
+                    <p><a href="https://lelandgreen.com" target="_blank">Reference link</a></p>
+                </div>
+            </div>
+
+            <h3>Images</h3>
+            <div class="example-grid">
+                <div class="code-block">
+                    <div class="code-label">Markdown</div>
+                    <pre>![Alt text](image-url.jpg)
+![Castle artwork](castle.jpg "By Leland Green")
+
+[![Clickable image](image.jpg)](https://lelandgreen.com)</pre>
+                </div>
+                <div class="result">
+                    <div class="code-label">Result</div>
+                    <p style="color: var(--text-secondary); font-style: italic; margin-bottom: 0.5rem;">Images display inline:</p>
+                    <img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect fill='%23667eea' width='200' height='100'/%3E%3Ctext x='50%25' y='50%25' dominant-baseline='middle' text-anchor='middle' fill='white' font-family='sans-serif'%3EImage Here%3C/text%3E%3C/svg%3E" alt="Castle artwork" title="By Leland Green" style="max-width: 100%; border-radius: 8px; border: 1px solid var(--border);">
+                    <p style="font-size: 0.85rem; color: var(--text-secondary); margin-top: 0.5rem;">Click images to make them links!</p>
+                </div>
+            </div>
+            <div class="tip">Images use the same syntax as links, just with a ! in front. Always include descriptive alt text for accessibility!</div>
+        </section>
+
+        <!-- TABLES -->
+        <section id="tables" class="section">
+            <h2>📊 Tables</h2>
+
+            <div class="example-grid">
+                <div class="code-block">
+                    <div class="code-label">Markdown</div>
+                    <pre>| Header 1 | Header 2 | Header 3 |
+|----------|----------|----------|
+| Row 1    | Data     | Data     |
+| Row 2    | Data     | Data     |
+
+Alignment:
+| Left | Center | Right |
+|:-----|:------:|------:|
+| L    | C      | R     |</pre>
+                </div>
+                <div class="result">
+                    <div class="code-label">Result</div>
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>Header 1</th>
+                                <th>Header 2</th>
+                                <th>Header 3</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <tr>
+                                <td>Row 1</td>
+                                <td>Data</td>
+                                <td>Data</td>
+                            </tr>
+                            <tr>
+                                <td>Row 2</td>
+                                <td>Data</td>
+                                <td>Data</td>
+                            </tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        </section>
+
+        <!-- ADVANCED -->
+        <section id="advanced" class="section">
+            <h2>🚀 Advanced Features</h2>
+
+            <h3>Horizontal Rules</h3>
+            <div class="example-grid">
+                <div class="code-block">
+                    <div class="code-label">Markdown</div>
+                    <pre>---
+***
+___</pre>
+                </div>
+                <div class="result">
+                    <div class="code-label">Result</div>
+                    <hr style="border: 1px solid var(--border); margin: 1rem 0;">
+                    <hr style="border: 1px solid var(--border); margin: 1rem 0;">
+                    <hr style="border: 1px solid var(--border); margin: 1rem 0;">
+                </div>
+            </div>
+
+            <h3>Escaping Characters</h3>
+            <div class="example-grid">
+                <div class="code-block">
+                    <div class="code-label">Markdown</div>
+                    <pre>Use backslash to escape:
+\* Not italic \*
+\# Not a heading
+\[Not a link\]</pre>
+                </div>
+                <div class="result">
+                    <div class="code-label">Result</div>
+                    <p>Use backslash to escape:<br>
+                    * Not italic *<br>
+                    # Not a heading<br>
+                    [Not a link]</p>
+                </div>
+            </div>
+
+            <h3>HTML in Markdown</h3>
+            <div class="example-grid">
+                <div class="code-block">
+                    <div class="code-label">Markdown</div>
+                    <pre>&lt;kbd&gt;Ctrl&lt;/kbd&gt; + &lt;kbd&gt;C&lt;/kbd&gt;
+
+&lt;mark&gt;Highlighted text&lt;/mark&gt;
+
+&lt;details&gt;
+&lt;summary&gt;Expandable&lt;/summary&gt;
+Hidden content
+&lt;/details&gt;</pre>
+                </div>
+                <div class="result">
+                    <div class="code-label">Result</div>
+                    <p><kbd style="background: var(--bg-code); padding: 0.2rem 0.5rem; border: 1px solid var(--border); border-radius: 4px; font-family: monospace;">Ctrl</kbd> + <kbd style="background: var(--bg-code); padding: 0.2rem 0.5rem; border: 1px solid var(--border); border-radius: 4px; font-family: monospace;">C</kbd></p>
+                    <p><mark style="background: #fff3cd; padding: 0.2rem;">Highlighted text</mark></p>
+                    <details style="margin: 0.5rem 0;">
+                        <summary style="cursor: pointer;">Expandable</summary>
+                        <p style="padding-left: 1rem;">Hidden content</p>
+                    </details>
+                </div>
+            </div>
+
+            <h3>Footnotes (Extended Markdown)</h3>
+            <div class="example-grid">
+                <div class="code-block">
+                    <div class="code-label">Markdown</div>
+                    <pre>Here's a sentence[^1].
+
+[^1]: This is the footnote.</pre>
+                </div>
+                <div class="result">
+                    <div class="code-label">Result</div>
+                    <p>Here's a sentence<sup style="color: var(--accent);">[1]</sup>.</p>
+                    <hr style="margin: 0.5rem 0; border: none; border-top: 1px solid var(--border);">
+                    <p style="font-size: 0.9em;"><sup style="color: var(--accent);">[1]</sup> This is the footnote.</p>
+                </div>
+            </div>
+
+            <h3>Definition Lists (Extended)</h3>
+            <div class="example-grid">
+                <div class="code-block">
+                    <div class="code-label">Markdown</div>
+                    <pre>Term
+: Definition here
+
+Another term
+: Another definition</pre>
+                </div>
+                <div class="result">
+                    <div class="code-label">Result</div>
+                    <dl>
+                        <dt style="font-weight: 600;">Term</dt>
+                        <dd style="margin-left: 1.5rem; margin-bottom: 0.5rem;">Definition here</dd>
+                        <dt style="font-weight: 600;">Another term</dt>
+                        <dd style="margin-left: 1.5rem;">Another definition</dd>
+                    </dl>
+                </div>
+            </div>
+        </section>
+
+        <!-- DISCORD EXAMPLES -->
+        <section id="discord" class="section">
+            <h2>💬 Discord Formatting Examples</h2>
+            <p>Discord supports a subset of Markdown. Here are the most useful features:</p>
+
+            <h3>Basic Text Formatting</h3>
+            <div class="example-grid">
+                <div class="code-block">
+                    <div class="code-label">Discord Markdown</div>
+                    <pre>**Bold text**
+*Italic text*
+***Bold and italic***
+__Underline__
+~~Strikethrough~~
+||Spoiler text||</pre>
+                </div>
+                <div class="result">
+                    <div class="code-label">How it appears</div>
+                    <div style="background: #313338; padding: 1rem; border-radius: 8px; color: #dbdee1; font-family: 'gg sans', 'Noto Sans', sans-serif;">
+                        <p style="margin: 0.25rem 0;"><strong>Bold text</strong></p>
+                        <p style="margin: 0.25rem 0;"><em>Italic text</em></p>
+                        <p style="margin: 0.25rem 0;"><strong><em>Bold and italic</em></strong></p>
+                        <p style="margin: 0.25rem 0;"><u>Underline</u></p>
+                        <p style="margin: 0.25rem 0;"><del>Strikethrough</del></p>
+                        <p style="margin: 0.25rem 0; background: #232428; padding: 0.2rem 0.4rem; display: inline-block; border-radius: 4px;">Spoiler text</p>
+                    </div>
+                </div>
+            </div>
+
+            <h3>Code Formatting</h3>
+            <div class="example-grid">
+                <div class="code-block">
+                    <div class="code-label">Discord Markdown</div>
+                    <pre>`inline code`
+
+```
+Multi-line code block
+Without syntax highlighting
+```
+
+```python
+# With syntax highlighting!
+def greet():
+    print("Hello Discord!")
+```</pre>
+                </div>
+                <div class="result">
+                    <div class="code-label">How it appears</div>
+                    <div style="background: #313338; padding: 1rem; border-radius: 8px; color: #dbdee1; font-family: 'gg sans', 'Noto Sans', sans-serif;">
+                        <p style="margin: 0.5rem 0;"><code style="background: #1e1f22; color: #f0b232; padding: 0.2rem 0.4rem; border-radius: 3px; font-family: 'Consolas', monospace;">inline code</code></p>
+                        <pre style="background: #1e1f22; padding: 0.5rem; border-radius: 4px; margin: 0.5rem 0; border-left: 4px solid #3e4248;">Multi-line code block
+Without syntax highlighting</pre>
+                        <pre style="background: #1e1f22; padding: 0.5rem; border-radius: 4px; margin: 0.5rem 0; border-left: 4px solid #3ba55c;"><span style="color: #7289da;"># With syntax highlighting!</span>
+<span style="color: #f47fff;">def</span> <span style="color: #7289da;">greet</span>():
+    <span style="color: #7289da;">print</span>(<span style="color: #95c379;">"Hello Discord!"</span>)</pre>
+                    </div>
+                </div>
+            </div>
+
+            <h3>Lists and Quotes</h3>
+            <div class="example-grid">
+                <div class="code-block">
+                    <div class="code-label">Discord Markdown</div>
+                    <pre>- Bullet point
+- Another item
+  - Nested item
+
+> Single line quote
+>>> Multi-line quote
+Everything here is quoted
+Until the message ends</pre>
+                </div>
+                <div class="result">
+                    <div class="code-label">How it appears</div>
+                    <div style="background: #313338; padding: 1rem; border-radius: 8px; color: #dbdee1; font-family: 'gg sans', 'Noto Sans', sans-serif;">
+                        <p style="margin: 0.25rem 0;">• Bullet point</p>
+                        <p style="margin: 0.25rem 0;">• Another item</p>
+                        <p style="margin: 0.25rem 0 0.25rem 1.5rem;">◦ Nested item</p>
+                        <div style="border-left: 4px solid #4e5058; padding-left: 0.75rem; margin: 0.5rem 0;">
+                            <p style="margin: 0.25rem 0;">Single line quote</p>
+                        </div>
+                        <div style="background: #2b2d31; border-left: 4px solid #4e5058; padding: 0.5rem 0.75rem; margin: 0.5rem 0; border-radius: 4px;">
+                            <p style="margin: 0.25rem 0;">Multi-line quote</p>
+                            <p style="margin: 0.25rem 0;">Everything here is quoted</p>
+                            <p style="margin: 0.25rem 0;">Until the message ends</p>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <h3>Headers and Special Formatting</h3>
+            <div class="example-grid">
+                <div class="code-block">
+                    <div class="code-label">Discord Markdown</div>
+                    <pre># Big header
+## Medium header
+### Small header
+
+Visit: https://lelandgreen.com
+
+Check out &lt;@UserID&gt; or &lt;#ChannelID&gt;</pre>
+                </div>
+                <div class="result">
+                    <div class="code-label">How it appears</div>
+                    <div style="background: #313338; padding: 1rem; border-radius: 8px; color: #dbdee1; font-family: 'gg sans', 'Noto Sans', sans-serif;">
+                        <h3 style="margin: 0.5rem 0; font-size: 1.5rem; font-weight: 600;"># Big header</h3>
+                        <h4 style="margin: 0.5rem 0; font-size: 1.25rem; font-weight: 600;">## Medium header</h4>
+                        <h5 style="margin: 0.5rem 0; font-size: 1rem; font-weight: 600;">### Small header</h5>
+                        <p style="margin: 0.5rem 0;">Visit: <span style="color: #00a8fc;">https://lelandgreen.com</span></p>
+                        <p style="margin: 0.5rem 0;">Check out <span style="background: #5865f2; color: white; padding: 0.1rem 0.3rem; border-radius: 3px; font-weight: 500;">@UserID</span> or <span style="color: #949ba4;">#</span><span style="color: #00a8fc;">ChannelID</span></p>
+                    </div>
+                </div>
+            </div>
+
+            <h3>Creating Rich Discord Posts</h3>
+            <div class="example-grid">
+                <div class="code-block">
+                    <div class="code-label">Discord Markdown</div>
+                    <pre>## 🎨 Project Update
+
+**Status:** In Progress
+**Deadline:** Next Week
+
+> New features implemented:
+> - Dark mode support
+> - User profiles
+> - Real-time notifications
+
+```javascript
+// Check it out:
+const awesome = true;
+```
+
+Questions? DM me or visit:
+https://lelandgreen.com</pre>
+                </div>
+                <div class="result">
+                    <div class="code-label">How it appears</div>
+                    <div style="background: #313338; padding: 1rem; border-radius: 8px; color: #dbdee1; font-family: 'gg sans', 'Noto Sans', sans-serif;">
+                        <h4 style="margin: 0 0 0.75rem 0; font-size: 1.25rem; font-weight: 600;">## 🎨 Project Update</h4>
+                        <p style="margin: 0.25rem 0;"><strong>Status:</strong> In Progress</p>
+                        <p style="margin: 0.25rem 0;"><strong>Deadline:</strong> Next Week</p>
+                        <div style="background: #2b2d31; border-left: 4px solid #4e5058; padding: 0.5rem 0.75rem; margin: 0.75rem 0; border-radius: 4px;">
+                            <p style="margin: 0.25rem 0;">New features implemented:</p>
+                            <p style="margin: 0.25rem 0;">- Dark mode support</p>
+                            <p style="margin: 0.25rem 0;">- User profiles</p>
+                            <p style="margin: 0.25rem 0;">- Real-time notifications</p>
+                        </div>
+                        <pre style="background: #1e1f22; padding: 0.5rem; border-radius: 4px; margin: 0.75rem 0; border-left: 4px solid #f1c40f; font-size: 0.9em;"><span style="color: #7289da;">// Check it out:</span>
+<span style="color: #f47fff;">const</span> awesome = <span style="color: #7289da;">true</span>;</pre>
+                        <p style="margin: 0.75rem 0 0.25rem 0;">Questions? DM me or visit:</p>
+                        <p style="margin: 0.25rem 0;"><span style="color: #00a8fc;">https://lelandgreen.com</span></p>
+                    </div>
+                </div>
+            </div>
+
+            <div class="tip">Discord doesn't support all Markdown features (no tables, images in messages require uploads), but mastering these basics will make your messages stand out! Pro tip: Use Shift+Enter for line breaks within a message.</div>
+        </section>
+
+        <!-- CODE -->
+        <section id="code" class="section">
+            <h2>💻 Code & Syntax Highlighting</h2>
+
+            <h3>Inline Code</h3>
+            <div class="code-block">
+                <div class="code-label">Markdown</div>
+                <pre>Use `backticks` for inline code.
+For code with backticks: ``code with `backtick` inside``</pre>
+            </div>
+
+            <h3>Code Blocks</h3>
+            <div class="code-block">
+                <div class="code-label">Markdown</div>
+                <pre>```language
+Your code here
+```
+
+Or indent with 4 spaces:
+
+    This is also a code block
+    No syntax highlighting though</pre>
+            </div>
+
+            <h3>Fenced Code with Language</h3>
+            <div class="code-block">
+                <div class="code-label">Markdown</div>
+                <pre>```python
+def hello_world():
+    print("Hello, World!")
+```</pre>
+            </div>
+        </section>
+
+        <!-- TABLES -->
+        <section id="tables" class="section">
+            <h2>📊 Tables</h2>
+
+            <div class="example-grid">
+                <div class="code-block">
+                    <div class="code-label">Markdown</div>
+                    <pre>| Header 1 | Header 2 | Header 3 |
+|----------|----------|----------|
+| Row 1    | Data     | Data     |
+| Row 2    | Data     | Data     |
+
+Alignment:
+| Left | Center | Right |
+|:-----|:------:|------:|
+| L    | C      | R     |</pre>
+                </div>
+                <div class="result">
+                    <div class="code-label">Result</div>
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>Header 1</th>
+                                <th>Header 2</th>
+                                <th>Header 3</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <tr>
+                                <td>Row 1</td>
+                                <td>Data</td>
+                                <td>Data</td>
+                            </tr>
+                            <tr>
+                                <td>Row 2</td>
+                                <td>Data</td>
+                                <td>Data</td>
+                            </tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        </section>
+
+        <!-- ADVANCED -->
+        <section id="advanced" class="section">
+            <h2>🚀 Advanced Features</h2>
+
+            <h3>Horizontal Rules</h3>
+            <div class="example-grid">
+                <div class="code-block">
+                    <div class="code-label">Markdown</div>
+                    <pre>---
+***
+___</pre>
+                </div>
+                <div class="result">
+                    <div class="code-label">Result</div>
+                    <hr style="border: 1px solid var(--border); margin: 1rem 0;">
+                    <hr style="border: 1px solid var(--border); margin: 1rem 0;">
+                    <hr style="border: 1px solid var(--border); margin: 1rem 0;">
+                </div>
+            </div>
+
+            <h3>Escaping Characters</h3>
+            <div class="example-grid">
+                <div class="code-block">
+                    <div class="code-label">Markdown</div>
+                    <pre>Use backslash to escape:
+\* Not italic \*
+\# Not a heading
+\[Not a link\]</pre>
+                </div>
+                <div class="result">
+                    <div class="code-label">Result</div>
+                    <p>Use backslash to escape:<br>
+                    * Not italic *<br>
+                    # Not a heading<br>
+                    [Not a link]</p>
+                </div>
+            </div>
+
+            <h3>HTML in Markdown</h3>
+            <div class="example-grid">
+                <div class="code-block">
+                    <div class="code-label">Markdown</div>
+                    <pre>&lt;kbd&gt;Ctrl&lt;/kbd&gt; + &lt;kbd&gt;C&lt;/kbd&gt;
+
+&lt;mark&gt;Highlighted text&lt;/mark&gt;
+
+&lt;details&gt;
+&lt;summary&gt;Expandable&lt;/summary&gt;
+Hidden content
+&lt;/details&gt;</pre>
+                </div>
+                <div class="result">
+                    <div class="code-label">Result</div>
+                    <p><kbd style="background: var(--bg-code); padding: 0.2rem 0.5rem; border: 1px solid var(--border); border-radius: 4px; font-family: monospace;">Ctrl</kbd> + <kbd style="background: var(--bg-code); padding: 0.2rem 0.5rem; border: 1px solid var(--border); border-radius: 4px; font-family: monospace;">C</kbd></p>
+                    <p><mark style="background: #fff3cd; padding: 0.2rem;">Highlighted text</mark></p>
+                    <details style="margin: 0.5rem 0;">
+                        <summary style="cursor: pointer;">Expandable</summary>
+                        <p style="padding-left: 1rem;">Hidden content</p>
+                    </details>
+                </div>
+            </div>
+
+            <h3>Footnotes (Extended Markdown)</h3>
+            <div class="example-grid">
+                <div class="code-block">
+                    <div class="code-label">Markdown</div>
+                    <pre>Here's a sentence[^1].
+
+[^1]: This is the footnote.</pre>
+                </div>
+                <div class="result">
+                    <div class="code-label">Result</div>
+                    <p>Here's a sentence<sup style="color: var(--accent);">[1]</sup>.</p>
+                    <hr style="margin: 0.5rem 0; border: none; border-top: 1px solid var(--border);">
+                    <p style="font-size: 0.9em;"><sup style="color: var(--accent);">[1]</sup> This is the footnote.</p>
+                </div>
+            </div>
+
+            <h3>Definition Lists (Extended)</h3>
+            <div class="example-grid">
+                <div class="code-block">
+                    <div class="code-label">Markdown</div>
+                    <pre>Term
+: Definition here
+
+Another term
+: Another definition</pre>
+                </div>
+                <div class="result">
+                    <div class="code-label">Result</div>
+                    <dl>
+                        <dt style="font-weight: 600;">Term</dt>
+                        <dd style="margin-left: 1.5rem; margin-bottom: 0.5rem;">Definition here</dd>
+                        <dt style="font-weight: 600;">Another term</dt>
+                        <dd style="margin-left: 1.5rem;">Another definition</dd>
+                    </dl>
+                </div>
+            </div>
+        </section>
+
+        <!-- LANGUAGE EXAMPLES -->
+        <section id="languages" class="section">
+            <h2>🌐 Real-World Code Examples</h2>
+
+            <h3>Python</h3>
+            <div class="example-grid">
+                <div class="code-block">
+                    <div class="code-label">Markdown Syntax</div>
+                    <pre>```python
+def fibonacci(n):
+    """Generate Fibonacci
+    sequence up to n terms."""
+    a, b = 0, 1
+    result = []
+    for _ in range(n):
+        result.append(a)
+        a, b = b, a + b
+    return result
+
+# Usage
+print(fibonacci(10))
+```</pre>
+                </div>
+                <div class="result">
+                    <div class="code-label">Rendered Result</div>
+                    <pre style="margin: 0;"><span class="keyword">def</span> <span class="function">fibonacci</span>(n):
+    <span class="string">"""Generate Fibonacci
+    sequence up to n terms."""</span>
+    a, b = 0, 1
+    result = []
+    <span class="keyword">for</span> _ <span class="keyword">in</span> range(n):
+        result.append(a)
+        a, b = b, a + b
+    <span class="keyword">return</span> result
+
+<span class="comment"># Usage</span>
+print(fibonacci(10))</pre>
+                </div>
+            </div>
+
+            <h3>Bash/Shell Script</h3>
+            <div class="example-grid">
+                <div class="code-block">
+                    <div class="code-label">Markdown Syntax</div>
+                    <pre>```bash
+#!/bin/bash
+
+# System backup script
+BACKUP_DIR="/backup"
+SOURCE_DIR="/home/user/docs"
+
+if [ ! -d "$BACKUP_DIR" ]; then
+    mkdir -p "$BACKUP_DIR"
+fi
+
+tar -czf "$BACKUP_DIR/backup-\
+$(date +%Y%m%d).tar.gz" \
+"$SOURCE_DIR"
+echo "Backup completed!"
+```</pre>
+                </div>
+                <div class="result">
+                    <div class="code-label">Rendered Result</div>
+                    <pre style="margin: 0;"><span class="comment">#!/bin/bash</span>
+
+<span class="comment"># System backup script</span>
+BACKUP_DIR=<span class="string">"/backup"</span>
+SOURCE_DIR=<span class="string">"/home/user/docs"</span>
+
+<span class="keyword">if</span> [ ! -d <span class="string">"$BACKUP_DIR"</span> ]; <span class="keyword">then</span>
+    mkdir -p <span class="string">"$BACKUP_DIR"</span>
+<span class="keyword">fi</span>
+
+tar -czf <span class="string">"$BACKUP_DIR/backup-\
+$(date +%Y%m%d).tar.gz"</span> \
+<span class="string">"$SOURCE_DIR"</span>
+echo <span class="string">"Backup completed!"</span></pre>
+                </div>
+            </div>
+
+            <h3>JavaScript</h3>
+            <div class="example-grid">
+                <div class="code-block">
+                    <div class="code-label">Markdown Syntax</div>
+                    <pre>```javascript
+// Async data fetching
+async function fetchUserData(userId) {
+    try {
+        const response = await
+            fetch(`/api/users/${userId}`);
+        const data = await
+            response.json();
+        return data;
+    } catch (error) {
+        console.error(
+            'Error fetching:', error);
+        throw error;
+    }
+}
+```</pre>
+                </div>
+                <div class="result">
+                    <div class="code-label">Rendered Result</div>
+                    <pre style="margin: 0;"><span class="comment">// Async data fetching</span>
+<span class="keyword">async function</span> <span class="function">fetchUserData</span>(userId) {
+    <span class="keyword">try</span> {
+        <span class="keyword">const</span> response = <span class="keyword">await</span>
+            fetch(`/api/users/${userId}`);
+        <span class="keyword">const</span> data = <span class="keyword">await</span>
+            response.json();
+        <span class="keyword">return</span> data;
+    } <span class="keyword">catch</span> (error) {
+        console.error(
+            <span class="string">'Error fetching:'</span>, error);
+        <span class="keyword">throw</span> error;
+    }
+}</pre>
+                </div>
+            </div>
+
+            <h3>SQL</h3>
+            <div class="example-grid">
+                <div class="code-block">
+                    <div class="code-label">Markdown Syntax</div>
+                    <pre>```sql
+-- Query with JOIN
+SELECT
+    u.username,
+    COUNT(p.id) AS post_count,
+    MAX(p.created_at) AS latest
+FROM users u
+LEFT JOIN posts p
+    ON u.id = p.user_id
+WHERE u.active = TRUE
+GROUP BY u.username
+HAVING COUNT(p.id) > 5
+ORDER BY post_count DESC;
+```</pre>
+                </div>
+                <div class="result">
+                    <div class="code-label">Rendered Result</div>
+                    <pre style="margin: 0;"><span class="comment">-- Query with JOIN</span>
+<span class="keyword">SELECT</span>
+    u.username,
+    <span class="function">COUNT</span>(p.id) <span class="keyword">AS</span> post_count,
+    <span class="function">MAX</span>(p.created_at) <span class="keyword">AS</span> latest
+<span class="keyword">FROM</span> users u
+<span class="keyword">LEFT JOIN</span> posts p
+    <span class="keyword">ON</span> u.id = p.user_id
+<span class="keyword">WHERE</span> u.active = <span class="keyword">TRUE</span>
+<span class="keyword">GROUP BY</span> u.username
+<span class="keyword">HAVING</span> <span class="function">COUNT</span>(p.id) > 5
+<span class="keyword">ORDER BY</span> post_count <span class="keyword">DESC</span>;</pre>
+                </div>
+            </div>
+
+            <h3>Docker</h3>
+            <div class="example-grid">
+                <div class="code-block">
+                    <div class="code-label">Markdown Syntax</div>
+                    <pre>```dockerfile
+FROM python:3.11-slim
+
+WORKDIR /app
+
+# Install dependencies
+COPY requirements.txt .
+RUN pip install \
+    --no-cache-dir \
+    -r requirements.txt
+
+# Copy application
+COPY . .
+
+EXPOSE 8000
+
+CMD ["python", "app.py"]
+```</pre>
+                </div>
+                <div class="result">
+                    <div class="code-label">Rendered Result</div>
+                    <pre style="margin: 0;"><span class="keyword">FROM</span> python:3.11-slim
+
+<span class="keyword">WORKDIR</span> /app
+
+<span class="comment"># Install dependencies</span>
+<span class="keyword">COPY</span> requirements.txt .
+<span class="keyword">RUN</span> pip install \
+    --no-cache-dir \
+    -r requirements.txt
+
+<span class="comment"># Copy application</span>
+<span class="keyword">COPY</span> . .
+
+<span class="keyword">EXPOSE</span> 8000
+
+<span class="keyword">CMD</span> [<span class="string">"python"</span>, <span class="string">"app.py"</span>]</pre>
+                </div>
+            </div>
+
+            <h3>YAML (Configuration)</h3>
+            <div class="example-grid">
+                <div class="code-block">
+                    <div class="code-label">Markdown Syntax</div>
+                    <pre>```yaml
+# GitHub Actions workflow
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v3
+      - name: Run tests
+        run: npm test
+```</pre>
+                </div>
+                <div class="result">
+                    <div class="code-label">Rendered Result</div>
+                    <pre style="margin: 0;"><span class="comment"># GitHub Actions workflow</span>
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v3
+      - name: Run tests
+        run: npm test</pre>
+                </div>
+            </div>
+
+            <h3>Rust</h3>
+            <div class="example-grid">
+                <div class="code-block">
+                    <div class="code-label">Markdown Syntax</div>
+                    <pre>```rust
+// Simple web server handler
+use actix_web::{web, App,
+    HttpResponse, HttpServer};
+
+async fn hello() -> HttpResponse {
+    HttpResponse::Ok()
+        .body("Hello, World!")
+}
+
+async fn main()
+    -> std::io::Result<()> {
+    HttpServer::new(|| {
+        App::new().route(
+            "/", web::get().to(hello))
+    })
+    .bind("127.0.0.1:8080")?
+    .run()
+    .await
+}
+```</pre>
+                </div>
+                <div class="result">
+                    <div class="code-label">Rendered Result</div>
+                    <pre style="margin: 0;"><span class="comment">// Simple web server handler</span>
+<span class="keyword">use</span> actix_web::{web, App,
+    HttpResponse, HttpServer};
+
+<span class="keyword">async fn</span> <span class="function">hello</span>() -> HttpResponse {
+    HttpResponse::Ok()
+        .body(<span class="string">"Hello, World!"</span>)
+}
+
+<span class="keyword">async fn</span> <span class="function">main</span>()
+    -> std::io::Result<()> {
+    HttpServer::new(|| {
+        App::new().route(
+            <span class="string">"/"</span>, web::get().to(hello))
+    })
+    .bind(<span class="string">"127.0.0.1:8080"</span>)?
+    .run()
+    .<span class="keyword">await</span>
+}</pre>
+                </div>
+            </div>
+
+            <div class="tip">Specify the language after the opening ``` to enable syntax highlighting in most Markdown renderers!</div>
+        </section>
+
+        <!-- DISCORD EXAMPLES -->
+        <section id="discord" class="section">
+            <h2>💬 Discord Formatting Examples</h2>
+            <p>Discord supports a subset of Markdown. Here are the most useful features:</p>
+
+            <h3>Basic Text Formatting</h3>
+            <div class="example-grid">
+                <div class="code-block">
+                    <div class="code-label">Discord Markdown</div>
+                    <pre>**Bold text**
+*Italic text*
+***Bold and italic***
+__Underline__
+~~Strikethrough~~
+||Spoiler text||</pre>
+                </div>
+                <div class="result">
+                    <div class="code-label">How it appears</div>
+                    <div style="background: #313338; padding: 1rem; border-radius: 8px; color: #dbdee1; font-family: 'gg sans', 'Noto Sans', sans-serif;">
+                        <p style="margin: 0.25rem 0;"><strong>Bold text</strong></p>
+                        <p style="margin: 0.25rem 0;"><em>Italic text</em></p>
+                        <p style="margin: 0.25rem 0;"><strong><em>Bold and italic</em></strong></p>
+                        <p style="margin: 0.25rem 0;"><u>Underline</u></p>
+                        <p style="margin: 0.25rem 0;"><del>Strikethrough</del></p>
+                        <p style="margin: 0.25rem 0; background: #232428; padding: 0.2rem 0.4rem; display: inline-block; border-radius: 4px;">Spoiler text</p>
+                    </div>
+                </div>
+            </div>
+
+            <h3>Code Formatting</h3>
+            <div class="example-grid">
+                <div class="code-block">
+                    <div class="code-label">Discord Markdown</div>
+                    <pre>`inline code`
+
+```
+Multi-line code block
+Without syntax highlighting
+```
+
+```python
+# With syntax highlighting!
+def greet():
+    print("Hello Discord!")
+```</pre>
+                </div>
+                <div class="result">
+                    <div class="code-label">How it appears</div>
+                    <div style="background: #313338; padding: 1rem; border-radius: 8px; color: #dbdee1; font-family: 'gg sans', 'Noto Sans', sans-serif;">
+                        <p style="margin: 0.5rem 0;"><code style="background: #1e1f22; color: #f0b232; padding: 0.2rem 0.4rem; border-radius: 3px; font-family: 'Consolas', monospace;">inline code</code></p>
+                        <pre style="background: #1e1f22; padding: 0.5rem; border-radius: 4px; margin: 0.5rem 0; border-left: 4px solid #3e4248;">Multi-line code block
+Without syntax highlighting</pre>
+                        <pre style="background: #1e1f22; padding: 0.5rem; border-radius: 4px; margin: 0.5rem 0; border-left: 4px solid #3ba55c;"><span style="color: #7289da;"># With syntax highlighting!</span>
+<span style="color: #f47fff;">def</span> <span style="color: #7289da;">greet</span>():
+    <span style="color: #7289da;">print</span>(<span style="color: #95c379;">"Hello Discord!"</span>)</pre>
+                    </div>
+                </div>
+            </div>
+
+            <h3>Lists and Quotes</h3>
+            <div class="example-grid">
+                <div class="code-block">
+                    <div class="code-label">Discord Markdown</div>
+                    <pre>- Bullet point
+- Another item
+  - Nested item
+
+> Single line quote
+>>> Multi-line quote
+Everything here is quoted
+Until the message ends</pre>
+                </div>
+                <div class="result">
+                    <div class="code-label">How it appears</div>
+                    <div style="background: #313338; padding: 1rem; border-radius: 8px; color: #dbdee1; font-family: 'gg sans', 'Noto Sans', sans-serif;">
+                        <p style="margin: 0.25rem 0;">• Bullet point</p>
+                        <p style="margin: 0.25rem 0;">• Another item</p>
+                        <p style="margin: 0.25rem 0 0.25rem 1.5rem;">◦ Nested item</p>
+                        <div style="border-left: 4px solid #4e5058; padding-left: 0.75rem; margin: 0.5rem 0;">
+                            <p style="margin: 0.25rem 0;">Single line quote</p>
+                        </div>
+                        <div style="background: #2b2d31; border-left: 4px solid #4e5058; padding: 0.5rem 0.75rem; margin: 0.5rem 0; border-radius: 4px;">
+                            <p style="margin: 0.25rem 0;">Multi-line quote</p>
+                            <p style="margin: 0.25rem 0;">Everything here is quoted</p>
+                            <p style="margin: 0.25rem 0;">Until the message ends</p>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <h3>Headers and Special Formatting</h3>
+            <div class="example-grid">
+                <div class="code-block">
+                    <div class="code-label">Discord Markdown</div>
+                    <pre># Big header
+## Medium header
+### Small header
+
+Visit: https://lelandgreen.com
+
+Check out &lt;@UserID&gt; or &lt;#ChannelID&gt;</pre>
+                </div>
+                <div class="result">
+                    <div class="code-label">How it appears</div>
+                    <div style="background: #313338; padding: 1rem; border-radius: 8px; color: #dbdee1; font-family: 'gg sans', 'Noto Sans', sans-serif;">
+                        <h3 style="margin: 0.5rem 0; font-size: 1.5rem; font-weight: 600;"># Big header</h3>
+                        <h4 style="margin: 0.5rem 0; font-size: 1.25rem; font-weight: 600;">## Medium header</h4>
+                        <h5 style="margin: 0.5rem 0; font-size: 1rem; font-weight: 600;">### Small header</h5>
+                        <p style="margin: 0.5rem 0;">Visit: <span style="color: #00a8fc;">https://lelandgreen.com</span></p>
+                        <p style="margin: 0.5rem 0;">Check out <span style="background: #5865f2; color: white; padding: 0.1rem 0.3rem; border-radius: 3px; font-weight: 500;">@UserID</span> or <span style="color: #949ba4;">#</span><span style="color: #00a8fc;">ChannelID</span></p>
+                    </div>
+                </div>
+            </div>
+
+            <h3>Creating Rich Discord Posts</h3>
+            <div class="example-grid">
+                <div class="code-block">
+                    <div class="code-label">Discord Markdown</div>
+                    <pre>## 🎨 Project Update
+
+**Status:** In Progress
+**Deadline:** Next Week
+
+> New features implemented:
+> - Dark mode support
+> - User profiles
+> - Real-time notifications
+
+```javascript
+// Check it out:
+const awesome = true;
+```
+
+Questions? DM me or visit:
+https://lelandgreen.com</pre>
+                </div>
+                <div class="result">
+                    <div class="code-label">How it appears</div>
+                    <div style="background: #313338; padding: 1rem; border-radius: 8px; color: #dbdee1; font-family: 'gg sans', 'Noto Sans', sans-serif;">
+                        <h4 style="margin: 0 0 0.75rem 0; font-size: 1.25rem; font-weight: 600;">## 🎨 Project Update</h4>
+                        <p style="margin: 0.25rem 0;"><strong>Status:</strong> In Progress</p>
+                        <p style="margin: 0.25rem 0;"><strong>Deadline:</strong> Next Week</p>
+                        <div style="background: #2b2d31; border-left: 4px solid #4e5058; padding: 0.5rem 0.75rem; margin: 0.75rem 0; border-radius: 4px;">
+                            <p style="margin: 0.25rem 0;">New features implemented:</p>
+                            <p style="margin: 0.25rem 0;">- Dark mode support</p>
+                            <p style="margin: 0.25rem 0;">- User profiles</p>
+                            <p style="margin: 0.25rem 0;">- Real-time notifications</p>
+                        </div>
+                        <pre style="background: #1e1f22; padding: 0.5rem; border-radius: 4px; margin: 0.75rem 0; border-left: 4px solid #f1c40f; font-size: 0.9em;"><span style="color: #7289da;">// Check it out:</span>
+<span style="color: #f47fff;">const</span> awesome = <span style="color: #7289da;">true</span>;</pre>
+                        <p style="margin: 0.75rem 0 0.25rem 0;">Questions? DM me or visit:</p>
+                        <p style="margin: 0.25rem 0;"><span style="color: #00a8fc;">https://lelandgreen.com</span></p>
+                    </div>
+                </div>
+            </div>
+
+            <div class="tip">Discord doesn't support all Markdown features (no tables, images in messages require uploads), but mastering these basics will make your messages stand out! Pro tip: Use Shift+Enter for line breaks within a message.</div>
+        </section>
+
+        <!-- Quick Reference -->
+        <section class="section">
+            <h2>⚡ Quick Reference Cheat Sheet</h2>
+            <table>
+                <thead>
+                    <tr>
+                        <th>Element</th>
+                        <th>Markdown Syntax</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    <tr>
+                        <td>Heading</td>
+                        <td><code># H1 ## H2 ### H3</code></td>
+                    </tr>
+                    <tr>
+                        <td>Bold</td>
+                        <td><code>**bold**</code></td>
+                    </tr>
+                    <tr>
+                        <td>Italic</td>
+                        <td><code>*italic*</code></td>
+                    </tr>
+                    <tr>
+                        <td>Strikethrough</td>
+                        <td><code>~~strikethrough~~</code></td>
+                    </tr>
+                    <tr>
+                        <td>Code</td>
+                        <td><code>`code`</code></td>
+                    </tr>
+                    <tr>
+                        <td>Code Block</td>
+                        <td><code>```language ... ```</code></td>
+                    </tr>
+                    <tr>
+                        <td>Link</td>
+                        <td><code>[text](url)</code></td>
+                    </tr>
+                    <tr>
+                        <td>Image</td>
+                        <td><code>![alt](url)</code></td>
+                    </tr>
+                    <tr>
+                        <td>Unordered List</td>
+                        <td><code>- item</code></td>
+                    </tr>
+                    <tr>
+                        <td>Ordered List</td>
+                        <td><code>1. item</code></td>
+                    </tr>
+                    <tr>
+                        <td>Blockquote</td>
+                        <td><code>> quote</code></td>
+                    </tr>
+                    <tr>
+                        <td>Horizontal Rule</td>
+                        <td><code>---</code></td>
+                    </tr>
+                    <tr>
+                        <td>Table</td>
+                        <td><code>| col | col |</code></td>
+                    </tr>
+                    <tr>
+                        <td>Task List</td>
+                        <td><code>- [ ] task</code></td>
+                    </tr>
+                </tbody>
+            </table>
+        </section>
+
+        <!-- Tips for Success -->
+        <section class="section">
+            <h2>💎 Pro Tips for Markdown Mastery</h2>
+            <ul>
+                <li><strong>Consistency is key:</strong> Choose one style for lists, emphasis, etc., and stick with it throughout your document.</li>
+                <li><strong>Preview your work:</strong> Always preview your Markdown in your target environment (GitHub, static site generator, etc.) as rendering can vary.</li>
+                <li><strong>Use reference links:</strong> For long documents with many links, reference-style links keep your source readable.</li>
+                <li><strong>Blank lines matter:</strong> When in doubt, add a blank line between elements to ensure proper rendering.</li>
+                <li><strong>Learn your flavor:</strong> Different platforms support different "flavors" of Markdown (GitHub Flavored, CommonMark, etc.). Know which one you're using!</li>
+                <li><strong>Combine with HTML:</strong> When Markdown falls short, you can often use HTML directly for more complex layouts.</li>
+                <li><strong>Editor extensions:</strong> Use editor plugins for syntax highlighting, live preview, and shortcuts.</li>
+            </ul>
+        </section>
+
+        <div class="footer">
+            <p>Made with ❤️ for developers and users alike</p>
+            <p>
+                <span class="badge">Markdown</span>
+                <span class="badge">HTML</span>
+                <span class="badge">CSS</span>
+                <span class="badge">JavaScript</span>
+            </p>
+            <p style="margin-top: 1rem; font-size: 0.9rem;">Toggle theme with the button in the top-right corner!</p>
+        </div>
+    </div>
+
+    <script>
+        // Theme management
+        function toggleTheme() {
+            const html = document.documentElement;
+            const currentTheme = html.getAttribute('data-theme');
+            const newTheme = currentTheme === 'dark' ? 'light' : 'dark';
+            const themeIcon = document.getElementById('theme-icon');
+
+            html.setAttribute('data-theme', newTheme);
+            localStorage.setItem('theme', newTheme);
+            themeIcon.textContent = newTheme === 'dark' ? '☀️' : '🌙';
+        }
+
+        // Initialize theme from localStorage
+        function initTheme() {
+            const savedTheme = localStorage.getItem('theme') || 'light';
+            const themeIcon = document.getElementById('theme-icon');
+
+            document.documentElement.setAttribute('data-theme', savedTheme);
+            themeIcon.textContent = savedTheme === 'dark' ? '☀️' : '🌙';
+        }
+
+        // Smooth scrolling for anchor links
+        document.querySelectorAll('a[href^="#"]').forEach(anchor => {
+            anchor.addEventListener('click', function (e) {
+                e.preventDefault();
+                const target = document.querySelector(this.getAttribute('href'));
+                if (target) {
+                    target.scrollIntoView({
+                        behavior: 'smooth',
+                        block: 'start'
+                    });
+                }
+            });
+        });
+
+        // Initialize on load
+        window.addEventListener('DOMContentLoaded', initTheme);
+    </script>
+</body>
+</html>

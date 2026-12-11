@@ -1,6 +1,6 @@
 # Free security scans on every PR, every push to the default branch, and weekly
 # on a timer (a timer catches advisories published against code that has not
-# changed). Guide: docs/security-setup.md, step 3.
+# changed). Guide: Docs/security-setup.md, step 3.
 #
 # Actions are pinned to commit SHAs, never floating tags: a tag can be moved to
 # malicious code, a SHA cannot. Dependabot (github-actions ecosystem) proposes

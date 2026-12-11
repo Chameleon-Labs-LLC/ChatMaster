@@ -1,0 +1,44 @@
+from app.config import AppConfig, AntiSpamSettings
+
+
+def test_anti_spam_defaults_when_absent(tmp_path):
+    cfg_file = tmp_path / "config.yaml"
+    cfg_file.write_text(
+        "discord:\n  token: x\n  guild_id: 1\n"
+        "app:\n  theme: {font_mono: a, base_bg: b, base_fg: c, accent1: d, accent2: e}\n"
+        "llm: {}\n",
+        encoding="utf-8",
+    )
+    cfg = AppConfig.load(str(cfg_file))
+    assert isinstance(cfg.anti_spam, AntiSpamSettings)
+    assert cfg.anti_spam.enabled is True
+    assert cfg.anti_spam.window_seconds == 1
+    assert cfg.anti_spam.cross_channel_min_channels == 3
+    assert cfg.anti_spam.single_channel_min_messages == 5
+    assert cfg.anti_spam.similarity_threshold == 0.9
+    assert cfg.anti_spam.timeout_days == 7
+    assert cfg.anti_spam.ban_delete_history_days == 7
+    assert cfg.anti_spam.alert_channel_id == 0
+    assert cfg.anti_spam.trusted_bot_ids == []
+
+
+def test_anti_spam_overrides(tmp_path):
+    cfg_file = tmp_path / "config.yaml"
+    cfg_file.write_text(
+        "discord:\n  token: x\n  guild_id: 1\n"
+        "app:\n  theme: {font_mono: a, base_bg: b, base_fg: c, accent1: d, accent2: e}\n"
+        "llm: {}\n"
+        "anti_spam:\n"
+        "  enabled: false\n"
+        "  window_seconds: 2\n"
+        "  cross_channel_min_channels: 4\n"
+        "  alert_channel_id: 999\n"
+        "  trusted_bot_ids: [111, 222]\n",
+        encoding="utf-8",
+    )
+    cfg = AppConfig.load(str(cfg_file))
+    assert cfg.anti_spam.enabled is False
+    assert cfg.anti_spam.window_seconds == 2
+    assert cfg.anti_spam.cross_channel_min_channels == 4
+    assert cfg.anti_spam.alert_channel_id == 999
+    assert cfg.anti_spam.trusted_bot_ids == [111, 222]

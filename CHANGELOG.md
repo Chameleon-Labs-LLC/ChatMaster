@@ -7,41 +7,461 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.1.2] - 2026-11-20
+## [0.23.2] - 2026-12-11
 
-- Automatic merge commits and `git am` now run the same fail-closed gitleaks scan as `git commit`.
-- `push-to-checkout` no longer leaves the receiving worktree behind with `updateInstead`; disabled (non-executable) local hooks stay disabled on Linux and WSL; `applypatch-msg` delegating to `commit-msg` works again.
-- Snyk hook fixes: type changes count as staged source, interpreter paths with spaces, and a failed Snyk Code verdict survives an "unsupported project" retry.
-- Docs: one `--no-verify` rule for agents, accurate coverage claims, runnable shellcheck command.
+- `index_on_store: false` and `/semantic toggle false` now stop all message text going out for embedding.
 
-## [0.1.1] - 2026-11-14
+## [0.23.1] - 2026-12-11
 
-- New agent guide (`docs/agent-guide.md`) for applying and running this setup with an AI coding agent.
-- The setup guide now explains what the setup protects against, what each part costs (prices as of 2026-11-14), and how to run it at zero cost.
+- Semantic search works again: the missing numpy dependency is now installed.
 
-### Changed
-- The action-advisory step reports an exhausted `GITHUB_TOKEN` rate limit (HTTP 403 or 429 with no quota left) with its own message instead of a generic HTTP error. The check still fails. Raised by CodeRabbit on lelandg/command-center#5.
-- `npm audit signatures` retries when the registry answers without a signing key (`EMISSINGSIGNATUREKEY`): up to 3 attempts, 15 s apart, with `--prefer-online` on the retries. Any other failure, including an invalid signature, fails on the first attempt. Ported from ChameleonLabs #465.
+## [0.23.0] - 2026-12-11
 
-### Fixed
-- The full-history gitleaks scan (weekly timer, manual runs, new branches and force-push fallbacks) now includes type changes. It used gitleaks' default `--diff-filter=tuxdb`, where the lowercase `t` excludes them, so a secret in a file that replaced a symlink was never scanned. The filter is now `uxdb`.
+- Self-hosting: deployment-specific defaults (DPO email, alert channel, moderator role, S3 bucket) now come only from config or the environment.
+- Anthropic sign-in is by API key (or Vertex AI) only; the `--login` OAuth option is removed.
+- Anti-spam without an alert channel still removes spam, and `/antispam status` shows the channel as not set.
 
-## [0.1.0] - 2026-11-09
+## [0.22.14] - 2026-12-10
+
+- Public repositories owned by other people are now labelled public instead of private.
+- When a repository turns out to be public, ChatMaster clears anything it cached while treating it as private, and asks you to re-index it.
+- New `rebuild:True` option on `/repo index` re-clones a repository and rebuilds its index (moderators).
+- ChatMaster reads public repositories without its GitHub token, so a repository made private later is never read with the bot's credentials.
+- `/repo index` without `indexing_mode` keeps a repository's current mode.
+- **Moderators may need to re-grant access.** Access grants on repositories indexed before this release are removed the first time ChatMaster confirms the repository's GitHub id (at startup or on `/repo index`), because they can't be tied to a specific repository. Re-grant with `/repo access`. Grants are also removed when a repository name now points at a different GitHub repository.
+
+## [0.22.13] - 2026-12-09
+
+- Container images now install glibc 2.41-12+deb13u6 from Debian security updates, which fixes CVE-2026-136270 and CVE-2026-126765.
+
+## [0.22.12] - 2026-12-07
+
+- The "Copy to this server" button for shared personalities responds right away, and tells you when a copy couldn't be confirmed instead of failing silently.
+- Personality names with accented letters now match regardless of case (for example Élan and élan). `/personality edit`, `delete` and `restore` find your server's own personality, and copying a shared one refuses a name your server already uses.
+- Double-clicking "Copy to this server" no longer shows a false "could not copy" message.
+- If a server has personalities whose names differ only by case (for example Sysop and sysop), `/be` and `/personality edit` now always pick the same one: the exact spelling you typed, otherwise the oldest.
+- `import_personalities.py` reports a personality it isn't allowed to update as an error instead of a success.
+
+## [0.22.11] - 2026-12-07
+
+- ChatMaster refuses uploaded DOCX and ODT files that contain a DTD, which closes XML entity-expansion and external-entity attacks, and limits how large their contents can unpack.
+
+## [0.22.10] - 2026-12-06
+
+- Server moderators can now edit, delete or restore only their own server's personalities. Shared personalities can be changed only by the bot owner; moderators can copy a shared one into their server and edit the copy.
+- `/llm upgrade` run by a moderator now upgrades only that server's personalities.
+
+## [0.22.9] - 2026-12-06
+
+- The bot no longer recommends personalities that don't exist on your server. It now lists only the personalities `/be` shows, with matching numbers.
+- `/be <name>` and `/be <number>` no longer pick up another server's personalities.
+
+## [0.22.8] - 2026-12-05
+
+- When ChatMaster loses permission to post partway through a reply, it no longer logs an error or tries to post a "failed to send file" notice.
+
+## [0.22.7] - 2026-12-05
+
+- ChatMaster no longer reports an "LLM error" or files an automatic bug report when it is mentioned in a channel where it isn't allowed to post. It now stays quiet there.
+
+## [0.22.6] - 2026-12-05
+
+- Chat bug reports no longer leave the progress message stuck at "Merging report results".
+- If the report model times out, ChatMaster retries once with the chat model instead of failing the report.
+- An unfinished report draft only collects messages in its own channel, and stops after 24 hours unless you resume it.
+- "report ChatMaster bug …" now starts a report.
+- You're told when a report could not be filed on GitHub.
+
+## [0.22.5] - 2026-12-05
+
+- `/repo index` explains clone failures in plain words (token refused, no token configured) instead of raw git output.
+- The GitHub token is no longer saved inside cloned repositories.
+
+## [0.22.4] - 2026-12-05
+
+- `/search` results show message times in your own time zone instead of UTC.
+
+## [0.22.3] - 2026-12-05
+
+- Deploys no longer overwrite the server's bot settings or model catalog.
+- Added a Discord test harness and procedure for maintainers.
+
+## [0.22.2] - 2026-12-05
+
+- Bot-bridge commands such as `cmd be <personality>` work again when commands are synced to a guild.
+
+## [0.22.1] - 2026-12-05
+
+- Personalities with tools turned off no longer claim they can search code or file reports; they point to `/report` instead.
+
+- When the daily cap stops a GitHub issue, the reply now says the report is saved and, in a server, that the bot will try to DM it to admins who follow report alerts. Reports sent in DMs now have only the per-user cap, not a shared pool.
+- Interview reports now DM the reporter and subscribed admins, as `/report` and chat reports do, so admins also see interview reports that the daily GitHub issue cap kept off GitHub.
+- Only the person who started an interview report can submit it, and a draft that was already submitted is not filed again.
+- Two Submit presses at the same moment now file an interview report only once, and Cancel can no longer mark a submitted draft abandoned. The report preview's buttons in a channel answer only the person who started the report.
+
+## [0.22.0] - 2026-12-04
+
+- After a report is filed, the channel gets a short public note. Your own confirmation stays private, and the issue link appears only for public projects. (#90, #48)
+- Reports now file at most 5 GitHub issues per user and 25 per server in any 24 hours. Admins change this with `/report_admin caps`. A report over the limit is still saved for review.
+- Admins can turn off automatic investigation for one project with `/report_admin edit_repo investigate:false`.
+- Asking the bot in chat to file a report works again across follow-up turns. Each answer in a report conversation now carries up to 12 earlier turns of that report, so the bot keeps the project and details you gave within those turns.
+- `create_report` no longer tells the model to act only on the current message, and chat phrasing like "can you file a bug for CM" now starts report mode.
+- Chat reports now DM the reporter and subscribed admins, as `/report` does (#57).
+- A chat report whose details only repeat the title now uses your own message as the details (#50), and a duplicate tool call no longer shows two confirmations.
+- Report mode now ends in threads after you confirm or cancel, and after the confirmation times out.
+- Images attached during an AI report conversation now reach the report and its GitHub issue, including images posted in earlier messages of that conversation. Before, every image was silently dropped. (#39)
+- "Be quiet", "hush" and similar words no longer make the bot announce it will be quiet when nobody is talking to it, or when it is already hushed. (#79)
+- Moderators can turn on group context per channel with `/channel group_context`, so the bot follows what everyone in the channel is saying instead of only the person talking to it. Group context no longer repeats your own messages back to the bot.
+
+## [0.21.7] - 2026-12-04
+
+- Fixed the bot seeing your latest message twice ("now?now?") in ongoing conversations.
+
+## [0.21.6] - 2026-11-13
+
+- Added a minimum version for urllib3 so installs cannot resolve a release with known high-severity advisories.
+
+## [0.21.5] - 2026-11-13
+
+- The bot's Docker image now uses a patched zlib and apt from Debian's security updates.
+
+## [0.21.4] - 2026-11-03
+
+### Security
+- Raised the Python dependency floors in `requirements.txt` to the lowest releases that clear their open advisories: `requests>=2.33.0` (CVE-2024-35195, CVE-2024-47081, CVE-2026-25645), `aiohttp>=3.14.4` (47 advisories from CVE-2024-23334 through the 3.14.4 set, CVE-2026-111063 to -111750), `python-dotenv>=1.2.2` (CVE-2026-28684) and `litellm>=1.103.1` (CVE-2026-84377 authenticated SSRF / credential exfiltration, the 1.95.0 `internal_user_viewer` local-file-read advisory (GHSA, no CVE assigned), and GHSA-7hp6-4w63-5g45 / CVE-2026-114612 proxy-admin privilege escalation, whose affected ranges end at 1.103.0 so 1.103.1 is the lowest release outside all of them). `requirements-dev.txt`: `pytest>=9.0.3` (CVE-2025-71176). The installed set already satisfied every floor; the change is the declared minimum a fresh install can resolve to. (#101)
+- Replaced the unmaintained `PyPDF2` (final release 3.0.1, never fixed CVE-2023-36464 / PYSEC-2026-1835 or its four open Snyk findings) with its successor `pypdf>=6.21.2`. `app/image_utils.py` imports `PdfReader` from `pypdf`; the API it uses (`.pages`, `page.extract_text()`) is unchanged. `pip-audit -r requirements.txt` goes from 14 findings to 13 and `snyk test` from 23 open (3 high / 17 medium / 3 low) to 19 (3 high / 13 medium / 3 low); the 13 remaining pip-audit findings are the transitive `filelock` set via `litellm -> tokenizers -> huggingface-hub`, and the remaining Snyk findings are those plus six litellm proxy-server issues with no fixed version. (#101)
 
 ### Added
-- Pre-commit hook (`Scripts/githooks/`) that runs gitleaks on staged changes and fails closed: a found secret, a missing scanner or an errored scan blocks the commit. Optional Snyk checks: Snyk Open Source runs only when dependencies change, and Snyk Code at most once a day per repo, when source files are staged.
-- `install.sh` for a global install (`~/.githooks`, or `GITHUB_ROOT`) or a per-repo one, with uninstall. It will not replace another tool's hooks setup without `--force`.
-- CI security workflow: gitleaks, osv-scanner (including GitHub Actions and `pyproject.toml` dependencies), `npm audit` and `npm audit signatures`. A pull request's own suppression files and `.npmrc` are not used.
-- CI workflow for the hook test suite and shellcheck.
-- Dependabot with grouped updates and a 7-day cooldown, `.npmrc` minimum package age, CodeRabbit and Greptile configs.
-- README, SECURITY, CONTRIBUTING, AGENTS.md and a step-by-step security setup guide. Supported: Linux, WSL and Git Bash.
+- `tests/test_pdf_extraction.py` builds a one-page PDF in-test and runs it through `create_document_content`, so a broken PDF reader import or API change fails the suite instead of silently degrading to the "could not extract text" fallback for non-vision OpenAI models. (#101)
 
-## [0.0.1] - 2026-11-09
+## [0.21.3] - 2026-11-03
+
+### Security
+- `Scripts/Dockerfile` now builds from `python:3.14-slim` pinned to its multi-arch index digest (`sha256:930e1abb…`, CPython 3.14.10 on Debian 13 "trixie") instead of the floating `python:3.12-slim` tag, so the container base is reproducible and only moves by an explicit edit. Python 3.14 is the newest minor for which every requirement installs from Linux wheels, and it has the longest remaining upstream security-support window (EOL 2030-10). Snyk reports the same Debian package findings before and after (0 critical, 3 high, 1 medium, 89 low, none with a fix available); the header comment documents how to refresh the digest. (#100)
+
+## [0.21.2] - 2026-08-05
+
+### Fixed
+- `/hush` now also silences multi-LLM personality triggers: while hushed, mentioning a personality name in ordinary prose (e.g. "Claude") no longer starts a group conversation from your messages; @mentioning the bot resumes chatting as documented. (#97)
+- Multi-LLM conversations with Claude personalities no longer fail after the first round: personality turns are sent as user-role transcript lines, avoiding Anthropic's "assistant message prefill" 400 error. (#97)
+
+## [0.21.1] - 2026-08-05
+
+### Fixed
+- `/channel guide_generate` referenced a nonexistent `self.llm` attribute and
+  failed on every invocation; it now uses the bot's `llm_client` (with the
+  intended raw-topic fallback when no LLM is configured). Found in PR #95
+  review; a source-level regression test now guards the wiring.
+- Rerunning `/channel guide_generate` after all channels become private now
+  retracts the previously published guide (clears the cached copy and deletes
+  the public HTML page) instead of leaving stale channel info world-readable.
+- Channel topics are whitespace-collapsed at collection so multi-line topics
+  can no longer fake extra rows in the LLM prompt or break the one-line
+  markdown list format.
+- The batched summary call's `max_tokens` now scales with channel count
+  (a fixed cap could truncate the JSON on large guilds, discarding every
+  summary), and a Python-3.12-only f-string construct was removed to honor
+  the documented Python 3.10 floor.
+
+## [0.21.0] - 2026-08-05
+
+### Added
+- `/channel guide` — a per-server channel directory anyone can view (ephemeral).
+  Lists every @everyone-visible text, announcement, and forum channel grouped by
+  category, each with a brief AI-generated one-line description, a
+  last-generated timestamp, and a link to the full interactive HTML guide.
+  Long guides split across embeds within Discord's 4096/6000-character limits.
+- `/channel guide_generate` — admin-only (guild Administrator or configured bot
+  admins). Rebuilds the guide on demand: collects public channels, asks the
+  configured LLM for one-line summaries in a single batched call (falling back
+  to raw topics if the call fails — generation always succeeds), caches the
+  markdown per guild, and publishes an interactive searchable HTML page at
+  `docs.chameleonlabs.ai/channel-guide-<guild_id>.html`. Private, staff, and
+  key-protected channels never appear in either version.
+- Shared interactive-docs renderer (`app/interactive_docs.py`) with a tri-state
+  view control — Categories / Commands / Full Details (Channels / Full Topics on
+  the channel guide). One click jumps to any state; categories are now genuinely
+  collapsible sections; the default view shows item names with details collapsed.
 
 ### Changed
-- Address CodeRabbit review on #1
-- Download scanners outside the checkout; scan pyproject.toml dependencies
-- Close the gaps found in review: suppression symlinks, npm coverage, installer ownership
-- Move hooks to Scripts/githooks to match the published setup guide
-- Add the security setup: hooks, CI scans, Dependabot, reviewer configs, docs
-- Initial commit: MIT license and README stub
+- The hosted help pages (user, moderator, admin) now render through the shared
+  renderer and gain the tri-state control, replacing the old two-state
+  Expand All / Collapse All buttons that ignored categories.
+
+### Fixed
+- Hardened the generated docs pages against stored XSS from Discord-sourced
+  names/topics (attribute-safe category slugs, DOM-built sidebar, escaped
+  markdown), enforced Discord embed limits in guide chunking, and stripped
+  lone surrogates from guild names in guide titles.
+
+## [0.20.0] - 2026-07-31
+
+### Added
+- `/feedback` — free-form feedback collection in Discord. A modal captures the
+  submission, a mini-LLM classifies it (type, sentiment, product, summary) and
+  shows a preview the user can confirm, override the detected product on, or
+  cancel; bug reports are nudged toward `/report` instead.
+- `/suggest` and `/report suggest` — preset entry points into the existing report
+  wizard for suggestion-style reports.
+- `feedback_outbox` SQLite table plus storage helpers: every submission is queued
+  locally first, so nothing is lost when the ChameleonLabs VOC ingest endpoint is
+  unreachable.
+- Outbox delivery worker on a 1-minute `tasks.loop`: posts queued feedback to the
+  ChameleonLabs `/api/suggestions/ingest` endpoint with a shared secret, retries
+  transient failures with backoff (1m → 5m → 30m → 2h → 6h), fast-fails on 4xx
+  configuration errors, and logs a one-time warning when `VOC_INGEST_SECRET` is
+  not configured.
+- `feedback` configuration section (`enabled`, `ingest_url`, …) and
+  `llm.feedback_model`, a registry-resolved classifier model that defaults to the
+  Anthropic Haiku family.
+- `Docs/VOC_Ingest_Runbook.md` — end-to-end deployment and verification runbook
+  for the CL-then-bot rollout order.
+
+### Fixed
+- `/report`: never pass `fields=None` to `update_report_draft`, which could clear
+  an in-progress draft.
+
+### Changed
+- Version history adopted from the repo-wide `version-manager` backfill
+  (0.2.0–0.18.0 reconstructed tags and changelog sections, plus 0.19.0) so this
+  branch continues the existing series rather than forking a duplicate one.
+- Help docs, command validator, and user feature docs updated for `/feedback` and
+  `/suggest`; `AGENTS.md` database-schema list now documents `feedback_outbox`.
+
+## [0.19.0] - 2026-07-31
+
+### Added
+- Anti-spam raid moderation: burst/coordinated-spam detection with content fingerprinting, containment, grouped ban proposals, evidence forwarding to the alert channel, and `/antispam status|enabled|channel` commands (PRs #82, #83).
+- Response actions: the chatbot can react with an emoji or stay silent when a message has no clear request, gated by `llm.enable_response_actions` (PR #87).
+- Model-registry integration: runtime-current model IDs via family refs, registry-driven autocomplete, `/llm upgrade` migration of stored model IDs, and Claude Fable 5 support with a Fable personality.
+- Per-owner GitHub tokens and S3-hosted report assets for `/report` (issues #88, #91).
+- Conversation routing on a typed `ConversationKey`, expanded context intelligence and thread management, Discord context bridge command, and streamed progress updates while ChatMaster works.
+- Generated docs index page for docs.chameleonlabs.ai.
+
+### Fixed
+- `/help` no longer reveals Moderator/Admin doc links to users with only broad management permissions; elevated links are gated by the configured moderator role and Discord Administrator, and both render paths share one helper (issue #92).
+- Help docs, command validator, and runtime command set brought back into parity: per-subcommand cards for `/bbs`, `/bbs_admin`, and `/repo`, first-class docs for the previously undocumented `bbs_admin contest_create_goal` and `recurring_*` commands, and removal of phantom `asset_list`/`asset_history`/`asset_delete` entries — enforced by new AST-based coverage tests (issue #92).
+- LLM compatibility: self-healing for GPT-5.6 400s (`max_completion_tokens`, temperature, tools+reasoning), OpenAI ID prefixing for litellm, and empty-response notices only when the model truly returned nothing.
+- Security and privacy hardening: repo-tool authorization with path containment, strict user/guild scoping and session isolation, monotonic crisis scoring with XSS-safe export, and per-owner token preference over the legacy `GITHUB_TOKEN`.
+
+### Changed
+- Version history backfilled 0.2.0–0.18.0 with reconstructed tags and changelog sections (one-time `version-manager` backfill).
+
+## [0.18.0] - 2026-02-23
+
+### Changed
+- docs: regenerate help docs with /toolconfig command (#72)
+- test: add E2E integration tests for tool pipeline
+
+## [0.17.0] - 2026-02-23
+
+### Added
+- feat(tools): integrate AgentLoop into Discord message handler (#72)
+
+## [0.16.0] - 2026-02-23
+
+### Added
+- feat(tools): add /toolconfig admin command (#72)
+
+## [0.15.1] - 2026-02-23
+
+### Changed
+- refactor(llm): extract build_system_messages and build_llm_kwargs helpers (#72)
+
+## [0.15.0] - 2026-02-23
+
+### Added
+- feat(tools): register pipeline tools and implement handlers (#72)
+
+## [0.14.0] - 2026-02-23
+
+### Added
+- feat(config): add tool_timeout_seconds and tool_call_timeout settings (#72)
+
+## [0.13.0] - 2026-02-23
+
+### Added
+- feat(tools): add tool pipeline core - types, registry, agent loop (#72)
+
+## [0.12.0] - 2026-02-23
+
+### Added
+- feat: switch default models to Gemini 3 Flash Preview, add Gemini 3.1 Pro
+- feat: add report labels/priority and rewrite feature docs for end users
+- feat: add ODT and DOCX attachment support using stdlib-only extraction
+
+### Changed
+- docs(plans): add tool pipeline implementation plan (#72)
+- docs(plans): add tool pipeline and agent loop design for issue #72
+- docs: update ai-chatbot feature doc for ODT/DOCX attachment support
+- refactor: derive supported file format lists dynamically from actual type sets
+- docs: add comprehensive feature documentation for all 8 feature areas
+- Add multi-user conversation research and notes
+- Ignore generated docs in .gitignore
+- Update Claude settings, add .raginclude, docs guide
+
+## [0.11.1] - 2026-02-14
+
+### Fixed
+- fix: prevent attachment memory false positives on continuation messages (#67)
+
+## [0.11.0] - 2026-02-13
+
+### Added
+- feat: add multi-LLM guide link to /help command
+- feat: rename help files to chatmaster-* and host multi-LLM guide
+
+### Fixed
+- fix: resolve multi-LLM conversation errors with model aliases and tuple returns (#66)
+- fix: add 21 missing help entries and remove 14 stale commands
+- fix: replace invalid Alice/Bob examples with GPT, Gemini, Claude in multi-LLM guide
+
+## [0.10.0] - 2026-02-12
+
+### Added
+- feat: revamp help system with hosted docs links (#63)
+
+### Changed
+- Revert "feat: add YouTube transcript tool for LLM conversations (#62)"
+- Revert "feat: broaden YouTube intent detection and feed transcript to LLM (#62)"
+
+## [0.9.0] - 2026-02-12
+
+### Added
+- feat: broaden YouTube intent detection and feed transcript to LLM (#62)
+
+## [0.8.0] - 2026-02-12
+
+### Added
+- feat: add YouTube transcript tool for LLM conversations (#62)
+
+### Fixed
+- fix: enforce user permission and private channel filtering on all search paths
+
+## [0.7.0] - 2026-02-11
+
+### Added
+- feat: add semantic search with embeddings, hybrid search, and admin commands (#60)
+
+## [0.6.0] - 2026-02-11
+
+### Added
+- feat: enhance Discord search tool with date ranges, channel targeting, and caching (#60)
+
+## [0.5.0] - 2026-02-11
+
+### Added
+- feat: add group conversation awareness for multi-user channels (#59)
+
+## [0.4.0] - 2026-02-11
+
+### Added
+- feat: reorganize slash commands for better Discord autocomplete UX (#58)
+- feat: add Chameleon Labs branding and access notes to help docs
+
+## [0.3.1] - 2026-02-08
+
+### Fixed
+- fix: expand hush detection to catch "shhh", "shush", and other variants (#56)
+
+## [0.3.0] - 2026-02-08
+
+### Added
+- feat: add Claude Opus 4.6 with adaptive thinking support
+- feat: add markdown table formatting for Discord display
+- feat: add /report pause command and interview documentation
+- feat: handle file attachments during interview
+- feat: detect uncertain users and offer interview mode
+- feat: add /report from-thread for thread-to-issue conversion
+- feat: add interview message handling with AI extraction
+
+### Fixed
+- fix: deliver whisper content directly in DMs (#55)
+
+### Changed
+- docs: update CLAUDE.md with report interview commands
+- Condense CLAUDE.md command reference and cleanup
+- Update settings.local.json
+- Add report interview slash commands for multi-message reports
+- Add report interview module with category-aware templates
+- Add report_drafts table and CRUD methods for interview system
+- Add implementation plan for report interview system
+- Add design doc for enhanced report interview system (Issue #49)
+- Add report model, image uploads, and reporter filtering
+- Improve channel search and user filtering in Discord bot
+- Enhance AI report creation with quick reports and duplicate detection
+- Remove GUI components - bot runs headless only
+- Add AI-powered report confirmation and improve issue listing
+- Add report notification preferences for admins/mods
+- Add AI-powered report creation and context-aware screenshot descriptions
+- Add multi-repo and screenshot support to /report
+- Add poll system, animated assets, and search improvements
+- Clarify admin/mod permissions and adjust crisis detection
+- Add markdown formatting guide to /help command
+- Update admin docs, add scripts, and enable GitHub issue integration
+- Add Alert API and update documentation
+- Add Claude personality, channel search, and thinking messages
+- Add Context Intelligence and update branding
+- Improve help docs formatting and user references
+- Add goal-based contest support and slash command troubleshooting
+- Add contest enhancements and new leaderboard features
+- Add ChameleonLabs customer registration integration
+- Add personality export and improve leaderboard filtering
+- Enhance contest and leaderboard commands
+- Improve table formatting and add bot logo images
+- Add EC2 deployment docs and guild personality override
+- Update docs and admin UI for new command syntax
+- Add BBS leaderboard and contest system
+- Add deployment, hosting, and repo control guides
+- Make multi_llm_channels command available to all users
+- Update command lists and category order in BBSBot
+- Send only success embed after personality update
+- Add enable_tools to personality profiles and improve tool handling
+- Add sent whispers view to /whispers command
+- Add GitHub repo analysis tool and improve markdown formatting
+- Add whisper (private message) feature to BBSBot
+- Replace /act and /actors with unified /be command
+- Add permission emulation and update command access
+- Refactor BBS commands into grouped structure
+- Update docs and code map for compliance and features
+- Add chat export and file generation features
+- Remove quick path for report keyword detection
+- Update help docs and commands for AI features
+- Suppress Discord reconnection error spam in logs
+- Make news post timestamps timezone-aware for Discord
+- Implement news, compliance, and privacy improvements
+- Add Phase 1 compliance modules and docs
+- Create COMPLIANCE_TODO.md
+- Add compliance playbooks and update Discord client
+- Improve chatting role removal and add detailed logging
+- Add multimodal file support and update docs
+- Refactor ephemeral messaging and update docs
+- Add 'All' personalities option and user-friendly commands
+- Add system prompt and Markdown guides to Docs
+- Update fortune and who commands for user-specific data
+- Add new user, moderator, and admin commands to docs
+- Update settings.local.json
+- Add universal web search integration and admin resync command
+- Add import/export scripts and memory commands
+- Update CodeMap for multi-LLM and personality features
+- Add sequential number selection for personalities
+- Refactor multi-LLM message handling and mention logic
+- Add choices for command parameters and improve personality listing
+- Display model info for personality profiles
+- Add admin and moderator help documentation
+- Rename and clarify invite commands
+- Update example config with improved defaults
+- Add workflow steps to channel invite help text
+- Add Anthropic OAuth, command validation, and context compression
+- Enhance personality comparison and response labeling
+
+## [0.2.0] - 2025-09-30
+
+### Changed
+- Add personality system and related commands
+- Add reports system and runtime state persistence
+- Enhance security, asset management, and rate limiting
+- Add documentation and expand private channel config
+- Integrate PrivateAccess features and LLM support
+- Update Discord config example and add new options
+- Initial commit

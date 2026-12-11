@@ -1,0 +1,183 @@
+# AI-Powered Report Creation Guide
+
+ChatMaster supports creating bug reports and feature suggestions through natural conversation. This guide covers how to use the system effectively.
+
+## Quick Start
+
+### Method 1: Slash Command (Recommended for Complete Control)
+```
+/report project project:ChatMaster category:Error title:"Login fails" details:"When I click login..."
+```
+
+### Method 2: Natural Conversation (AI-Powered)
+Simply mention the bot and describe your issue:
+```
+@ChatMaster error for ChatMaster. The search feature returns no results when searching for usernames.
+```
+
+The bot will:
+1. Parse your message
+2. Show a preview of the report
+3. Ask you to Confirm or Cancel
+4. Create a GitHub issue if confirmed
+
+## Effective Usage Patterns
+
+### Pattern 1: Structured Format (Best Results)
+```
+@ChatMaster error for [Project]. [Title sentence]. [Details sentences].
+```
+
+Example:
+```
+@ChatMaster error for ImageAI. Video export fails silently. When exporting a 4K video,
+the process appears to complete but no file is created. No error message shown.
+```
+
+### Pattern 2: Suggestion Format
+```
+@ChatMaster suggestion for [Project]. [Feature idea]. [Why it would help].
+```
+
+Example:
+```
+@ChatMaster suggestion for QuickStock. Add dark mode support.
+Many users work at night and the bright interface causes eye strain.
+```
+
+### Pattern 3: Using Keywords for Precision
+If you want exact control over the title and description:
+
+```
+@ChatMaster error for ChatMaster
+title: Search returns empty results
+description: When I search for a username that exists, the search returns
+"No results found". This happens in all channels.
+```
+
+Keywords recognized:
+- `title:` - Everything after becomes the title
+- `description:` or `desc:` - Everything after becomes the details
+- `category:` - Specify error, suggestion, or other
+
+## Available Projects
+
+Projects are configured per server. Common examples:
+- **ChatMaster** (or **CM**) - This Discord bot
+- **ImageAI** (or **IAI**) - AI image/video processing
+- **QuickStock** - Inventory management
+- **RealtyShield** - Real estate platform
+- **HealthCheck** - Health monitoring
+
+Use `/reports list` to see which projects are configured for your server.
+
+## Categories
+
+| Category | When to Use | Keywords That Trigger |
+|----------|-------------|----------------------|
+| **Error** | Bugs, crashes, unexpected behavior | error, bug, crash, fails, broken |
+| **Suggestion** | New features, improvements | suggest, feature, would be nice, add |
+| **Other** | Questions, feedback, misc | (default if unclear) |
+
+## Tips for Better Reports
+
+### Do
+- **Be specific** - "Login button doesn't respond when clicked" > "Login broken"
+- **Include steps** - What were you doing when it happened?
+- **Mention frequency** - Does it happen every time or intermittently?
+- **Attach screenshots** - Use `/report project` with the screenshot option
+
+### Don't
+- **Don't combine issues** - One report per problem
+- **Don't be vague** - "It's slow" doesn't help; "Page load takes 30 seconds" does
+- **Don't assume** - Describe what you see, not what you think caused it
+
+## Screenshots
+
+When using `/report project`, you can attach a screenshot:
+```
+/report project project:ChatMaster category:Error title:"UI glitch"
+  details:"Button overlaps text" screenshot:[attach file]
+```
+
+The AI will automatically describe the screenshot content in the GitHub issue.
+
+## What Happens After You Report
+
+1. **Confirmation** - You'll see a preview and can confirm or cancel
+2. **GitHub Issue Created** - A ticket is opened in the project's repository
+3. **Admin Notification** - Admins/mods receive a DM about the new report
+4. **Your Confirmation** - You'll get a success message with the issue link
+
+## Viewing Reports
+
+- `/reports list` - See all open issues
+- `/reports list project:ChatMaster` - Filter by project
+- `/reports search query:login` - Search issues by keyword
+
+## Underutilized Features
+
+### 1. The `title:` and `desc:` Keywords
+Most users let the AI extract the title, but you can be explicit:
+```
+@ChatMaster error for CM title: Exact title I want desc: My detailed description here
+```
+
+### 2. Screenshot Attachment via /report project
+Many users describe UI issues in text when a screenshot would be faster and clearer.
+
+### 3. Cross-Project Reporting
+You can report issues for any configured project from any channel - you don't need to be in a specific channel.
+
+### 4. Viewing Your Reports
+Use `/reports list` to track the status of issues you've reported.
+
+## Troubleshooting
+
+### "Project not found"
+The project name must match a configured repository. Use `/reports list` to see available projects.
+
+### Report created with wrong title
+You can mention the bot again with a correction before confirming:
+```
+@ChatMaster actually the title should be "Search fails for special characters"
+```
+
+### Bot doesn't recognize report intent
+Try being more explicit:
+```
+@ChatMaster I want to file a bug report for ChatMaster about the search feature
+```
+
+## Comparison: Slash Command vs. AI Conversation
+
+| Feature | `/report project` | AI Conversation |
+|---------|------------------|-----------------|
+| **Speed** | Faster if you know all fields | Faster for quick notes |
+| **Precision** | You control exact wording | AI may interpret |
+| **Screenshots** | Direct attachment | Describe in text |
+| **Guidance** | Form fields guide you | More flexible |
+
+**Recommendation:** Use `/report project` for important bugs with screenshots. Use AI conversation for quick suggestions or when you want to discuss before filing.
+
+## Need More Guidance?
+
+For complex issues or when you're not sure how to describe a problem, use the **Report Interview** feature:
+
+```
+/report start project:ChatMaster category:Error
+```
+
+This starts a multi-message conversation where the bot:
+- Asks follow-up questions
+- Lets you attach files at any point
+- Saves your draft automatically
+- Helps structure your report
+
+See the full [Report Interview Guide](Report_Interview_Guide.md) for details.
+
+---
+
+*See also: [Report Interview Guide](Report_Interview_Guide.md) for multi-message guided reports*
+
+*Last Updated: 2026-01-31*

@@ -44,7 +44,7 @@ native_path() {
 
 if ! command -v gitleaks >/dev/null 2>&1 && [ ! -x "$HOME/.local/bin/gitleaks" ]; then
   echo "NOTE: gitleaks is not installed. The pre-commit hook fails closed, so every"
-  echo "      commit will be BLOCKED until it is. See docs/security-setup.md, step 2."
+  echo "      commit will be BLOCKED until it is. See Docs/security-setup.md, step 2."
 fi
 
 if [ "$MODE" = repo ]; then

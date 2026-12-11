@@ -1,0 +1,482 @@
+"""Event-driven tool pipeline with multi-round agentic tool calling."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import time
+from dataclasses import dataclass, field
+from typing import Any, Callable, Coroutine, Dict, List, Literal, Optional
+
+logger = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# Core data types
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class ToolResult:
+    """Standardized return type from tool execution."""
+
+    content: str
+    status: Literal["success", "error"]
+    deferred_action: Optional[Any] = None
+    metadata: Optional[dict] = None
+
+
+@dataclass
+class ToolContext:
+    """Runtime context passed to tool handlers."""
+
+    channel_id: Optional[int] = None
+    guild_id: Optional[int] = None
+    user_id: Optional[int] = None
+    discord_channel: Optional[Any] = None
+    storage: Optional[Any] = None
+    attachment_cache: Optional[dict] = None
+
+
+@dataclass
+class ToolCallRecord:
+    """Audit record for a single tool invocation."""
+
+    name: str
+    arguments: dict
+    result_status: str
+    duration_ms: float
+
+
+_POLICY_BLOCK_NAMES = ("ContentPolicyViolationError", "LLMBlockedError")
+
+
+def is_policy_block(exc: BaseException) -> bool:
+    """A safety/policy refusal, including subclasses: never retried on
+    another model, unlike an ordinary model failure."""
+    return any(c.__name__ in _POLICY_BLOCK_NAMES for c in type(exc).__mro__)
+
+
+@dataclass
+class AgentLoopResult:
+    """Result of running the agent loop to completion."""
+
+    text: str
+    deferred_actions: list
+    iterations: int
+    tool_calls_made: List[ToolCallRecord]
+    hit_limit: bool = False
+    thinking_content: Optional[str] = None
+    # A model call failed after tools had queued work; the queued work is
+    # returned instead of raising (the caller should still treat the turn as
+    # failed, e.g. leave report mode).
+    follow_up_failed: bool = False
+
+
+# ---------------------------------------------------------------------------
+# ToolRegistry
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class ToolDefinition:
+    """A registered tool with its schema and handler."""
+
+    name: str
+    description: str
+    parameters: dict
+    execution_mode: Literal["inline", "deferred"]
+    handler: Callable[..., Coroutine[Any, Any, ToolResult]]
+
+
+class ToolRegistry:
+    """Registry for tool definitions with decorator-based registration."""
+
+    def __init__(self) -> None:
+        self.tools: Dict[str, ToolDefinition] = {}
+
+    def register(
+        self,
+        name: str,
+        description: str,
+        parameters: dict,
+        execution_mode: Literal["inline", "deferred"] = "inline",
+    ):
+        """Decorator to register a tool handler.
+
+        Usage::
+
+            @registry.register(
+                name="search_codebase",
+                description="Search indexed code",
+                parameters={...},
+            )
+            async def search_codebase(*, query: str, ctx: ToolContext) -> ToolResult:
+                ...
+        """
+
+        def decorator(func):
+            self.tools[name] = ToolDefinition(
+                name=name,
+                description=description,
+                parameters=parameters,
+                execution_mode=execution_mode,
+                handler=func,
+            )
+            return func
+
+        return decorator
+
+    def get_openai_schemas(self) -> List[Dict[str, Any]]:
+        """Return tool definitions in OpenAI function-calling format."""
+        return [
+            {
+                "type": "function",
+                "function": {
+                    "name": td.name,
+                    "description": td.description,
+                    "parameters": td.parameters,
+                },
+            }
+            for td in self.tools.values()
+        ]
+
+    async def execute(
+        self,
+        tool_name: str,
+        arguments: dict,
+        ctx: ToolContext,
+        timeout: Optional[float] = None,
+    ) -> ToolResult:
+        """Execute a registered tool by name with error handling.
+
+        Parameters
+        ----------
+        tool_name:
+            Name of the tool to invoke (must be registered).
+        arguments:
+            Keyword arguments forwarded to the handler.
+        ctx:
+            Runtime context injected as ``ctx=`` keyword argument.
+        timeout:
+            Optional per-call timeout in seconds.
+        """
+        if tool_name not in self.tools:
+            return ToolResult(content=f"Unknown tool: {tool_name}", status="error")
+
+        tool_def = self.tools[tool_name]
+        try:
+            coro = tool_def.handler(**arguments, ctx=ctx)
+            if timeout:
+                result = await asyncio.wait_for(coro, timeout=timeout)
+            else:
+                result = await coro
+            return result
+        except asyncio.TimeoutError:
+            return ToolResult(
+                content=f"Tool {tool_name} timed out after {timeout}s", status="error"
+            )
+        except Exception as e:
+            logger.error("Tool %s failed: %s", tool_name, e, exc_info=True)
+            return ToolResult(content=f"Tool error: {e}", status="error")
+
+
+# ---------------------------------------------------------------------------
+# AgentLoop
+# ---------------------------------------------------------------------------
+
+
+class AgentLoop:
+    """Multi-round LLM + tool execution loop.
+
+    Repeatedly calls the LLM, executes any requested tools, feeds results
+    back, and loops until the LLM produces a final text response or a
+    safety limit (iteration count / wall-clock timeout) is hit.
+    """
+
+    def __init__(
+        self,
+        registry: ToolRegistry,
+        litellm_client: Any,
+        max_iterations: int = 5,
+        timeout_seconds: float = 60.0,
+        tool_call_timeout: float = 30.0,
+        on_tool_start: Optional[Callable] = None,
+        on_tool_end: Optional[Callable] = None,
+    ) -> None:
+        self.registry = registry
+        self.litellm = litellm_client
+        self.max_iterations = max_iterations
+        self.timeout_seconds = timeout_seconds
+        self.tool_call_timeout = tool_call_timeout
+        self._on_tool_start = on_tool_start
+        self._on_tool_end = on_tool_end
+
+    async def run(
+        self,
+        messages: List[Dict[str, Any]],
+        model: str,
+        tool_context: Optional[ToolContext] = None,
+        fallback_llm_kwargs: Optional[Dict[str, Any]] = None,
+        **llm_kwargs,
+    ) -> AgentLoopResult:
+        """Run the agentic loop to completion.
+
+        Parameters
+        ----------
+        messages:
+            The conversation history (mutated in-place with assistant / tool
+            messages during the loop).
+        model:
+            LiteLLM model identifier (e.g. ``"gpt-4"``).
+        tool_context:
+            Optional :class:`ToolContext` forwarded to every tool handler.
+        fallback_llm_kwargs:
+            Complete ``acompletion`` kwargs (including ``model``) to retry
+            with, once, if a call raises: for example the main model when a
+            report model times out. Later rounds keep using the fallback.
+        **llm_kwargs:
+            Extra keyword arguments forwarded to ``litellm.acompletion``.
+
+        Returns
+        -------
+        AgentLoopResult
+            Contains the final text, deferred actions, tool audit trail, and
+            whether a safety limit was hit.
+        """
+        ctx = tool_context or ToolContext()
+        iteration = 0
+        start_time = time.monotonic()
+        deferred_actions: list = []
+        tool_calls_made: List[ToolCallRecord] = []
+        last_text = ""
+        thinking_content: Optional[str] = None
+        previous_tool_round_signature: Optional[str] = None
+        repeated_tool_rounds = 0
+
+        # Inject tool schemas into the LLM request when tools are available
+        schemas = self.registry.get_openai_schemas()
+        if schemas:
+            llm_kwargs["tools"] = schemas
+            llm_kwargs["tool_choice"] = "auto"
+
+        fallback_call_pending = False
+        while True:
+            # --- Safety: wall-clock timeout ---
+            elapsed = time.monotonic() - start_time
+            # A model fallback still gets its one call when the failed call
+            # used up the budget; that call is bounded by its own timeout.
+            if elapsed >= self.timeout_seconds and not fallback_call_pending:
+                return AgentLoopResult(
+                    text=last_text or "I ran out of time processing your request.",
+                    deferred_actions=deferred_actions,
+                    iterations=iteration,
+                    tool_calls_made=tool_calls_made,
+                    hit_limit=True,
+                    thinking_content=thinking_content,
+                )
+
+            # --- Safety: iteration cap ---
+            if iteration >= self.max_iterations:
+                return AgentLoopResult(
+                    text=last_text
+                    or "I reached the maximum number of tool iterations.",
+                    deferred_actions=deferred_actions,
+                    iterations=iteration,
+                    tool_calls_made=tool_calls_made,
+                    hit_limit=True,
+                    thinking_content=thinking_content,
+                )
+
+            # --- Call the LLM ---
+            try:
+                resp = await self.litellm.acompletion(
+                    model=model, messages=messages, **llm_kwargs
+                )
+                fallback_call_pending = False
+            except Exception as exc:
+                fallback_call_pending = False
+                # A safety/policy block is not a model failure: never retry it
+                # on another model.
+                blocked = is_policy_block(exc)
+                if (not blocked and fallback_llm_kwargs
+                        and fallback_llm_kwargs.get("model") not in (None, model)):
+                    fb = dict(fallback_llm_kwargs)
+                    fallback_llm_kwargs = None
+                    logger.warning(
+                        "AgentLoop call to %s failed (%s: %s); retrying with %s",
+                        model, type(exc).__name__, str(exc)[:200], fb["model"],
+                    )
+                    model = fb.pop("model")
+                    # Past the budget, the fallback may only answer: no new
+                    # tool rounds once the time is spent.
+                    if schemas and time.monotonic() - start_time < self.timeout_seconds:
+                        fb["tools"] = schemas
+                        fb["tool_choice"] = "auto"
+                    llm_kwargs = fb
+                    fallback_call_pending = True
+                    continue
+                if deferred_actions and not blocked:
+                    # A tool already queued work (e.g. create_report). Keep it
+                    # (a policy block still propagates, below).
+                    # rather than losing it to an error on the follow-up call.
+                    logger.warning(
+                        "AgentLoop follow-up call to %s failed (%s: %s); "
+                        "returning %d queued action(s)",
+                        model, type(exc).__name__, str(exc)[:200], len(deferred_actions),
+                    )
+                    return AgentLoopResult(
+                        text=last_text,
+                        deferred_actions=deferred_actions,
+                        iterations=iteration,
+                        tool_calls_made=tool_calls_made,
+                        hit_limit=False,
+                        thinking_content=thinking_content,
+                        follow_up_failed=True,
+                    )
+                raise
+            choice = resp["choices"][0]
+            message = choice.get("message", {})
+            content = message.get("content") or ""
+            tool_calls = message.get("tool_calls", [])
+
+            if content:
+                last_text = content
+
+            # No tool calls -> we have the final answer
+            if not tool_calls:
+                if not last_text and not deferred_actions:
+                    logger.warning(
+                        "AgentLoop got an empty final response from model %s "
+                        "(finish_reason=%s, iterations=%d, tool_calls=%d) — "
+                        "the user would see no reply",
+                        model,
+                        choice.get("finish_reason"),
+                        iteration,
+                        len(tool_calls_made),
+                    )
+                return AgentLoopResult(
+                    text=last_text,
+                    deferred_actions=deferred_actions,
+                    iterations=iteration,
+                    tool_calls_made=tool_calls_made,
+                    hit_limit=False,
+                    thinking_content=thinking_content,
+                )
+
+            current_tool_round_signature = json.dumps(
+                [
+                    {
+                        "name": tc.get("function", {}).get("name", ""),
+                        "arguments": tc.get("function", {}).get("arguments", "{}"),
+                    }
+                    for tc in tool_calls
+                ],
+                sort_keys=True,
+            )
+            if current_tool_round_signature == previous_tool_round_signature:
+                repeated_tool_rounds += 1
+            else:
+                previous_tool_round_signature = current_tool_round_signature
+                repeated_tool_rounds = 1
+
+            # Append the assistant message (with tool_calls) to history
+            messages.append(message)
+
+            # --- Execute each tool call ---
+            for tc in tool_calls:
+                function = tc.get("function", {})
+                tool_name = function.get("name", "")
+                tool_args_str = function.get("arguments", "{}")
+                if not tool_args_str:
+                    # Some providers send "" for a tool without parameters.
+                    # Run it as {}, and store "{}" so the next request is valid.
+                    tool_args_str = "{}"
+                    try:
+                        function["arguments"] = "{}"
+                    except TypeError:
+                        pass
+                bad_args = False
+                try:
+                    tool_args = json.loads(tool_args_str or "{}")
+                    if not isinstance(tool_args, dict):
+                        raise ValueError("arguments are not a JSON object")
+                except (json.JSONDecodeError, ValueError):
+                    # Often output cut off by the token limit. Calling the tool
+                    # with {} only produces a confusing missing-argument error.
+                    logger.warning(
+                        "AgentLoop: invalid JSON arguments for %s from %s "
+                        "(finish_reason=%s, %d chars)",
+                        tool_name, model, choice.get("finish_reason"), len(tool_args_str or ""),
+                    )
+                    tool_args, bad_args = {}, True
+                    # The malformed text is already in the assistant message
+                    # appended above; some providers reject the whole next
+                    # request over it. Replace it with an empty object.
+                    try:
+                        function["arguments"] = "{}"
+                    except TypeError:
+                        pass
+
+                # Callback: tool starting
+                if self._on_tool_start:
+                    await self._on_tool_start(tool_name, tool_args)
+
+                tool_start = time.monotonic()
+                if bad_args:
+                    result = ToolResult(
+                        content=(
+                            f"Error: the arguments for {tool_name} were not valid JSON "
+                            "(possibly cut off). Call the tool again with complete arguments."
+                        ),
+                        status="error",
+                    )
+                else:
+                    result = await self.registry.execute(
+                        tool_name, tool_args, ctx, timeout=self.tool_call_timeout
+                    )
+                tool_duration = (time.monotonic() - tool_start) * 1000
+
+                tool_calls_made.append(
+                    ToolCallRecord(
+                        name=tool_name,
+                        arguments=tool_args,
+                        result_status=result.status,
+                        duration_ms=tool_duration,
+                    )
+                )
+
+                # Collect deferred actions (not fed back to LLM)
+                if result.deferred_action:
+                    deferred_actions.append(result.deferred_action)
+
+                # Callback: tool finished
+                if self._on_tool_end:
+                    await self._on_tool_end(tool_name, tool_args, result)
+
+                # Feed tool output back to the LLM conversation
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tc.get("id", ""),
+                        "name": tool_name,
+                        "content": result.content,
+                    }
+                )
+
+            iteration += 1
+
+            if repeated_tool_rounds >= 2:
+                logger.warning(
+                    "AgentLoop detected repeated identical tool round; stopping after %d iterations",
+                    iteration,
+                )
+                return AgentLoopResult(
+                    text=last_text or "I got stuck repeating the same tool request.",
+                    deferred_actions=deferred_actions,
+                    iterations=iteration,
+                    tool_calls_made=tool_calls_made,
+                    hit_limit=True,
+                    thinking_content=thinking_content,
+                )

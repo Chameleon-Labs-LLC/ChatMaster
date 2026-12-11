@@ -1,7 +1,7 @@
 #!/bin/sh
 # pre-commit hook: secret scan, then delta-aware dependency checks.
 # Install: sh Scripts/githooks/install.sh (all repos) or sh Scripts/githooks/install.sh --repo.
-# Guide: docs/security-setup.md.
+# Guide: Docs/security-setup.md.
 # Self-test (no Snyk quota spent): sh Scripts/githooks/test-pre-commit.sh
 #
 # Order:

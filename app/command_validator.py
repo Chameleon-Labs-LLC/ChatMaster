@@ -1,0 +1,445 @@
+"""Command hallucination prevention and validation."""
+import re
+from typing import Set
+
+# Define all real Discord commands that exist in the bot
+AVAILABLE_COMMANDS: Set[str] = {
+    # General
+    "help", "help_inline", "ping",
+    # BBS Features (grouped)
+    "bbs location", "bbs where", "bbs post", "bbs leaders",
+    "bbs contest_list", "bbs contest_view", "bbs contest_progress", "bbs contest_standing",
+    "bbs", "bbs badges", "bbs category", "bbs streaks",
+    "bbs_admin",
+    "bbs_admin contest_create", "bbs_admin contest_edit", "bbs_admin contest_end",
+    "bbs_admin contest_create_goal", "bbs_admin recurring_create",
+    "bbs_admin recurring_list", "bbs_admin recurring_delete",
+    # Misc
+    "quote", "be", "search", "claude", "register", "context",
+    # Polls & Voting
+    "vote", "polls", "poll list",
+    "poll create", "poll add_image", "poll remove_image", "poll publish",
+    "poll close", "poll delete", "poll results", "poll edit",
+    # Roles
+    "role list", "role join", "role leave", "role add", "role remove",
+    # Social/User Directory
+    "who", "profile", "plan", "plans", "finger", "away", "page", "reply", "tell", "whisper", "whispers", "wall",
+    # Private Access (grouped)
+    "toggleaccess", "private create", "private set_category",
+    "private category", "private transfer",
+    "invite_server", "invite_channel", "uninvite_channel",
+    # Channel Management (grouped)
+    "channel require_key", "channel remove_key", "channel check", "channel join",
+    "channel exclude", "channel include", "channel list_excluded", "channel list_included",
+    "channel group_context",
+    "channel guide", "channel guide_generate",
+    # Keys (grouped)
+    "key grant", "key revoke", "key list", "key mine",
+    # Assets
+    "asset_upload", "asset_send", "asset_info",
+    # LLM (grouped)
+    "hush", "be", "llm reset", "llm stats", "llm history", "llm export",
+    "llm models", "llm models_search", "llm models_capabilities", "llm models_refresh", "llm upgrade",
+    # Reports (user)
+    "report", "report project", "report start", "report resume", "report preview",
+    "report pause", "report drafts", "report abandon", "report from-thread", "report labels", "report user",
+    "report suggest", "suggest", "feedback",
+    "reports", "reports list", "reports search",
+    "reports alerts", "reports export", "reports resolve",
+    # Report Admin (mod/admin)
+    "report_admin add_repo", "report_admin remove_repo", "report_admin list_repos",
+    "report_admin edit_repo", "report_admin caps",
+    "report_admin user_list", "report_admin user_view", "report_admin user_resolve",
+    # Memory (grouped)
+    "memory list", "memory delete", "memory export",
+    # Multi-LLM (grouped)
+    "multi_llm add", "multi_llm remove", "multi_llm list", "multi_llm guide",
+    "multi_llm channels", "multi_llm clear",
+    "multi_llm continue", "multi_llm stop", "personalities",
+    # Personality Management (grouped)
+    "personality create", "personality edit", "personality delete", "personality restore",
+    "personality show", "personality default", "personality select",
+    # Privacy (grouped)
+    "privacy info", "privacy export", "privacy delete", "privacy compliance",
+    # News (grouped)
+    "news view", "news edit", "news delete", "news list",
+    # Repository (grouped)
+    "repo", "repo index", "repo list", "repo remove", "repo status", "repo access", "repo audit",
+    # Alert API (user)
+    "alert_api register", "alert_api keys", "alert_api revoke", "alert_api test",
+    "alert_api history", "alert_api share", "alert_api unshare", "alert_api shares",
+    "alert_api subscriptions", "alert_api unsubscribe", "alert_api resubscribe", "alert_api config",
+    # Alert API Admin
+    "alert_api_admin list", "alert_api_admin revoke", "alert_api_admin stats",
+    # Data Admin
+    "data_admin guild_stats", "data_admin export_guild",
+    # Games/Misc
+    "fortune", "stats", "time", "motd", "roll", "eightball", "options", "chat_export",
+    # Admin Commands
+    "admin_restart", "admin_fast_restart", "admin_shutdown", "admin_resync_commands", "emulate",
+    "toolconfig", "relay",
+    # Semantic Search Admin (grouped)
+    "semantic status", "semantic reindex", "semantic toggle",
+    # Anti-Spam / Anti-Raid
+    "antispam status", "antispam enabled", "antispam channel",
+}
+
+# Commands available to regular users (non-admin/non-moderator)
+USER_COMMANDS: Set[str] = {
+    # General
+    "help", "help_inline", "ping", "search", "claude", "register", "context",
+    # BBS Features (grouped)
+    "bbs", "bbs location", "bbs where", "bbs post", "bbs leaders",
+    "bbs contest_list", "bbs contest_view", "bbs contest_progress", "bbs contest_standing",
+    "bbs badges", "bbs category", "bbs streaks",
+    # Polls & Voting (user participation)
+    "vote", "polls",
+    # Roles (self-service)
+    "role list", "role join", "role leave",
+    # Social/User Directory
+    "who", "profile", "plan", "plans", "finger", "away", "page", "reply", "tell", "whisper", "whispers",
+    # Private Access (grouped)
+    "toggleaccess", "private create", "invite_server", "channel join", "channel guide",
+    # Keys
+    "key list", "key mine",
+    # Assets (view only)
+    "asset_send", "asset_info",
+    # LLM/Personality
+    "hush", "be", "llm reset", "llm stats", "llm models", "llm models_search",
+    "llm models_capabilities", "personality show", "personality select",
+    # Reports (user submission and viewing)
+    "report", "report project", "report start", "report resume", "report preview",
+    "report pause", "report drafts", "report abandon", "report from-thread", "report labels", "report user",
+    "report suggest", "suggest", "feedback",
+    "reports", "reports list", "reports search",
+    # Memory (grouped)
+    "memory list", "memory delete", "memory export",
+    # Multi-LLM (user participation)
+    "multi_llm guide", "multi_llm list", "multi_llm channels",
+    "multi_llm continue", "multi_llm stop", "personalities",
+    # Privacy (grouped)
+    "privacy info", "privacy export", "privacy delete", "privacy compliance",
+    # News (grouped)
+    "news view",
+    # Repo (view only)
+    "repo", "repo list", "repo status",
+    # Alert API (user's own keys and shares)
+    "alert_api register", "alert_api keys", "alert_api revoke", "alert_api test",
+    "alert_api history", "alert_api share", "alert_api unshare", "alert_api shares",
+    "alert_api subscriptions", "alert_api unsubscribe", "alert_api resubscribe", "alert_api config",
+    # Games/Misc
+    "fortune", "stats", "time", "motd", "roll", "eightball", "quote", "options", "chat_export",
+}
+
+# Commands for moderators (includes all user commands)
+MODERATOR_COMMANDS: Set[str] = USER_COMMANDS | {
+    "private category", "invite_channel", "uninvite_channel",
+    "llm history", "llm export", "llm models_refresh", "llm upgrade",
+    "wall", "channel check",
+    # BBS Admin commands
+    "bbs_admin",
+    "bbs_admin contest_create", "bbs_admin contest_edit", "bbs_admin contest_end",
+    "bbs_admin contest_create_goal", "bbs_admin recurring_create",
+    "bbs_admin recurring_list", "bbs_admin recurring_delete",
+    # Channel management
+    "channel exclude", "channel include", "channel require_key", "channel remove_key",
+    "channel group_context",
+    # Polls (moderator management)
+    "poll create", "poll add_image", "poll remove_image", "poll publish",
+    "poll close", "poll delete", "poll results", "poll edit", "poll list",
+    # Reports (moderator review)
+    "reports alerts", "reports export",
+    "report_admin user_list", "report_admin user_view", "report_admin user_resolve",
+    # Assets (upload)
+    "asset_upload",
+    # Personality editing
+    "personality edit", "personality delete", "personality restore",
+    # Roles (management)
+    "role add", "role remove",
+    # Key management
+    "key grant", "key revoke",
+    # Repo moderation
+    "repo index",
+    # Permission testing
+    "emulate",
+    # Anti-Spam / Anti-Raid
+    "antispam status", "antispam enabled", "antispam channel",
+}
+
+# Commands for admins (includes all commands)
+ADMIN_COMMANDS: Set[str] = AVAILABLE_COMMANDS
+
+
+def filter_hallucinated_commands(content: str) -> str:
+    """Remove or mark hallucinated command references from LLM response.
+
+    Args:
+        content: The LLM-generated response text
+
+    Returns:
+        Filtered content with hallucinated commands removed or marked
+    """
+    # Pattern to match command-like syntax: /command or !command, optionally
+    # followed by a subcommand token (grouped commands like "/llm stats")
+    # Only match at word boundaries (start of line or after whitespace)
+    # Don't match slashes in URLs (after : or /)
+    pattern = (
+        r'(?<![:/])(?:^|(?<=\s))(?P<prefix>[/!`])'
+        r'(?P<cmd>[a-zA-Z_][a-zA-Z0-9_]*)'
+        r'(?: (?P<sub>[a-zA-Z_][a-zA-Z0-9_-]*))?'
+    )
+
+    def replace_invalid(match):
+        prefix = match.group('prefix')
+        cmd = match.group('cmd')
+        sub = match.group('sub')
+
+        # Skip if in code block (backtick)
+        if prefix == '`':
+            return match.group(0)
+
+        # Check grouped command first ("llm stats"), then the root alone
+        if sub and f"{cmd} {sub}".lower() in AVAILABLE_COMMANDS:
+            return match.group(0)
+        if cmd.lower() in AVAILABLE_COMMANDS:
+            return match.group(0)  # Keep valid commands
+
+        # Invalid command - remove the slash/exclamation prefix to neutralize it
+        return f"{cmd} {sub}" if sub else cmd
+
+    return re.sub(pattern, replace_invalid, content, flags=re.MULTILINE)
+
+
+def filter_unauthorized_commands(content: str, is_admin: bool = False, is_moderator: bool = False) -> str:
+    """Filter out admin/moderator commands from bot responses based on user permissions.
+
+    Args:
+        content: The LLM-generated response text
+        is_admin: Whether user has admin permissions
+        is_moderator: Whether user has moderator permissions
+
+    Returns:
+        Content with unauthorized commands and sentences mentioning them removed
+    """
+    forbidden = []
+
+    # Only forbid admin commands if user is not an admin
+    if not is_admin:
+        forbidden.extend([
+            "personality create", "personality edit", "personality delete", "personality restore",
+            "personality default",
+            "key grant", "key revoke", "asset_upload",
+            "private set_category", "private transfer", "multi_llm add", "multi_llm remove",
+            "multi_llm channels", "multi_llm clear", "news edit", "news delete", "news list",
+            "channel list_excluded", "channel list_included", "channel guide_generate",
+            "repo remove", "repo access", "repo audit",
+            "admin_restart", "admin_fast_restart", "admin_shutdown", "admin_resync_commands",
+        ])
+
+    # Only forbid moderator commands if user is not a moderator or admin
+    if not is_moderator and not is_admin:
+        forbidden.extend([
+            "llm history", "llm export", "llm upgrade",
+            "private category", "invite_channel", "uninvite_channel",
+            "wall", "channel check", "channel exclude", "channel include",
+            "channel require_key", "channel remove_key", "channel group_context", "repo index",
+        ])
+
+    if not forbidden:
+        return content
+
+    # Split content into lines
+    lines = content.split('\n')
+    filtered_lines = []
+
+    for line in lines:
+        # Check if this line mentions any forbidden command (with or without slash)
+        line_lower = line.lower()
+        contains_forbidden = False
+
+        for cmd in forbidden:
+            # Check for /command or just command name
+            if f"/{cmd}" in line_lower or f" {cmd}" in line_lower or f"`{cmd}" in line_lower:
+                contains_forbidden = True
+                break
+
+        # Only keep lines that don't mention forbidden commands
+        if not contains_forbidden:
+            filtered_lines.append(line)
+        else:
+            # Log what we filtered out for debugging
+            import logging
+            log = logging.getLogger("discord")
+            log.debug(f"Filtered out line mentioning forbidden command: {line[:100]}")
+
+    # Rejoin the filtered lines
+    filtered_content = '\n'.join(filtered_lines)
+
+    # Clean up any resulting double newlines or trailing whitespace
+    filtered_content = re.sub(r'\n{3,}', '\n\n', filtered_content)
+    filtered_content = filtered_content.strip()
+
+    return filtered_content
+
+
+def get_command_list_for_prompt(is_admin: bool = False, is_moderator: bool = False) -> str:
+    """Generate comma-separated list of valid commands for system prompt based on permissions.
+
+    Args:
+        is_admin: Whether user has admin permissions
+        is_moderator: Whether user has moderator permissions
+
+    Returns:
+        Comma-separated list of commands appropriate for the user's permission level
+    """
+    if is_admin:
+        commands = ADMIN_COMMANDS
+    elif is_moderator:
+        commands = MODERATOR_COMMANDS
+    else:
+        commands = USER_COMMANDS
+
+    sorted_commands = sorted(commands)
+    return ", ".join(f"/{cmd}" for cmd in sorted_commands)
+
+
+def get_command_awareness_prompt(is_admin: bool = False, is_moderator: bool = False) -> str:
+    """Generate command awareness prompt filtered by user permissions.
+
+    Args:
+        is_admin: Whether user has admin permissions
+        is_moderator: Whether user has moderator permissions
+
+    Returns:
+        Command awareness prompt with only commands the user can access
+    """
+    # Get command list based on permissions
+    if is_admin:
+        # Admins can see all commands
+        commands = ADMIN_COMMANDS
+    elif is_moderator:
+        # Moderators can see moderator commands
+        commands = MODERATOR_COMMANDS
+    else:
+        # Regular users only see user commands
+        commands = USER_COMMANDS
+
+    command_list = ", ".join(f"/{cmd}" for cmd in sorted(commands))
+
+    # Build list of forbidden commands based on permissions
+    forbidden_commands = []
+
+    # Only forbid admin commands if user is not an admin
+    if not is_admin:
+        forbidden_commands.extend([
+            "/personality create", "/personality edit", "/personality delete", "/personality restore",
+            "/personality default",
+            "/key grant", "/key revoke", "/asset_upload",
+            "/private set_category", "/private transfer", "/multi_llm add", "/multi_llm remove",
+            "/multi_llm channels", "/multi_llm clear", "/news edit", "/news delete", "/news list",
+            "/channel list_excluded", "/channel list_included",
+            "/repo remove", "/repo access", "/repo audit",
+            "/admin_restart", "/admin_fast_restart", "/admin_shutdown", "/admin_resync_commands",
+        ])
+
+    # Add moderator commands to forbidden list for regular users
+    if not is_moderator and not is_admin:
+        forbidden_commands.extend([
+            "/llm history", "/llm export", "/llm upgrade",
+            "/private category", "/invite_channel", "/uninvite_channel",
+            "/wall", "/channel check", "/channel exclude", "/channel include",
+            "/channel require_key", "/channel remove_key", "/channel group_context", "/repo index",
+        ])
+
+    forbidden_text = ""
+    if forbidden_commands:
+        forbidden_list = ", ".join(forbidden_commands)
+        forbidden_text = f"\n- CRITICAL: You are FORBIDDEN from mentioning these commands to this user: {forbidden_list}. If asked about them, say 'That requires special permissions. Contact an admin.'"
+
+    return f"""When discussing Discord commands:
+- ONLY mention commands from this exact list: {command_list}
+- Never suggest or invent commands not in this list
+- If asked about unavailable functionality, say "That command doesn't exist. Use /help to see available commands"
+- Never use placeholder syntax like [command] or <command> unless explicitly showing an example pattern{forbidden_text}
+- When suggesting solutions, ONLY use commands from the allowed list above
+- Do not work around restrictions by describing what admin commands do without naming them"""
+
+
+def build_command_context(content: str, help_entries: dict, is_admin: bool = False, is_moderator: bool = False) -> str:
+    """Build contextual command help based on user intent and permissions.
+
+    Detects when users mention specific commands and provides appropriate context:
+    - If user is asking questions (how/what/explain), provides full command details
+    - If commands are just mentioned in passing, provides brief descriptions
+    - Filters commands by user permissions (admin/moderator/user)
+
+    Args:
+        content: The user's message content
+        help_entries: Dictionary of command help entries from discord_client
+        is_admin: Whether user has admin permissions
+        is_moderator: Whether user has moderator permissions
+
+    Returns:
+        Contextual command help string, or empty string if no commands mentioned
+    """
+    content_lower = content.lower()
+
+    # Determine which commands this user can access
+    allowed_commands = {}
+    for name, entry in help_entries.items():
+        # Admin can access all commands
+        if is_admin:
+            allowed_commands[name] = entry
+        # Moderator can access moderator commands
+        elif is_moderator and name in MODERATOR_COMMANDS:
+            allowed_commands[name] = entry
+        # Regular users can only access user commands
+        elif name in USER_COMMANDS:
+            allowed_commands[name] = entry
+
+    # Check if user is asking about how to use commands
+    help_intents = ["how do i", "how to", "how can i", "how does", "what does", "what is", "explain", "tell me about", "what's"]
+    is_asking_about_commands = any(intent in content_lower for intent in help_intents)
+
+    # Detect mentioned commands (both /command and "command" patterns)
+    mentioned = []
+    for cmd_name in allowed_commands.keys():
+        # Match patterns: /command, " command ", "command " (at start), " command" (at end)
+        patterns = [
+            f"/{cmd_name}",  # Explicit command syntax
+            f" {cmd_name} ",  # Surrounded by spaces
+            f" {cmd_name}?",  # End with question mark
+            f" {cmd_name}.",  # End with period
+        ]
+        # Also check if message starts with command name
+        if content_lower.startswith(f"{cmd_name} ") or content_lower.startswith(f"{cmd_name}?"):
+            mentioned.append(cmd_name)
+        elif any(pattern in f" {content_lower} " for pattern in patterns):
+            mentioned.append(cmd_name)
+
+    if not mentioned:
+        return ""  # No commands mentioned, base awareness already in system prompt
+
+    # Build context based on intent
+    context_parts = []
+
+    if is_asking_about_commands and mentioned:
+        # User is explicitly asking - provide full details
+        context_parts.append("📋 **Command Reference:**")
+        for cmd_name in mentioned[:3]:  # Limit to 3 to avoid token bloat
+            entry = allowed_commands[cmd_name]
+            context_parts.append(
+                f"\n**/{cmd_name}**: {entry['description']}\n{entry['long']}"
+            )
+            if entry.get('usages'):
+                context_parts.append(f"**Usage**: {', '.join(entry['usages'])}")
+    else:
+        # Commands just mentioned in passing - brief reminder
+        context_parts.append("💡 **Quick Reference**: ")
+        brief_refs = []
+        for cmd_name in mentioned[:5]:  # More lenient limit for brief descriptions
+            entry = allowed_commands[cmd_name]
+            brief_refs.append(f"/{cmd_name} - {entry['description']}")
+        context_parts.append("; ".join(brief_refs))
+
+    return "\n".join(context_parts)
