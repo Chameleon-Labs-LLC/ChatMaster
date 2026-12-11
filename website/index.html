@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>ChatMaster</title>
-<meta name="claude:search" content="Home page for ChatMaster, an open-source Discord bot with retro BBS commands, private channels and a multi-personality AI chatbot. Tabs hold the features, a searchable reference of every command, and setup steps. A dark cyberpunk wireframe 3D grid world drifts behind the text, and an explore mode lets you fly through it with mouse, keyboard or touch. Links to the GitHub repository, the Chameleon Labs website and Discord.">
+<meta name="claude:search" content="Home page for ChatMaster, an open-source Discord bot with retro BBS commands, private channels and a multi-personality AI chatbot. Tabs hold the features, a searchable reference of every command, the feature guides, and setup steps. A dark cyberpunk wireframe 3D grid world drifts behind the text, and an explore mode lets you fly through it with mouse, keyboard or touch. Links to the GitHub repository, the Chameleon Labs website and Discord.">
 <meta name="description" content="ChatMaster is an open-source Discord bot that combines retro BBS features, private channels, and an AI chatbot with multiple personalities.">
 <meta name="theme-color" content="#060818">
 <meta property="og:title" content="ChatMaster">
@@ -182,6 +182,21 @@ pre .c{color:#7f9aa6}
 .cmd .note{font:13px var(--mono);color:var(--muted)}
 .none{color:var(--muted);font-family:var(--mono);margin:24px 0 0}
 
+/* guides */
+.guide{margin-top:22px;border-top:1px solid var(--line)}
+.guide h3{font-size:22px;margin:30px 0 10px;color:var(--cyan)}
+.guide h4{font:700 18px/1.3 var(--mono);margin:26px 0 8px;color:var(--sun)}
+.guide h5,.guide h6{font:700 16px/1.3 var(--mono);margin:20px 0 6px;color:var(--violet)}
+.guide hr{border:0;border-top:1px dashed rgba(169,139,255,.25);margin:26px 0}
+.guide pre{margin:12px 0;white-space:pre-wrap;overflow-wrap:anywhere}
+.guide blockquote{margin:14px 0;padding:2px 16px;border-left:3px solid var(--magenta);background:rgba(255,45,160,.07)}
+.guide em{color:var(--muted)}
+.tbl{overflow-x:auto;margin:12px 0}
+.guide table{border-collapse:collapse;width:100%;font-size:15.5px}
+.guide th,.guide td{text-align:left;vertical-align:top;padding:8px 12px;border:1px solid rgba(169,139,255,.28)}
+.guide th{font:700 14px var(--mono);color:var(--cyan);background:rgba(9,254,251,.07)}
+.guide-nav{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;margin:28px 0 0}
+
 /* join */
 .join{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:14px}
 .join a{display:block;text-decoration:none;border:1px solid var(--c);padding:18px;border-radius:2px;background:rgba(12,16,44,.7);color:var(--text);transition:box-shadow .15s,background .15s}
@@ -229,6 +244,8 @@ footer p{margin:4px 0}
   .brand{padding-bottom:0}
   .cmd summary{grid-template-columns:1fr auto}
   .cmd .nm{grid-row:1;white-space:normal}
+  .guide table{font-size:14px}
+  .guide th,.guide td{padding:6px 8px}
   .cmd .lv{grid-row:1;grid-column:2;justify-self:end}
   .cmd .ds{grid-row:2;grid-column:1/-1}
 }
@@ -247,6 +264,7 @@ footer p{margin:4px 0}
       <button type="button" role="tab" id="tab-home" data-tab="home" aria-controls="home" aria-selected="true">Home</button>
       <button type="button" role="tab" id="tab-features" data-tab="features" aria-controls="features" aria-selected="false" tabindex="-1">Features</button>
       <button type="button" role="tab" id="tab-commands" data-tab="commands" aria-controls="commands" aria-selected="false" tabindex="-1">Commands</button>
+      <button type="button" role="tab" id="tab-guides" data-tab="guides" aria-controls="guides" aria-selected="false" tabindex="-1">Guides</button>
       <button type="button" role="tab" id="tab-quick-start" data-tab="quick-start" aria-controls="quick-start" aria-selected="false" tabindex="-1">Quick start</button>
       <button type="button" class="go" data-explore>Explore the grid</button>
     </div>
@@ -363,6 +381,17 @@ footer p{margin:4px 0}
     </div>
   </div>
 
+  <div class="panel" id="guides" role="tabpanel" aria-labelledby="tab-guides" tabindex="-1">
+    <div class="frame">
+      <p class="tag">Read the manual</p>
+      <h2 id="guide-title">Feature guides</h2>
+      <p class="sub" id="guide-blurb">Step-by-step guides for every part of the bot, written for members and admins. They ship with the repository too.</p>
+      <div class="chips" role="group" aria-label="Choose a guide" id="guide-list"></div>
+      <article class="prose guide" id="guide-body"><noscript><p class="none">The guides need JavaScript here. The same text is in the repository under Docs/Features.</p></noscript></article>
+      <p class="guide-nav"><button class="btn" type="button" id="guide-prev">Previous guide</button><button class="btn" type="button" id="guide-next">Next guide</button></p>
+    </div>
+  </div>
+
   <div class="panel" id="quick-start" role="tabpanel" aria-labelledby="tab-quick-start" tabindex="-1">
     <div class="frame prose">
       <p class="tag">Log on</p>
@@ -433,6 +462,7 @@ python main.py --scope guild   <span class="c"># or override it: guild | global<
 </div>
 
 <script src="help-data.js"></script>
+<script src="guides-data.js"></script>
 <script>
 (() => {
   'use strict';
@@ -778,6 +808,34 @@ python main.py --scope guild   <span class="c"># or override it: guild | global<
   q.addEventListener('input', filterHelp); catSel.addEventListener('change', filterHelp);
   const lvBtns = [...document.querySelectorAll('#levels button')];
   lvBtns.forEach(b => b.addEventListener('click', () => { level = +b.dataset.lv; lvBtns.forEach(x => x.setAttribute('aria-pressed', String(x === b))); filterHelp(); }));
+
+  /* ---------- feature guides ---------- */
+  const GUIDES = window.CM_GUIDES || [];
+  const gList = $('guide-list'), gBody = $('guide-body');
+  let gIdx = 0;
+  function showGuide(i, scroll) {
+    if (!GUIDES.length) return;
+    gIdx = (i + GUIDES.length) % GUIDES.length;
+    const g = GUIDES[gIdx];
+    $('guide-title').textContent = g.h; $('guide-blurb').textContent = g.d;
+    gBody.innerHTML = g.html;   // generated from Docs/Features by Scripts/build_website_help.py
+    [...gList.children].forEach((b, n) => b.setAttribute('aria-pressed', String(n === gIdx)));
+    store.set('cm-guide', g.id);
+    if (scroll) { window.scrollTo(0, 0); sY = 0; pend = 0; }
+  }
+  if (GUIDES.length) {
+    GUIDES.forEach((g, n) => { const b = el('button', '', g.t); b.type = 'button'; b.setAttribute('aria-pressed', 'false'); b.addEventListener('click', () => showGuide(n)); gList.append(b); });
+    $('guide-prev').addEventListener('click', () => showGuide(gIdx - 1, true));
+    $('guide-next').addEventListener('click', () => showGuide(gIdx + 1, true));
+    gBody.addEventListener('click', (ev) => {
+      const a = ev.target.closest('a[data-guide]'); if (!a) return;
+      ev.preventDefault(); showGuide(GUIDES.findIndex(g => g.id === a.dataset.guide), true);
+    });
+    showGuide(Math.max(0, GUIDES.findIndex(g => g.id === store.get('cm-guide'))));
+  } else {
+    gBody.append(el('p', 'none', 'The guide data (guides-data.js) did not load. Run python Scripts/build_website_help.py to create it.'));
+    document.querySelector('.guide-nav').hidden = true;
+  }
 
   /* ---------- the logo ---------- */
   const bot = $('bot');
