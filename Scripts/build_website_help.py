@@ -99,10 +99,15 @@ def _inline(text: str, guide_ids: set[str]) -> str:
             target = REPO_BLOB + (GUIDES_DIR / target).resolve().relative_to(project_root).as_posix()
         return hold(f'<a href="{html.escape(target)}">') + label + hold("</a>")
 
+    def bare_link(match: re.Match) -> str:
+        # The text is escaped with quote=False, so quotes still need escaping for the attribute.
+        url = html.escape(html.unescape(match.group(1)), quote=True)
+        return hold(f'<a href="{url}">{url}</a>')
+
     text = html.escape(text, quote=False)
     text = re.sub(r"`([^`]+)`", lambda m: hold(f"<code>{m.group(1)}</code>"), text)
     text = re.sub(r"\[([^\]]+)\]\(([^)\s]+)\)", link, text)
-    text = re.sub(r"(?<![\w\x00/\"])(https?://[^\s<)*]+[^\s<)*.,])", lambda m: hold(f'<a href="{m.group(1)}">{m.group(1)}</a>'), text)
+    text = re.sub(r"(?<![\w\x00/\"])(https?://[^\s<)*]+[^\s<)*.,])", bare_link, text)
     text = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", text)
     text = re.sub(r"(?<![\w*])\*(?!\s)(.+?)(?<!\s)\*(?![\w*])", r"<em>\1</em>", text)
     while "\x00" in text:
