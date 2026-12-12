@@ -10,9 +10,12 @@ private channels, and multi-provider LLM chat. It runs headless on a server.
   separate data; `llm_sessions`, `llm_messages`, `bot_interactions`,
   `memories`, `user_preferences` use `scope_id` (equivalent to guild_id);
   channel-keyed tables are inherently guild-scoped. Every new table and query
-  must preserve that isolation. One deliberate exception: `feedback_outbox`
+  must preserve that isolation. Two deliberate exceptions: `feedback_outbox`
   (`guild_id` is nullable — DM feedback has none; the rate-limit and
-  duplicate-guard queries are deliberately keyed per `user_id` across guilds).
+  duplicate-guard queries are deliberately keyed per `user_id` across guilds),
+  and `Storage.report_repo_protected_anywhere`, a yes/no read across guilds
+  that keeps DM and fallback reports out of a repository another server
+  protects (`Docs/Instructions/db-schema.md`).
 - Do not commit real tokens, guild/role IDs, or `.env`. Use environment
   variables locally.
 - NEVER include API keys, secrets, config values, or internal code in

@@ -57,7 +57,11 @@ A report target can be marked public. Reports to it may then be posted on GitHub
 
 Without a working decision model (not configured, or its key missing) a public target files every report privately.
 
-The bot never sends a full report to a repository that has a private repository configured for it. A target with no private repository files full reports into its main repository, so its main repository must be private. A private repository is binding whatever the public flag says: with `public: false` and a `private_repo`, every report goes, in full, to the private repository. When several targets (server projects or the `github_issues` fallback) name the same repository, a private repository configured for any of them applies to all of them.
+The bot never sends a full report to a repository that has a private repository configured for it in the same server. A target with no private repository files full reports into its main repository, so its main repository must be private. A private repository is binding whatever the public flag says: with `public: false` and a `private_repo`, every report goes, in full, to the private repository. Within one server, when several projects (or that server's reports that fall back to `github_issues`) name the same repository, a private repository configured for any of them applies to all of them; it never applies in another server.
+
+Direct messages, and servers that have no report project of their own for a report, use `github_issues`. They never inherit another server's private repository: if any server marks the `github_issues` repository public or gives it a private repository, a full report from a direct message or such a server is saved and not posted to GitHub (reason `target_protected_elsewhere`). So when the `github_issues` repository is public, set `private_repo` in `github_issues:` itself; full reports then go there.
+
+A `private_repo` that is set but unusable (not in owner/name form, or the same repository as `repo`, ignoring case) never means "no private repository": reports to that target are saved and not posted to GitHub (reason `private_repo_invalid`) until it is fixed.
 
 ### Before rolling back
 
@@ -74,10 +78,11 @@ Older versions of the bot ignore both `public` and `private_repo`: they file ful
 
 ### What the bot logs at startup and in use
 
-- `github_issues.public` set without a usable `private_repo` (blank, or the same as `repo`): an ERROR naming the repository. Reports to it are saved and not posted to GitHub until this is fixed.
+- `github_issues.private_repo` set but unusable (not owner/name, or the same as `repo`), whatever `public` says: an ERROR naming the repository. Reports to it are saved and not posted to GitHub until this is fixed.
+- `github_issues.public` set with a blank `private_repo`: an ERROR naming the repository. Reports to it are saved and not posted to GitHub until this is fixed.
 - `github_issues.public` set with no decision model, or one without its key: a WARNING, "public report target configured without a decision model". Every report files privately.
 - `public_max_probability` outside (0, 1] or not a number: an ERROR; reports file privately.
-- Once the bot is ready, the fallback target's private repository is checked against GitHub: an ERROR if it is public (or has no token), a WARNING if GitHub could not be reached. Server targets are not checked at startup: each filing re-checks its private repository, and if it is public or cannot be confirmed private nothing is filed on GitHub and the report stays saved.
+- Once the bot is ready, the fallback target's private repository, whenever one is set (whatever `public` says), is checked against GitHub: an ERROR if it is public (or has no token), a WARNING if GitHub could not be reached. Server targets are not checked at startup: each filing re-checks its private repository, and if it is public or cannot be confirmed private nothing is filed on GitHub and the report stays saved.
 - The first time a public server target is used while no decision model works, one WARNING for that server and project per process, not per report.
 
 ### What leaves the bot

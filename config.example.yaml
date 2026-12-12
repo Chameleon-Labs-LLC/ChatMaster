@@ -306,7 +306,12 @@ report_automation:
 # a usable private_repo files nothing on GitHub (the report is only saved).
 # A private_repo is binding whatever public says: with public: false, every
 # report goes, in full, to private_repo. Without a private_repo, full reports go
-# to repo, so repo must then be a private repository.
+# to repo, so repo must then be a private repository. A private_repo that is set
+# but unusable (not owner/name, or the same as repo) files nothing on GitHub.
+# DMs and servers with no project of their own use this block and never inherit
+# another server's private repository: if any server marks repo public or gives
+# it a private repository, set private_repo here too, or those reports are saved
+# and not posted.
 # Before running an older version of the bot (it ignores public and
 # private_repo): set repo to the private repository (or enabled: false) and
 # remove public and private_repo.

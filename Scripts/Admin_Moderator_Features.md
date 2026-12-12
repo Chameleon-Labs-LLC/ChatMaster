@@ -226,7 +226,8 @@
 - Admin only. Mark a project public so reports may be posted there in redacted form after the reporter agrees; everything else goes to the private repository. `public:True` needs a `private_repo` (given now or already stored) that differs from the repo, ignoring case.
 - Both repositories are checked against GitHub before anything is saved: the repo must be public and the private repo must be private. A refusal names the repository and the failed check, and nothing is stored. Setting `private_repo` without `public:True` is allowed, and the private repo is still checked.
 - `public:False` stops redacted public posting and keeps the private repo, so every report then goes, in full, to the private repo. `private_repo:none` clears it, and is refused while the project is public; once it is cleared, full reports go to the main repo again, so clear it only if the main repo is private.
-- The bot never sends a full report to a repository that has a private repository configured for it. A project with no private repository files full reports into its main repository, so that repository must be private.
+- The bot never sends a full report to a repository that has a private repository configured for it in the same server. A project with no private repository files full reports into its main repository, so that repository must be private.
+- Direct messages, and servers with no project of their own for a report, use the bot's `github_issues` settings and never inherit another server's private repository: if any server has marked that repository public or given it a private repository, such a report is saved and not posted to GitHub.
 - Without a working decision model (the `decision_model:` settings and the `TYPESAFE_API_KEY` environment variable) every report to a public project files privately.
 
 ---
