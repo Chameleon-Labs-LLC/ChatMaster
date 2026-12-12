@@ -8,7 +8,7 @@ import time
 import hashlib
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Any, Dict, Tuple, List, Optional
+from typing import Any, Dict, Tuple, List, NamedTuple, Optional
 from datetime import datetime, timezone
 from types import SimpleNamespace
 import random
@@ -153,18 +153,35 @@ def _normalised_report_target(repo: str, public: bool, private_repo: str | None)
     return ReportTarget(repo=repo, public=bool(public), private_repo=private_repo)
 
 
-# Replies to an interview Submit press that left the draft open.
+# Replies to an interview Submit press that left the draft open. The Submit
+# button expires after 5 minutes, and the consent question can outlast it.
+# `/report preview` shows the draft without a button; `/report resume` says
+# where the report conversation is, and saying "done" there shows a new
+# preview with a Submit button.
+_RESUBMIT_HINT = (
+    "If the Submit button has expired, use `/report resume` and say `done` in your "
+    "report conversation for a new one."
+)
 INTERVIEW_KEPT_OPEN_NOTE = (
-    "Nothing was submitted. Your draft is still open: edit it, or submit it again when you are ready."
+    "Nothing was submitted. Your draft is still open: edit it, or press Submit again "
+    "when you are ready. " + _RESUBMIT_HINT
 )
 INTERVIEW_DRAFT_CHANGED_NOTE = (
     "Your draft changed while you were deciding, so nothing was submitted. "
-    "It is still open: please submit it again."
+    "It is still open: please press Submit again. " + _RESUBMIT_HINT
+)
+INTERVIEW_NOT_SUBMITTED_NOTE = (
+    "⚠️ Your report could not be submitted right now. Nothing was saved and your draft "
+    "is still open: please try again shortly. " + _RESUBMIT_HINT
 )
 INTERVIEW_SUBMIT_PENDING_NOTE = "ℹ️ This draft is already being submitted."
-INTERVIEW_DRAFT_STILL_OPEN = frozenset({
-    INTERVIEW_KEPT_OPEN_NOTE, INTERVIEW_DRAFT_CHANGED_NOTE, INTERVIEW_SUBMIT_PENDING_NOTE,
-})
+
+
+class InterviewSubmitResult(NamedTuple):
+    """What an interview Submit press did."""
+
+    message: str  # the reply to the reporter
+    draft_open: bool  # True: nothing was submitted and the Submit button stays live
 
 
 # Bot IDs allowed to interact with ChatMaster (bypass the on_message bot filter).
@@ -693,6 +710,8 @@ class BBSBot(commands.Bot):
             is_exempt=self._spam_detector_is_exempt,
         )
         self._spam_exempt_ids: set[int] = set()
+        # Interview drafts whose Submit press is being handled (one at a time)
+        self._pending_interview_submits: set[int] = set()
         # LLM client (optional; chatbot disabled if missing or failing to import)
         self.llm_client: LLMClient | None = None
         self.llm_classifier: LLMClassifier | None = None
@@ -3594,7 +3613,7 @@ class BBSBot(commands.Bot):
                             result += f"\n📝 Category: {_category.capitalize()}"
                         if cap_notice:
                             result += f"\n{cap_notice}"
-                        filing_note = chat_note or github_filing_note(
+                        filing_note = None if chat_note else github_filing_note(
                             wanted=_category in _categories,
                             configured=bool(repo_client and repo_client.is_configured),
                             github_url=github_url,
@@ -3606,6 +3625,8 @@ class BBSBot(commands.Bot):
                             result += f"\n{filing_note}"
                         if _attachments:
                             result += f"\n📎 {len(_attachments)} attachment(s) included"
+                        if chat_note:
+                            result += f"\n{chat_note}"
 
                         log.info(f"Report created via AI confirmation: #{report_id} for {_repo_name} by {_user} with {len(_attachments)} attachments")
 
@@ -3825,7 +3846,7 @@ class BBSBot(commands.Bot):
             result += f"\n📝 Category: {category.capitalize()}"
         if cap_notice:
             result += f"\n{cap_notice}"
-        filing_note = chat_note or github_filing_note(
+        filing_note = None if chat_note else github_filing_note(
             wanted=category in categories,
             configured=bool(repo_client and repo_client.is_configured),
             github_url=github_url,
@@ -3837,6 +3858,8 @@ class BBSBot(commands.Bot):
             result += f"\n{filing_note}"
         if valid_attachments:
             result += f"\n📎 {len(valid_attachments)} attachment(s) included"
+        if chat_note:
+            result += f"\n{chat_note}"
 
         creation_method = "quick report" if skip_confirmation else "AI fallback (no confirmation)"
         log.info(f"Report created via {creation_method}: #{report_id} for {repo_name} by {user} with {len(valid_attachments)} attachments")
@@ -5581,8 +5604,8 @@ class BBSBot(commands.Bot):
                 async def submit_btn(self, itx: discord.Interaction, button: discord.ui.Button):
                     await itx.response.defer(ephemeral=True)
                     result = await _self._submit_interview_with_consent(itx, self.draft)
-                    await itx.followup.send(result, ephemeral=True)
-                    if result not in INTERVIEW_DRAFT_STILL_OPEN:
+                    await itx.followup.send(result.message, ephemeral=True)
+                    if not result.draft_open:
                         self.stop()
 
                 @discord.ui.button(label="Keep editing (interview)", style=discord.ButtonStyle.blurple, emoji="✏️")
@@ -19606,8 +19629,8 @@ class BBSBot(commands.Bot):
             async def submit_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
                 await interaction.response.defer()
                 result = await _self._submit_interview_with_consent(interaction, _draft)
-                await interaction.followup.send(result, ephemeral=True)
-                if result not in INTERVIEW_DRAFT_STILL_OPEN:
+                await interaction.followup.send(result.message, ephemeral=True)
+                if not result.draft_open:
                     self.stop()
 
             @discord.ui.button(label="Edit", style=discord.ButtonStyle.secondary, emoji="✏️")
@@ -19650,76 +19673,94 @@ class BBSBot(commands.Bot):
         self,
         interaction: discord.Interaction,
         draft: dict,
-    ) -> str:
+    ) -> InterviewSubmitResult:
         """Submit an interview draft from a Submit button press.
 
         ``interaction`` is that press. The decision runs first, before any
         report row exists or the draft is claimed; when the report may be
         filed publicly, the reporter is asked through this interaction.
-        Cancel, no answer, or a draft edited while they decided submits
-        nothing and leaves the draft open, so a restart during the wait
-        loses nothing. Both Submit views call this.
+        Cancel, no answer, a draft edited while they decided, or a failure
+        while deciding submits nothing and leaves the draft open, so a
+        restart during the wait loses nothing. Both Submit views call this.
+
+        On a target marked public, the draft as stored at the press is what
+        is screened, shown and filed: the view's copy may predate edits made
+        since (for example after an earlier Cancel). Otherwise the view's
+        copy is filed, as before.
         """
         from app.github_issues import GitHubIssueClient
 
         if str(draft.get("user_id")) != str(interaction.user.id):
-            return "❌ Only the person who started this report can submit it."
-        pending = getattr(self, "_pending_interview_submits", None)
-        if pending is None:
-            pending = self._pending_interview_submits = set()
+            return InterviewSubmitResult(
+                "❌ Only the person who started this report can submit it.", False,
+            )
+        pending = self._pending_interview_submits
         if draft["id"] in pending:
-            return INTERVIEW_SUBMIT_PENDING_NOTE
+            return InterviewSubmitResult(INTERVIEW_SUBMIT_PENDING_NOTE, True)
         pending.add(draft["id"])
         try:
             decision = None
-            project = draft.get("project")
-            repo_config = (
-                await self.storage.get_report_repo(draft["guild_id"], project) if project else None
-            )
-            if (repo_config and repo_config[4]
-                    and GitHubIssueClient(repo=repo_config[2]).is_configured):
-                before = await self.storage.get_report_draft(draft["id"])
-                if before is None or before.get("status") != "active":
-                    return "ℹ️ This report draft was already submitted or closed."
-                target = await self._report_target(draft["guild_id"], project, row=repo_config)
-                from_thread, has_attachment = self._interview_draft_flags(draft, before)
-                ref = f"draft {draft['id']}"
-                visibility, reason, probabilities = await self._decide_report(
-                    interaction,
-                    target=target,
-                    text=screening_text_for_draft(draft),
-                    title=draft.get("title") or "Untitled Report",
-                    category=draft.get("category") or "other",
-                    public_body=build_public_body_for_draft(report_id=None, draft=draft),
-                    extra_labels=None,
-                    reporter_choice=None,
-                    has_attachment=has_attachment,
-                    from_dm=interaction.guild is None,
-                    from_thread=from_thread,
-                    ref=ref,
+            try:
+                project = draft.get("project")
+                repo_config = (
+                    await self.storage.get_report_repo(draft["guild_id"], project) if project else None
                 )
-                if visibility is None:
-                    log.info(
-                        "Report %s visibility decision: not submitted (consent_declined), "
-                        "probabilities=%s", ref, probabilities,
+                if (repo_config and repo_config[4]
+                        and GitHubIssueClient(repo=repo_config[2]).is_configured):
+                    before = await self.storage.get_report_draft(draft["id"])
+                    if before is None or before.get("status") != "active":
+                        return InterviewSubmitResult(
+                            "ℹ️ This report draft was already submitted or closed.", False,
+                        )
+                    target = await self._report_target(draft["guild_id"], project, row=repo_config)
+                    from_thread, has_attachment = self._interview_draft_flags(draft, before)
+                    if target.public:
+                        draft = dict(before, from_thread=from_thread)
+                    ref = f"draft {draft['id']}"
+                    visibility, reason, probabilities = await self._decide_report(
+                        interaction,
+                        target=target,
+                        text=screening_text_for_draft(draft),
+                        title=draft.get("title") or "Untitled Report",
+                        category=draft.get("category") or "other",
+                        public_body=build_public_body_for_draft(report_id=None, draft=draft),
+                        extra_labels=None,
+                        reporter_choice=None,
+                        has_attachment=has_attachment,
+                        from_dm=interaction.guild is None,
+                        from_thread=from_thread,
+                        ref=ref,
                     )
-                    return INTERVIEW_KEPT_OPEN_NOTE
-                # These reasons mean the reporter was asked (reporter_choice
-                # comes only from the consent step here).
-                if reason in ("consented", "reporter_choice"):
-                    after = await self.storage.get_report_draft(draft["id"])
-                    if (after is None
-                            or screening_text_for_draft(after) != screening_text_for_draft(before)
-                            or after.get("title") != before.get("title")):
+                    if visibility is None:
                         log.info(
-                            "Report %s visibility decision: not submitted (draft_changed), "
+                            "Report %s visibility decision: not submitted (consent_declined), "
                             "probabilities=%s", ref, probabilities,
                         )
-                        return INTERVIEW_DRAFT_CHANGED_NOTE
-                decision = (target, visibility, reason, probabilities)
-            return await self._submit_interview_draft(
+                        return InterviewSubmitResult(INTERVIEW_KEPT_OPEN_NOTE, True)
+                    # These reasons mean the reporter was asked (reporter_choice
+                    # comes only from the consent step here).
+                    if reason in ("consented", "reporter_choice"):
+                        after = await self.storage.get_report_draft(draft["id"])
+                        if after is None or any(
+                            after.get(key) != before.get(key) for key in ("title", "attachments")
+                        ) or screening_text_for_draft(after) != screening_text_for_draft(before):
+                            log.info(
+                                "Report %s visibility decision: not submitted (draft_changed), "
+                                "probabilities=%s", ref, probabilities,
+                            )
+                            return InterviewSubmitResult(INTERVIEW_DRAFT_CHANGED_NOTE, True)
+                    decision = (target, visibility, reason, probabilities)
+            except Exception:
+                # Nothing is saved or claimed yet: leave the draft open.
+                log.error(
+                    "Could not decide where interview draft %s goes; nothing submitted",
+                    draft["id"], exc_info=True,
+                )
+                return InterviewSubmitResult(INTERVIEW_NOT_SUBMITTED_NOTE, True)
+            message = await self._submit_interview_draft(
                 draft, interaction.user, channel=interaction.channel, decision=decision,
             )
+            return InterviewSubmitResult(message, False)
         finally:
             pending.discard(draft["id"])
 

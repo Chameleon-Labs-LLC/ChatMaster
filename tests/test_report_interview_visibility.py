@@ -116,6 +116,7 @@ def _command(group, name):
 
 _INSTANCE_ATTRS = (
     "_notify_admins_mods_report", "get_guild", "_log_chat_report_notification",
+    "_pending_interview_submits",
 )
 
 
@@ -145,6 +146,7 @@ async def env(tmp_path, monkeypatch):
     bot.cfg = SimpleNamespace(github_issues=None, llm=SimpleNamespace(admin_user_ids=[]))
     bot.conversation_router = ConversationRouter()
     bot._sessions = {}
+    bot._pending_interview_submits = set()  # BBSBot.__init__ does not run here
     bot._notify_admins_mods_report = AsyncMock()
     bot._log_chat_report_notification = AsyncMock()
     bot.get_guild = lambda gid: GUILD_OBJ if gid == GUILD else None
@@ -186,14 +188,44 @@ async def make_draft(store, *, title=TITLE, description=DETAILS, fields=None,
     return await store.get_report_draft(draft_id)
 
 
-async def press_preview_submit(env, draft, interaction):
-    """Show the interview's channel preview and press its Submit button."""
+async def show_preview(env, draft):
+    """Show the interview's channel preview; return its view."""
     message = SimpleNamespace(reply=AsyncMock())
     await env.bot._show_interview_submit_preview(message, draft)
-    view = message.reply.await_args.kwargs["view"]
+    return message.reply.await_args.kwargs["view"]
+
+
+async def press_submit(view, interaction):
     submit = next(item for item in view.children if getattr(item, "label", None) == "Submit")
     await submit.callback(interaction)
+
+
+async def press_preview_submit(env, draft, interaction):
+    """Show the interview's channel preview and press its Submit button."""
+    view = await show_preview(env, draft)
+    await press_submit(view, interaction)
     return view
+
+
+def editing_during_wait(env, interaction, **changes):
+    """Make ``interaction`` edit the stored draft while the consent question
+    is open (``attachment=True`` adds an attachment)."""
+    real_send = interaction.followup.send.side_effect
+
+    async def send(content=None, **kwargs):
+        if kwargs.get("view") is not None:
+            draft_id = 1
+            if changes.pop("attachment", False):
+                await env.store.add_draft_attachment(
+                    draft_id, filename="late.png", url="https://cdn.example/late.png",
+                    discord_url="https://cdn.example/late.png",
+                )
+            if changes:
+                await env.store.update_report_draft(draft_id, **changes)
+        return await real_send(content, **kwargs)
+
+    interaction.followup.send = AsyncMock(side_effect=send)
+    return interaction
 
 
 async def suggest_and_submit(env, interaction, *, title=TITLE, description=DETAILS, fields=None):
@@ -238,11 +270,18 @@ async def convert_thread(env, *, contributors=True) -> dict:
     return await env.store.get_report_draft(1)
 
 
-def chat_message(user):
+def image_attachment():
+    return SimpleNamespace(
+        id=6001, filename="shot.png", url="https://cdn.example/shot.png", size=1024,
+        content_type="image/png", read=AsyncMock(return_value=b"png"),
+    )
+
+
+def chat_message(user, attachments=()):
     return SimpleNamespace(
         id=5001, author=user, guild=SimpleNamespace(id=GUILD),
         channel=SimpleNamespace(id=100, name="general"),
-        content="file a bug for Proj", attachments=[],
+        content="file a bug for Proj", attachments=list(attachments),
         reply=AsyncMock(return_value=SimpleNamespace(delete=AsyncMock())),
     )
 
@@ -251,17 +290,17 @@ def chat_user():
     return make_interaction().user
 
 
-async def chat_direct(env):
+async def chat_direct(env, attachments=()):
     user = chat_user()
     return await env.bot._execute_report_creation(
         ReportCreationRequest(PROJECT, "error", TITLE, DETAILS),
-        GUILD_OBJ, user, message=chat_message(user), skip_confirmation=True,
+        GUILD_OBJ, user, message=chat_message(user, attachments), skip_confirmation=True,
     )
 
 
-async def chat_confirmed(env):
+async def chat_confirmed(env, attachments=()):
     user = chat_user()
-    message = chat_message(user)
+    message = chat_message(user, attachments)
     result = await env.bot._execute_report_creation(
         ReportCreationRequest(PROJECT, "error", TITLE, DETAILS), GUILD_OBJ, user, message=message,
     )
@@ -552,27 +591,25 @@ async def test_nothing_is_saved_during_the_consent_wait(env):
         return await real_send(content, **kwargs)
 
     interaction.followup.send = AsyncMock(side_effect=send)
-    await env.bot._submit_interview_with_consent(interaction, draft)
+    result = await env.bot._submit_interview_with_consent(interaction, draft)
+    assert result.draft_open is False
     assert seen == {"rows": [], "status": "active"}
     assert await report_rows(env.store) == [(1, PUBLIC_URL, "public", "consented")]
 
 
-async def test_draft_edited_during_the_wait_is_not_filed(env):
+@pytest.mark.parametrize("change", [
+    {"description": "It also breaks on Load"},
+    {"title": "Settings and profile pages crash"},
+    {"attachment": True},
+])
+async def test_draft_edited_during_the_wait_is_not_filed(env, change):
     await add_target(env.store, public=True)
     env.bot.decision_model = FakeModel()
     draft = await make_draft(env.store)
-    interaction = make_interaction(consent="public")
-    real_send = interaction.followup.send.side_effect
-
-    async def send(content=None, **kwargs):
-        if kwargs.get("view") is not None:
-            await env.store.update_report_draft(draft["id"], description="It also breaks on Load")
-        return await real_send(content, **kwargs)
-
-    interaction.followup.send = AsyncMock(side_effect=send)
+    interaction = editing_during_wait(env, make_interaction(consent="public"), **change)
     result = await env.bot._submit_interview_with_consent(interaction, draft)
 
-    assert result == dc.INTERVIEW_DRAFT_CHANGED_NOTE
+    assert result == dc.InterviewSubmitResult(dc.INTERVIEW_DRAFT_CHANGED_NOTE, True)
     assert env.session.posts == []
     assert await report_rows(env.store) == []
     assert (await env.store.get_report_draft(draft["id"]))["status"] == "active"
@@ -596,7 +633,7 @@ async def test_double_press_while_waiting_files_once(env):
     first.followup.send = AsyncMock(side_effect=send)
     await env.bot._submit_interview_with_consent(first, draft)
 
-    assert seen["second"] == dc.INTERVIEW_SUBMIT_PENDING_NOTE
+    assert seen["second"] == dc.InterviewSubmitResult(dc.INTERVIEW_SUBMIT_PENDING_NOTE, True)
     assert consent_messages(second) == []
     assert len(model.calls) == 1
     assert len(env.session.posts) == 1
@@ -735,7 +772,7 @@ async def test_chat_tool_direct_branch_is_private_on_public_target(env):
     assert model.calls == []
     assert env.issue_calls == [(PRIVATE_REPO, chat_issue_kwargs())]
     assert result.startswith(f"✅ Created report **#1** for **{PROJECT}**")
-    assert f"\n{CHOSE_PRIVATE_SENTENCE}" in result
+    assert result.endswith(f"\n{CHOSE_PRIVATE_SENTENCE}")
     assert_no_private_repo(result)
     assert PRIVATE_LINK_NOTE not in result  # it promises the reporter the link
     assert await report_rows(env.store) == [(1, PRIVATE_URL, "private", "no_consent")]
@@ -754,3 +791,158 @@ async def test_chat_tool_unsafe_private_repo_files_nothing(env):
     assert "creating the GitHub issue failed" not in result
     assert_no_private_repo(result)
     assert await report_rows(env.store) == [(1, None, "private", "private_repo_unsafe")]
+
+
+@pytest.mark.parametrize("branch", ["confirmed", "direct"])
+async def test_chat_tool_private_sentence_is_the_last_line(env, branch):
+    """With attachments, the attachment count still comes before the sentence."""
+    await add_target(env.store, public=True)
+    env.bot.decision_model = FakeModel()
+    if branch == "confirmed":
+        text = reply(await chat_confirmed(env, attachments=[image_attachment()]))
+    else:
+        text = await chat_direct(env, attachments=[image_attachment()])
+
+    assert "\n📎 1 attachment(s) included\n" in text
+    assert text.endswith(f"\n{CHOSE_PRIVATE_SENTENCE}")
+    assert_no_private_repo(text)
+    (url, _), = [p for p in env.session.posts if "/issues" in p[0]]
+    assert url == f"https://api.github.com/repos/{PRIVATE_REPO}/issues"
+    assert await report_rows(env.store) == [(1, PRIVATE_URL, "private", "no_consent")]
+
+
+# --- review round 1: the stored draft is what a public target files ----------
+
+
+NEW_DETAILS = "Pressing Load on the profile page also closes the app."
+
+
+def assert_files_new_details(env, interaction, model):
+    """The consent text, the screened text and the posted body carry
+    NEW_DETAILS, never the view's older DETAILS."""
+    (consent,) = consent_messages(interaction)
+    assert NEW_DETAILS in consent.content and DETAILS not in consent.content
+    assert NEW_DETAILS in model.calls[-1] and DETAILS not in model.calls[-1]
+    (url, payload), = env.session.posts
+    assert url == f"https://api.github.com/repos/{PUBLIC_REPO}/issues"
+    assert NEW_DETAILS in payload["body"] and DETAILS not in payload["body"]
+
+
+@pytest.mark.parametrize("path", ["preview", "suggest"])
+async def test_resubmit_after_cancel_files_the_edited_draft(env, path):
+    await add_target(env.store, public=True)
+    model = FakeModel()
+    env.bot.decision_model = model
+    first = make_interaction(consent="cancel")
+    if path == "preview":
+        draft = await make_draft(env.store)
+        view = await press_preview_submit(env, draft, first)
+    else:
+        draft, view = await suggest_and_submit(env, first)
+    assert reply(first) == dc.INTERVIEW_KEPT_OPEN_NOTE
+
+    await env.store.update_report_draft(draft["id"], description=NEW_DETAILS)
+    again = make_interaction(consent="public")
+    await press_submit(view, again)
+
+    assert_files_new_details(env, again, model)
+    stored = await env.store.get_report_draft(draft["id"])
+    (_, payload), = env.session.posts
+    assert payload["body"] == (
+        build_public_body_for_draft(report_id=1, draft=stored) + f"\n{SKIP_AGENT_MARKER}\n"
+    )
+    assert await report_rows(env.store) == [(1, PUBLIC_URL, "public", "consented")]
+    assert view.is_finished()
+
+
+async def test_resubmit_after_draft_changed_files_the_edited_draft(env):
+    await add_target(env.store, public=True)
+    model = FakeModel()
+    env.bot.decision_model = model
+    draft = await make_draft(env.store)
+    view = await show_preview(env, draft)
+    first = editing_during_wait(env, make_interaction(consent="public"), description=NEW_DETAILS)
+    await press_submit(view, first)
+    assert reply(first) == dc.INTERVIEW_DRAFT_CHANGED_NOTE
+    assert env.session.posts == [] and not view.is_finished()
+
+    again = make_interaction(consent="public")
+    await press_submit(view, again)
+
+    assert_files_new_details(env, again, model)
+    assert await report_rows(env.store) == [(1, PUBLIC_URL, "public", "consented")]
+
+
+async def test_private_target_still_files_the_view_snapshot(env):
+    """A target that is not public files the view's copy, as before."""
+    await add_target(env.store, public=False)
+    draft = await make_draft(env.store)
+    view = await show_preview(env, draft)
+    await env.store.update_report_draft(draft["id"], description=NEW_DETAILS)
+    interaction = make_interaction()
+    await press_submit(view, interaction)
+
+    assert env.issue_calls == [(PRIVATE_REPO, private_issue_kwargs(draft))]
+    body = env.issue_calls[0][1]["body"]
+    assert DETAILS in body and NEW_DETAILS not in body
+
+
+async def test_attachment_added_during_the_wait_then_resubmit_is_private(env):
+    await add_target(env.store, public=True)
+    model = FakeModel()
+    env.bot.decision_model = model
+    draft = await make_draft(env.store)
+    view = await show_preview(env, draft)
+    first = editing_during_wait(env, make_interaction(consent="public"), attachment=True)
+    await press_submit(view, first)
+    assert reply(first) == dc.INTERVIEW_DRAFT_CHANGED_NOTE
+    assert env.session.posts == [] and await report_rows(env.store) == []
+
+    again = make_interaction(consent="public")
+    await press_submit(view, again)
+    assert consent_messages(again) == []  # an attachment is never asked
+    (url, _), = [p for p in env.session.posts if "/issues" in p[0]]
+    assert url == f"https://api.github.com/repos/{PRIVATE_REPO}/issues"
+    assert await report_rows(env.store) == [(1, PRIVATE_URL, "private", "has_attachment")]
+
+
+# --- review round 1: a failure while deciding --------------------------------
+
+
+@pytest.mark.parametrize("failing", ["_report_target", "_decide_report"])
+async def test_failure_while_deciding_keeps_the_draft_open(env, failing, caplog):
+    await add_target(env.store, public=True)
+    env.bot.decision_model = FakeModel()
+    draft = await make_draft(env.store)
+    view = await show_preview(env, draft)
+    interaction = make_interaction(consent="public")
+    with pytest.MonkeyPatch.context() as mp, caplog.at_level(logging.INFO):
+        mp.setattr(env.bot, failing, AsyncMock(side_effect=RuntimeError("boom")))
+        await press_submit(view, interaction)
+
+    assert reply(interaction) == dc.INTERVIEW_NOT_SUBMITTED_NOTE
+    assert "/report resume" in dc.INTERVIEW_NOT_SUBMITTED_NOTE
+    assert not view.is_finished()
+    assert env.bot._pending_interview_submits == set()  # the guard is released
+    assert env.session.posts == [] and env.issue_calls == []
+    assert await report_rows(env.store) == []
+    assert (await env.store.get_report_draft(draft["id"]))["status"] == "active"
+    (error,) = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert f"draft {draft['id']}" in error.getMessage() and error.exc_info is not None
+    assert TITLE not in caplog.text and DETAILS not in caplog.text
+
+    # The draft still files once the failure clears.
+    again = make_interaction(consent="public")
+    await press_submit(view, again)
+    assert await report_rows(env.store) == [(1, PUBLIC_URL, "public", "consented")]
+
+
+def test_pending_guard_is_created_in_init():
+    import inspect
+    assert "self._pending_interview_submits" in inspect.getsource(dc.BBSBot.__init__)
+
+
+async def test_kept_open_notes_name_the_reopen_command():
+    for text in (dc.INTERVIEW_KEPT_OPEN_NOTE, dc.INTERVIEW_DRAFT_CHANGED_NOTE,
+                 dc.INTERVIEW_NOT_SUBMITTED_NOTE):
+        assert "/report resume" in text and "`done`" in text
