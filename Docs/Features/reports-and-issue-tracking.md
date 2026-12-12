@@ -52,7 +52,7 @@ Some projects have a public GitHub repository and post reports there in redacted
 
 **What is posted publicly:** the title, the category, and the description and fields you wrote, plus a report number. **Not posted:** your name or username, your user ID, the server's name, attachments, links to screenshots, and the AI's description of a screenshot. The channel note for a public report shows the title and link without mentioning you.
 
-**What is always private.** These reports are filed in the private repository without asking you to post them, and the reply says only that the report was filed privately:
+**What is always private.** These reports are filed in the private repository without asking you to post them, and the reply says only that the report was filed privately because it may contain personal or sensitive details. It does not name the rule that applied or the private repository:
 
 - anything with an attachment or screenshot
 - reports sent in a DM
@@ -239,7 +239,7 @@ Everyone in the server can browse and search existing project reports.
 | `state` | Open, Closed, All | Filter by issue state (default: Open) |
 | `label` | Bug, Enhancement, Question, From Discord | Filter by label |
 | `limit` | Number | How many issues to show |
-| `by` | `me` or a user mention | Show only issues reported by a specific user. `me` also includes your public redacted issues (which carry no user ID) in the project's main repository; issues filed privately for a public project live in its private repository and are not listed |
+| `by` | `me` or a user mention | Show only issues reported by a specific user. `me` also includes your public redacted issues (which carry no user ID) in the project's main repository. It looks at the 100 most recently updated issues of the project's main repository; reports filed privately are not listed there, because they live in the private repository |
 
 **Examples:**
 ```

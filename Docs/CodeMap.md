@@ -1,6 +1,6 @@
 # ChatMaster Code Map
 
-*Last Updated: 2026-07-10 13:41:27*
+*Last Updated: 2026-12-12 06:48:00*
 
 ## Table of Contents
 
@@ -80,6 +80,7 @@ ChatMaster/
 │   ├── context_intelligence.py        # 883 lines
 │   ├── conversation_context.py        # 133 lines
 │   ├── conversation_router.py         # 99 lines
+│   ├── decision_model.py              # 159 lines
 │   ├── discord_client.py              # 21971 lines
 │   ├── embedding_service.py           # 498 lines
 │   ├── github_issues.py               # 636 lines
@@ -111,7 +112,10 @@ ChatMaster/
 │   ├── repo_parsers.py                # 350 lines
 │   ├── repo_search.py                 # 429 lines
 │   ├── repo_security.py               # 389 lines
+│   ├── report_consent.py              # 121 lines
+│   ├── report_filing.py               # 149 lines
 │   ├── report_interview.py            # 539 lines
+│   ├── report_visibility.py           # 248 lines
 │   ├── retrieval_service.py           # 486 lines
 │   ├── screenshot_describer.py        # 333 lines
 │   ├── session_state.py               # 271 lines
@@ -373,6 +377,26 @@ Module constant `ALLOWED_BOT_IDS` (line 80) allowlists external bots (Hermes) pa
 | `_search_github_duplicates` | 2639 | Yes | Searches GitHub for likely duplicate issues before filing |
 | `_execute_report_creation` | 2708 | Yes | Creates a GitHub issue from an LLM report request; `_ReportConfirmView` 2857 (confirm 2881 / cancel 2993 buttons) gates submission |
 
+##### Public-safe report filing (`app/discord_client.py`)
+Methods that decide and file a `/report` issue publicly (redacted) or privately; see `app/report_visibility.py`, `app/report_filing.py`, `app/report_consent.py`.
+
+| Method | Line | Async | Description |
+|--------|------|-------|-------------|
+| `_report_target` | 19172 | Yes | Resolves a project's `ReportTarget` (guild row, else `github_issues` config); fails closed when the visibility row vanishes |
+| `_report_target_refusal` | 19202 | Yes | Reason text when a target cannot be filed to (public flag without a usable private repository) |
+| `_with_own_report_issues` | 19295 | Yes | `/reports list by:me`: adds the user's public redacted issues from the main repository |
+| `_log_report_target_config` | 19347 | No | Startup log lines for misconfigured public targets and thresholds |
+| `_verify_config_private_repo` | 19379 | Yes | Startup check that the fallback target's private repository is private |
+| `_config_report_target` | 19417 | No | The `github_issues` config as a `ReportTarget` |
+| `_ask_report_consent` | 19432 | Yes | Asks the reporter (ephemeral, `ReportConsentView`) to post publicly, file privately or cancel |
+| `_decide_report` | 19474 | Yes | Fixed rules, decision model and consent: returns visibility, reason, probabilities |
+| `_file_decided_report` | 19529 | Yes | Files the decided report through `file_report_issue` and builds the reporter's reply |
+| `_decide_and_file_report` | 19586 | Yes | `_decide_report` then `_file_decided_report`; consent declined files nothing |
+| `_file_chat_report_issue` | 19657 | Yes | AI chat report tool filing (always private, `no_consent`) |
+| `_submit_interview_with_consent` | 20017 | Yes | Interview Submit: files the stored draft after the visibility decision |
+
+Module constant `_NOT_POSTED_NOTE` (159): shared "saved here and not posted to GitHub" wording.
+
 ##### `setup_hook` & command registration (line 3109)
 `setup_hook` (3109) pre-warms model registry caches off the event loop (`_prewarm_model_caches` 3118), then registers every slash command on `self.tree`. Shared closures: `check_bot_permissions` (3136) verifies bot guild permissions, `_add_help` (3177) populates the `help_entries` registry (category + permission + bridge/mirror-safe flags), `_has_access` (3210) filters help visibility, `_is_admin_or_mod` 3266, `_is_admin_user` 3475, `_is_mod_or_admin` 4159.
 
@@ -614,6 +638,8 @@ Async SQLite persistence layer (aiosqlite) — a single `Storage` class exposing
 | `get_report` / `get_report_comment_count` / `get_report_support_count` / `list_report_comments` | 1741 / 1752 / 1758 / 1764 | Single-report reads |
 | `search_reports` / `list_reports` | 1773 / 1826 | Filtered search and listing |
 | `add_report_repo` / `remove_report_repo` / `list_report_repos` / `get_report_repo` / `update_report_repo` | 1868 / 1892 / 1902 / 1916 / 1929 | Per-guild GitHub repo configuration for report filing |
+| `set_report_visibility` | 2002 | Records a report's visibility decision and reason code |
+| `get_report_repo_visibility_or_none` / `get_report_repo_visibility` | 2275 / 2289 | `(public, private_repo)` for a target; the first returns None when there is no row |
 | `add_report_attachment` / `get_report_attachments` | 1967 / 1990 | Screenshot attachments with AI descriptions |
 | `create_user_report` / `get_user_report` / `list_user_reports` / `update_user_report_status` / `count_user_reports` | 2014 / 2034 / 2059 / 2096 / 2121 | Reporting other users (moderation) |
 | `get_report_notification_prefs` / `set_report_notification_pref` / `reset_report_notification_pref` | 2139 / 2161 / 2204 | Per-user report-notification opt-outs |
@@ -1754,6 +1780,51 @@ Module data: `CATEGORY_TEMPLATES` (line 20, per-category required/optional field
 | generate_follow_up | 414 | Yes | LLM call: generates a natural follow-up question for missing fields |
 | synthesize_thread | 489 | Yes | LLM call: synthesizes a full report draft from a whole message thread |
 
+#### decision_model
+**Path**: `app/decision_model.py` - 159 lines
+**Purpose**: Yes/no questions about a text answered with probabilities by the TypeSafe decision model (key from `TYPESAFE_API_KEY`); errors log the HTTP status only.
+**Language**: Python
+
+| Item | Line | Async | Description |
+|------|------|-------|-------------|
+| `DecisionModelError` / `Question` / `DecisionModel` | 25 / 30 / 35 | No | Error, question dataclass and protocol |
+| `JevDecisionModel` | 67 | Yes | HTTP client with retries and timeout; `decide(text, questions)` |
+| build_decision_model | 139 | No | Builds the model from settings, or None when disabled or keyless |
+| log_startup_state | 148 | No | Startup log line for the model state |
+
+#### report_visibility
+**Path**: `app/report_visibility.py` - 248 lines
+**Purpose**: Decides whether a report may be filed publicly (fixed secret and personal-pattern rules, then the decision model, which can only turn public into private) and builds the redacted public body.
+**Language**: Python
+
+| Item | Line | Async | Description |
+|------|------|-------|-------------|
+| `ReportTarget` / `VisibilityDecision` | 25 / 36 | No | Target (repo, public flag, private repo) and decision dataclasses |
+| decide_report_visibility | 123 | Yes | Returns visibility, reason code and probabilities |
+| screening_text / screening_text_for_draft | 179 / 194 | No | Text sent to the model |
+| public_category_key | 208 | No | Whitelists a category to error / suggestion / other |
+| build_public_body / build_public_body_for_draft | 214 / 223 | No | Redacted issue body (no reporter, server or attachments) |
+
+#### report_filing
+**Path**: `app/report_filing.py` - 149 lines
+**Purpose**: Files the issue in the public or the private repository (private repository verified private first) and records the decision.
+**Language**: Python
+
+| Item | Line | Async | Description |
+|------|------|-------|-------------|
+| `FilingResult` | 26 | No | url, cap notice, where filed, client |
+| file_report_issue | 44 | Yes | Files per the decision; a public target without a private repository files nothing |
+
+#### report_consent
+**Path**: `app/report_consent.py` - 121 lines
+**Purpose**: The reporter-only consent message (shows exactly what would be posted publicly) and its Post publicly / File privately / Cancel buttons.
+**Language**: Python
+
+| Item | Line | Async | Description |
+|------|------|-------|-------------|
+| build_consent_message | 40 | No | Message text with the redacted body |
+| `ReportConsentView` | 68 | Yes | Buttons view; 5-minute timeout posts nothing |
+
 #### session_state
 **Path**: `app/session_state.py` - 271 lines
 **Purpose**: Ephemeral per-user session tracking (online status, message counts, first-message flags) plus natural-language intent detection; replaces the durable-memory half of the old memory_manager (durable storage now lives in PreferenceManager/RetrievalService).
@@ -1820,6 +1891,14 @@ Standalone maintenance, setup, and asset-generation tools run manually (not by t
 | _add_help | 36 | No | Registers a single help entry (name, description, usages, category, permission flags) — nested inside `build_help_entries` |
 | validate_help_coverage | 1873 | No | Compares help entries against `AVAILABLE_COMMANDS` in `app/command_validator.py`; reports coverage gaps |
 | main | 1900 | No | Generates and writes the help documentation files |
+
+#### Decision Model Check
+**Path**: `Scripts/check_decision_model.py` - 37 lines
+**Purpose**: Sends one harmless request to the decision model and prints the answers; run once after setting `TYPESAFE_API_KEY`, before relying on public report posting.
+
+| Function | Line | Async | Description |
+|----------|------|-------|-------------|
+| main | 20 | Yes | Builds the model from config and prints its answers |
 
 #### Help-Level Leak Scanner
 **Path**: `Scripts/scan_help_levels.py` - 293 lines
@@ -2277,6 +2356,18 @@ Pytest suite (`pytest` + `pytest-asyncio`). Discord APIs are mocked throughout; 
 ##### test_report_interview
 **Path**: `tests/test_report_interview.py` - 128 lines
 **Purpose**: `app/report_interview.py` — category templates and guided-interview prompts: template existence/required fields (L11, L18, L26), missing-field computation (L33, L46, L63), next-prompt ordering (title first, L76; None when complete, L83), draft preview (L99) and GitHub formatting with reporter credit (L114).
+
+##### Public-safe report tests
+| File | Lines | Covers |
+|------|-------|--------|
+| `tests/test_decision_model.py` | 261 | `app/decision_model.py`: parsing, retries, timeouts, error logging |
+| `tests/test_report_visibility.py` | 380 | Fixed rules (incl. linear-time check), decision reasons, public bodies |
+| `tests/test_report_filing.py` | 367 | Public and private filing, private-repo verification, caps, titles |
+| `tests/test_report_consent.py` | 111 | Consent view and message |
+| `tests/test_report_project_visibility.py` | 839 | `/report project` flow, targets, fallback config, consent outcomes |
+| `tests/test_report_interview_visibility.py` | 948 | Interview and thread filing with visibility and consent |
+| `tests/test_report_admin_visibility.py` | 678 | `/report_admin` public target settings and startup logging |
+| `tests/test_config.py`, `tests/test_report_caps.py`, `tests/test_report_public_note.py`, `tests/test_report_reliability.py`, `tests/test_storage.py` | n/a | Additions for the new settings, capped public issues, the public channel note, direct filing and visibility storage |
 
 #### Config, Help & Compliance
 

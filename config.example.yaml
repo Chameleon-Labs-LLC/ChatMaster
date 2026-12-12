@@ -304,9 +304,10 @@ report_automation:
 # public: true means the repo is public, so issues are filed in redacted form;
 # private_repo then receives the full report (owner/repo); a public target without
 # a usable private_repo files nothing on GitHub (the report is only saved).
-# public_max_probability (above 0, at most 1) is the highest decision-model
-# "sensitive" probability still filed publicly. Without a working decision model
-# every report to a public target is filed privately.
+# public_max_probability (above 0, at most 1): every decision-model "sensitive"
+# probability must be below this value for a report to be eligible for public
+# posting. Without a working decision model every report to a public target is
+# filed privately.
 # github_issues:
 #   enabled: false
 #   repo: "your-org/your-repo"

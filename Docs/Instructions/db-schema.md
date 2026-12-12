@@ -17,7 +17,25 @@ The SQLite database (`bbs_app.sqlite3`) contains:
 - `bot_interactions`: Command usage logs
 - `rate_limits`: Per-user per-guild rate limiting
 - `report_issue_log`: GitHub issues filed from reports, for the per-user and per-guild daily caps (`guild_id` is `'0'` for DMs)
-- `reports`: User reports; `visibility` (`public`/`private`) and `visibility_reason` record where the GitHub issue was filed and why (`guild_id` scopes it)
+- `reports`: User reports; `visibility` (`public`/`private`) and `visibility_reason` record the decision about where the GitHub issue goes and why (`guild_id` scopes it). `visibility` is the decision, not proof of filing: an empty `github_issue_url` means no issue was filed. Reason codes:
+  - `target_private`: the target is not a public target
+  - `thread_source`: the report was converted from a thread
+  - `no_consent`: the path cannot ask the reporter for consent (for example the AI chat tool)
+  - `reporter_choice`: the reporter chose private (up front or at the consent question)
+  - `security_label`: the Security label forces private
+  - `has_attachment`: an attachment or screenshot is present
+  - `from_dm`: the report was sent in a DM
+  - `secret_pattern`: a fixed rule found a credential-like string
+  - `personal_pattern`: a fixed rule found a personal detail (email, invite, mention, Discord link or ID)
+  - `model_unavailable`: no decision model is configured or its key is missing
+  - `model_error`: the decision model failed or gave an unusable answer
+  - `model_flagged`: a model probability reached the `public_max_probability` threshold
+  - `bad_threshold`: `public_max_probability` is not a number in (0, 1]
+  - `consented`: the reporter agreed to post publicly (the only reason recorded with `public`)
+  - `consent_declined`: the reporter cancelled or did not answer; nothing was filed
+  - `target_disabled`: the project is disabled for this category; nothing was filed on GitHub
+  - `private_repo_unsafe`: the private repository is public, unreachable or has no token; nothing was filed
+  - `public_without_private_repo`: a public target with no usable private repository; nothing was filed
 - `report_repos`: Per-guild report targets; `public` (0/1) marks a public repo whose issues are redacted, `private_repo` (owner/repo) receives the full report (`guild_id` scopes it)
 - `report_drafts`: Interview drafts; `from_thread` (0/1) marks a draft built from a Discord thread (`guild_id` scopes it)
 - `fortune_cache`: Daily fortune per user per guild

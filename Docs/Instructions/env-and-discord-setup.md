@@ -53,9 +53,13 @@ A report target can be marked public. Reports to it may then be posted on GitHub
 4. Mark a project public, per server, with `/report_admin add_repo name:MyBot repo:your-org/your-bot public:True private_repo:your-org/your-bot-private` (or `edit_repo`). The bot refuses unless GitHub says the repository is public and the private repository is private and different from it. `public:False` turns it off and keeps the private repository; `private_repo:none` clears it and is refused while the project is public.
 5. For the single-repository fallback (a server with no project rows), set these in `github_issues:`:
    - `public: true` and `private_repo: "your-org/your-bot-private"`
-   - `public_max_probability`: the highest probability (above 0, at most 1; default 0.2) that the decision model may give for any of its four questions while the report still stays public.
+   - `public_max_probability` (above 0, at most 1; default 0.2): every probability the decision model gives for its four questions must be below this value for a report to be eligible for public posting; a probability equal to or above it files the report privately. It is read from the `github_issues:` block and only when `github_issues.enabled` is true; otherwise the default 0.2 applies to every target.
 
 Without a working decision model (not configured, or its key missing) a public target files every report privately.
+
+### Before rolling back
+
+Older versions of the bot ignore the public flag and would file full reports, with the reporter's name and ID, into the main repository. Before running an older version, set `public:False` on every report target with `/report_admin edit_repo`, and remove `public: true` from `github_issues:`.
 
 ### What the bot logs at startup and in use
 

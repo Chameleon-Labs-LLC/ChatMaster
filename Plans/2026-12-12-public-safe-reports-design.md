@@ -452,3 +452,14 @@ command-help places.
     keeps the draft open.
 15. A public interview issue includes the structured fields, never the
     participants list.
+
+## Addendum: decisions made during implementation (2026-12-12)
+
+- A target flagged public with no usable private repository (missing, blank, or the same as the main repository) files nothing on GitHub (reason `public_without_private_repo`), where section 3 said it is treated as private.
+- A disabled public target files nothing (`target_disabled`).
+- An invalid threshold files privately (`bad_threshold`).
+- The reporter's reply and confirmation DM do not show the private repository's link on a public target.
+- The interview on a public target files the stored draft.
+- Decision model failures log the HTTP status only, not the provider's error text, because an error body can echo the report.
+- Extra fixed rules were added beyond section 3: email addresses, Discord invite links and user, role and channel mentions, Discord message and channel links, bare Discord snowflakes, JSON Web Tokens, credentials in a URL, "key is <value>" phrasing, and provider key prefixes (GitHub, Slack, AWS, Stripe, `sk-`).
+- Reason codes added beyond section 3's list: `bad_threshold`, `consented`, `consent_declined`, `target_disabled`, `private_repo_unsafe`, `public_without_private_repo`.
