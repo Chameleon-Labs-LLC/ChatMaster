@@ -37,6 +37,10 @@ HEADER = (
 )
 
 
+# Categories left off the site. The Alert API served an archived project and is being retired.
+HIDDEN_CATEGORIES = {"Alert API"}
+
+
 def build() -> str:
     help_entries, admin_only_names = build_help_entries()
     generator = HelpGenerator(
@@ -52,6 +56,8 @@ def build() -> str:
 
     rows = []
     for entry in help_entries.values():
+        if entry["category"] in HIDDEN_CATEGORIES:
+            continue
         row = {
             "n": entry["name"],
             "d": entry["description"],
