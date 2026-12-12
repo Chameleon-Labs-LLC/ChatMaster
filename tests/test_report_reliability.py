@@ -220,16 +220,23 @@ def _direct_bot(monkeypatch, *, configured: bool, issue_url):
     bot.storage.create_report = AsyncMock(return_value=7)
     bot.storage.update_report_target_repo = AsyncMock()
     bot.storage.update_report_github_url = AsyncMock()
+    bot.storage.get_report_repo_visibility = AsyncMock(return_value=(False, None))
+    bot.storage.set_report_visibility = AsyncMock()
+    bot.decision_model = None
     bot._notify_admins_mods_report = AsyncMock()
     bot._log_chat_report_notification = AsyncMock(side_effect=RuntimeError("relay down"))
 
     class _Client:
         def __init__(self, repo):
+            self.repo = repo
             self.is_configured = configured
 
     import app.github_issues as gh
+    import app.report_filing as report_filing
     monkeypatch.setattr(gh, "GitHubIssueClient", _Client)
-    monkeypatch.setattr(discord_client_module, "create_capped_issue", AsyncMock(return_value=(issue_url, None)))
+    # The chat tool files through app.report_filing.file_report_issue.
+    monkeypatch.setattr(report_filing, "GitHubIssueClient", _Client)
+    monkeypatch.setattr(report_filing, "create_capped_issue", AsyncMock(return_value=(issue_url, None)))
     monkeypatch.setattr(discord_client_module, "repo_is_public", AsyncMock(return_value=False))
     return bot
 

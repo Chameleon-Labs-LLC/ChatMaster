@@ -67,7 +67,7 @@ from app.compliance import (
 from app.time_utils import utcnow, now_iso, to_discord_timestamp, parse_stored_timestamp, format_timestamp
 from app.thinking_phrases import get_thinking_phrase, format_thinking_message
 from app.github_issues import GitHubIssueClient
-from app.report_caps import create_capped_issue, format_cap, get_report_caps, set_report_caps
+from app.report_caps import format_cap, get_report_caps, set_report_caps
 from app.report_assets import upload_report_asset
 from app.decision_model import DecisionModel, build_decision_model, log_startup_state
 from app.report_consent import ReportConsentView, build_consent_message
@@ -76,8 +76,10 @@ from app.report_visibility import (
     CONTENT_PRIVATE_REASONS,
     ReportTarget,
     build_public_body,
+    build_public_body_for_draft,
     decide_report_visibility,
     screening_text,
+    screening_text_for_draft,
 )
 from app.report_notes import (
     PRIVATE_LINK_NOTE,
@@ -3435,6 +3437,7 @@ class BBSBot(commands.Bot):
             _details = details
             _repo_name = repo_name
             _repo_url = repo_url
+            _repo_config = repo_config
             _categories = categories
             _reporter_name = reporter_name
             _reporter_full = reporter_full
@@ -3517,6 +3520,9 @@ class BBSBot(commands.Bot):
                         github_url = None
                         cap_notice = None
                         repo_client: GitHubIssueClient | None = None
+                        target_public = False
+                        chat_note: str | None = None
+                        show_link = True  # False: the reporter must not see the issue link
                         if _category in _categories:
                             issue_details = f"**Reported by:** {_reporter_name} (`{_reporter_full}`)\n\n{_details}"
 
@@ -3538,33 +3544,41 @@ class BBSBot(commands.Bot):
 
                             repo_client = GitHubIssueClient(repo=_repo_url)
                             if repo_client.is_configured:
-                                github_url, cap_notice = await create_capped_issue(
-                                    _self.storage,
-                                    repo_client,
-                                    guild_id=_guild.id if _guild else None,
-                                    user_id=_user.id,
+                                filing, target_public, chat_note, show_link = await _self._file_chat_report_issue(
+                                    guild=_guild,
+                                    user=_user,
                                     report_id=report_id,
+                                    repo_config=_repo_config,
                                     title=_title,
-                                    body=issue_details,
+                                    details=_details,
                                     category=_category,
-                                    reporter=_reporter_full,
-                                    reporter_display_name=_reporter_name,
-                                    reporter_user_id=_user.id,
-                                    server=_guild.name if _guild else "DM",
                                     extra_labels=_extra_labels,
+                                    has_attachment=bool(_attachments),
+                                    private_issue_kwargs=dict(
+                                        title=_title,
+                                        body=issue_details,
+                                        category=_category,
+                                        reporter=_reporter_full,
+                                        reporter_display_name=_reporter_name,
+                                        reporter_user_id=_user.id,
+                                        server=_guild.name if _guild else "DM",
+                                        extra_labels=_extra_labels,
+                                    ),
                                 )
-                                if github_url:
-                                    await _self.storage.update_report_github_url(report_id, github_url)
+                                if filing is not None:
+                                    github_url, cap_notice = filing.url, filing.cap_notice
 
-                        # Build result message
+                        # Build result message. A private-repository link of
+                        # a public target is never shown.
+                        shown_url = github_url if show_link else None
                         result = f"✅ Created report **#{report_id}** for **{_repo_name}**"
-                        if github_url:
-                            result += f"\n🔗 GitHub issue: {github_url}"
+                        if shown_url:
+                            result += f"\n🔗 GitHub issue: {shown_url}"
                         else:
                             result += f"\n📝 Category: {_category.capitalize()}"
                         if cap_notice:
                             result += f"\n{cap_notice}"
-                        filing_note = github_filing_note(
+                        filing_note = chat_note or github_filing_note(
                             wanted=_category in _categories,
                             configured=bool(repo_client and repo_client.is_configured),
                             github_url=github_url,
@@ -3593,7 +3607,9 @@ class BBSBot(commands.Bot):
                         # The reporter's confirmation is always ephemeral; the
                         # channel gets a public note, with the link only for a
                         # public repo (issues #90, #48).
-                        is_public = bool(github_url) and await repo_is_public(repo_client)
+                        is_public = (
+                            not target_public and bool(github_url) and await repo_is_public(repo_client)
+                        )
                         try:
                             await interaction.followup.send(result, ephemeral=True)
                         except Exception:
@@ -3622,6 +3638,7 @@ class BBSBot(commands.Bot):
                                 details=_details[:500],
                                 is_new=True,
                                 github_url=github_url,
+                                reporter_sees_link=show_link,
                             )
                         except Exception:
                             log.exception("Failed to send report notifications for #%s", report_id)
@@ -3706,6 +3723,8 @@ class BBSBot(commands.Bot):
         github_url = None
         repo_client: GitHubIssueClient | None = None
         cap_notice = None
+        chat_note: str | None = None
+        show_link = True  # False: the reporter must not see the issue link
         if category in categories:
             issue_details = f"**Reported by:** {reporter_name} (`{reporter_full}`)\n\n{details}"
 
@@ -3727,23 +3746,29 @@ class BBSBot(commands.Bot):
 
             repo_client = GitHubIssueClient(repo=repo_url)
             if repo_client.is_configured:
-                github_url, cap_notice = await create_capped_issue(
-                    self.storage,
-                    repo_client,
-                    guild_id=guild.id if guild else None,
-                    user_id=user.id,
+                filing, _target_public, chat_note, show_link = await self._file_chat_report_issue(
+                    guild=guild,
+                    user=user,
                     report_id=report_id,
+                    repo_config=repo_config,
                     title=title,
-                    body=issue_details,
+                    details=details,
                     category=category,
-                    reporter=reporter_full,
-                    reporter_display_name=reporter_name,
-                    reporter_user_id=user.id,
-                    server=guild.name,
                     extra_labels=extra_labels,
+                    has_attachment=bool(valid_attachments),
+                    private_issue_kwargs=dict(
+                        title=title,
+                        body=issue_details,
+                        category=category,
+                        reporter=reporter_full,
+                        reporter_display_name=reporter_name,
+                        reporter_user_id=user.id,
+                        server=guild.name,
+                        extra_labels=extra_labels,
+                    ),
                 )
-                if github_url:
-                    await self.storage.update_report_github_url(report_id, github_url)
+                if filing is not None:
+                    github_url, cap_notice = filing.url, filing.cap_notice
 
         # The report and issue exist now: a relay failure must not turn this
         # into "Failed to create report" (#115).
@@ -3763,24 +3788,28 @@ class BBSBot(commands.Bot):
                 details=details[:500],
                 is_new=True,
                 github_url=github_url,
+                reporter_sees_link=show_link,
             )
         except Exception:
             log.exception("Failed to send report notifications for #%s", report_id)
 
         # Build result message. It is merged into the bot's public reply, so it
         # is the channel's note: the link appears only for a public repo
-        # (issues #90, #48); the reporter gets it by DM either way.
-        is_public = bool(github_url) and await repo_is_public(repo_client)
+        # (issues #90, #48); the reporter gets it by DM either way. A
+        # private-repository link of a public target is never shown, not even
+        # to the reporter.
+        shown_url = github_url if show_link else None
+        is_public = bool(shown_url) and await repo_is_public(repo_client)
         result = f"✅ Created report **#{report_id}** for **{repo_name}**"
-        if github_url and is_public:
-            result += f"\n🔗 GitHub issue: {github_url}"
-        elif github_url:
+        if shown_url and is_public:
+            result += f"\n🔗 GitHub issue: {shown_url}"
+        elif shown_url:
             result += f"\n{PRIVATE_LINK_NOTE}"
         else:
             result += f"\n📝 Category: {category.capitalize()}"
         if cap_notice:
             result += f"\n{cap_notice}"
-        filing_note = github_filing_note(
+        filing_note = chat_note or github_filing_note(
             wanted=category in categories,
             configured=bool(repo_client and repo_client.is_configured),
             github_url=github_url,
@@ -5535,7 +5564,7 @@ class BBSBot(commands.Bot):
                 @discord.ui.button(label="Submit", style=discord.ButtonStyle.green, emoji="✅")
                 async def submit_btn(self, itx: discord.Interaction, button: discord.ui.Button):
                     await itx.response.defer(ephemeral=True)
-                    result = await _self._submit_interview_draft(self.draft, itx.user, channel=itx.channel)
+                    result = await _self._submit_interview_with_consent(itx, self.draft)
                     await itx.followup.send(result, ephemeral=True)
                     self.stop()
 
@@ -5884,6 +5913,11 @@ class BBSBot(commands.Bot):
                 project=project,
                 category=synthesis.get("category", "other"),
             )
+            # The synthesis summarises other people's messages, so this draft
+            # is never filed publicly. Mark it before any thread text is
+            # written to it: if this fails, the draft holds nothing from the
+            # thread.
+            await self.storage.update_report_draft(draft_id, from_thread=True)
 
             # Update with synthesized data
             await self.storage.update_report_draft(
@@ -19053,42 +19087,67 @@ class BBSBot(commands.Bot):
 
     async def _decide_and_file_report(
         self,
-        interaction: discord.Interaction,
+        interaction: discord.Interaction | None,
         *,
         target: ReportTarget,
         report_id: int,
         title: str,
-        details: str,
+        details: str | None,
         category: str,
         extra_labels: list[str] | None,
         reporter_choice: str | None,
         has_attachment: bool,
         private_issue_kwargs: dict,
+        draft: dict | None = None,
+        from_thread: bool = False,
+        guild_id: int | None = None,
+        user_id: int | None = None,
     ) -> tuple[FilingResult | None, str | None, bool]:
-        """Decide where a /report project issue goes, ask the reporter when it
-        may be public, and file it.
+        """Decide where a report's issue goes, ask the reporter when it may be
+        public, and file it.
+
+        ``interaction`` is the reporter's own interaction, used to ask them.
+        Without one there is no one to ask, so the report is never filed
+        publicly (``no_consent``); ``guild_id`` and ``user_id`` then say whose
+        report it is (with one, they default to the interaction's). A
+        ``draft`` (an interview report) is screened and published with its
+        structured fields, under ``title``; ``details`` is then unused.
 
         Returns the filing (None when the reporter did not consent), a line for
         the reporter's reply (None when it needs nothing extra), and whether the
         reply may show the issue link. A link into the private repository of a
         public target is never shown.
         """
+        if interaction is not None:
+            if guild_id is None and interaction.guild is not None:
+                guild_id = interaction.guild.id
+            if user_id is None:
+                user_id = interaction.user.id
+            from_dm = interaction.guild is None
+        else:
+            from_dm = guild_id is None
+        if draft is not None:
+            text = screening_text_for_draft(draft)
+            public_body = build_public_body_for_draft(report_id=report_id, draft=draft)
+        else:
+            text = screening_text(title, details)
+            public_body = build_public_body(report_id=report_id, category=category, details=details)
         gi = getattr(self.cfg, "github_issues", None)
         decision = await decide_report_visibility(
             target=target,
-            text=screening_text(title, details),
+            text=text,
             reporter_choice=reporter_choice,
             labels=extra_labels or [],
             has_attachment=has_attachment,
-            from_dm=interaction.guild is None,
-            from_thread=False,
-            can_ask_consent=True,
+            from_dm=from_dm,
+            from_thread=from_thread,
+            can_ask_consent=interaction is not None,
             decision_model=self.decision_model,
             max_probability=gi.public_max_probability if gi else 0.2,
         )
         visibility, reason = decision.visibility, decision.reason
-        public_body = build_public_body(report_id=report_id, category=category, details=details)
         if visibility == "public":
+            assert interaction is not None  # decide_report_visibility: no_consent
             choice = await self._ask_report_consent(
                 interaction, report_id=report_id, title=title, category=category,
                 public_body=public_body,
@@ -19114,8 +19173,8 @@ class BBSBot(commands.Bot):
             target=target,
             visibility=visibility,
             reason=reason,
-            guild_id=interaction.guild.id if interaction.guild else None,
-            user_id=interaction.user.id,
+            guild_id=guild_id,
+            user_id=user_id,
             report_id=report_id,
             private_issue_kwargs=private_issue_kwargs,
             public_title=title,
@@ -19140,6 +19199,47 @@ class BBSBot(commands.Bot):
         if filing.cap_notice:
             return filing, None, False  # the cap notice says why
         return filing, not_posted, False
+
+    async def _file_chat_report_issue(
+        self,
+        *,
+        guild: discord.Guild,
+        user: discord.User | discord.Member,
+        report_id: int,
+        repo_config: tuple,
+        title: str,
+        details: str,
+        category: str,
+        extra_labels: list[str] | None,
+        has_attachment: bool,
+        private_issue_kwargs: dict,
+    ) -> tuple[FilingResult | None, bool, str | None, bool]:
+        """File the GitHub issue for a report from the AI chat tool.
+
+        The tool has no reporter interaction to ask through, so nothing it
+        files is public (``no_consent``). Both of its branches call this.
+        Returns the filing, whether the target is marked public, a line for
+        the reply (None when it needs nothing extra), and whether the reply
+        and the reporter's DM may show the issue link.
+        """
+        target = await self._report_target(guild.id, repo_config[1], row=repo_config)
+        filing, note, show_link = await self._decide_and_file_report(
+            None,
+            target=target,
+            report_id=report_id,
+            title=title,
+            details=details,
+            category=category,
+            extra_labels=extra_labels,
+            reporter_choice=None,
+            has_attachment=has_attachment,
+            private_issue_kwargs=private_issue_kwargs,
+            guild_id=guild.id,
+            user_id=user.id,
+        )
+        if filing is not None and filing.url:
+            await self.storage.update_report_github_url(report_id, filing.url)
+        return filing, target.public, note, show_link
 
     async def _post_public_report_note(
         self,
@@ -19419,7 +19519,7 @@ class BBSBot(commands.Bot):
             @discord.ui.button(label="Submit", style=discord.ButtonStyle.green, emoji="✅")
             async def submit_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
                 await interaction.response.defer()
-                result = await _self._submit_interview_draft(_draft, interaction.user, channel=interaction.channel)
+                result = await _self._submit_interview_with_consent(interaction, _draft)
                 await interaction.followup.send(result, ephemeral=True)
                 self.stop()
 
@@ -19451,11 +19551,27 @@ class BBSBot(commands.Bot):
         view = SubmitView()
         await message.reply(embed=embed, view=view, mention_author=False)
 
+    async def _submit_interview_with_consent(
+        self,
+        interaction: discord.Interaction,
+        draft: dict,
+    ) -> str:
+        """Submit an interview draft from a Submit button press.
+
+        ``interaction`` is that press: when the report may be filed publicly,
+        the reporter is asked through it. Both Submit views call this.
+        """
+        return await self._submit_interview_draft(
+            draft, interaction.user, channel=interaction.channel, interaction=interaction,
+        )
+
     async def _submit_interview_draft(
         self,
         draft: dict,
         user: discord.User | discord.Member,
         channel=None,
+        *,
+        interaction: discord.Interaction | None = None,
     ) -> str:
         """Submit a draft as a GitHub issue.
 
@@ -19463,6 +19579,12 @@ class BBSBot(commands.Bot):
         there. Not the draft's saved channel: a draft can be continued from
         another channel, and a title given in a private one must not be
         announced in the public channel where the draft began.
+
+        ``interaction`` is the Submit press, used to ask the reporter before a
+        public filing. Without it nothing is filed publicly. The draft is
+        claimed and the report saved before the reporter is asked, so no
+        other press can file it meanwhile, and a restart while they decide
+        leaves the report saved and unfiled (nothing files it later).
         """
         from app.report_interview import format_draft_for_github
         from app.github_issues import GitHubIssueClient
@@ -19536,26 +19658,50 @@ class BBSBot(commands.Bot):
 
             body = format_draft_for_github(draft, reporter_name, reporter_full)
 
-            # Create GitHub issue
+            # Create GitHub issue: decide where, ask the reporter when it may
+            # be public, and file it.
             cap_notice = None
+            target: ReportTarget | None = None
+            filing: FilingResult | None = None
+            privacy_note: str | None = None
+            show_link = True  # False: the reporter must not see the issue link
             if client.is_configured:
-                github_url, cap_notice = await create_capped_issue(
-                    self.storage,
-                    client,
+                target = await self._report_target(guild_id, project, row=repo_config)
+                # A thread draft summarises other people's messages: never
+                # public. Read the flag from storage too, in case this copy
+                # of the draft predates it.
+                stored = await self.storage.get_report_draft(draft["id"])
+                from_thread = bool(draft.get("from_thread")) or bool(stored and stored.get("from_thread"))
+                has_attachment = bool(attachments) or bool(stored and stored.get("attachments"))
+                filing, privacy_note, show_link = await self._decide_and_file_report(
+                    interaction,
+                    target=target,
+                    report_id=report_id,
+                    title=draft.get("title") or "Untitled Report",
+                    details=draft.get("description"),
+                    category=draft.get("category") or "other",
+                    extra_labels=None,
+                    reporter_choice=None,
+                    has_attachment=has_attachment,
+                    private_issue_kwargs=dict(
+                        title=draft.get("title", "Untitled Report"),
+                        body=body,
+                        category=draft.get("category", "other"),
+                        reporter=reporter_full,
+                        reporter_display_name=reporter_name,
+                        reporter_user_id=user.id,
+                        server=guild.name if guild else "Direct Message",
+                    ),
+                    draft=draft,
+                    from_thread=from_thread,
                     # The draft's own guild, even when that guild is not cached
                     guild_id=int(guild_id) if guild_id else None,
                     user_id=user.id,
-                    report_id=report_id,
-                    title=draft.get("title", "Untitled Report"),
-                    body=body,
-                    category=draft.get("category", "other"),
-                    reporter=reporter_full,
-                    reporter_display_name=reporter_name,
-                    reporter_user_id=user.id,
-                    server=guild.name if guild else "Direct Message",
                 )
-                if github_url:
-                    await self.storage.update_report_github_url(report_id, github_url)
+                if filing is not None:
+                    github_url, cap_notice = filing.url, filing.cap_notice
+                    if github_url:
+                        await self.storage.update_report_github_url(report_id, github_url)
 
         except BaseException:
             # An issue that exists must not be filed again on retry. Otherwise
@@ -19611,6 +19757,7 @@ class BBSBot(commands.Bot):
                     github_url=github_url,
                     # No GitHub issue to read the full interview on: attach it
                     full_text=body if not github_url else None,
+                    reporter_sees_link=show_link,
                 )
             except Exception:
                 log.exception("Failed to send interview report notifications for #%s", report_id)
@@ -19620,8 +19767,17 @@ class BBSBot(commands.Bot):
                 guild_id, report_id,
             )
 
-        # Public note where the user submitted; link only for a public repo (#90, #48)
+        # Public note where the user submitted; link only for a public repo (#90, #48).
+        # A public filing never names the reporter; a private filing on a
+        # public target never shows its private link.
         if channel is not None:
+            filed_publicly = filing is not None and filing.filed_in == "public"
+            if filed_publicly:
+                note_is_public = True
+            elif target is not None and target.public:
+                note_is_public = False
+            else:
+                note_is_public = bool(github_url) and await repo_is_public(client)
             await self._post_public_report_note(
                 channel,
                 user,
@@ -19630,14 +19786,17 @@ class BBSBot(commands.Bot):
                 title=draft.get("title", "Untitled Report"),
                 report_id=report_id,
                 github_url=github_url,
-                is_public=bool(github_url) and await repo_is_public(client),
+                is_public=note_is_public,
+                name_reporter=not filed_publicly,
             )
 
         result = f"✅ Created report **#{report_id}** for **{repo_name}**"
-        if github_url:
+        if github_url and show_link:
             result += f"\n🔗 {github_url}"
         if cap_notice:
             result += f"\n{cap_notice}"
+        if privacy_note:
+            result += f"\n{privacy_note}"
 
         return result
 
