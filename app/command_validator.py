@@ -65,12 +65,6 @@ AVAILABLE_COMMANDS: Set[str] = {
     "news view", "news edit", "news delete", "news list",
     # Repository (grouped)
     "repo", "repo index", "repo list", "repo remove", "repo status", "repo access", "repo audit",
-    # Alert API (user)
-    "alert_api register", "alert_api keys", "alert_api revoke", "alert_api test",
-    "alert_api history", "alert_api share", "alert_api unshare", "alert_api shares",
-    "alert_api subscriptions", "alert_api unsubscribe", "alert_api resubscribe", "alert_api config",
-    # Alert API Admin
-    "alert_api_admin list", "alert_api_admin revoke", "alert_api_admin stats",
     # Data Admin
     "data_admin guild_stats", "data_admin export_guild",
     # Games/Misc
@@ -123,10 +117,6 @@ USER_COMMANDS: Set[str] = {
     "news view",
     # Repo (view only)
     "repo", "repo list", "repo status",
-    # Alert API (user's own keys and shares)
-    "alert_api register", "alert_api keys", "alert_api revoke", "alert_api test",
-    "alert_api history", "alert_api share", "alert_api unshare", "alert_api shares",
-    "alert_api subscriptions", "alert_api unsubscribe", "alert_api resubscribe", "alert_api config",
     # Games/Misc
     "fortune", "stats", "time", "motd", "roll", "eightball", "quote", "options", "chat_export",
 }

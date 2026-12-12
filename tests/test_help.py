@@ -131,18 +131,6 @@ def sample_help_entries():
             "ephemeral": True,
             "is_llm": False,
         },
-        "alert_api register": {
-            "name": "alert_api register",
-            "description": "Register for Alert API",
-            "long": "Get an API key for sending alerts.",
-            "usages": ["/alert_api register name:MyApp"],
-            "category": "Alert API",
-            "requires_manage_channels": False,
-            "requires_manage_roles": False,
-            "requires_administrator": False,
-            "ephemeral": True,
-            "is_llm": False,
-        },
         "multi_llm add": {
             "name": "multi_llm add",
             "description": "[Admin] Add personality to channel",
@@ -315,7 +303,6 @@ class TestCategoryCompleteness:
         "Administration",
         "Games",
         "Privacy",
-        "Alert API",
         "Repository",
         "Search",
     ]
@@ -331,7 +318,7 @@ class TestCategoryCompleteness:
         generator_cats = ["AI", "AI-Multi", "General", "Private Area", "BBS",
                          "Invites", "Keys", "Assets", "Reports", "Moderation",
                          "Multi-LLM", "Administration", "Games", "Privacy",
-                         "Alert API", "Repository", "Search"]
+                         "Repository", "Search"]
 
         # Check that all required categories are present
         for cat in self.REQUIRED_CATEGORIES:
@@ -571,7 +558,7 @@ class TestCategoryOrderConsistency:
     CANONICAL_CATS_ORDER = [
         "AI", "AI-Multi", "General", "Private Area", "BBS", "Invites",
         "Keys", "Assets", "Reports", "Moderation", "Multi-LLM",
-        "Administration", "Games", "Privacy", "Alert API", "Repository", "Search"
+        "Administration", "Games", "Privacy", "Repository", "Search"
     ]
 
     def test_help_generator_uses_standard_order(self, sample_help_entries, admin_only_names, temp_output_dir):
@@ -600,7 +587,7 @@ class TestHelpDocCompleteness:
     REQUIRED_HELP_DOC_CATEGORIES = [
         "AI", "AI-Multi", "General", "Private Area", "BBS", "Invites",
         "Keys", "Assets", "Reports", "Moderation", "Administration",
-        "Games", "Privacy", "Alert API", "Repository", "Search"
+        "Games", "Privacy", "Repository", "Search"
     ]
 
     def test_all_registered_commands_have_category(self, sample_help_entries):

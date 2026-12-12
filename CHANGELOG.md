@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.24.0] - 2026-12-11
+
+- Removed the Alert API: the `/alert_api` and `/alert_api_admin` commands and the REST alert server are gone, and the `alert_api` config block is no longer read.
+
 ## [0.23.2] - 2026-12-11
 
 - `index_on_store: false` and `/semantic toggle false` now stop all message text going out for embedding.

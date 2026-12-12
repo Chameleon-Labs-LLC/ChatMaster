@@ -9,24 +9,23 @@ know how much headroom remains before a new command won't register.
 
 | Discord limit | Cap | ChatMaster | Headroom |
 |---|---|---|---|
-| Top-level commands per scope (global or per-guild) | 100 | **71** | 29 |
-| Subcommands per group | 25 | 12 (largest: `/alert_api`) | ≥13 in every group |
+| Top-level commands per scope (global or per-guild) | 100 | **69** | 31 |
+| Subcommands per group | 25 | 11 (largest: `/report`, `/bbs`) | ≥14 in every group |
 
-The 71 top-level slots break down as:
+The 69 top-level slots break down as:
 
 - **49** standalone commands registered via `self.tree.command(...)` in
   `app/discord_client.py`
-- **22** command groups (`app_commands.Group`), each counting as **one**
+- **20** command groups (`app_commands.Group`), each counting as **one**
   top-level command no matter how many subcommands it contains
 
-That's how 189 total commands (per `app/command_validator.py`'s
-`AVAILABLE_COMMANDS`) fit in 71 slots.
+That's how 178 total commands (per `app/command_validator.py`'s
+`AVAILABLE_COMMANDS`) fit in 69 slots.
 
 ### Subcommands per group (2026-08-04)
 
 | Group | Subcommands | | Group | Subcommands |
 |---|---|---|---|---|
-| `alert_api` | 12 | | `repo` | 6 |
 | `report` | 11 | | `role` | 5 |
 | `bbs` | 11 | | `reports` | 5 |
 | `poll` | 9 | | `private` | 4 |
@@ -36,11 +35,10 @@ That's how 189 total commands (per `app/command_validator.py`'s
 | `report_admin` | 8 | | `semantic` | 3 |
 | `personality` | 7 | | `memory` | 3 |
 | `bbs_admin` | 7 | | `antispam` | 3 |
-| | | | `alert_api_admin` | 3 |
-| | | | `data_admin` | 2 |
+| `repo` | 6 | | `data_admin` | 2 |
 
 (Group variable names in code are `<name>_group` and match the slash-command
-names exactly, e.g. `alert_api_group` → `/alert_api`.)
+names exactly, e.g. `report_admin_group` → `/report_admin`.)
 
 ## The limits that matter
 

@@ -430,40 +430,6 @@ compliance:
     # Export metrics for external analysis
     enable_export: true
 
-# Heimdallr Alert API
-# Receives service-down alerts from Heimdallr installations and sends Discord DMs
-alert_api:
-  # Enable the Alert API server
-  enabled: false
-  # Host to bind to (0.0.0.0 for all interfaces)
-  host: "0.0.0.0"
-  # Port to listen on
-  port: 8080
-
-  # Rate limits (per hour)
-  limits:
-    per_key_hourly: 100       # Max requests per API key
-    per_user_hourly: 200      # Max requests per user (across all keys)
-    per_service_hourly: 10    # Max alerts for same service name
-    per_guild_hourly: 500     # Max requests from all users in a guild
-    global_hourly: 5000       # System-wide maximum
-
-  # API key settings
-  keys:
-    default_expiry_days: 30   # Default key expiration
-    max_expiry_days: 365      # Maximum allowed expiration
-    max_keys_per_user: 5      # Maximum keys per user
-
-  # Alert settings
-  alerts:
-    dedup_window_minutes: 60  # Suppress duplicate alerts within this window
-    max_message_length: 2000  # Maximum alert message length
-    allowed_priorities:       # Valid priority levels
-      - "P1"
-      - "P2"
-      - "P3"
-      - "P4"
-
 # ChameleonLabs integration (optional)
 # chameleon_labs:
 #   database_url: ""
