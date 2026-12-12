@@ -107,6 +107,8 @@ async def create_capped_issue(
     guild_id: int | None,
     user_id: int,
     report_id: int | None = None,
+    investigate_repo: str | None = None,
+    force_skip_agent: bool = False,
     **issue_kwargs: Any,
 ) -> tuple[str | None, str | None]:
     """File a GitHub issue if the caps allow it.
@@ -118,6 +120,11 @@ async def create_capped_issue(
     When a cap stops the issue and ``report_id`` is given, the full issue body
     (structured fields, S3 attachment paths) replaces the report's details,
     so the saved report carries everything the issue would have.
+
+    ``investigate_repo`` names the repo whose ``investigate`` flag decides the
+    skip-agent marker (default: the client's repo); the cap slot is always
+    recorded against ``client.repo``. ``force_skip_agent`` adds the marker
+    whatever that lookup says.
     """
     user_cap, guild_cap = await get_report_caps(storage, guild_id)
     slot_id, full = await storage.reserve_report_issue_slot(
@@ -150,9 +157,13 @@ async def create_capped_issue(
     url: str | None = None
     sent = False
     try:
-        investigable = await storage.is_report_repo_investigable(guild_id, client.repo)
+        investigable = await storage.is_report_repo_investigable(
+            guild_id, investigate_repo or client.repo,
+        )
         sent = True
-        url = await client.create_issue(skip_agent=not investigable, **issue_kwargs)
+        url = await client.create_issue(
+            skip_agent=force_skip_agent or not investigable, **issue_kwargs,
+        )
     finally:
         if url:
             try:

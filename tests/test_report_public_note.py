@@ -28,6 +28,12 @@ class TestFormatPublicReportNote:
         note = _note(repo_is_public=False)
         assert note == "🐛 <@1> filed an error report #7 for **Widgets**"
 
+    def test_note_without_reporter(self):
+        note = _note(repo_is_public=True, name_reporter=False)
+        assert "<@1>" not in note
+        assert note.startswith("🐛 Filed an error report #7 for **Widgets**")
+        assert URL in note
+
     def test_public_repo_includes_title_and_link(self):
         note = _note(repo_is_public=True)
         assert "<@1> filed an error report #7 for **Widgets**: *Crash on /help*" in note

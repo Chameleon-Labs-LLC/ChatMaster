@@ -12,7 +12,7 @@ selected by repository owner:
 import os
 import aiohttp
 import logging
-from typing import Optional
+from typing import Literal, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +56,7 @@ USER_LABELS = {
     "P1: High": "Must do this sprint/week",
     "P2: Medium": "Important but not urgent",
     "P3: Low": "Nice to have, backlog",
+    "security": "Security-sensitive report",
 }
 
 # Priority aliases: shorthand -> full label name (case-insensitive lookup)
@@ -142,6 +143,7 @@ class GitHubIssueClient:
         server: str,
         extra_labels: list[str] | None = None,
         skip_agent: bool = False,
+        redacted: bool = False,
     ) -> Optional[str]:
         """
         Create a GitHub issue for a Discord report.
@@ -156,6 +158,8 @@ class GitHubIssueClient:
             server: Discord server name
             skip_agent: Add the ``[skip-agent]`` marker so the automatic
                 investigation pipeline ignores this issue (per-repo toggle)
+            redacted: ``body`` is already the complete public issue body; use
+                it exactly, with no reporter, category or server header
 
         Returns:
             GitHub issue URL if successful, None otherwise
@@ -168,7 +172,10 @@ class GitHubIssueClient:
         label = CATEGORY_TO_LABEL.get(category, "question")
 
         # Format the issue body - include display name and user ID for identification
-        issue_body = f"""## Discord Report by {reporter_display_name} ({reporter_user_id})
+        if redacted:
+            issue_body = body
+        else:
+            issue_body = f"""## Discord Report by {reporter_display_name} ({reporter_user_id})
 
 **Reporter**: {reporter}
 **Category**: {category.capitalize()}
@@ -563,18 +570,16 @@ class GitHubIssueClient:
             logger.error(f"Error reopening GitHub issue: {e}")
             return False
 
-    async def is_public_repo(self) -> bool:
+    async def repo_visibility(self) -> Literal["public", "private", "unknown"]:
         """
-        Check if the repository is public.
+        Ask GitHub whether the repository is public or private.
 
-        Uses the GitHub API to get repository metadata. Public repos return
-        private=False, private repos return private=True.
-
-        Returns:
-            True if repo is public, False if private or on error
+        Returns "unknown" for anything that is not a clear answer: not
+        configured, a non-200 status, an exception, or a 200 body without a
+        boolean ``private`` field.
         """
         if not self.is_configured:
-            return False
+            return "unknown"
 
         headers = {
             "Authorization": f"Bearer {self.token}",
@@ -589,11 +594,23 @@ class GitHubIssueClient:
                 async with session.get(url, headers=headers) as resp:
                     if resp.status == 200:
                         data = await resp.json()
-                        is_private = data.get("private", True)
-                        return not is_private
+                        is_private = data.get("private") if isinstance(data, dict) else None
+                        if isinstance(is_private, bool):
+                            return "private" if is_private else "public"
+                        logger.warning(f"Repo info for {self.repo} has no boolean 'private' field")
+                        return "unknown"
                     else:
                         logger.warning(f"Failed to get repo info for {self.repo}: {resp.status}")
-                        return False
+                        return "unknown"
         except Exception as e:
-            logger.error(f"Error checking if repo is public: {e}")
-            return False
+            logger.error(f"Error checking repo visibility: {e}")
+            return "unknown"
+
+    async def is_public_repo(self) -> bool:
+        """
+        Check if the repository is public.
+
+        Returns:
+            True if repo is public, False if private or on any error
+        """
+        return await self.repo_visibility() == "public"

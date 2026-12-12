@@ -508,3 +508,31 @@ async def test_window_counts_from_filing_time(store):
         await db.commit()
     await store.complete_report_issue_slot(slot, "https://x/1")
     assert await store.count_report_issues(GUILD) == 1
+
+
+async def test_create_issue_body_unchanged_without_redacted(monkeypatch):
+    """Guards 'byte for byte': the default body is exactly today's template."""
+    _Session.sent = []
+    monkeypatch.setattr(github_issues.aiohttp, "ClientSession", _Session)
+    client = GitHubIssueClient(repo="o/r", token="t")
+    await client.create_issue(
+        title="Crash", body="It broke.", category="error", reporter="alice",
+        reporter_display_name="Alice A", reporter_user_id=42, server="Guild One",
+    )
+    expected = (
+        "## Discord Report by Alice A (42)\n\n"
+        "**Reporter**: alice\n"
+        "**Category**: Error\n"
+        "**Server**: Guild One\n\n"
+        "### Details\n\n"
+        "It broke.\n\n"
+        "---\n"
+        "*Auto-created via ChatMaster `/report` command*\n"
+    )
+    assert _Session.sent[0]["body"] == expected
+    await client.create_issue(
+        title="Crash", body="It broke.", category="error", reporter="alice",
+        reporter_display_name="Alice A", reporter_user_id=42, server="Guild One",
+        skip_agent=True,
+    )
+    assert _Session.sent[1]["body"] == expected + f"\n{SKIP_AGENT_MARKER}\n"
