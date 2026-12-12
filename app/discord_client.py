@@ -7140,6 +7140,7 @@ class BBSBot(commands.Bot):
             # public / private_repo values the command does not give.
             clean_name = name.strip()
             clean_repo = repo.strip()
+            existing = await self.storage.get_report_repo(guild_id, clean_name)
             stored_public, stored_private = await self.storage.get_report_repo_visibility(guild_id, clean_name)
             will_be_public = stored_public if public is None else bool(public)
             # GitHub may be asked, and the report target lock may be waited
@@ -7151,6 +7152,19 @@ class BBSBot(commands.Bot):
                 stored_private=stored_private, private_repo=private_repo,
                 stored_public=stored_public, guild_id=guild_id,
             )
+            # Re-adding an existing project on another repository moves it
+            # away, as edit_repo does: the old repository is checked the same
+            # way (taking protection away in place is checked above).
+            old_repo = existing[2] if existing else None
+            moves_away = existing is not None and (old_repo or "").strip().lower() != clean_repo.lower()
+            was_protected = existing is not None and _target_protected(
+                _normalised_report_target(old_repo, stored_public, stored_private)
+            )
+            routes_checked = False
+            if not refusal and was_protected and moves_away:
+                refusal, routes_checked = await self._surviving_routes_refusal(
+                    guild_id=guild_id, name=clean_name, repo=old_repo,
+                )
 
             async def reply(text: str) -> None:
                 text = _ephemeral_msg(_sanitize(text))
@@ -7168,7 +7182,13 @@ class BBSBot(commands.Bot):
                 # Checked above outside the lock (GitHub is slow): saved only
                 # if what the check relied on is still what is stored.
                 now = await self.storage.get_report_repo_visibility(guild_id, clean_name)
-                if now != (stored_public, stored_private):
+                row_now = await self.storage.get_report_repo(guild_id, clean_name)
+                if now != (stored_public, stored_private) or (row_now[2] if row_now else None) != old_repo:
+                    changed = _REPORT_TARGET_CHANGED_WHILE_CHECKING.format(name=clean_name)
+                elif was_protected and moves_away and not routes_checked and any(
+                    await self._other_report_routes(guild_id, clean_name, old_repo)
+                ):
+                    # A route to the old repository was left exposed meanwhile.
                     changed = _REPORT_TARGET_CHANGED_WHILE_CHECKING.format(name=clean_name)
                 else:
                     changed = None
@@ -19606,7 +19626,9 @@ class BBSBot(commands.Bot):
                 return target, bool(enabled) and adopted_enabled
         if category is not None:
             gi = getattr(self.cfg, "github_issues", None)
-            if not (gi and category in (gi.create_for_categories or [])):
+            # A disabled github_issues is never the fallback (as before: no
+            # fallback client then); a project row's own policy is not affected.
+            if not (gi and getattr(gi, "enabled", False) and category in (gi.create_for_categories or [])):
                 return None, True
         target, adopted_enabled = self._binding_report_target(
             self._config_report_target(), rows=rows, from_row=False, prefer=project,
@@ -20140,9 +20162,12 @@ class BBSBot(commands.Bot):
             log.exception("Config private repository check failed")
 
     def _config_report_target(self) -> ReportTarget:
-        """The legacy single-repository target from the github_issues config."""
+        """The legacy single-repository target from the github_issues config.
+
+        With github_issues missing or disabled it is a target with no
+        repository, which files nothing (as before: no fallback client)."""
         gi = getattr(self.cfg, "github_issues", None)
-        if gi:
+        if gi and getattr(gi, "enabled", False):
             return _config_target_from_settings(gi)
         return ReportTarget(repo="", public=False, private_repo=None)
 
@@ -20404,6 +20429,9 @@ class BBSBot(commands.Bot):
             return filing, REPORT_CHOSE_PRIVATE_NOTE, False
         if filing.cap_notice:
             return filing, None, False  # the cap notice says why
+        if _filing_may_have_posted(progress):
+            # GitHub was asked and did not say no (its answer was lost).
+            return filing, f"Report #{report_id} {_FILING_UNCERTAIN_NOTE}", False
         return filing, not_posted, False
 
     async def _keep_answered_issue_url(self, report_id: int, progress: dict) -> None:
@@ -21239,6 +21267,13 @@ class BBSBot(commands.Bot):
                     ),
                     progress=filing_progress,
                 )
+                if filing.timed_out and not filing_progress.get("sending"):
+                    # Stopped before anything was posted: not a GitHub
+                    # timeout. Nothing reached GitHub and the full interview
+                    # may not be saved, so the draft goes back to its owner.
+                    raise RuntimeError(
+                        f"Report {report_id}: filing stopped before anything was posted"
+                    )
                 github_url, cap_notice = filing.url, filing.cap_notice
                 if github_url:
                     await self.storage.update_report_github_url(report_id, github_url)

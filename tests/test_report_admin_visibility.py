@@ -1302,6 +1302,8 @@ async def test_remove_with_a_blocked_sibling_asks_nothing(env):
         guild_id=GUILD, name="Broken", repo=PUBLIC_REPO, categories=["error"],
         private_repo="not a repo",
     )
+    # CodeRabbit round 2: a plain alias that the blocked sibling still binds.
+    await env.store.add_report_repo(guild_id=GUILD, name="Alias", repo=PUBLIC_REPO, categories=["error"])
     interaction = await _remove(env)
     assert "Removed repo" in text_of(interaction)
     assert env.gh.visibility_gets() == []
@@ -1324,3 +1326,41 @@ async def test_remove_with_a_disabled_plain_alias_is_still_refused(env):
     await env.store.update_report_repo(GUILD, "Alias", enabled=False)
     reply = text_of(await _remove(env))
     assert "Not saved" in reply and "**Alias**" in reply
+
+
+# --- CodeRabbit round 2 (R2): add_repo over an existing project ------------------
+
+
+async def test_re_adding_a_protected_project_on_another_repo_checks_the_old_one(env):
+    await _protected_row(env)
+    await env.store.add_report_repo(guild_id=GUILD, name="Alias", repo=PUBLIC_REPO, categories=["error"])
+    env.gh.private["your-org/elsewhere"] = False
+    interaction = await env.add(repo="your-org/elsewhere")
+    reply = text_of(interaction)
+    assert "Not saved" in reply and "**Alias**" in reply
+    assert (await env.store.get_report_repo(GUILD, NAME))[2] == PUBLIC_REPO
+
+
+async def test_re_adding_a_protected_project_with_no_other_route_is_saved(env):
+    await _protected_row(env)
+    env.gh.private["your-org/elsewhere"] = False
+    interaction = await env.add(repo="your-org/elsewhere")
+    assert "Added repo" in text_of(interaction)
+    assert (await env.store.get_report_repo(GUILD, NAME))[2] == "your-org/elsewhere"
+    assert f"https://api.github.com/repos/{PUBLIC_REPO}" not in env.gh.visibility_gets()
+
+
+async def test_re_add_refused_when_the_repo_changed_while_checking(env):
+    await _protected_row(env)
+    env.gh.private["your-org/elsewhere"] = False
+    lock = env.bot._report_target_guard()
+    real_acquire = lock.acquire
+
+    async def acquire():
+        await env.store.update_report_repo(GUILD, NAME, repo="your-org/third")
+        return await real_acquire()
+
+    env.monkeypatch.setattr(lock, "acquire", acquire)
+    interaction = await env.add(repo="your-org/elsewhere")
+    assert "changed by someone else" in text_of(interaction)
+    assert (await env.store.get_report_repo(GUILD, NAME))[2] == "your-org/third"

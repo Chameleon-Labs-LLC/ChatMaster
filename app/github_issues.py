@@ -635,8 +635,10 @@ class GitHubIssueClient:
                         if not isinstance(data, dict):
                             logger.warning(f"Repo info for {self.repo} is not an object")
                             return "unknown"
-                        visibility = data.get("visibility")
-                        if visibility is not None:
+                        # The boolean is a fallback only when GitHub sends no
+                        # visibility at all; a null or unknown one is unknown.
+                        if "visibility" in data:
+                            visibility = data["visibility"]
                             if visibility in ("public", "private", "internal"):
                                 return visibility
                             logger.warning(

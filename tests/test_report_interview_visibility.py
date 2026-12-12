@@ -1489,3 +1489,81 @@ async def test_known_private_link_of_a_public_target_stays_hidden(env):
 
     text = reply(interaction)
     assert "was created on GitHub" in text and "https://github.com" not in text
+
+
+# --- CodeRabbit round 2 (R3, R4) -------------------------------------------------
+
+
+async def test_capped_save_failure_after_the_deadline_reopens_the_draft(env):
+    # R3: the cap stops the issue (no POST); the full text's save then
+    # fails. It runs after the report target lock is released, so the
+    # filing deadline (which only bounds the locked part) never cuts it
+    # short or turns it into a GitHub timeout: the failure reaches draft
+    # recovery, as before the deadline existed.
+    await add_target(env.store, public=False)
+    draft = await make_draft(env.store)
+    view = await show_preview(env, draft)
+    env.monkeypatch.setattr(
+        env.store, "reserve_report_issue_slot", AsyncMock(return_value=(None, "user")),
+    )
+    lock_held: list = []
+
+    async def slow_failing_save(report_id, details):
+        import asyncio
+
+        # A slow save: the lock is let go while it runs (bounded wait).
+        guard = env.bot._report_target_guard()
+        for _ in range(200):
+            if not guard.locked():
+                break
+            await asyncio.sleep(0.01)
+        lock_held.append(guard.locked())
+        raise RuntimeError("disk full")
+
+    env.monkeypatch.setattr(env.store, "update_report_details", slow_failing_save)
+    with pytest.raises(RuntimeError, match="disk full"):
+        await press_submit(view, make_interaction())
+
+    assert lock_held == [False]
+    assert env.session.posts == []
+    assert (await env.store.get_report_draft(draft["id"]))["status"] == "active"
+
+
+async def test_stall_before_any_post_reopens_the_draft(env):
+    import asyncio
+
+    from app import report_filing
+
+    await add_target(env.store, public=False)
+    draft = await make_draft(env.store)
+    view = await show_preview(env, draft)
+    env.monkeypatch.setattr(dc, "_REPORT_FILING_LOCK_TIMEOUT", 0.01)
+    never = asyncio.Event()
+
+    async def stuck(*args, **kwargs):
+        await never.wait()
+
+    env.monkeypatch.setattr(report_filing, "create_capped_issue", stuck)
+    with pytest.raises(RuntimeError, match="before anything was posted"):
+        await press_submit(view, make_interaction())
+    assert (await env.store.get_report_draft(draft["id"]))["status"] == "active"
+
+
+async def test_lost_answer_on_a_consented_public_report_is_uncertain(env):
+    # R4: create_issue returned no URL with an uncertain outcome.
+    await add_target(env.store, public=True)
+    env.bot.decision_model = FakeModel()
+    draft = await make_draft(env.store)
+    view = await show_preview(env, draft)
+    interaction = make_interaction(consent="public")
+
+    async def lost(self, **kwargs):
+        self.last_create_outcome = "uncertain"
+        return None
+
+    env.monkeypatch.setattr(github_issues.GitHubIssueClient, "create_issue", lost)
+    await press_submit(view, interaction)
+
+    text = reply(interaction)
+    assert "may or may not have reached GitHub" in text and "could not be posted" not in text
+    assert (await env.store.get_report_draft(draft["id"]))["status"] == "submitted"

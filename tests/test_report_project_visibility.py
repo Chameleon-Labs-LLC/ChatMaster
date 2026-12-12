@@ -616,8 +616,9 @@ async def test_report_target_without_any_config(env):
 
 @pytest.mark.parametrize("choice", ["private", None])
 async def test_private_filing_failed_at_github_says_not_posted(env, choice):
+    # A confirmed rejection (4xx); a 5xx may have created the issue (R4).
     env.monkeypatch.setattr(
-        github_issues.aiohttp, "ClientSession", make_session(post_status=500),
+        github_issues.aiohttp, "ClientSession", make_session(post_status=422),
     )
     await add_public_target(env.store)
     probabilities = {name: 0.01 for name in REPORT_QUESTIONS}
@@ -741,7 +742,7 @@ async def test_report_target_uses_prefetched_row(env):
 
 
 async def test_public_filing_rejected_by_github_says_not_posted(env):
-    rejecting = make_session(post_status=500)
+    rejecting = make_session(post_status=422)
     env.monkeypatch.setattr(github_issues.aiohttp, "ClientSession", rejecting)
     await add_public_target(env.store)
     env.bot.decision_model = FakeModel()
@@ -1898,8 +1899,10 @@ async def test_external_cancel_after_github_answered_keeps_the_url(env):
     shared_lock(env)
     bookkeeping, proceed = asyncio.Event(), asyncio.Event()
     real_complete = env.store.complete_report_issue_slot
+    children: list = []
 
     async def slow_complete(*args, **kwargs):
+        children.append(asyncio.current_task())  # the bot's shielded filing task
         bookkeeping.set()
         await proceed.wait()
         return await real_complete(*args, **kwargs)
@@ -1913,9 +1916,9 @@ async def test_external_cancel_after_github_answered_keeps_the_url(env):
             await asyncio.wait_for(filing, DEADLINE)
     finally:
         await finish(filing, barriers=(proceed,))
-        # The bot's own filing task finishes its bookkeeping in the background.
-        for _ in range(50):
-            await asyncio.sleep(0)
+        # The filing task finishes its bookkeeping in the background: join it.
+        if children:
+            await asyncio.wait_for(asyncio.gather(*children, return_exceptions=True), DEADLINE)
     assert (await report_row(env.store))[0] == f"https://github.com/{PUBLIC_REPO}/issues/9"
 
 
@@ -2073,3 +2076,95 @@ async def test_public_filing_past_the_time_limit_note_does_not_name_reporter(env
     assert (await report_row(env.store))[2] == "filing_timeout"
     text = note(interaction)
     assert f"<@{USER_ID}>" not in text and "Alice" not in text
+
+
+# --- CodeRabbit round 2 (R1): a disabled github_issues never files ------------
+
+
+def disabled_config():
+    return SimpleNamespace(github_issues=GitHubIssuesSettings(
+        enabled=False, repo=LEGACY_REPO, create_for_categories=["error"],
+    ))
+
+
+async def test_disabled_fallback_files_nothing_as_before(env):
+    # As on origin/main: github_issues.enabled false means no fallback
+    # client, so a report with no project row is saved and nothing is posted,
+    # even with a token in the environment.
+    env.bot.cfg = disabled_config()
+    interaction = make_interaction()
+    await env.run(interaction)
+
+    assert env.session.posts == [] and env.session.gets == []
+    assert reply(interaction) == "✅ Created report #1"
+    assert await report_row(env.store) == (None, None, None)
+
+
+async def test_disabled_fallback_for_an_unlisted_category_files_nothing(env):
+    await env.store.add_report_repo(
+        guild_id=GUILD, name=PROJECT, repo=PRIVATE_REPO, categories=["suggestion"],
+    )
+    env.bot.cfg = disabled_config()
+    interaction = make_interaction()
+    await env.run(interaction)
+
+    assert env.session.posts == []
+    assert reply(interaction) == f"✅ Created report #1 for **{PROJECT}**"
+
+
+async def test_guild_row_files_whatever_the_fallback_flag(env):
+    await env.store.add_report_repo(
+        guild_id=GUILD, name=PROJECT, repo=PRIVATE_REPO, categories=["error"],
+    )
+    env.bot.cfg = disabled_config()
+    interaction = make_interaction()
+    await env.run(interaction)
+
+    (url, _payload), = env.session.posts
+    assert url == f"https://api.github.com/repos/{PRIVATE_REPO}/issues"
+
+
+async def test_disabled_fallback_files_nothing_on_the_interview_path(env):
+    env.bot.cfg = disabled_config()
+    target = await env.bot._report_target(GUILD, None)
+    assert not dc._report_target_fileable(target)
+
+
+async def test_lost_answer_on_a_public_report_is_uncertain(env):
+    # R4 on /report project: no URL, outcome uncertain.
+    await add_public_target(env.store)
+    env.bot.decision_model = FakeModel()
+
+    async def lost(self, **kwargs):
+        self.last_create_outcome = "uncertain"
+        return None
+
+    env.monkeypatch.setattr(github_issues.GitHubIssueClient, "create_issue", lost)
+    interaction = make_interaction(consent="public")
+    await env.run(interaction)
+
+    text = reply(interaction)
+    assert "may or may not have reached GitHub" in text and "could not be posted" not in text
+
+
+async def test_rejected_public_report_stays_could_not_be_posted(env):
+    env.monkeypatch.setattr(github_issues.aiohttp, "ClientSession", make_session(post_status=422))
+    await add_public_target(env.store)
+    env.bot.decision_model = FakeModel()
+    interaction = make_interaction(consent="public")
+    await env.run(interaction)
+
+    assert "could not be posted" in reply(interaction)
+
+
+async def test_public_filing_answered_5xx_is_uncertain(env):
+    # R4: GitHub's 5xx does not say the issue was not created.
+    env.monkeypatch.setattr(github_issues.aiohttp, "ClientSession", make_session(post_status=500))
+    await add_public_target(env.store)
+    env.bot.decision_model = FakeModel()
+    interaction = make_interaction(consent="public")
+    await env.run(interaction)
+
+    text = reply(interaction)
+    assert "may or may not have reached GitHub" in text
+    assert f"<@{USER_ID}>" not in note(interaction)

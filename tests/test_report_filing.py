@@ -266,7 +266,8 @@ async def test_cap_hit_returns_notice_and_files_nothing(store, monkeypatch, reco
     (200, {"private": True, "visibility": "private"}, "private"),
     (200, {"private": False, "visibility": "public"}, "public"),
     (200, {"private": True, "visibility": "something-new"}, "unknown"),
-    (200, {"private": True, "visibility": None}, "private"),
+    # CodeRabbit round 2: a present but null visibility is not understood.
+    (200, {"private": True, "visibility": None}, "unknown"),
 ])
 async def test_repo_visibility_outcomes(monkeypatch, status, data, expected):
     class S(make_session()):

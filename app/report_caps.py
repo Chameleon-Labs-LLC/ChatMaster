@@ -129,7 +129,8 @@ async def create_capped_issue(
     whatever that lookup says. ``outcome``, when given, receives the GitHub
     call's outcome under "outcome" (see ``GitHubIssueClient.last_create_outcome``)
     and the URL under "url", as soon as GitHub has answered; an
-    ``asyncio.Event`` under "answered" is then set.
+    ``asyncio.Event`` under "answered" is then set. When a cap stops the
+    issue, "capped" is set and so is "answered" (nothing will be posted).
 
     A cancellation while the slot is being reserved never leaks it: the
     reservation finishes and its slot is released.
@@ -152,6 +153,13 @@ async def create_capped_issue(
             "Report issue cap hit (%s) for user %s in guild %s, repo %s",
             full, user_id, guild_id, client.repo,
         )
+        if outcome is not None:
+            # Nothing will be posted: the caller may stop holding its lock and
+            # must let the save below finish (its failure is the caller's).
+            outcome["capped"] = True
+            answered = outcome.get("answered")
+            if answered is not None:
+                answered.set()
         if report_id is not None:
             # Let a failure propagate: the caller must not report success (or
             # mark an interview draft submitted) if the full text was not saved.
