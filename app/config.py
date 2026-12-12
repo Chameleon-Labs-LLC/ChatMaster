@@ -212,27 +212,6 @@ class ChameleonLabsSettings:
     help_docs_url: str
 
 @dataclass
-class AlertAPISettings:
-    """Settings for Heimdallr Alert API server."""
-    enabled: bool
-    host: str
-    port: int
-    # Rate limits (per hour)
-    per_key_hourly: int
-    per_user_hourly: int
-    per_service_hourly: int
-    per_guild_hourly: int
-    global_hourly: int
-    # Key settings
-    default_expiry_days: int
-    max_expiry_days: int
-    max_keys_per_user: int
-    # Alert settings
-    dedup_window_minutes: int
-    max_message_length: int
-    allowed_priorities: list[str]
-
-@dataclass
 class GitHubIssuesSettings:
     """Settings for GitHub issue integration with /report command."""
     enabled: bool
@@ -306,7 +285,6 @@ class AppConfig:
     llm: LLMSettings
     compliance: ComplianceSettings | None
     chameleon_labs: ChameleonLabsSettings | None
-    alert_api: AlertAPISettings | None
     github_issues: GitHubIssuesSettings | None
     report_automation: ReportAutomationSettings | None
     feedback: FeedbackSettings | None
@@ -328,7 +306,6 @@ class AppConfig:
         l = data.get("llm", {})
         c = data.get("compliance", {})
         cl = data.get("chameleon_labs", {})
-        aa = data.get("alert_api", {})
 
         # Parse compliance settings if present
         compliance = None
@@ -402,29 +379,6 @@ class AppConfig:
                 customer_key=str(cl.get("customer_key", "customer")),
                 registration_url=str(cl.get("registration_url", "https://chameleonlabs.ai/auth/signin")),
                 help_docs_url=str(cl.get("help_docs_url", "https://docs.chameleonlabs.ai")),
-            )
-
-        # Parse Alert API settings if present
-        alert_api = None
-        if aa and aa.get("enabled", False):
-            limits = aa.get("limits", {})
-            keys = aa.get("keys", {})
-            alerts = aa.get("alerts", {})
-            alert_api = AlertAPISettings(
-                enabled=True,
-                host=str(aa.get("host", "0.0.0.0")),
-                port=int(aa.get("port", 8080)),
-                per_key_hourly=int(limits.get("per_key_hourly", 100)),
-                per_user_hourly=int(limits.get("per_user_hourly", 200)),
-                per_service_hourly=int(limits.get("per_service_hourly", 10)),
-                per_guild_hourly=int(limits.get("per_guild_hourly", 500)),
-                global_hourly=int(limits.get("global_hourly", 5000)),
-                default_expiry_days=int(keys.get("default_expiry_days", 30)),
-                max_expiry_days=int(keys.get("max_expiry_days", 365)),
-                max_keys_per_user=int(keys.get("max_keys_per_user", 5)),
-                dedup_window_minutes=int(alerts.get("dedup_window_minutes", 60)),
-                max_message_length=int(alerts.get("max_message_length", 2000)),
-                allowed_priorities=alerts.get("allowed_priorities", ["P1", "P2", "P3", "P4"]),
             )
 
         # Parse GitHub Issues settings if present
@@ -611,7 +565,6 @@ class AppConfig:
             ),
             compliance=compliance,
             chameleon_labs=chameleon_labs,
-            alert_api=alert_api,
             github_issues=github_issues,
             report_automation=report_automation,
             feedback=feedback,

@@ -1,4 +1,4 @@
-"""Regression tests for channel-search cache isolation, atomic rate limits,
+"""Regression tests for channel-search cache isolation
 and /multi_llm continue actually extending the running conversation."""
 
 from __future__ import annotations
@@ -7,7 +7,6 @@ import asyncio
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
-from app.alert_api import AlertAPIConfig, AlertAPIServer
 from app.discord_client import BBSBot
 from app.multi_llm_pool import ConversationOrchestrator, PersonalityConfig
 
@@ -114,77 +113,6 @@ async def test_channel_search_cache_still_hits_for_same_access():
         _search_request("zebra"), channel=channel, guild=guild, member=member
     )
     assert second == first
-
-
-# ---------------------------------------------------------------------------
-# Alert API: atomic rate-limit consume and dedup reservation
-# ---------------------------------------------------------------------------
-
-
-class FakeAlertStorage:
-    def __init__(self):
-        self.counts: dict[tuple[str, str], int] = {}
-        self.duplicates: set[str] = set()
-
-    async def check_alert_rate_limit(self, scope_type, scope_id, limit, window_minutes=60):
-        await asyncio.sleep(0)
-        current = self.counts.get((scope_type, str(scope_id)), 0)
-        return current < limit, current
-
-    async def increment_alert_rate_limit(self, scope_type, scope_id):
-        current = self.counts.get((scope_type, str(scope_id)), 0)
-        # Yield between read and write to expose check/increment races
-        await asyncio.sleep(0)
-        self.counts[(scope_type, str(scope_id))] = current + 1
-        return current + 1
-
-    async def check_alert_duplicate(self, fingerprint, within_minutes=60):
-        await asyncio.sleep(0)
-        return fingerprint in self.duplicates
-
-
-def _make_alert_server(**config_overrides) -> tuple[AlertAPIServer, FakeAlertStorage]:
-    storage = FakeAlertStorage()
-    config = AlertAPIConfig(**config_overrides)
-    server = AlertAPIServer(storage=storage, discord_client=None, config=config)
-    return server, storage
-
-
-async def test_concurrent_rate_limit_consume_never_exceeds_limit():
-    server, storage = _make_alert_server(global_hourly=5)
-    key_data = {"id": 1, "user_id": "42", "guild_id": None}
-
-    results = await asyncio.gather(
-        *(server._consume_rate_limits(key_data, "svc") for _ in range(20))
-    )
-    allowed = [r for r in results if r[0]]
-    assert len(allowed) == 5
-    assert storage.counts[("global", "global")] == 5
-
-
-async def test_concurrent_dedup_reservation_allows_single_alert():
-    server, _ = _make_alert_server()
-
-    results = await asyncio.gather(
-        *(server._reserve_alert_fingerprint("abc123") for _ in range(10))
-    )
-    assert sum(results) == 1
-
-
-async def test_dedup_reservation_released_after_rate_limit_rejection():
-    server, _ = _make_alert_server()
-
-    assert await server._reserve_alert_fingerprint("abc123") is True
-    assert await server._reserve_alert_fingerprint("abc123") is False
-    server._release_alert_fingerprint("abc123")
-    assert await server._reserve_alert_fingerprint("abc123") is True
-
-
-async def test_dedup_reservation_respects_persisted_duplicates():
-    server, storage = _make_alert_server()
-    storage.duplicates.add("persisted")
-
-    assert await server._reserve_alert_fingerprint("persisted") is False
 
 
 # ---------------------------------------------------------------------------

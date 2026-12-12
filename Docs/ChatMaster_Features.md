@@ -27,7 +27,6 @@
 
 ### Developer Tools
 - **Repository Indexing** - Index GitHub repos for AI-powered code search
-- **Alert API** - Send alerts from any software to Discord via REST API
 - **GitHub Issue Reporting** - Create issues directly from Discord with screenshot support
 
 ### Moderation
@@ -205,35 +204,6 @@ Then ask the AI about the code:
 - Query audit logging
 - Blocked credential queries
 
-### Alert API
-
-Send alerts from any software to Discord:
-
-```
-/alert_api register name:my-server    # Get API credentials
-/alert_api test                       # Send test alert
-/alert_api history                    # View recent alerts
-```
-
-**REST API Example (Python):**
-```python
-import hmac, hashlib, time, json, requests
-
-payload = {
-    "service": "my-app",
-    "priority": "P2",
-    "title": "Alert Title",
-    "message": "Alert details here"
-}
-# Sign with HMAC-SHA256 and POST to /api/v1/alert
-```
-
-**Alert Sharing:**
-```
-/alert_api share @teammate            # Share alerts with others
-/alert_api subscriptions              # View shared alerts
-```
-
 ### GitHub Issue Reporting
 
 Create issues directly from Discord:
@@ -289,7 +259,6 @@ GDPR-compliant data management:
 | `llm.per_minute_limit` | Rate limit per user | 4 |
 | `llm.enable_tools` | Enable tool calling | true |
 | `discord.command_scope` | guild or global | guild |
-| `alert_api.enabled` | Enable Alert API | false |
 
 ## Supported Models
 

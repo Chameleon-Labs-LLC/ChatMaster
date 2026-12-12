@@ -11,7 +11,7 @@
 | [BBS Social Features](bbs-social-features.md) | Classic BBS commands: profiles, who's online, paging, messaging, boards, and news |
 | [Private Channels & Access Control](private-channels-and-access-control.md) | Personal channels, invites, key-based permissions, and self-assignable roles |
 | [Contests, Polls & Games](contests-polls-and-games.md) | Leaderboards, contests, polls with ranked-choice voting, dice rolling, and more |
-| [Developer Tools](developer-tools.md) | Repository indexing, AI code search, Alert API, and GitHub issue reporting |
+| [Developer Tools](developer-tools.md) | Repository indexing, AI code search, and GitHub issue reporting |
 | [Memory, Privacy & Administration](memory-privacy-and-administration.md) | AI memory, context intelligence, GDPR privacy controls, and admin commands |
 | [Reports & Issue Tracking](reports-and-issue-tracking.md) | Bug reports, AI-powered report interviews, and issue management |
 

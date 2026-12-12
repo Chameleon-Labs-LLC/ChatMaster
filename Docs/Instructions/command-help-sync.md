@@ -34,7 +34,7 @@ warnings), not a publishing step.
 ## Valid categories (do NOT use "Admin" -- use "Administration")
 
 AI, AI-Multi, General, Private Area, BBS, Invites, Keys, Assets, Reports,
-Games, Moderation, Administration, Privacy, Alert API, Repository, Search
+Games, Moderation, Administration, Privacy, Repository, Search
 
 ## Security
 

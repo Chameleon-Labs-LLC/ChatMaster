@@ -70,7 +70,6 @@ ChatMaster/
 ├── main.py                        # Entry point (109 lines)
 ├── app/                           # Core application package
 │   ├── __init__.py                    # 1 lines
-│   ├── alert_api.py                   # 599 lines
 │   ├── anti_spam.py                   # 234 lines
 │   ├── attachment_memory.py           # 376 lines
 │   ├── auto_thread_manager.py         # 376 lines
@@ -277,7 +276,7 @@ Root-level entry points, standalone utility scripts, and one prototype under `Pl
 | `_format_discord_markdown` | 114 | No | Fixes code fences and converts tables for Discord rendering (nested `convert_tables` 135, `fix_code_block` 169) |
 | `_ephemeral_msg` | 195 | No | Prefixes 💨 to mark an ephemeral (user-only) message |
 | `_chunk` | 21868 | No | Splits long text into Discord-sized chunks at paragraph/newline/word boundaries |
-| `start_discord_bot` | 21920 | Yes | Entry point: inits `Storage` + `BBSBot`, optionally starts the Alert API server, runs the bot (nested `ui_queries_task` 21952) |
+| `start_discord_bot` | 21920 | Yes | Entry point: inits `Storage` + `BBSBot`, runs the bot (nested `ui_queries_task` 21952) |
 
 Module constant `ALLOWED_BOT_IDS` (line 80) allowlists external bots (Hermes) past the `on_message` bot filter.
 
@@ -468,8 +467,6 @@ Module constant `ALLOWED_BOT_IDS` (line 80) allowlists external bots (Hermes) pa
 | `privacy_info` / `privacy_export` / `privacy_delete` | 11522 / 11600 / 11690 | GDPR-style info/export/delete |
 | `compliance_status` | 11775 | AI-compliance status report |
 | `data_guild_stats` / `data_export_guild` | 12523 / 12557 | Guild data stats and export |
-
-**Alert API**: `alert_api_register` 11880, `alert_api_keys` 11963, `alert_api_revoke` 11996, `alert_api_test` 12028, `alert_api_history` 12088, `alert_api_share` 12126, `alert_api_unshare` 12189, `alert_api_shares` 12240, `alert_api_subscriptions` 12272, `alert_api_unsubscribe` 12310, `alert_api_resubscribe` 12339, `alert_api_config` 12368, admin: `alert_api_admin_list` 12421, `alert_api_admin_revoke` 12472, `alert_api_admin_stats` 12493.
 
 **Repository indexing**: `repo_index_cmd` 12792, `repo_list_cmd` 12850, `repo_remove_cmd` 12888, `repo_status_cmd` 12940, `repo_access_cmd` 12995, `repo_audit_cmd` 13050.
 
@@ -736,17 +733,6 @@ Async SQLite persistence layer (aiosqlite) — a single `Storage` class exposing
 | `log_repo_access` / `get_repo_audit_log` | 6905 / 6941 | Repo query audit trail (incl. blocked queries) |
 | `set_repo_access` / `get_repo_access` / `revoke_repo_access` / `list_repo_access` | 7005 / 7039 / 7072 / 7086 | Per-user repo access grants with expiry |
 | `store_github_token` / `get_github_token` / `delete_github_token` | 7123 / 7145 / 7162 | Encrypted per-user GitHub tokens |
-
-#### Heimdallr Alert API (7183–7858)
-
-| Method | Line | Purpose |
-|---|---|---|
-| `create_alert_api_key` / `get_alert_api_key` / `validate_alert_api_key` | 7183 / 7232 / 7269 | API key issue/lookup/validation (service-scoped, expirable) |
-| `revoke_alert_api_key` / `revoke_alert_api_key_by_name` / `list_user_alert_api_keys` / `update_alert_api_key_last_used` | 7295 / 7312 / 7330 / 7368 | Key lifecycle |
-| `check_alert_rate_limit` / `increment_alert_rate_limit` / `cleanup_old_alert_rate_limits` | 7386 / 7418 / 7452 | Alert-API rate limiting per scope |
-| `log_alert` / `check_alert_duplicate` / `get_alert_history` / `get_alert_api_stats` | 7474 / 7515 / 7541 / 7583 | Alert history with fingerprint dedup |
-| `create_alert_subscription` / `get_alert_subscription` / `list_outgoing_shares` / `list_incoming_subscriptions` | 7647 / 7687 / 7715 / 7746 | Alert sharing between users |
-| `revoke_alert_subscription` / `toggle_alert_subscription` / `update_subscription_priorities` / `get_active_subscribers_for_alert` | 7777 / 7791 / 7807 / 7823 | Subscription management and fan-out resolution |
 
 #### Guild Export, Roles & Polls (7861–8565)
 
@@ -1235,39 +1221,6 @@ Feature modules, compliance subsystem, configuration, and utility helpers under 
 **Path**: `app/__init__.py` - 1 line
 **Purpose**: Empty package marker for the `app` package.
 
-#### Alert API Server
-**Path**: `app/alert_api.py` - 599 lines
-**Purpose**: Heimdallr Alert API — secure aiohttp REST server that accepts service-down alerts (API key + HMAC auth, multi-tier rate limiting) and delivers Discord DMs.
-
-##### Module-Level Elements
-| Element | Line | Type | Description |
-|---------|------|------|-------------|
-| PRIORITY_COLORS | 66 | constant | Embed colors per alert priority |
-| TIMESTAMP_WINDOW | 74 | constant | Allowed clock skew for HMAC timestamp validation |
-| create_alert_api_config | 564 | function | Builds an `AlertAPIConfig` from raw config data |
-
-##### Classes
-| Class | Line | Description |
-|-------|------|-------------|
-| AlertAPIConfig | 37 | Dataclass of server settings (host/port/secrets/limits) |
-| AlertAPIServer | 77 | The aiohttp application: routes, auth, rate limits, DM delivery |
-
-##### AlertAPIServer Methods
-| Method | Line | Async | Description |
-|--------|------|-------|-------------|
-| __init__ | 80 | No | Wires storage, discord client, and config |
-| _setup_routes | 94 | No | Registers HTTP routes |
-| _error_middleware | 101 | Yes | Converts unhandled errors to JSON error responses |
-| start | 114 | Yes | Starts the aiohttp site |
-| stop | 130 | Yes | Shuts the server down |
-| _authenticate | 140 | Yes | Validates API key + HMAC signature + timestamp window |
-| _check_rate_limits | 193 | Yes | Enforces per-key/user/service/guild/global limits |
-| _increment_rate_limits | 241 | Yes | Bumps rate-limit counters after a successful alert |
-| health_check | 256 | Yes | `GET` health endpoint |
-| key_info | 265 | Yes | Returns metadata for the presented API key |
-| submit_alert | 299 | Yes | Main alert intake: validate, dedupe, rate-limit, dispatch DMs |
-| _send_alert_dm | 440 | Yes | DMs the key owner an alert embed |
-| _send_subscriber_alert_dm | 504 | Yes | DMs each alert subscriber for the key |
 
 #### Anti-Spam Detection
 **Path**: `app/anti_spam.py` - 234 lines
@@ -1483,7 +1436,6 @@ Feature modules, compliance subsystem, configuration, and utility helpers under 
 | PrivacySettings | 182 | GDPR/CCPA privacy controls |
 | MetricsSettings | 190 | Compliance metrics collection |
 | ChameleonLabsSettings | 199 | External ChameleonLabs DB connection |
-| AlertAPISettings | 208 | Heimdallr Alert API server |
 | GitHubIssuesSettings | 229 | `/report` → GitHub issues integration |
 | ReportAutomationSettings | 236 | Automated report handling |
 | ComplianceSettings | 246 | Container for the compliance sub-settings |
@@ -2475,7 +2427,6 @@ Pytest suite (`pytest` + `pytest-asyncio`). Discord APIs are mocked throughout; 
 - **app**: DB path, log path, theme settings
 - **llm**: Model, API keys, rate limits, memory, tools, group context, report model
 - **compliance**: AI disclosure, crisis protocol, health filter, minor protection, privacy, metrics
-- **alert_api**: Heimdallr alert server settings
 - **github_issues**: GitHub integration for /report
 
 ## Architecture Patterns
@@ -2492,7 +2443,7 @@ Pytest suite (`pytest` + `pytest-asyncio`). Discord APIs are mocked throughout; 
 - **Monolithic async application** with single entry point
 - **Layered**: Discord UI -> Business logic -> Storage -> SQLite
 - **Event-driven**: All message processing via discord.py event loop
-- **Plugin-like**: Compliance, alert API, repo system are semi-independent subsystems
+- **Plugin-like**: Compliance and the repo system are semi-independent subsystems
 
 ### Data Isolation
 - **Per-guild** via `guild_id`: profiles, settings, user_keys, polls, contests

@@ -104,7 +104,7 @@ class HelpGenerator:
             lines.append("\n---\n")
 
         # Group by category
-        cats_order = ["AI", "AI-Multi", "General", "Private Area", "BBS", "Invites", "Keys", "Assets", "Reports", "Games", "Moderation", "Administration", "Privacy", "Alert API", "Repository", "Search"]
+        cats_order = ["AI", "AI-Multi", "General", "Private Area", "BBS", "Invites", "Keys", "Assets", "Reports", "Games", "Moderation", "Administration", "Privacy", "Repository", "Search"]
         by_cat: Dict[str, List[dict]] = {c: [] for c in cats_order}
 
         for cmd in sorted(commands, key=lambda x: x["name"]):
@@ -164,7 +164,7 @@ class HelpGenerator:
             header_note: Optional branding/intro note shown at the very top
         """
         # Group by category
-        cats_order = ["AI", "AI-Multi", "General", "Private Area", "BBS", "Invites", "Keys", "Assets", "Reports", "Games", "Moderation", "Administration", "Privacy", "Alert API", "Repository", "Search"]
+        cats_order = ["AI", "AI-Multi", "General", "Private Area", "BBS", "Invites", "Keys", "Assets", "Reports", "Games", "Moderation", "Administration", "Privacy", "Repository", "Search"]
         by_cat: Dict[str, List[dict]] = {c: [] for c in cats_order}
 
         for cmd in sorted(commands, key=lambda x: x["name"]):
@@ -367,7 +367,7 @@ class HelpGenerator:
         ]
 
         # Group by category
-        cats_order = ["AI", "AI-Multi", "General", "Private Area", "BBS", "Invites", "Keys", "Assets", "Reports", "Games", "Moderation", "Administration", "Privacy", "Alert API", "Repository", "Search"]
+        cats_order = ["AI", "AI-Multi", "General", "Private Area", "BBS", "Invites", "Keys", "Assets", "Reports", "Games", "Moderation", "Administration", "Privacy", "Repository", "Search"]
         by_cat: Dict[str, List[dict]] = {c: [] for c in cats_order}
 
         for cmd in sorted(commands, key=lambda x: x["name"]):
@@ -569,7 +569,7 @@ class HelpGenerator:
         ]
 
         # Group by category
-        cats_order = ["AI", "AI-Multi", "General", "Private Area", "BBS", "Invites", "Keys", "Assets", "Reports", "Games", "Moderation", "Administration", "Privacy", "Alert API", "Repository", "Search"]
+        cats_order = ["AI", "AI-Multi", "General", "Private Area", "BBS", "Invites", "Keys", "Assets", "Reports", "Games", "Moderation", "Administration", "Privacy", "Repository", "Search"]
         by_cat: Dict[str, List[dict]] = {c: [] for c in cats_order}
 
         for cmd in sorted(commands, key=lambda x: x["name"]):
