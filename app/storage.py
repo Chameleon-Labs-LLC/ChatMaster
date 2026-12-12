@@ -30,6 +30,23 @@ _HAS_CONTRIBUTORS_SQL = (
 )
 
 
+def _stored_public(value: object) -> object:
+    """A stored ``public`` flag: 0 or 1 as a bool; any other value unchanged,
+    so the caller blocks the target instead of guessing."""
+    if isinstance(value, int) and not isinstance(value, bool) and value in (0, 1):
+        return bool(value)
+    return value
+
+
+def _stored_private_repo(value: object) -> object:
+    """A stored ``private_repo``: NULL or empty is None, a string is kept; any
+    other value unchanged, so the caller blocks the target instead of reading
+    it as "not set"."""
+    if value is None or value == "":
+        return None
+    return value
+
+
 def _draft_from_thread(value: object) -> bool:
     """A draft's stored ``from_thread``: NULL means unknown (a draft made
     before the column existed) and is treated as from a thread, so it is
@@ -2309,7 +2326,11 @@ class Storage:
     async def get_report_repo_visibility_or_none(
         self, guild_id: int, name: str
     ) -> tuple[bool, str | None] | None:
-        """Return (public, private_repo) for a report target; None when it has no row."""
+        """Return (public, private_repo) for a report target; None when it has no row.
+
+        Converted as ``list_report_target_rows`` does: ``public`` 0 or 1 is a
+        bool and a NULL or empty ``private_repo`` is None; any other value is
+        returned unchanged, never converted."""
         async with self.get_connection() as db:
             async with db.execute(
                 "SELECT COALESCE(public, 0), private_repo FROM report_repos WHERE guild_id = ? AND name = ?",
@@ -2318,7 +2339,7 @@ class Storage:
                 r = await cur.fetchone()
         if not r:
             return None
-        return (bool(r[0]), str(r[1]) if r[1] else None)
+        return (_stored_public(r[0]), _stored_private_repo(r[1]))
 
     async def list_report_target_rows(
         self, guild_id: int
@@ -2343,8 +2364,7 @@ class Storage:
         return [
             (
                 str(r[0]), str(r[1]), bool(r[2]), json.loads(r[3]) if r[3] else [],
-                bool(r[4]) if r[4] in (0, 1) and not isinstance(r[4], float) else r[4],
-                r[5] if r[5] is None or not isinstance(r[5], str) else (r[5] or None),
+                _stored_public(r[4]), _stored_private_repo(r[5]),
             )
             for r in rows
         ]

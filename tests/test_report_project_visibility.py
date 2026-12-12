@@ -6,6 +6,7 @@ tests/test_repo_visibility_round36.py. GitHub is faked at the aiohttp layer.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -1442,7 +1443,7 @@ async def test_fallback_row_disabled_during_consent_never_posts_publicly(env):
     assert len(consent_messages(interaction)) == 1
     assert env.session.posts == []
     assert "not be posted to GitHub" in reply(interaction)
-    assert await report_row(env.store) == (None, "private", "target_changed")
+    assert await report_row(env.store) == (None, "private", "target_disabled")
 
 
 async def test_interview_target_adopting_a_disabled_public_row_is_blocked(env):
@@ -1459,3 +1460,222 @@ async def test_enabled_public_row_through_the_fallback_still_asks(env):
     use_config(env, config_naming_public_repo())
     target, enabled = await env.bot._resolve_report_target(GUILD, PROJECT, category="suggestion")
     assert target.is_public and enabled is True
+
+
+# --- fourth council pass ------------------------------------------------------
+# K: report target writes and filing are serialised by one lock.
+
+
+def shared_lock(env) -> tuple[asyncio.Lock, asyncio.Event]:
+    """A fresh lock for this test's loop on the report bot; the returned event
+    is set whenever someone has to wait for it."""
+    lock = asyncio.Lock()
+    waiting = asyncio.Event()
+    real_acquire = lock.acquire
+
+    async def acquire():
+        if lock.locked():
+            waiting.set()
+        return await real_acquire()
+
+    lock.acquire = acquire
+    env.monkeypatch.setitem(env.bot.__dict__, "_report_target_lock", lock)
+    return lock, waiting
+
+
+async def admin_commands(env, lock):
+    """The real /report_admin commands on a bot sharing this test's storage and lock."""
+    from tests.test_report_admin_visibility import ADMIN_ID, _commands
+    from tests.test_report_admin_visibility import make_interaction as admin_interaction
+
+    admin_bot, admin, _list = await _commands()
+    env.monkeypatch.setattr(admin_bot, "storage", env.store, raising=False)
+    env.monkeypatch.setattr(admin_bot, "cfg", SimpleNamespace(github_issues=None), raising=False)
+    env.monkeypatch.setattr(
+        admin_bot, "get_effective_permissions", lambda uid, i: (uid == ADMIN_ID, False), raising=False,
+    )
+    env.monkeypatch.setitem(admin_bot.__dict__, "_report_target_lock", lock)
+
+    async def edit(**kwargs):
+        interaction = admin_interaction(ADMIN_ID, GUILD)
+        await admin["edit_repo"].callback(interaction, name=PROJECT, **kwargs)
+        return interaction
+
+    return edit
+
+
+async def plain_public_repo_row(store):
+    """A legacy target naming the repository that will be made public."""
+    await store.add_report_repo(guild_id=GUILD, name=PROJECT, repo=PUBLIC_REPO, categories=["error"])
+
+
+async def test_admin_edit_during_filing_lands_after_the_filing(env):
+    from app import report_filing
+
+    await plain_public_repo_row(env.store)
+    lock, waiting = shared_lock(env)
+    edit = await admin_commands(env, lock)
+    entered, release = asyncio.Event(), asyncio.Event()
+    real_capped = report_filing.create_capped_issue
+
+    async def held(*args, **kwargs):
+        entered.set()
+        await release.wait()
+        return await real_capped(*args, **kwargs)
+
+    env.monkeypatch.setattr(report_filing, "create_capped_issue", held)
+    writes: list = []
+    real_update = env.store.update_report_repo
+
+    async def update(*args, **kwargs):
+        writes.append(len(env.session.posts))
+        return await real_update(*args, **kwargs)
+
+    env.monkeypatch.setattr(env.store, "update_report_repo", update)
+    interaction = make_interaction()
+    filing = asyncio.create_task(env.run(interaction))
+    await entered.wait()  # after the final resolve, before the POST
+    editing = asyncio.create_task(edit(public=True, private_repo=PRIVATE_REPO))
+    await waiting.wait()  # the edit passed its GitHub checks and waits for the lock
+    assert writes == [] and lock.locked()
+    release.set()
+    await filing
+    admin_reply = await editing
+
+    assert writes == [1]  # stored only after the filing's POST
+    (url, payload), = env.session.posts
+    assert url == f"https://api.github.com/repos/{PUBLIC_REPO}/issues"
+    assert payload["body"] == private_body()
+    assert "Updated repo" in admin_reply.sent[0]
+    assert await env.store.get_report_repo_visibility(GUILD, PROJECT) == (True, PRIVATE_REPO)
+
+
+async def test_filing_waiting_for_an_admin_write_uses_the_new_target(env):
+    await plain_public_repo_row(env.store)
+    lock, waiting = shared_lock(env)
+    edit = await admin_commands(env, lock)
+    writing, release = asyncio.Event(), asyncio.Event()
+    real_update = env.store.update_report_repo
+
+    async def update(*args, **kwargs):
+        writing.set()
+        await release.wait()
+        return await real_update(*args, **kwargs)
+
+    env.monkeypatch.setattr(env.store, "update_report_repo", update)
+    editing = asyncio.create_task(edit(public=True, private_repo=PRIVATE_REPO))
+    await writing.wait()  # the admin holds the lock, mid-write
+    interaction = make_interaction(consent="public")
+    env.bot.decision_model = FakeModel()
+    filing = asyncio.create_task(env.run(interaction))
+    await waiting.wait()  # decided for the old target; its filing waits for the lock
+    assert env.session.posts == []
+    release.set()
+    await editing
+    await filing
+
+    assert consent_messages(interaction) == []  # decided for the legacy target
+    assert posts_to(env, PUBLIC_REPO) == []
+    (url, payload), = env.session.posts
+    assert url == f"https://api.github.com/repos/{PRIVATE_REPO}/issues"
+    assert payload["body"] == private_body()
+
+
+async def test_lock_is_not_held_while_the_reporter_decides(env):
+    await add_public_target(env.store)
+    lock, _waiting = shared_lock(env)
+    env.bot.decision_model = FakeModel()
+    interaction = make_interaction(consent="public")
+    seen: list = []
+    real_send = interaction.followup.send.side_effect
+
+    async def send(content=None, **kwargs):
+        if isinstance(kwargs.get("view"), ReportConsentView):
+            seen.append(lock.locked())
+        return await real_send(content, **kwargs)
+
+    interaction.followup.send = AsyncMock(side_effect=send)
+    await env.run(interaction)
+
+    assert seen == [False]
+    assert posts_to(env, PUBLIC_REPO) != [] and not lock.locked()
+
+
+async def test_legacy_filing_under_the_lock_is_unchanged(env):
+    await env.store.add_report_repo(
+        guild_id=GUILD, name=PROJECT, repo=PRIVATE_REPO, categories=["error"],
+    )
+    lock, waiting = shared_lock(env)
+    interaction = make_interaction()
+    await env.run(interaction)
+
+    (url, payload), = env.session.posts
+    assert url == f"https://api.github.com/repos/{PRIVATE_REPO}/issues"
+    assert payload == {
+        "title": f"[Error] {TITLE}", "body": private_body(), "labels": ["bug", "from-discord"],
+    }
+    assert reply(interaction) == (
+        f"✅ Created report #1 for **{PROJECT}**\n"
+        f"🔗 GitHub issue: https://github.com/{PRIVATE_REPO}/issues/9"
+    )
+    assert not lock.locked() and not waiting.is_set()
+
+
+async def test_filing_that_runs_too_long_files_nothing_further(env, caplog):
+    from app import report_filing
+
+    await plain_public_repo_row(env.store)
+    shared_lock(env)
+    env.monkeypatch.setattr(dc, "_REPORT_FILING_LOCK_TIMEOUT", 0.01)
+    never = asyncio.Event()
+
+    async def stuck(*args, **kwargs):
+        await never.wait()
+
+    env.monkeypatch.setattr(report_filing, "create_capped_issue", stuck)
+    interaction = make_interaction()
+    with caplog.at_level(logging.ERROR):
+        await env.run(interaction)
+
+    assert env.session.posts == []
+    assert reply(interaction) == f"✅ Created report #1 for **{PROJECT}**\n{NOT_POSTED}"
+    assert any("did not finish" in r.getMessage() for r in caplog.records if r.levelno == logging.ERROR)
+    assert not env.bot._report_target_guard().locked()
+
+
+async def test_admin_edit_refused_when_the_target_changed_while_checking(env):
+    await plain_public_repo_row(env.store)
+    lock, _waiting = shared_lock(env)
+    edit = await admin_commands(env, lock)
+    real_acquire = lock.acquire
+
+    async def acquire():
+        # Another admin's change lands between the GitHub check and the write.
+        await env.store.update_report_repo(GUILD, PROJECT, private_repo="Org/Other")
+        return await real_acquire()
+
+    lock.acquire = acquire
+    interaction = await edit(public=True, private_repo=PRIVATE_REPO)
+
+    assert "changed by someone else" in interaction.sent[0]
+    assert await env.store.get_report_repo_visibility(GUILD, PROJECT) == (False, "Org/Other")
+
+
+async def test_remove_repo_waits_for_the_lock(env):
+    from tests.test_report_admin_visibility import ADMIN_ID, _commands
+    from tests.test_report_admin_visibility import make_interaction as admin_interaction
+
+    await plain_public_repo_row(env.store)
+    lock, waiting = shared_lock(env)
+    await admin_commands(env, lock)
+    _bot, admin, _list = await _commands()
+    await lock.acquire()
+    interaction = admin_interaction(ADMIN_ID, GUILD)
+    removing = asyncio.create_task(admin["remove_repo"].callback(interaction, name=PROJECT))
+    await waiting.wait()
+    assert await env.store.get_report_repo(GUILD, PROJECT) is not None
+    interaction.response.defer.assert_awaited_once()
+    lock.release()
+    await removing
+    assert await env.store.get_report_repo(GUILD, PROJECT) is None
+    assert "Removed repo" in interaction.sent[0]

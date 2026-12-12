@@ -201,6 +201,29 @@ def _config_target_from_settings(gi) -> ReportTarget:
     return _normalised_report_target(gi.repo, gi.public, gi.private_repo)
 
 
+# An admin's change to a report target, checked outside the report target
+# lock, is not saved when another change landed in between.
+_REPORT_TARGET_CHANGED_WHILE_CHECKING = (
+    "Not saved: **{name}** was changed by someone else while it was being checked. "
+    "Run the command again."
+)
+
+# The longest a report's final target read plus its GitHub filing may hold
+# the report target lock. GitHub requests use aiohttp's default timeout
+# (5 minutes per request), so this is the bound that matters.
+_REPORT_FILING_LOCK_TIMEOUT = 60.0
+
+
+def _enabled_report_target(target: ReportTarget, enabled: bool) -> ReportTarget:
+    """``target``, blocked (``target_disabled``) when it is marked public and
+    its policy comes from a disabled project: nothing is asked or filed."""
+    if target.public and not enabled:
+        return ReportTarget(
+            repo=target.repo, public=False, private_repo=None, blocked="target_disabled",
+        )
+    return target
+
+
 def _report_target_fileable(target: ReportTarget | None) -> bool:
     """Whether to hand a report to ``file_report_issue``.
 
@@ -949,6 +972,11 @@ class BBSBot(commands.Bot):
         # (guild, project) pairs already warned about: a public guild target
         # used while no decision model works. One warning per pair per process.
         self._public_target_without_model_warned: set[tuple[int, str]] = set()
+        # Held from a report's final target read through its GitHub filing, and
+        # around every report target write. One lock for all guilds on purpose:
+        # the config fallback and same-repository targets cross rows, and
+        # reports are rare.
+        self._report_target_lock = asyncio.Lock()
         # The config fallback target is checked against GitHub after the bot is
         # ready, never during startup.
         self._config_private_repo_check_task: asyncio.Task | None = None
@@ -7039,14 +7067,30 @@ class BBSBot(commands.Bot):
                 return
 
             given_private = private_repo.strip() if private_repo is not None else None
-            await self.storage.add_report_repo(
-                guild_id=guild_id,
-                name=clean_name,
-                repo=clean_repo,
-                categories=cat_list,
-                public=public,
-                private_repo=given_private,
-            )
+            lock = self._report_target_guard()
+            if lock.locked() and not replied_late:
+                # A report is being filed: answer within Discord's window first.
+                await interaction.response.defer(ephemeral=True)
+                replied_late = True
+            async with lock:
+                # Checked above outside the lock (GitHub is slow): saved only
+                # if what the check relied on is still what is stored.
+                now = await self.storage.get_report_repo_visibility(guild_id, clean_name)
+                if now != (stored_public, stored_private):
+                    changed = _REPORT_TARGET_CHANGED_WHILE_CHECKING.format(name=clean_name)
+                else:
+                    changed = None
+                    await self.storage.add_report_repo(
+                        guild_id=guild_id,
+                        name=clean_name,
+                        repo=clean_repo,
+                        categories=cat_list,
+                        public=public,
+                        private_repo=given_private,
+                    )
+            if changed:
+                await reply(changed)
+                return
             message = f"Added repo **{name}** (`{repo}`) for categories: {', '.join(cat_list)}"
             if will_be_public:
                 message += "\n" + _public_target_note(given_private or stored_private)
@@ -7086,11 +7130,18 @@ class BBSBot(commands.Bot):
                 await interaction.response.send_message(_ephemeral_msg("This command must be used in a server."), ephemeral=True)
                 return
 
-            removed = await self.storage.remove_report_repo(guild_id, name.strip())
-            if removed:
-                await interaction.response.send_message(_ephemeral_msg(f"Removed repo **{name}**."), ephemeral=True)
+            lock = self._report_target_guard()
+            deferred = lock.locked()
+            if deferred:
+                # A report is being filed: answer within Discord's window first.
+                await interaction.response.defer(ephemeral=True)
+            async with lock:
+                removed = await self.storage.remove_report_repo(guild_id, name.strip())
+            text = _ephemeral_msg(f"Removed repo **{name}**." if removed else f"Repo **{name}** not found.")
+            if deferred:
+                await interaction.followup.send(text, ephemeral=True)
             else:
-                await interaction.response.send_message(_ephemeral_msg(f"Repo **{name}** not found."), ephemeral=True)
+                await interaction.response.send_message(text, ephemeral=True)
 
         _add_help(
             name="report_admin remove_repo",
@@ -7239,18 +7290,37 @@ class BBSBot(commands.Bot):
                 return
 
             given_private = private_repo.strip() if gives_private else None
-            updated = await self.storage.update_report_repo(
-                guild_id,
-                clean_name,
-                new_name=new_name.strip() if new_name else None,
-                repo=repo.strip() if repo else None,
-                categories=cat_list,
-                enabled=enabled,
-                investigate=investigate,
-                public=public,
-                private_repo=given_private,
-                clear_private_repo=clear_private,
-            )
+            lock = self._report_target_guard()
+            if lock.locked() and not replied_late:
+                # A report is being filed: answer within Discord's window first.
+                await interaction.response.defer(ephemeral=True)
+                replied_late = True
+            async with lock:
+                # Checked above outside the lock (GitHub is slow): saved only
+                # if the repository and visibility the check relied on are
+                # still what is stored.
+                row_now = await self.storage.get_report_repo(guild_id, clean_name)
+                visibility_now = await self.storage.get_report_repo_visibility(guild_id, clean_name)
+                if row_now is None or row_now[2] != row[2] or visibility_now != (stored_public, stored_private):
+                    changed = _REPORT_TARGET_CHANGED_WHILE_CHECKING.format(name=clean_name)
+                    updated = False
+                else:
+                    changed = None
+                    updated = await self.storage.update_report_repo(
+                        guild_id,
+                        clean_name,
+                        new_name=new_name.strip() if new_name else None,
+                        repo=repo.strip() if repo else None,
+                        categories=cat_list,
+                        enabled=enabled,
+                        investigate=investigate,
+                        public=public,
+                        private_repo=given_private,
+                        clear_private_repo=clear_private,
+                    )
+            if changed:
+                await reply(changed)
+                return
             if updated:
                 message = f"Updated repo **{name}**."
                 if will_be_public:
@@ -19295,13 +19365,9 @@ class BBSBot(commands.Bot):
             return ReportTarget(
                 repo=row[2] if row else "", public=True, private_repo=None, blocked="target_changed",
             )
-        if target.public and not enabled:
-            # The policy came from a disabled project marked public: as on
-            # the /report project path, nothing is asked or filed.
-            return ReportTarget(
-                repo=target.repo, public=False, private_repo=None, blocked="target_disabled",
-            )
-        return target
+        # A policy from a disabled project marked public: as on the /report
+        # project path, nothing is asked or filed.
+        return _enabled_report_target(target, enabled)
 
     async def _resolve_report_target(
         self,
@@ -19450,16 +19516,26 @@ class BBSBot(commands.Bot):
         started_repo: str | None = None,
     ) -> Callable[[], Awaitable[ReportTarget | None]]:
         """Resolve the same target again at filing time (see
-        ``_file_decided_report``). A disabled target marked public files
-        nothing."""
+        ``_file_decided_report``). A disabled target marked public comes back
+        blocked (``target_disabled``), so nothing is filed and that reason is
+        recorded; None means the target is gone (``target_changed``)."""
         async def resolve() -> ReportTarget | None:
             target, enabled = await self._resolve_report_target(
                 guild_id, project, category=category, started_repo=started_repo,
             )
-            if target is not None and target.public and not enabled:
+            if target is None:
                 return None
-            return target
+            return _enabled_report_target(target, enabled)
         return resolve
+
+    def _report_target_guard(self) -> asyncio.Lock:
+        """The lock serialising report target writes with report filing (see
+        ``__init__``). Made here for a bot built without ``__init__``."""
+        lock = self.__dict__.get("_report_target_lock")
+        if not isinstance(lock, asyncio.Lock):
+            lock = asyncio.Lock()
+            self.__dict__["_report_target_lock"] = lock
+        return lock
 
     async def _report_target_refusal(
         self,
@@ -19490,6 +19566,16 @@ class BBSBot(commands.Bot):
         else:
             effective = (stored_private or "").strip()
 
+        if not given and not clear_private and stored_private is not None and not isinstance(stored_private, str):
+            return (
+                f"Not saved: the stored private repository for **{name}** (`{repo}`) is not "
+                "valid. Give `private_repo:owner/name`, or `private_repo:none` to clear it."
+            )
+        if public is not None and not isinstance(public, bool):
+            return (
+                f"Not saved: the stored public flag for **{name}** (`{repo}`) is not valid. "
+                "Give `public:True` or `public:False`."
+            )
         if public and not effective:
             if clear_private:
                 return (
@@ -19836,21 +19922,89 @@ class BBSBot(commands.Bot):
         Returns the filing, a line for the reporter's reply (None when it
         needs nothing extra), and whether the reply may show the issue link.
         A link into the private repository of a public target is never shown.
+
+        The final read of the target and the filing run under the report
+        target lock, so a target change by an admin lands wholly before or
+        wholly after this filing. Nothing here waits for the reporter (the
+        decision, and any consent, came before). The locked part is bounded
+        (``_REPORT_FILING_LOCK_TIMEOUT``): when it runs out, nothing further
+        is filed, an ERROR is logged, and the report stays saved.
         """
         not_posted = f"Report #{report_id} was saved here but could not be posted to GitHub."
+        async with self._report_target_guard():
+            try:
+                filed = await asyncio.wait_for(
+                    self._resolve_and_file_locked(
+                        target=target, visibility=visibility, reason=reason,
+                        probabilities=probabilities, report_id=report_id, guild_id=guild_id,
+                        user_id=user_id, title=title, public_body=public_body,
+                        category=category, extra_labels=extra_labels,
+                        private_issue_kwargs=private_issue_kwargs, resolve=resolve,
+                    ),
+                    timeout=_REPORT_FILING_LOCK_TIMEOUT,
+                )
+            except asyncio.TimeoutError:
+                log.error(
+                    "Report %s: filing to GitHub did not finish within %.0f seconds; "
+                    "filing nothing further (the report stays saved, and GitHub may or "
+                    "may not have the issue)",
+                    report_id, _REPORT_FILING_LOCK_TIMEOUT,
+                )
+                return FilingResult(url=None, cap_notice=None, filed_in="none", client=None), not_posted, False
+        if filed is None:
+            return FilingResult(url=None, cap_notice=None, filed_in="none", client=None), not_posted, False
+        filing, target, reason = filed
+        if filing.filed_in == "none" and filing.client is None:
+            # The private repository is missing or not verified private.
+            return filing, not_posted, False
+        if not target.public:
+            return filing, None, True  # today's reply, link included
+        if filing.filed_in == "public":
+            return filing, None, True
+        if filing.url:
+            if reason in CONTENT_PRIVATE_REASONS:
+                return filing, REPORT_FILED_PRIVATELY_NOTE, False
+            # The reporter's choice, a thread source, or no way to ask.
+            return filing, REPORT_CHOSE_PRIVATE_NOTE, False
+        if filing.cap_notice:
+            return filing, None, False  # the cap notice says why
+        return filing, not_posted, False
+
+    async def _resolve_and_file_locked(
+        self,
+        *,
+        target: ReportTarget,
+        visibility: str,
+        reason: str,
+        probabilities: dict[str, float],
+        report_id: int,
+        guild_id: int | None,
+        user_id: int,
+        title: str,
+        public_body: str,
+        category: str,
+        extra_labels: list[str] | None,
+        private_issue_kwargs: dict,
+        resolve: Callable[[], Awaitable[ReportTarget | None]],
+    ) -> tuple[FilingResult, ReportTarget, str] | None:
+        """The part of ``_file_decided_report`` run under the report target
+        lock: the final target read, a re-decision when it changed (no
+        reporter input), and the filing. None: the target is gone and
+        nothing was filed (``target_changed``). Otherwise the filing, the
+        target filed to and the reason recorded."""
         current = await resolve()
         if current != target:
             if current is None:
                 log.warning(
-                    "Report %s: its target was removed or changed before filing; "
-                    "filing nothing on GitHub", report_id,
+                    "Report %s: its target was removed (or no longer files this category) "
+                    "before filing; filing nothing on GitHub", report_id,
                 )
                 log.info(
                     "Report %s visibility decision: private (target_changed), probabilities=%s",
                     report_id, probabilities,
                 )
                 await self._set_report_visibility_safely(report_id, "private", "target_changed")
-                return FilingResult(url=None, cap_notice=None, filed_in="none", client=None), not_posted, False
+                return None
             log.warning(
                 "Report %s: its target changed before filing; filing to the current target",
                 report_id,
@@ -19883,21 +20037,7 @@ class BBSBot(commands.Bot):
             category=category,
             extra_labels=extra_labels,
         )
-        if filing.filed_in == "none" and filing.client is None:
-            # The private repository is missing or not verified private.
-            return filing, not_posted, False
-        if not target.public:
-            return filing, None, True  # today's reply, link included
-        if filing.filed_in == "public":
-            return filing, None, True
-        if filing.url:
-            if reason in CONTENT_PRIVATE_REASONS:
-                return filing, REPORT_FILED_PRIVATELY_NOTE, False
-            # The reporter's choice, a thread source, or no way to ask.
-            return filing, REPORT_CHOSE_PRIVATE_NOTE, False
-        if filing.cap_notice:
-            return filing, None, False  # the cap notice says why
-        return filing, not_posted, False
+        return filing, target, reason
 
     async def _decide_and_file_report(
         self,

@@ -199,6 +199,8 @@ class TestReportVisibility:
         rows = {r[0]: r for r in await storage.list_report_target_rows(1)}
         assert rows["A"][5] == b"o/p" and rows["A"][4] is False
         assert rows["B"][4] == "false" and rows["B"][5] is None
+        assert await storage.get_report_repo_visibility_or_none(1, "A") == (False, b"o/p")
+        assert await storage.get_report_repo_visibility_or_none(1, "B") == ("false", None)
         assert await storage.report_repo_protected_anywhere("o/b") is True
 
     @pytest.mark.asyncio

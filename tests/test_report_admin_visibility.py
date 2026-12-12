@@ -824,3 +824,13 @@ async def test_startup_quiet_for_absent_or_null_config_values(tmp_path, caplog):
     assert _records(caplog, logging.ERROR) == [] and _records(caplog, logging.WARNING) == []
     target = bot._config_report_target()
     assert (target.public, target.private_repo, target.blocked) == (False, None, None)
+
+
+async def test_edit_refused_when_stored_values_have_the_wrong_type(env):
+    await env.store.add_report_repo(guild_id=GUILD, name=NAME, repo=PUBLIC_REPO)
+    async with env.store.get_connection() as db:
+        await db.execute("UPDATE report_repos SET private_repo = ? WHERE name = ?", (b"o/p", NAME))
+        await db.commit()
+    interaction = await env.edit(public=True)
+    assert "stored private repository" in text_of(interaction)
+    assert env.gh.gets == []

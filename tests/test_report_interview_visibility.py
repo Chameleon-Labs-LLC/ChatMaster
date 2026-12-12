@@ -1246,3 +1246,46 @@ async def test_new_ordinary_draft_can_still_be_public(env):
     (url, _), = env.session.posts
     assert url == f"https://api.github.com/repos/{PUBLIC_REPO}/issues"
     assert (await report_rows(env.store))[0][2:] == ("public", "consented")
+
+
+# --- fourth council pass: a row disabled before filing records target_disabled -
+
+
+async def test_interview_target_disabled_before_filing_records_target_disabled(env):
+    await add_target(env.store, public=True)
+    env.bot.decision_model = FakeModel()
+    draft = await make_draft(env.store)
+    interaction = make_interaction(consent="public")
+    real_create = env.store.create_report
+
+    async def create_then_disable(**kwargs):
+        rid = await real_create(**kwargs)
+        await env.store.update_report_repo(GUILD, PROJECT, enabled=False)
+        return rid
+
+    env.monkeypatch.setattr(env.store, "create_report", create_then_disable)
+    await press_preview_submit(env, draft, interaction)
+
+    assert env.issue_calls == [] and env.session.posts == []
+    assert await report_rows(env.store) == [(1, None, "private", "target_disabled")]
+    assert "https://github.com" not in reply(interaction)
+
+
+async def test_chat_confirm_after_row_disabled_records_target_disabled(env):
+    await add_target(env.store, public=True)
+
+    async def disable():
+        await env.store.update_report_repo(GUILD, PROJECT, enabled=False)
+
+    interaction = await chat_confirmed_after(env, disable)
+    assert env.issue_calls == [] and env.session.posts == []
+    assert "posted to GitHub" in reply(interaction)
+    assert await report_rows(env.store) == [(1, None, "private", "target_disabled")]
+
+
+async def test_resolver_returns_the_blocked_disabled_target(env):
+    await add_target(env.store, public=True)
+    await env.store.update_report_repo(GUILD, PROJECT, enabled=False)
+    resolve = env.bot._report_target_resolver(GUILD, PROJECT)
+    target = await resolve()
+    assert target is not None and target.blocked == "target_disabled"
