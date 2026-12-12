@@ -435,6 +435,22 @@ async def test_edit_repo_can_turn_public_off_and_clear_together(env):
     assert await stored(env.store) == (False, None)
 
 
+async def test_rollback_command_points_target_at_its_private_repo_in_one_step(env):
+    # Docs/Instructions/env-and-discord-setup.md, "Before rolling back":
+    # /report_admin edit_repo name:<name> repo:<private repo> public:False private_repo:none
+    await env.add(public=True, private_repo=PRIVATE_REPO)
+    refusal = await env.bot._report_target_refusal(
+        name=NAME, repo=PRIVATE_REPO, public=False, stored_private=PRIVATE_REPO,
+        private_repo="none", clear_private=True,
+    )
+    assert refusal is None
+    interaction = await env.edit(repo=PRIVATE_REPO, public=False, private_repo="none")
+    assert "Updated repo" in text_of(interaction)
+    row = await env.store.get_report_repo(GUILD, NAME)
+    assert row[2] == PRIVATE_REPO
+    assert await stored(env.store) == (False, None)
+
+
 async def test_edit_repo_other_fields_do_not_touch_github(env):
     await env.add(public=True, private_repo=PRIVATE_REPO)
     env.gh.gets.clear()
@@ -521,6 +537,36 @@ async def test_startup_error_for_bad_threshold(caplog, value):
     assert "privately" in errors[0].getMessage()
 
 
+@pytest.mark.parametrize("raw", ["true", "false", '"low"', "null", "[]"])
+async def test_startup_error_for_non_numeric_threshold_in_config(tmp_path, caplog, raw):
+    from app.config import AppConfig
+    from app.discord_client import BBSBot
+    from tests.test_config import _MINIMAL
+
+    cfg_path = tmp_path / "cfg.yaml"
+    cfg_path.write_text(
+        _MINIMAL + "\n"
+        f"github_issues:\n  enabled: true\n  repo: {PUBLIC_REPO}\n  public_max_probability: {raw}\n",
+        encoding="utf-8",
+    )
+    bot = object.__new__(BBSBot)
+    bot.cfg = AppConfig.load(str(cfg_path))  # never raises for a bad threshold
+    bot.decision_model = None
+    with caplog.at_level(logging.INFO, logger="discord"):
+        bot._log_report_target_config()
+    errors = _records(caplog, logging.ERROR)
+    assert len(errors) == 1 and "public_max_probability" in errors[0].getMessage()
+
+
+@pytest.mark.parametrize("value", [True, False, "0.2"])
+async def test_startup_error_for_bool_or_string_threshold(caplog, value):
+    bot = _bot_with_config(max_probability=value, model=SimpleNamespace(is_configured=True))
+    with caplog.at_level(logging.INFO, logger="discord"):
+        bot._log_report_target_config()
+    errors = _records(caplog, logging.ERROR)
+    assert len(errors) == 1 and "public_max_probability" in errors[0].getMessage()
+
+
 async def test_startup_accepts_threshold_of_one(caplog):
     bot = _bot_with_config(max_probability=1.0, model=SimpleNamespace(is_configured=True))
     with caplog.at_level(logging.INFO, logger="discord"):
@@ -588,7 +634,9 @@ async def test_lazy_warning_once_per_guild_project_not_per_report(env, caplog):
 
 
 async def test_lazy_warning_not_logged_for_private_target_or_usable_model(env, caplog):
-    await env.store.add_report_repo(guild_id=GUILD, name=NAME, repo=PUBLIC_REPO)
+    # Another repository: a target naming the public target's repository is
+    # bound by that target's policy (council review), so it would be public.
+    await env.store.add_report_repo(guild_id=GUILD, name=NAME, repo="your-org/plain-repo")
     await env.store.add_report_repo(
         guild_id=GUILD, name="Second", repo=PUBLIC_REPO, public=True, private_repo=PRIVATE_REPO,
     )

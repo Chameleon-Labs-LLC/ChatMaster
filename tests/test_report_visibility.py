@@ -266,6 +266,21 @@ async def test_bad_threshold_is_private_and_skips_model(bad, spy_model, caplog):
     assert len(caplog.records) == 1
 
 
+@pytest.mark.parametrize("bad", [True, False, "0.2", "low", None, []])
+async def test_non_numeric_threshold_is_private_and_skips_model(bad, spy_model, caplog):
+    # YAML `true` must never act as 1.0, and a non-number must never raise.
+    with caplog.at_level(logging.ERROR):
+        d = await decide(max_probability=bad, decision_model=spy_model)
+    assert (d.visibility, d.reason) == ("private", "bad_threshold")
+    assert spy_model.calls == 0
+
+
+@pytest.mark.parametrize("good", [0.2, 1])
+async def test_numeric_thresholds_still_work(good):
+    d = await decide(max_probability=good, decision_model=FakeModel(0.01))
+    assert (d.visibility, d.reason) == ("public", "eligible")
+
+
 async def test_bad_threshold_does_not_change_private_target():
     d = await decide(target=ReportTarget("o/r", False, None), max_probability=float("nan"))
     assert d.reason == "target_private"

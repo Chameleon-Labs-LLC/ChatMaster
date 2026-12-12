@@ -946,3 +946,144 @@ async def test_kept_open_notes_name_the_reopen_command():
     for text in (dc.INTERVIEW_KEPT_OPEN_NOTE, dc.INTERVIEW_DRAFT_CHANGED_NOTE,
                  dc.INTERVIEW_NOT_SUBMITTED_NOTE):
         assert "/report resume" in text and "`done`" in text
+
+
+# --- council review: targets are resolved fresh, a private repo is binding ---
+
+LEGACY_REPO = "Org/LegacyRepo"
+
+
+async def chat_confirmed_after(env, change):
+    """The AI chat tool's confirmation flow, with ``change`` (an async callable)
+    run after the preview was shown and before Confirm is pressed."""
+    user = chat_user()
+    message = chat_message(user)
+    result = await env.bot._execute_report_creation(
+        ReportCreationRequest(PROJECT, "error", TITLE, DETAILS), GUILD_OBJ, user, message=message,
+    )
+    assert result == ""
+    await change()
+    view = message.reply.await_args.kwargs["view"]
+    confirm = next(item for item in view.children if getattr(item, "label", None) == "Confirm")
+    interaction = make_interaction()
+    interaction.response.edit_message = AsyncMock()
+    await confirm.callback(interaction)
+    return interaction
+
+
+def posted_repos(env):
+    return [repo for repo, _ in env.issue_calls]
+
+
+async def test_chat_confirm_after_row_moved_never_files_to_the_old_repo(env):
+    await add_target(env.store, public=True)
+
+    async def move():
+        await env.store.update_report_repo(
+            GUILD, PROJECT, repo=LEGACY_REPO, public=False, clear_private_repo=True,
+        )
+
+    interaction = await chat_confirmed_after(env, move)
+    assert posted_repos(env) == [LEGACY_REPO]
+    assert env.issue_calls[0][1]["body"] == chat_issue_kwargs()["body"]
+    assert f"https://github.com/{LEGACY_REPO}/issues/9" in reply(interaction)
+
+
+async def test_chat_confirm_after_row_deleted_files_nothing(env, caplog):
+    await add_target(env.store, public=True)
+
+    async def remove():
+        await env.store.remove_report_repo(GUILD, PROJECT)
+
+    with caplog.at_level(logging.WARNING):
+        interaction = await chat_confirmed_after(env, remove)
+    assert env.issue_calls == [] and env.session.posts == []
+    text = reply(interaction)
+    assert "#1" in text and "posted to GitHub" in text
+    assert await report_rows(env.store) == [(1, None, "private", "target_changed")]
+    assert any(
+        str(GUILD) in r.getMessage() and PROJECT in r.getMessage()
+        for r in caplog.records if r.levelno == logging.WARNING
+    )
+
+
+async def test_chat_private_only_target_files_to_private_repo(env):
+    await add_target(env.store, public=True)
+    await env.store.update_report_repo(GUILD, PROJECT, public=False)
+    result = await chat_direct(env)
+
+    assert posted_repos(env) == [PRIVATE_REPO]
+    # The channel reply is judged by the repository filed in (private).
+    assert result == f"✅ Created report **#1** for **{PROJECT}**\n{PRIVATE_LINK_NOTE}"
+    assert notified(env)["github_url"] == PRIVATE_URL
+
+
+async def test_chat_confirmed_private_only_target_note_has_no_link(env):
+    await add_target(env.store, public=True)
+    await env.store.update_report_repo(GUILD, PROJECT, public=False)
+    interaction = await chat_confirmed(env)
+
+    assert posted_repos(env) == [PRIVATE_REPO]
+    assert reply(interaction) == (
+        f"✅ Created report **#1** for **{PROJECT}**\n🔗 GitHub issue: {PRIVATE_URL}"
+    )
+    assert "https://github.com" not in channel_note(interaction)
+
+
+async def test_interview_private_only_target_files_to_private_repo(env):
+    await add_target(env.store, public=True)
+    await env.store.update_report_repo(GUILD, PROJECT, public=False)
+    env.bot.decision_model = FakeModel()
+    draft = await make_draft(env.store)
+    interaction = make_interaction(consent="public")
+    await press_preview_submit(env, draft, interaction)
+
+    assert consent_messages(interaction) == []
+    assert env.issue_calls == [(PRIVATE_REPO, private_issue_kwargs(draft))]
+    assert reply(interaction) == f"✅ Created report **#1** for **{PROJECT}**\n🔗 {PRIVATE_URL}"
+    assert "https://github.com" not in channel_note(interaction)
+
+
+async def test_interview_target_moved_during_the_wait_never_files_to_the_old_repo(env):
+    await add_target(env.store, public=True)
+    env.bot.decision_model = FakeModel()
+    draft = await make_draft(env.store)
+    interaction = make_interaction(consent="public")
+    real_send = interaction.followup.send.side_effect
+
+    async def send(content=None, **kwargs):
+        if kwargs.get("view") is not None:
+            await env.store.update_report_repo(
+                GUILD, PROJECT, repo=LEGACY_REPO, public=False, clear_private_repo=True,
+            )
+        return await real_send(content, **kwargs)
+
+    interaction.followup.send = AsyncMock(side_effect=send)
+    await press_preview_submit(env, draft, interaction)
+
+    assert posted_repos(env) == [LEGACY_REPO]
+    assert env.issue_calls[0][1]["body"] == private_issue_kwargs(draft)["body"]
+    rows = await report_rows(env.store)
+    assert rows[0][2] == "private"
+
+
+async def test_interview_target_deleted_before_filing_files_nothing(env, caplog):
+    await add_target(env.store, public=True)
+    env.bot.decision_model = FakeModel()
+    draft = await make_draft(env.store)
+    interaction = make_interaction(consent="public")
+    # Remove the row once the report row exists (after the draft is claimed).
+    real_create = env.store.create_report
+
+    async def create_then_remove(**kwargs):
+        rid = await real_create(**kwargs)
+        await env.store.remove_report_repo(GUILD, PROJECT)
+        return rid
+
+    env.monkeypatch.setattr(env.store, "create_report", create_then_remove)
+    with caplog.at_level(logging.WARNING):
+        await press_preview_submit(env, draft, interaction)
+
+    assert env.issue_calls == [] and env.session.posts == []
+    assert await report_rows(env.store) == [(1, None, "private", "target_changed")]
+    assert "https://github.com" not in reply(interaction)

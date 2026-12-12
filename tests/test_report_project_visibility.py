@@ -837,3 +837,240 @@ async def test_report_target_normal_case_unchanged(env):
     )
     target = await env.bot._report_target(GUILD, PROJECT)
     assert (target.public, target.private_repo) == (True, PRIVATE_REPO)
+
+
+# --- council review: the config fallback and stale rows ---------------------
+
+
+def config_naming_public_repo(**extra):
+    """github_issues names the public target's repository (in another case)
+    with no public flag and no private repository, and files suggestions."""
+    return SimpleNamespace(github_issues=GitHubIssuesSettings(
+        enabled=True, repo=PUBLIC_REPO.lower(), create_for_categories=["error", "suggestion"],
+        **extra,
+    ))
+
+
+def use_config(env, cfg):
+    env.bot.cfg = cfg
+    env.bot.github_issues = GitHubIssueClient(repo=cfg.github_issues.repo)
+
+
+def posts_to(env, repo):
+    return [p for p in env.session.posts if p[0].endswith(f"/repos/{repo}/issues")]
+
+
+async def test_fallback_to_config_naming_the_rows_repo_applies_the_rows_policy(env):
+    await add_public_target(env.store, categories=["error"])
+    use_config(env, config_naming_public_repo())
+    model = FakeModel()
+    env.bot.decision_model = model
+    interaction = make_interaction(consent="private")
+    await env.run(interaction, category="suggestion")
+
+    assert len(model.calls) == 1  # the decision ran: the row's policy applies
+    assert len(consent_messages(interaction)) == 1
+    (url, payload), = env.session.posts
+    assert url == f"https://api.github.com/repos/{PRIVATE_REPO}/issues"
+    assert payload["body"].startswith("## Discord Report by Alice Full")
+    assert posts_to(env, PUBLIC_REPO) == [] and posts_to(env, PUBLIC_REPO.lower()) == []
+    assert (await report_row(env.store))[1:] == ("private", "reporter_choice")
+
+
+async def test_fallback_to_config_naming_the_rows_repo_without_model_files_privately(env):
+    await add_public_target(env.store, categories=["error"])
+    use_config(env, config_naming_public_repo())
+    interaction = make_interaction(consent="public")
+    await env.run(interaction, category="suggestion")
+
+    assert consent_messages(interaction) == []
+    (url, _payload), = env.session.posts
+    assert url == f"https://api.github.com/repos/{PRIVATE_REPO}/issues"
+    assert (await report_row(env.store))[1:] == ("private", "model_unavailable")
+
+
+async def test_fallback_to_config_applies_another_rows_policy_for_that_repo(env):
+    # The project's own row names another repository; a second row names the
+    # config's repository with a private repository: that policy binds.
+    await env.store.add_report_repo(
+        guild_id=GUILD, name=PROJECT, repo=LEGACY_REPO, categories=["error"],
+    )
+    await env.store.add_report_repo(
+        guild_id=GUILD, name="Other", repo=PUBLIC_REPO, categories=["error"],
+        public=True, private_repo=PRIVATE_REPO,
+    )
+    use_config(env, config_naming_public_repo())
+    interaction = make_interaction()
+    await env.run(interaction, category="suggestion")
+
+    (url, _payload), = env.session.posts
+    assert url == f"https://api.github.com/repos/{PRIVATE_REPO}/issues"
+    assert (await report_row(env.store))[1:] == ("private", "model_unavailable")
+
+
+def edit_row_before_decision(env, **changes):
+    """Edit (or, with remove=True, delete) the project's row after the command
+    read it and before the target is resolved (during the similar-report search)."""
+    real_search = env.store.search_reports
+
+    async def search(*args, **kwargs):
+        if changes.pop("remove", False):
+            await env.store.remove_report_repo(GUILD, PROJECT)
+        elif changes:
+            await env.store.update_report_repo(GUILD, PROJECT, **changes)
+        return await real_search(*args, **kwargs)
+
+    env.monkeypatch.setattr(env.store, "search_reports", search)
+
+
+def edit_row_during_consent(env, interaction, **changes):
+    """Edit (or, with remove=True, delete) the project's row while the consent
+    question is open."""
+    real_send = interaction.followup.send.side_effect
+
+    async def send(content=None, **kwargs):
+        if isinstance(kwargs.get("view"), ReportConsentView):
+            if changes.pop("remove", False):
+                await env.store.remove_report_repo(GUILD, PROJECT)
+            elif changes:
+                await env.store.update_report_repo(GUILD, PROJECT, **changes)
+        return await real_send(content, **kwargs)
+
+    interaction.followup.send = AsyncMock(side_effect=send)
+
+
+async def test_row_moved_to_another_repo_before_decision_never_files_to_the_old_one(env):
+    await add_public_target(env.store)
+    env.bot.decision_model = FakeModel()
+    edit_row_before_decision(env, repo=LEGACY_REPO, public=False, clear_private_repo=True)
+    interaction = make_interaction(consent="public")
+    await env.run(interaction)
+
+    assert consent_messages(interaction) == []  # (B, not public) is decided private
+    assert posts_to(env, PUBLIC_REPO) == [] and posts_to(env, PRIVATE_REPO) == []
+    (url, payload), = env.session.posts
+    assert url == f"https://api.github.com/repos/{LEGACY_REPO}/issues"
+    assert payload["body"] == private_body()
+    assert (await report_row(env.store))[1:] == ("private", "target_private")
+
+
+async def test_row_moved_to_another_repo_during_consent_never_files_to_the_old_one(env, caplog):
+    await add_public_target(env.store)
+    env.bot.decision_model = FakeModel()
+    interaction = make_interaction(consent="public")
+    edit_row_during_consent(env, interaction, repo=LEGACY_REPO, public=False, clear_private_repo=True)
+    with caplog.at_level(logging.WARNING):
+        await env.run(interaction)
+
+    assert len(consent_messages(interaction)) == 1
+    assert posts_to(env, PUBLIC_REPO) == [] and posts_to(env, PRIVATE_REPO) == []
+    (url, payload), = env.session.posts
+    assert url == f"https://api.github.com/repos/{LEGACY_REPO}/issues"
+    assert payload["body"] == private_body()  # re-decided without asking: private
+    visibility = (await report_row(env.store))[1]
+    assert visibility == "private"
+    assert TITLE not in caplog.text and DETAILS not in caplog.text
+
+
+async def test_public_turned_off_during_consent_files_to_the_private_repo(env):
+    await add_public_target(env.store)
+    env.bot.decision_model = FakeModel()
+    interaction = make_interaction(consent="public")
+    edit_row_during_consent(env, interaction, public=False)
+    await env.run(interaction)
+
+    assert posts_to(env, PUBLIC_REPO) == []
+    (url, payload), = env.session.posts
+    assert url == f"https://api.github.com/repos/{PRIVATE_REPO}/issues"
+    assert payload["body"].startswith("## Discord Report by Alice Full")
+
+
+@pytest.mark.parametrize("when", ["before_decision", "during_consent"])
+async def test_row_deleted_files_nothing(env, caplog, when):
+    await add_public_target(env.store)
+    env.bot.decision_model = FakeModel()
+    interaction = make_interaction(consent="public")
+    if when == "before_decision":
+        edit_row_before_decision(env, remove=True)
+    else:
+        edit_row_during_consent(env, interaction, remove=True)
+    with caplog.at_level(logging.WARNING):
+        await env.run(interaction)
+
+    assert env.session.posts == []
+    text = reply(interaction)
+    assert "Report #1 was saved here" in text and "posted to GitHub" in text
+    assert "https://github.com" not in text
+    row = await report_row(env.store)
+    assert row == (None, "private", "target_changed")
+    assert (await env.store.get_report(1))[4] == TITLE  # the report stays saved
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert any(str(GUILD) in r.getMessage() and PROJECT in r.getMessage() for r in warnings)
+    assert TITLE not in caplog.text and DETAILS not in caplog.text
+
+
+async def test_unchanged_row_during_consent_posts_publicly_as_before(env):
+    await add_public_target(env.store)
+    env.bot.decision_model = FakeModel()
+    interaction = make_interaction(consent="public")
+    edit_row_during_consent(env, interaction)  # no change
+    await env.run(interaction)
+
+    (url, _payload), = env.session.posts
+    assert url == f"https://api.github.com/repos/{PUBLIC_REPO}/issues"
+    assert (await report_row(env.store))[1:] == ("public", "consented")
+
+
+async def test_private_only_target_files_to_private_repo_and_hides_link_in_channel(env):
+    # public off with a private repository kept: a private-only project.
+    await add_public_target(env.store)
+    await env.store.update_report_repo(GUILD, PROJECT, public=False)
+    model = FakeModel()
+    env.bot.decision_model = model
+    interaction = make_interaction(consent="public")
+    await env.run(interaction)
+
+    assert model.calls == [] and consent_messages(interaction) == []
+    (url, payload), = env.session.posts
+    assert url == f"https://api.github.com/repos/{PRIVATE_REPO}/issues"
+    assert payload["body"] == private_body()
+    private_url = f"https://github.com/{PRIVATE_REPO}/issues/9"
+    # The reporter sees the issue link, as for any private project.
+    assert reply(interaction) == (
+        f"✅ Created report #1 for **{PROJECT}**\n🔗 GitHub issue: {private_url}"
+    )
+    # The channel note is judged by the repository filed in (private): no link.
+    assert "https://github.com" not in note(interaction)
+    assert f"<@{USER_ID}>" in note(interaction)
+
+
+async def test_plain_row_naming_a_repo_with_a_private_repo_is_bound_by_it(env):
+    # Two projects name the same repository; one configures its private
+    # repository. A full report for the other never goes to that repository.
+    await env.store.add_report_repo(
+        guild_id=GUILD, name=PROJECT, repo=PUBLIC_REPO.upper(), categories=["error"],
+    )
+    await env.store.add_report_repo(
+        guild_id=GUILD, name="Other", repo=PUBLIC_REPO, categories=["error"],
+        public=True, private_repo=PRIVATE_REPO,
+    )
+    interaction = make_interaction()
+    await env.run(interaction)
+
+    (url, payload), = env.session.posts
+    assert url == f"https://api.github.com/repos/{PRIVATE_REPO}/issues"
+    assert payload["body"] == private_body()
+    assert (await report_row(env.store))[1:] == ("private", "model_unavailable")
+
+
+async def test_plain_rows_sharing_a_repo_file_as_before(env):
+    await env.store.add_report_repo(
+        guild_id=GUILD, name=PROJECT, repo=PRIVATE_REPO, categories=["error"],
+    )
+    await env.store.add_report_repo(guild_id=GUILD, name="Other", repo=PRIVATE_REPO.lower())
+    interaction = make_interaction()
+    await env.run(interaction)
+
+    (url, payload), = env.session.posts
+    assert url == f"https://api.github.com/repos/{PRIVATE_REPO}/issues"
+    assert payload["body"] == private_body()

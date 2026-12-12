@@ -1,8 +1,11 @@
 """File one report's GitHub issue in the public or the private repository.
 
-A public filing carries only the redacted body. A private filing on a public
-target goes to the private repository, and only after GitHub confirms that
-repository is private. Anything short of that confirmation files nothing.
+A public filing carries only the redacted body. A target's private repository,
+once set, is binding: every private (full-identity) filing for that target goes
+there, whatever the target's public flag says, and only after GitHub confirms
+that repository is private. Anything short of that confirmation files nothing.
+Only a target with no private repository and not marked public files the full
+report into its main repository, as before.
 Log lines in this module never contain report text.
 """
 from __future__ import annotations
@@ -56,7 +59,16 @@ async def file_report_issue(
     category: str,
     extra_labels: list[str] | None,
 ) -> FilingResult:
-    """File the report where ``visibility`` says, and record that decision."""
+    """File the report where ``visibility`` says, and record that decision.
+
+    ``public``: the redacted body goes to ``target.repo`` (only for a target
+    with a private repository and marked public). ``private``: the full body
+    goes to ``target.private_repo`` when one is set, after GitHub confirms it
+    is private (else nothing is filed, ``private_repo_unsafe``); to
+    ``target.repo`` only when the target has no private repository and is not
+    marked public. A target marked public with no private repository files
+    nothing (``public_without_private_repo``).
+    """
     if target.public and not target.private_repo:
         # An admin declared the repository public but gave no private one to
         # hold the full text: the full-identity report has nowhere safe to go.
@@ -104,8 +116,9 @@ async def file_report_issue(
             url=url, cap_notice=notice, filed_in="public" if url else "none", client=client,
         )
 
-    # visibility == "private"
-    if target.is_public:
+    # visibility == "private": a configured private repository is binding,
+    # whatever the public flag says. Route by private_repo, never by is_public.
+    if target.private_repo:
         client = GitHubIssueClient(repo=target.private_repo)
         if not client.is_configured:
             logger.error(
@@ -130,6 +143,7 @@ async def file_report_issue(
             return FilingResult(url=None, cap_notice=None, filed_in="none", client=None)
         investigate_repo: str | None = target.repo
     else:
+        # No private repository and not public (checked above): as before.
         client = GitHubIssueClient(repo=target.repo)
         investigate_repo = None
 

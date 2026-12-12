@@ -23,13 +23,30 @@ _NO_ID_HEADER = "## Report #(assigned on filing)"
 
 @dataclass(frozen=True)
 class ReportTarget:
+    """Where one report's GitHub issue may go.
+
+    ``private_repo``, when set, is binding: a full-identity report goes only
+    there (after GitHub confirms it is private), whatever ``public`` says.
+    ``public`` only says whether a redacted version may be offered for public
+    posting in ``repo``. With neither, the full report goes to ``repo``.
+    """
+
     repo: str
     public: bool
     private_repo: str | None
 
     @property
     def is_public(self) -> bool:
+        """Whether a redacted version may be posted publicly in ``repo``."""
         return self.public and bool(self.private_repo)
+
+
+def valid_max_probability(value: Any) -> bool:
+    """Whether ``value`` is a usable ``public_max_probability``: a real number
+    (never a bool, so YAML ``true`` is not 1.0) above 0 and at most 1."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    return math.isfinite(value) and 0 < value <= 1
 
 
 @dataclass(frozen=True)
@@ -138,7 +155,7 @@ async def decide_report_visibility(
 
     if not target.is_public:
         return private("target_private")
-    if not (math.isfinite(max_probability) and 0 < max_probability <= 1):
+    if not valid_max_probability(max_probability):
         logger.error("Report visibility threshold is invalid; filing privately")
         return private("bad_threshold")
     if from_thread:

@@ -166,6 +166,32 @@ class TestReportVisibility:
         assert await storage.get_report_repo_visibility(2, "CM") == (False, None)
 
     @pytest.mark.asyncio
+    async def test_get_report_target_row_reads_everything_at_once(self, storage):
+        await storage.add_report_repo(
+            guild_id=1, name="CM", repo="o/pub", categories=["error"], public=True, private_repo="o/priv",
+        )
+        await storage.update_report_repo(1, "CM", enabled=False)
+        assert await storage.get_report_target_row(1, "CM") == ("o/pub", False, ["error"], True, "o/priv")
+        await storage.add_report_repo(guild_id=1, name="Plain", repo="o/r")
+        assert await storage.get_report_target_row(1, "Plain") == (
+            "o/r", True, ["error", "suggestion"], False, None,
+        )
+        assert await storage.get_report_target_row(1, "missing") is None
+        assert await storage.get_report_target_row(2, "CM") is None  # guild-scoped
+
+    @pytest.mark.asyncio
+    async def test_list_report_repo_policies_matches_repo_ignoring_case(self, storage):
+        await storage.add_report_repo(guild_id=1, name="B", repo="Org/Pub", public=True, private_repo="o/p1")
+        await storage.add_report_repo(guild_id=1, name="A", repo=" org/pub ", private_repo="o/p2")
+        await storage.add_report_repo(guild_id=1, name="C", repo="org/other")
+        await storage.add_report_repo(guild_id=2, name="D", repo="org/pub", private_repo="o/p3")
+        assert await storage.list_report_repo_policies(1, "ORG/PUB") == [
+            ("A", " org/pub ", False, "o/p2"),
+            ("B", "Org/Pub", True, "o/p1"),
+        ]
+        assert await storage.list_report_repo_policies(3, "org/pub") == []
+
+    @pytest.mark.asyncio
     async def test_tuples_stay_five_items(self, storage):
         await storage.add_report_repo(guild_id=1, name="CM", repo="o/r", public=True)
         assert len(await storage.get_report_repo(1, "CM")) == 5

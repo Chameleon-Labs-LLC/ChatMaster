@@ -311,11 +311,76 @@ async def test_public_target_without_private_repo_files_nothing(store, monkeypat
     assert (await _file(store, empty, "private")).filed_in == "none"
 
 
-async def test_non_public_target_still_files_as_before(store, monkeypatch, recorded):
+# A configured private repository is binding for full reports, whatever the
+# public flag says (council review: public=False routed them to the public repo).
+PRIVATE_ONLY_TARGET = ReportTarget(repo=PUBLIC, public=False, private_repo=PRIVATE)
+
+
+async def test_private_repo_is_binding_when_public_is_off(store, monkeypatch, recorded):
     S = make_session()
     monkeypatch.setattr(github_issues.aiohttp, "ClientSession", S)
-    res = await _file(store, ReportTarget(repo=PRIVATE, public=False, private_repo="Org/Other"), "private")
-    assert res.filed_in == "private" and S.posts[0][0].endswith(f"/repos/{PRIVATE}/issues")
+    res = await _file(store, PRIVATE_ONLY_TARGET, "private")
+    assert res.filed_in == "private" and res.client.repo == PRIVATE
+    (url, payload), = S.posts
+    assert url.endswith(f"/repos/{PRIVATE}/issues")
+    assert not any(u.endswith(f"/repos/{PUBLIC}/issues") for u, _ in S.posts)
+    assert "Alice Full" in payload["body"] and SERVER_NAME in payload["body"]
+    assert S.gets and S.gets[0].endswith(f"/repos/{PRIVATE}")
+    assert recorded.calls == [(7, "private", "r")]
+
+
+@pytest.mark.parametrize("session_kw", [{"private_flag": False}, {"visibility_status": 500}])
+async def test_private_repo_binding_unverified_files_nothing(store, monkeypatch, recorded, session_kw):
+    S = make_session(**session_kw)
+    monkeypatch.setattr(github_issues.aiohttp, "ClientSession", S)
+    res = await _file(store, PRIVATE_ONLY_TARGET, "private")
+    assert res == FilingResult(url=None, cap_notice=None, filed_in="none", client=None)
+    assert S.posts == []
+    assert recorded.calls == [(7, "private", "private_repo_unsafe")]
+
+
+async def test_private_repo_binding_without_token_files_nothing(store, monkeypatch, recorded):
+    S = make_session()
+    monkeypatch.setattr(github_issues.aiohttp, "ClientSession", S)
+    monkeypatch.setattr(
+        github_issues, "resolve_github_token", lambda repo: None if repo == PRIVATE else "t",
+    )
+    res = await _file(store, PRIVATE_ONLY_TARGET, "private")
+    assert res.filed_in == "none" and S.posts == []
+    assert recorded.calls == [(7, "private", "private_repo_unsafe")]
+
+
+async def test_public_visibility_on_private_only_target_raises(store, monkeypatch, recorded):
+    S = make_session()
+    monkeypatch.setattr(github_issues.aiohttp, "ClientSession", S)
+    with pytest.raises(ValueError):
+        await _file(store, PRIVATE_ONLY_TARGET, "public")
+    assert S.posts == []
+
+
+async def test_target_without_private_repo_files_todays_payload(store, monkeypatch, recorded):
+    S = make_session()
+    monkeypatch.setattr(github_issues.aiohttp, "ClientSession", S)
+    plain = ReportTarget(repo="Org/Plain", public=False, private_repo=None)
+    res = await _file(store, plain, "private")
+    assert res.filed_in == "private" and res.client.repo == "Org/Plain"
+    assert S.gets == []
+    (url, payload), = S.posts
+    assert url == "https://api.github.com/repos/Org/Plain/issues"
+    assert payload == {
+        "title": "[Error] Private title",
+        "body": (
+            "## Discord Report by Alice Full (42)\n\n"
+            f"**Reporter**: {REPORTER}\n"
+            "**Category**: Error\n"
+            f"**Server**: {SERVER_NAME}\n\n"
+            "### Details\n\n"
+            "Full private details\n\n"
+            "---\n"
+            "*Auto-created via ChatMaster `/report` command*\n"
+        ),
+        "labels": ["bug", "from-discord"],
+    }
 
 
 @pytest.mark.parametrize("vis", ["public", "private"])

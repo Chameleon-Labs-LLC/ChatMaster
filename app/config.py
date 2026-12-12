@@ -5,6 +5,19 @@ import os, yaml
 
 from app.model_registry import resolve
 
+
+def _probability_or_nan(value: object) -> float:
+    """``public_max_probability`` as a float. A bool (YAML ``true`` is not
+    1.0), a non-number or a value that cannot be converted becomes NaN, which
+    the report decision treats as ``bad_threshold`` and startup logs as an
+    ERROR; it never raises."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return float("nan")
+    try:
+        return float(value)
+    except (OverflowError, ValueError):
+        return float("nan")
+
 @dataclass
 class BotCommandBridgeSettings:
     enabled: bool
@@ -403,7 +416,7 @@ class AppConfig:
                 create_for_categories=gi.get("create_for_categories", ["error"]),
                 public=bool(gi.get("public", False)),
                 private_repo=str(gi.get("private_repo", "") or ""),
-                public_max_probability=float(gi.get("public_max_probability", 0.2)),
+                public_max_probability=_probability_or_nan(gi.get("public_max_probability", 0.2)),
             )
 
         # Parse decision model settings if present (API key comes from env only)

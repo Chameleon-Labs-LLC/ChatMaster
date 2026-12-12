@@ -1,3 +1,5 @@
+import pytest
+
 from app.config import AppConfig
 
 
@@ -335,6 +337,31 @@ def test_github_issues_public_without_private_repo_parsed_as_given(tmp_path):
     assert gi.public is True
     assert gi.private_repo == ""
     assert gi.public_max_probability == 0.5
+
+
+@pytest.mark.parametrize("raw", ["true", "false", '"low"', "null", "[]", "low"])
+def test_github_issues_bad_threshold_parses_to_nan(tmp_path, raw):
+    import math
+
+    cfg_path = tmp_path / "cfg.yaml"
+    cfg_path.write_text(
+        _MINIMAL + "\ngithub_issues:\n  enabled: true\n  repo: o/r\n"
+        f"  public_max_probability: {raw}\n",
+        encoding="utf-8",
+    )
+    gi = AppConfig.load(str(cfg_path)).github_issues
+    assert math.isnan(gi.public_max_probability)
+
+
+@pytest.mark.parametrize("raw, expected", [("0.2", 0.2), ("1", 1.0), ("0.35", 0.35)])
+def test_github_issues_numeric_threshold_parsed(tmp_path, raw, expected):
+    cfg_path = tmp_path / "cfg.yaml"
+    cfg_path.write_text(
+        _MINIMAL + "\ngithub_issues:\n  enabled: true\n  repo: o/r\n"
+        f"  public_max_probability: {raw}\n",
+        encoding="utf-8",
+    )
+    assert AppConfig.load(str(cfg_path)).github_issues.public_max_probability == expected
 
 
 def test_github_issues_private_repo_parsed(tmp_path):

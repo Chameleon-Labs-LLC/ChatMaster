@@ -2286,6 +2286,42 @@ class Storage:
             return None
         return (bool(r[0]), str(r[1]) if r[1] else None)
 
+    async def get_report_target_row(
+        self, guild_id: int, name: str
+    ) -> tuple[str, bool, list[str], bool, str | None] | None:
+        """Return (repo, enabled, categories, public, private_repo) for one report
+        target, read in a single query so the repository and its visibility
+        always belong together; None when it has no row."""
+        import json
+        async with self.get_connection() as db:
+            async with db.execute(
+                "SELECT repo, enabled, categories, COALESCE(public, 0), private_repo "
+                "FROM report_repos WHERE guild_id = ? AND name = ?",
+                (str(guild_id), name),
+            ) as cur:
+                r = await cur.fetchone()
+        if not r:
+            return None
+        return (
+            str(r[0]), bool(r[1]), json.loads(r[2]) if r[2] else [],
+            bool(r[3]), str(r[4]) if r[4] else None,
+        )
+
+    async def list_report_repo_policies(
+        self, guild_id: int, repo: str
+    ) -> list[tuple[str, str, bool, str | None]]:
+        """Every report target in this guild naming ``repo`` (compared ignoring
+        case and surrounding spaces), ordered by name:
+        [(name, repo, public, private_repo)]."""
+        async with self.get_connection() as db:
+            async with db.execute(
+                "SELECT name, repo, COALESCE(public, 0), private_repo FROM report_repos "
+                "WHERE guild_id = ? AND lower(trim(repo)) = lower(trim(?)) ORDER BY name",
+                (str(guild_id), repo),
+            ) as cur:
+                rows = await cur.fetchall()
+        return [(str(r[0]), str(r[1]), bool(r[2]), str(r[3]) if r[3] else None) for r in rows]
+
     async def get_report_repo_visibility(self, guild_id: int, name: str) -> tuple[bool, str | None]:
         """Return (public, private_repo) for a report target; (False, None) when it has no row."""
         found = await self.get_report_repo_visibility_or_none(guild_id, name)
