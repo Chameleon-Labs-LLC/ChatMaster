@@ -1,0 +1,103 @@
+# Snyk (https://snyk.io) policy file, patches or ignores known vulnerabilities.
+version: v1.25.1
+# ignores vulnerabilities until expiry date; change duration by modifying expiry date
+ignore:
+  SNYK-PYTHON-LITELLM-17391451:
+    - '*':
+        reason: >-
+          Tier 4 (no fix). LiteLLM Proxy server code; ChatMaster only calls
+          litellm.acompletion/aembedding as a library, never imports
+          litellm.proxy and runs no proxy (EC2 runs main.py --headless). Clears
+          when a fixed litellm ships or ChatMaster starts running the proxy.
+        expires: 2027-01-10T00:00:00.000Z
+        created: 2026-12-11T09:15:40.625Z
+  SNYK-PYTHON-LITELLM-17391455:
+    - '*':
+        reason: >-
+          Tier 4 (no fix). LiteLLM Proxy server code; ChatMaster only calls
+          litellm.acompletion/aembedding as a library, never imports
+          litellm.proxy and runs no proxy (EC2 runs main.py --headless). Clears
+          when a fixed litellm ships or ChatMaster starts running the proxy.
+        expires: 2027-01-10T00:00:00.000Z
+        created: 2026-12-11T09:15:45.538Z
+  SNYK-PYTHON-LITELLM-17393717:
+    - '*':
+        reason: >-
+          Tier 4 (no fix). LiteLLM Proxy server code; ChatMaster only calls
+          litellm.acompletion/aembedding as a library, never imports
+          litellm.proxy and runs no proxy (EC2 runs main.py --headless). Clears
+          when a fixed litellm ships or ChatMaster starts running the proxy.
+        expires: 2027-01-10T00:00:00.000Z
+        created: 2026-12-11T09:15:50.243Z
+  SNYK-PYTHON-LITELLM-17393719:
+    - '*':
+        reason: >-
+          Tier 4 (no fix). LiteLLM Proxy server code; ChatMaster only calls
+          litellm.acompletion/aembedding as a library, never imports
+          litellm.proxy and runs no proxy (EC2 runs main.py --headless). Clears
+          when a fixed litellm ships or ChatMaster starts running the proxy.
+        expires: 2027-01-10T00:00:00.000Z
+        created: 2026-12-11T09:15:55.185Z
+  SNYK-PYTHON-LITELLM-20257373:
+    - '*':
+        reason: >-
+          Tier 4 (no fix). LiteLLM Proxy server code; ChatMaster only calls
+          litellm.acompletion/aembedding as a library, never imports
+          litellm.proxy and runs no proxy (EC2 runs main.py --headless). Clears
+          when a fixed litellm ships or ChatMaster starts running the proxy.
+        expires: 2027-01-10T00:00:00.000Z
+        created: 2026-12-11T09:15:59.914Z
+  SNYK-PYTHON-LITELLM-20840174:
+    - '*':
+        reason: >-
+          Tier 4 (no fix). LiteLLM Proxy server code; ChatMaster only calls
+          litellm.acompletion/aembedding as a library, never imports
+          litellm.proxy and runs no proxy (EC2 runs main.py --headless). Clears
+          when a fixed litellm ships or ChatMaster starts running the proxy.
+        expires: 2027-01-10T00:00:00.000Z
+        created: 2026-12-11T09:16:07.080Z
+  SNYK-PYTHON-HTTPX-23352778:
+    - '*':
+        reason: >-
+          Tier 3 (no fix, availability only). httpx runs only inside litellm
+          calls. The endpoint comes from the operator's config or a
+          moderator-set personality model_override, whose provider prefix
+          picks the host (ollama/ -> localhost). Mitigation: overrides are
+          limited to openai/anthropic/gemini with no URL (bare ids by
+          litellm's own provider inference, so Bedrock/xAI/etc. are refused),
+          checked at
+          /personality create/edit and again when a stored override is used
+          (app/model_config.py is_allowed_model_override;
+          tests/test_model_override_allowlist.py). Images and PDFs go to
+          litellm as data: URIs, no MCP servers are configured, and all other
+          HTTP uses aiohttp. Clears when httpx releases the fix.
+        expires: 2027-01-10T00:00:00.000Z
+        created: 2026-12-11T09:16:14.392Z
+  SNYK-PYTHON-HTTPX-23352826:
+    - '*':
+        reason: >-
+          Tier 3 (no fix, availability only). httpx runs only inside litellm
+          calls. The endpoint comes from the operator's config or a
+          moderator-set personality model_override, whose provider prefix
+          picks the host (ollama/ -> localhost). Mitigation: overrides are
+          limited to openai/anthropic/gemini with no URL (bare ids by
+          litellm's own provider inference, so Bedrock/xAI/etc. are refused),
+          checked at
+          /personality create/edit and again when a stored override is used
+          (app/model_config.py is_allowed_model_override;
+          tests/test_model_override_allowlist.py). Images and PDFs go to
+          litellm as data: URIs, no MCP servers are configured, and all other
+          HTTP uses aiohttp. Clears when httpx releases the fix.
+        expires: 2027-01-10T00:00:00.000Z
+        created: 2026-12-11T09:16:19.054Z
+  SNYK-PYTHON-PYYAML-23352466:
+    - '*':
+        reason: >-
+          Tier 3 (no fix, availability only, reachable). safe_load parses
+          .chatmaster.yaml from indexed third-party repos; mitigated by a 64 KiB
+          cap that fails closed before parsing (app/repo_config_parser.py,
+          tests/test_repo_config_parser.py). The bot's own config file is
+          operator-owned. Clears when PyYAML releases the fix.
+        expires: 2027-01-10T00:00:00.000Z
+        created: 2026-12-11T09:16:25.396Z
+patch: {}

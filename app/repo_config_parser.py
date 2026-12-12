@@ -14,6 +14,10 @@ from typing import List, Optional, Dict, Any
 log = logging.getLogger("llm.repo_config")
 
 
+class _ConfigRefused(Exception):
+    """The config file was refused before parsing; the message is safe to log."""
+
+
 @dataclass
 class RepoConfig:
     """Repository configuration settings."""
@@ -37,6 +41,13 @@ class RepoConfigParser:
     # RepositoryKnowledge._load_repo_config, never by this parser.
     CONFIG_FILENAMES = [".chatmaster.yaml", ".chatmaster.yml"]
 
+    # The config comes from the indexed repository's owner, so it is untrusted.
+    # PyYAML's int resolver is quadratic in the colon groups of a sexagesimal
+    # scalar (SNYK-PYTHON-PYYAML-23352466, no fixed release): 64 KiB parses in
+    # ~0.2 s, 256 KiB in ~3 s, and it grows from there. A real config is well
+    # under 1 KiB. Larger files are refused before parsing and fail closed.
+    MAX_CONFIG_BYTES = 64 * 1024
+
     @classmethod
     def load(cls, repo_root: Path) -> RepoConfig:
         """Load configuration from repository root.
@@ -48,16 +59,30 @@ class RepoConfigParser:
             return RepoConfig()
 
         try:
-            with open(config_path, 'r', encoding='utf-8') as f:
-                # Use safe_load for security
-                data = yaml.safe_load(f) or {}
+            # A symlink could point outside the checkout, at a host file the
+            # bot can read; never follow it.
+            if config_path.is_symlink():
+                raise _ConfigRefused("it is a symlink")
+            # Read at most one byte past the cap: the size check then holds
+            # even if the file changes after any stat() would have run.
+            with open(config_path, 'rb') as f:
+                raw = f.read(cls.MAX_CONFIG_BYTES + 1)
+            if len(raw) > cls.MAX_CONFIG_BYTES:
+                raise _ConfigRefused(
+                    f"it exceeds the {cls.MAX_CONFIG_BYTES}-byte limit"
+                )
+            # Use safe_load for security
+            data = yaml.safe_load(raw.decode('utf-8')) or {}
 
             return cls._parse_config_data(data)
         except Exception as e:
             # The repo shipped a config we cannot read; its security rules are
             # unknown, so fail closed rather than index with no protections.
+            # Parser errors quote the offending source line, so log only
+            # their type.
+            reason = str(e) if isinstance(e, _ConfigRefused) else type(e).__name__
             log.warning(
-                f"Failed to parse {config_path.name}: {e}; failing closed (all files ignored)"
+                f"Failed to parse {config_path.name}: {reason}; failing closed (all files ignored)"
             )
             return RepoConfig(ignore_patterns=["*"], strict_mode=True)
 
@@ -66,7 +91,9 @@ class RepoConfigParser:
         """Find the first existing configuration file."""
         for filename in cls.CONFIG_FILENAMES:
             path = repo_root / filename
-            if path.exists() and path.is_file():
+            # is_symlink() first: a symlink is "found" (and refused by load)
+            # even when its target is missing or not a regular file.
+            if path.is_symlink() or path.is_file():
                 return path
         return None
 

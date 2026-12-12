@@ -111,7 +111,9 @@ from app.auto_thread_manager import AutoThreadManager
 from app.retrieval_service import RetrievalService, RetrievalContext
 from app.session_state import SessionStateManager
 from app.model_registry import resolve, get_registry
-from app.model_config import parse_family_ref, resolve_family_ref
+from app.model_config import (
+    is_allowed_model_override, parse_family_ref, resolve_family_ref, safe_model_override,
+)
 from app.anti_spam import (
     MessageBuffer, SpamDetector, DetectorConfig, MsgRecord,
     fingerprint_parts, build_proposal_payload,
@@ -15227,6 +15229,21 @@ class BBSBot(commands.Bot):
                     config_model = self.cfg.llm.model if self.cfg.llm else resolve("openai", "gpt")
                     model_override = f"{provider}/{config_model}"
 
+                if model_override and not is_allowed_model_override(model_override):
+                    log.warning(
+                        "Refused personality model %r from user %s in guild %s (/personality create)",
+                        model_override, interaction.user.id, guild_id,
+                    )
+                    await interaction.followup.send(
+                        "That model can't be used: personality models must come from "
+                        "OpenAI, Anthropic, or Google, with no URL. Pick one from the "
+                        "autocomplete list or use a family ref like `anthropic/opus`.",
+                        ephemeral=True,
+                    )
+                    return
+                if model_override:
+                    model_override = model_override.strip()
+
                 # Validate and set search settings
                 search_method_val = search_method or 'none'
                 enable_search_val = enable_search if enable_search is not None else False
@@ -15694,6 +15711,21 @@ class BBSBot(commands.Bot):
                                 f"⚠️ Unknown model `{model}` — saved anyway. Prefer a family ref like "
                                 "`anthropic/opus` (tracks latest) or pick from the autocomplete list."
                             )
+
+                if model and not is_allowed_model_override(model):
+                    log.warning(
+                        "Refused personality model %r from user %s for personality %s (/personality edit)",
+                        model, interaction.user.id, profile_id,
+                    )
+                    await interaction.followup.send(
+                        "That model can't be used: personality models must come from "
+                        "OpenAI, Anthropic, or Google, with no URL. Pick one from the "
+                        "autocomplete list or use a family ref like `anthropic/opus`.",
+                        ephemeral=True,
+                    )
+                    return
+                if model:
+                    model = model.strip()
 
                 # Update personality
                 updated = await self.storage.update_personality(
@@ -21171,7 +21203,8 @@ class BBSBot(commands.Bot):
                 personality_search_method = chat_personality.search_method
                 personality_enable_search = chat_personality.enable_search
                 personality_enable_tools = chat_personality.enable_tools
-                personality_model_override = chat_personality.model_override
+                # Moderator-set: only providers ChatMaster supports (see is_allowed_model_override)
+                personality_model_override = safe_model_override(chat_personality.model_override)
     
                 # Assign chatting role if in a guild
                 if message.guild:

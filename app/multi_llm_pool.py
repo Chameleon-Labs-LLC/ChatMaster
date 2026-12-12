@@ -9,7 +9,7 @@ from dataclasses import dataclass
 
 from app.config import LLMSettings
 from app.llm_client import LLMClient
-from app.model_config import resolve_model_name
+from app.model_config import resolve_model_name, safe_model_override
 from app.storage import Storage
 
 log = logging.getLogger("multi_llm")
@@ -119,11 +119,13 @@ Provide a brief summary that captures the key points and context."""
         """
         # Create a new settings instance with personality overrides
         settings = self.settings
-        if personality.model_override:
+        # Moderator-set: only providers ChatMaster supports (see is_allowed_model_override)
+        model_override = safe_model_override(personality.model_override)
+        if model_override:
             # Create a copy with model override, resolving aliases first
             import copy
             settings = copy.copy(self.settings)
-            settings.model = resolve_model_name(personality.model_override)
+            settings.model = resolve_model_name(model_override)
 
         return LLMClient(settings)
 
