@@ -71,14 +71,23 @@ The `github_issues` fallback for `/report project` needs no token for `repo` to 
 
 Older versions of the bot ignore both `public` and `private_repo`: they file full reports, with the reporter's name and ID, into each target's main repository (`repo`, or `github_issues.repo`). Before running an older version:
 
-1. In `config.yaml`, set `github_issues.repo` to the private repository (or set `github_issues.enabled: false`), and remove `public` and `private_repo` from `github_issues:`. Restart the current bot so it uses the new settings. Do this first: while an enabled `github_issues` with no private repository of its own names a public repository, step 2 is refused for every project on that repository (the refusal names "the default report target").
-2. For every report target whose main repository is public on GitHub, either point it at its private repository:
+Do the steps in this order. Each step keeps full reports out of a public repository while the next one is done.
+
+1. In every server, change or remove the plain projects (no private repository, not public) whose repository is public on GitHub. `/report_admin list_repos` lists a server's targets. Either point the project at a private repository:
+
+   ```
+   /report_admin edit_repo name:<name> repo:<private repo>
+   ```
+
+   or remove it (`/report_admin remove_repo name:<name>`). Disabling it (`enabled:False`) is not enough: `/report project` still files reports for a disabled project. Do this first: these projects are protected only by another project's, or `github_issues`', private repository, and the next steps take that protection away.
+2. In `config.yaml`, set `github_issues.repo` to the private repository (or set `github_issues.enabled: false`), and remove `public` and `private_repo` from `github_issues:`. Restart the current bot so it uses the new settings. Do this before step 3: while an enabled `github_issues` with no private repository of its own names a public repository, step 3 is refused for every project on that repository (the refusal names "the default report target").
+3. In every server, for every remaining report target whose main repository is public on GitHub (the public and private-only projects), either point it at its private repository:
 
    ```
    /report_admin edit_repo name:<name> repo:<private repo> public:False private_repo:none
    ```
 
-   or remove it (`/report_admin remove_repo name:<name>`). Disabling it (`enabled:False`) is not enough: `/report project` still files reports for a disabled project. `/report_admin list_repos` lists the targets in a server; do this in every server. In each server, change or remove the plain projects on a public repository (no private repository, not public) before the public or private-only ones on it; otherwise the command is refused and names them. When a refusal says "another route", a plain project in another server still names the repository: do that server first.
+   or remove it. If a command is refused and names a project of this server, that project was missed in step 1: do it first. When a refusal says "another route", a plain project in another server still names the repository: do step 1 in that server first.
 
 ### What the bot logs at startup and in use
 
