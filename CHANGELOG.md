@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.25.0] - 2026-12-12
+
+- Reports can be posted to a project's public GitHub repository in redacted form, so reporters get a link they can open. The reporter is shown exactly what will be posted and chooses public, private or cancel.
+- New `/report project` option `visibility` and a `Security` label that always files privately.
+- New `/report_admin add_repo` and `edit_repo` options `public` and `private_repo`; `/report_admin list_repos` shows each project's public and private settings.
+- New `decision_model:` config block (Jev / TypeSafe) and `github_issues.public`, `private_repo` and `public_max_probability` settings.
+- Reports with attachments, sent by DM, converted from a thread, or containing anything that looks like a secret or personal detail are always filed privately.
+- GitHub issue creation now times out after 25 seconds per request and 60 seconds per report.
+
+AI-Model: claude-fable-5-2
+
 ## [0.24.1] - 2026-12-12
 
 - Personality models are limited to OpenAI, Anthropic and Google providers. A model naming any other provider, or containing a URL, is refused.
