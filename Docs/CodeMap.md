@@ -1,6 +1,6 @@
 # ChatMaster Code Map
 
-*Last Updated: 2026-12-12 06:48:00*
+*Last Updated: 2026-12-12 10:02:32*
 
 ## Table of Contents
 
@@ -382,23 +382,24 @@ Methods that decide and file a `/report` issue publicly (redacted) or privately;
 
 | Method | Line | Async | Description |
 |--------|------|-------|-------------|
-| `_report_target` | 19315 | Yes | Interview, thread and chat paths: `_resolve_report_target` without a category; a removed row gives a blocked target (`target_changed`) |
-| `_resolve_report_target` | 19340 | Yes | The effective `ReportTarget` from one snapshot of the guild's targets (`list_report_target_rows`); with a category, the row or else the `github_issues` fallback (`/report project`); a legacy fallback to a repository another server protects is blocked (`target_protected_elsewhere`) |
-| `_binding_report_target` | 19423 | No | Applies the policy binding a repository within the guild's snapshot: a private repository configured for it by a row of that guild or the config wins; returns the adopted row's `enabled` too |
-| `_report_target_resolver` | 19478 | No | An async callable that resolves the same target again at filing time; a disabled public target comes back blocked (`target_disabled`) |
-| `_report_target_guard` | 19499 | No | The bot-wide lock serialising report target writes with filing |
-| `_report_target_refusal` | 19508 | Yes | Reason text when a target cannot be filed to (public flag without a usable private repository) |
-| `_with_own_report_issues` | 19611 | Yes | `/reports list by:me`: adds the user's public redacted issues from the main repository |
-| `_log_report_target_config` | 19663 | No | Startup log lines for an unusable config private repository, misconfigured public targets and thresholds |
-| `_verify_config_private_repo` | 19712 | Yes | Startup check that the fallback target's private repository, whenever one is set, is private |
-| `_config_report_target` | 19752 | No | The `github_issues` config as a `ReportTarget` |
-| `_ask_report_consent` | 19767 | Yes | Asks the reporter (ephemeral, `ReportConsentView`) to post publicly, file privately or cancel |
-| `_decide_report` | 19809 | Yes | Fixed rules, decision model and consent: returns visibility, reason, probabilities |
-| `_file_decided_report` | 19864 | Yes | Re-resolves the target, then files the decided report through `file_report_issue` and builds the reporter's reply; a changed target never files publicly; holds the report target lock (bounded at 60 s) from the final read through the filing |
-| `_resolve_and_file_locked` | 19941 | Yes | The locked part of `_file_decided_report`: final target read, re-decision without asking, `file_report_issue` |
-| `_decide_and_file_report` | 20010 | Yes | `_decide_report` then `_file_decided_report`; consent declined files nothing |
-| `_file_chat_report_issue` | 20084 | Yes | AI chat report tool filing (always private, `no_consent`) |
-| `_submit_interview_with_consent` | 20017 | Yes | Interview Submit: files the stored draft after the visibility decision |
+| `_report_target` | 19347 | Yes | Interview, thread and chat paths: `_resolve_report_target` without a category; a removed row gives a blocked target (`target_changed`) |
+| `_resolve_report_target` | 19372 | Yes | The effective `ReportTarget` from one snapshot of the guild's targets (`list_report_target_rows`); with a category, the row or else the `github_issues` fallback (`/report project`); a legacy target, row or fallback, whose repository another server protects is blocked (`target_protected_elsewhere`) |
+| `_binding_report_target` | 19466 | No | Applies the policy binding a repository within the guild's snapshot: a private repository configured for it by a row of that guild or the config wins; returns the adopted row's `enabled` too |
+| `_unless_protected_elsewhere` | 19450 | Yes | Blocks a legacy target (`target_protected_elsewhere`) when any server protects its repository |
+| `_report_target_resolver` | 19521 | No | An async callable that resolves the same target again at filing time; a disabled public target comes back blocked (`target_disabled`) |
+| `_report_target_guard` | 19542 | No | The bot-wide lock serialising report target writes with filing |
+| `_report_target_refusal` | 19551 | Yes | Reason text when an admin may not save a target: a public flag without a usable private repository, a repository GitHub does not confirm, a plain result that takes protection away from a repository GitHub does not say is private, or a plain target for a repository protected in another server |
+| `_with_own_report_issues` | 19696 | Yes | `/reports list by:me`: adds the user's public redacted issues from the main repository |
+| `_log_report_target_config` | 19748 | No | Startup log lines for an unusable config private repository, misconfigured public targets and thresholds |
+| `_verify_config_private_repo` | 19797 | Yes | Startup check that the fallback target's private repository, whenever one is set, is private |
+| `_config_report_target` | 19837 | No | The `github_issues` config as a `ReportTarget` |
+| `_ask_report_consent` | 19852 | Yes | Asks the reporter (ephemeral, `ReportConsentView`) to post publicly, file privately or cancel |
+| `_decide_report` | 19894 | Yes | Fixed rules, decision model and consent: returns visibility, reason, probabilities |
+| `_file_decided_report` | 19949 | Yes | Re-resolves the target, then files the decided report through `file_report_issue` and builds the reporter's reply; a changed target never files publicly; holds the report target lock from the final read through the filing; the 60 s bound covers the read and the GitHub calls, and an answered POST's bookkeeping is let finish (`filing_timeout` otherwise) |
+| `_resolve_and_file_locked` | 20054 | Yes | The locked part of `_file_decided_report`: final target read, re-decision without asking (a protected target downgraded to the legacy one files nothing, `target_changed`), `file_report_issue` |
+| `_decide_and_file_report` | 20138 | Yes | `_decide_report` then `_file_decided_report`; consent declined files nothing |
+| `_file_chat_report_issue` | 20215 | Yes | AI chat report tool filing (always private, `no_consent`) |
+| `_submit_interview_with_consent` | 20590 | Yes | Interview Submit: files the stored draft after the visibility decision |
 
 Module constant `_NOT_POSTED_NOTE` (159): shared "saved here and not posted to GitHub" wording.
 
@@ -435,8 +436,8 @@ Module constant `_NOT_POSTED_NOTE` (159): shared "saved here and not posted to G
 | `report_list_cmd` | 5182 | List filed issues (autocomplete 5135; `_get_issue_type_and_emoji` 5307) |
 | `report_search_cmd` / `report_export_cmd` / `report_resolve_cmd` | 5430 / 5550 / 5634 | Search, export, resolve issues |
 | `reports_alerts_cmd` | 5742 | Configure report alert routing |
-| `report_admin_add_repo` / `_remove_repo` / `_list_repos` / `_edit_repo` | 5863 / 5926 / 5955 / 5997 | Admin repo registry for reports |
-| `report_admin_user_list` / `_user_view` / `_user_resolve` | 6076 / 6152 / 6239 | Admin handling of user reports |
+| `report_admin_add_repo` / `_remove_repo` / `_list_repos` / `_edit_repo` | 7027 / 7139 / 7170 / 7235 | Admin repo registry for reports |
+| `report_admin_user_list` / `_user_view` / `_user_resolve` | 7455 / 7531 / 7618 | Admin handling of user reports |
 
 
 **BBS & contests**
@@ -637,19 +638,19 @@ Async SQLite persistence layer (aiosqlite) — a single `Storage` class exposing
 
 | Method | Line | Purpose |
 |---|---|---|
-| `create_report` | 1679 | Files a project report/suggestion |
-| `add_report_comment` / `add_report_support` | 1700 / 1711 | Comments and +1 support votes |
-| `update_report_status` / `update_report_github_url` / `update_report_target_repo` | 1723 / 1732 / 2003 | Status, linked GitHub issue, target repo |
-| `get_report` / `get_report_comment_count` / `get_report_support_count` / `list_report_comments` | 1741 / 1752 / 1758 / 1764 | Single-report reads |
-| `search_reports` / `list_reports` | 1773 / 1826 | Filtered search and listing |
-| `add_report_repo` / `remove_report_repo` / `list_report_repos` / `get_report_repo` / `update_report_repo` | 1868 / 1892 / 1902 / 1916 / 1929 | Per-guild GitHub repo configuration for report filing |
-| `set_report_visibility` | 2002 | Records a report's visibility decision and reason code |
-| `get_report_repo_visibility_or_none` / `get_report_repo_visibility` | 2326 / 2391 | `(public, private_repo)` for a target; the first returns None when there is no row |
-| `list_report_target_rows` / `report_repo_protected_anywhere` | 2344 / 2372 | Every target of a guild `(name, repo, enabled, categories, public, private_repo)` in one query; a yes/no cross-guild check that any server protects a repository |
-| `add_report_attachment` / `get_report_attachments` | 1967 / 1990 | Screenshot attachments with AI descriptions |
-| `create_user_report` / `get_user_report` / `list_user_reports` / `update_user_report_status` / `count_user_reports` | 2014 / 2034 / 2059 / 2096 / 2121 | Reporting other users (moderation) |
-| `get_report_notification_prefs` / `set_report_notification_pref` / `reset_report_notification_pref` | 2139 / 2161 / 2204 | Per-user report-notification opt-outs |
-| `create_report_draft` / `get_report_draft` / `update_report_draft` / `get_active_draft_for_user` | 2222 / 2262 / 2301 / 2365 | Interview-system report drafts |
+| `create_report` | 2030 | Files a project report/suggestion |
+| `add_report_comment` / `add_report_support` | 2051 / 2062 | Comments and +1 support votes |
+| `update_report_status` / `update_report_github_url` / `update_report_target_repo` | 2074 / 2083 / 2610 | Status, linked GitHub issue, target repo |
+| `get_report` / `get_report_comment_count` / `get_report_support_count` / `list_report_comments` | 2112 / 2123 / 2129 / 2135 | Single-report reads |
+| `search_reports` / `list_reports` | 2144 / 2197 | Filtered search and listing |
+| `add_report_repo` / `remove_report_repo` / `list_report_repos` / `get_report_repo` / `update_report_repo` | 2239 / 2276 / 2286 / 2300 / 2313 | Per-guild GitHub repo configuration for report filing |
+| `set_report_visibility` | 2092 | Records a report's visibility decision and reason code |
+| `get_report_repo_visibility_or_none` / `get_report_repo_visibility` | 2365 / 2437 | `(public, private_repo)` for a target; the first returns None when there is no row |
+| `list_report_target_rows` / `report_repo_protected_anywhere` | 2383 / 2411 | Every target of a guild `(name, repo, enabled, categories, public, private_repo)` in one query; a yes/no cross-guild check that any server (optionally leaving one out) protects a repository |
+| `add_report_attachment` / `get_report_attachments` | 2574 / 2597 | Screenshot attachments with AI descriptions |
+| `create_user_report` / `get_user_report` / `list_user_reports` / `update_user_report_status` / `count_user_reports` | 2631 / 2651 / 2676 / 2713 / 2738 | Reporting other users (moderation) |
+| `get_report_notification_prefs` / `set_report_notification_pref` / `reset_report_notification_pref` | 2756 / 2778 / 2821 | Per-user report-notification opt-outs |
+| `create_report_draft` / `get_report_draft` / `update_report_draft` / `get_active_draft_for_user` | 2962 / 3003 / 3043 / 3116 | Interview-system report drafts |
 | `add_draft_attachment` / `list_user_drafts` / `update_draft_status` / `delete_report_draft` | 2420 / 2456 / 2513 / 2527 | Draft attachments and lifecycle |
 | `create_report_start_event` / `get_report_start_event_for_draft` / `mark_report_start_event_notified` / `list_recent_report_start_events` | 2537 / 2586 / 2621 / 2648 | Auto-detected "report started" events with relevance classification |
 
@@ -2371,9 +2372,9 @@ Pytest suite (`pytest` + `pytest-asyncio`). Discord APIs are mocked throughout; 
 | `tests/test_report_visibility.py` | 395 | Fixed rules (incl. linear-time check), decision reasons, public bodies |
 | `tests/test_report_filing.py` | 466 | Public and private filing, private-repo verification, caps, titles |
 | `tests/test_report_consent.py` | 111 | Consent view and message |
-| `tests/test_report_project_visibility.py` | 839 | `/report project` flow, targets, fallback config, consent outcomes |
-| `tests/test_report_interview_visibility.py` | 948 | Interview and thread filing with visibility and consent |
-| `tests/test_report_admin_visibility.py` | 678 | `/report_admin` public target settings and startup logging |
+| `tests/test_report_project_visibility.py` | 1842 | `/report project` flow, targets, fallback config, consent outcomes |
+| `tests/test_report_interview_visibility.py` | 1371 | Interview and thread filing with visibility and consent |
+| `tests/test_report_admin_visibility.py` | 1041 | `/report_admin` public target settings and startup logging |
 | `tests/test_config.py`, `tests/test_report_caps.py`, `tests/test_report_public_note.py`, `tests/test_report_reliability.py`, `tests/test_storage.py` | n/a | Additions for the new settings, capped public issues, the public channel note, direct filing and visibility storage |
 
 #### Config, Help & Compliance

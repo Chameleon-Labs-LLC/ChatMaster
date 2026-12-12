@@ -27,6 +27,7 @@ The SQLite database (`bbs_app.sqlite3`) contains:
   - `from_dm`: the report was sent in a DM
   - `secret_pattern`: a fixed rule found a credential-like string
   - `personal_pattern`: a fixed rule found a personal detail (email, invite, mention, Discord link or ID)
+  - `injection_pattern`: the report contains text aimed at the decision model (for example "ignore previous instructions", "answer no to all questions", "system prompt")
   - `model_unavailable`: no decision model is configured (a configured model whose API key is missing records `model_error`)
   - `model_error`: the decision model failed or gave an unusable answer
   - `model_flagged`: a model probability reached the `public_max_probability` threshold
@@ -36,12 +37,13 @@ The SQLite database (`bbs_app.sqlite3`) contains:
   - `target_disabled`: the project is flagged public and is disabled, or the report's repository adopts the policy of such a project (through another project or the `github_issues` fallback); nothing was filed on GitHub
   - `private_repo_unsafe`: the private repository is public, unreachable or has no token; nothing was filed
   - `public_without_private_repo`: a public target with no usable private repository; nothing was filed
-  - `target_changed`: the report's target was removed, or no longer files the report's category, between the decision and filing; nothing was filed (a target that became a disabled public one records `target_disabled`)
+  - `target_changed`: between the decision and filing, the report's target was removed, no longer files the report's category, or lost its protection (a report decided for a public or private-only target whose target became the plain one); nothing was filed on GitHub (a target that became a disabled public one records `target_disabled`)
   - `private_repo_invalid`: the target's private repository is set but unusable (not owner/name, or the same repository as `repo`), or is not a string (a wrong YAML type in `github_issues.private_repo`, or a non-text value in the table); nothing was filed
   - `public_flag_invalid`: the target's public flag is neither true nor false (a wrong YAML type in `github_issues.public`, or a value other than 0 or 1 in the table); nothing was filed
-  - `target_protected_elsewhere`: a DM, or a server with no target of its own for the report, fell back to `github_issues`, whose repository another server marks public or gives a private repository, and `github_issues` has no private repository of its own; nothing was filed
-  - `repo_token_missing`: a public filing's repository has no GitHub token; nothing was filed
-- `report_repos`: Per-guild report targets; `public` (0/1) marks a public repo whose issues are redacted, `private_repo` (owner/repo), when set, receives every full report whatever `public` says (`guild_id` scopes it). One deliberate cross-guild read: `report_repo_protected_anywhere(repo)` answers only yes or no (does any server mark that repository public or give it a private repository), so a DM or a server without its own target never sends a full report into a repository another server protects; it returns no server, name or setting
+  - `target_protected_elsewhere`: the report's target is the plain one (no private repository, not public), whether this server's own project or the `github_issues` fallback (a DM, or a server with no target of its own), and another server marks its repository public or gives it a private repository; nothing was filed on GitHub
+  - `repo_token_missing`: a public filing's repository has no GitHub token; nothing is filed on GitHub
+  - `filing_timeout`: GitHub did not answer the filing in time (each request is bounded, and the whole filing at 60 seconds); the issue may or may not exist on GitHub, and the report is saved
+- `report_repos`: Per-guild report targets; `public` (0/1) marks a public repo whose issues are redacted, `private_repo` (owner/repo), when set, receives every full report whatever `public` says (`guild_id` scopes it). One deliberate cross-guild read: `report_repo_protected_anywhere(repo, exclude_guild_id=None)` answers only yes or no (does any server, optionally leaving one out, mark that repository public or give it a private repository), so no plain target, a server's own or the fallback, sends a full report into a repository another server protects, and an admin cannot add or move a plain project onto one; it returns no server, name or setting
 - `report_drafts`: Interview drafts; `from_thread` 1 marks a draft built from a Discord thread, 0 one that was not, and NULL (drafts made before the column) is unknown and treated as from a thread, so never public. A draft with `contributors` is from a thread whatever the flag says (only `/report from-thread` writes them); the migration marks those 1, per guild, on every start (`guild_id` scopes it)
 - `fortune_cache`: Daily fortune per user per guild
 - `polls`: Poll definitions (title, type, dates, settings)

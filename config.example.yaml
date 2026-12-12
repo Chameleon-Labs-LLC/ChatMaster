@@ -333,6 +333,8 @@ report_automation:
 # Decision model: asks yes/no questions about a text and returns probabilities.
 # The API key is read only from the environment variable TYPESAFE_API_KEY,
 # never from this file. When enabled, report text is sent to TypeSafe.
+# enabled must be true or false (anything else turns it off, with an ERROR);
+# timeout_s must be a positive number of seconds (anything else uses 8).
 # decision_model:
 #   enabled: false
 #   provider: "jev"
