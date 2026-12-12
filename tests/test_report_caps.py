@@ -508,3 +508,94 @@ async def test_window_counts_from_filing_time(store):
         await db.commit()
     await store.complete_report_issue_slot(slot, "https://x/1")
     assert await store.count_report_issues(GUILD) == 1
+
+
+async def test_create_issue_body_unchanged_without_redacted(monkeypatch):
+    """Guards 'byte for byte': the default body is exactly today's template."""
+    _Session.sent = []
+    monkeypatch.setattr(github_issues.aiohttp, "ClientSession", _Session)
+    client = GitHubIssueClient(repo="o/r", token="t")
+    await client.create_issue(
+        title="Crash", body="It broke.", category="error", reporter="alice",
+        reporter_display_name="Alice A", reporter_user_id=42, server="Guild One",
+    )
+    expected = (
+        "## Discord Report by Alice A (42)\n\n"
+        "**Reporter**: alice\n"
+        "**Category**: Error\n"
+        "**Server**: Guild One\n\n"
+        "### Details\n\n"
+        "It broke.\n\n"
+        "---\n"
+        "*Auto-created via ChatMaster `/report` command*\n"
+    )
+    assert _Session.sent[0]["body"] == expected
+    await client.create_issue(
+        title="Crash", body="It broke.", category="error", reporter="alice",
+        reporter_display_name="Alice A", reporter_user_id=42, server="Guild One",
+        skip_agent=True,
+    )
+    assert _Session.sent[1]["body"] == expected + f"\n{SKIP_AGENT_MARKER}\n"
+
+
+# --- adversarial pass (V3): a cancel during slot reservation never leaks it -----
+
+
+async def test_cancel_during_slot_reservation_releases_the_slot(store, monkeypatch):
+    real_reserve = store.reserve_report_issue_slot
+    entered = asyncio.Event()
+    proceed = asyncio.Event()
+    reserved = asyncio.Event()
+    slots: list = []
+
+    async def slow_reserve(**kwargs):
+        # Like aiosqlite: the work runs elsewhere (its thread) and finishes
+        # even when the awaiting caller is cancelled.
+        answer = asyncio.get_running_loop().create_future()
+
+        async def worker():
+            await proceed.wait()
+            result = await real_reserve(**kwargs)
+            slots.append(result[0])
+            reserved.set()
+            if not answer.cancelled():
+                answer.set_result(result)
+
+        asyncio.ensure_future(worker())
+        entered.set()
+        return await answer
+
+    monkeypatch.setattr(store, "reserve_report_issue_slot", slow_reserve)
+    client = FakeClient()
+    task = asyncio.ensure_future(create_capped_issue(
+        store, client, guild_id=GUILD, user_id=1,
+        title="t", body="b", category="error", reporter="r",
+        reporter_display_name="R", reporter_user_id=1, server="s",
+    ))
+    await asyncio.wait_for(entered.wait(), 5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 5)
+    proceed.set()
+    # The reservation really took a slot (after the cancel) ...
+    await asyncio.wait_for(reserved.wait(), 5)
+    assert slots and slots[0] is not None
+    # ... and the clean-up released it.
+    async def released():
+        while await store.count_report_issues(GUILD) != 0:
+            await asyncio.sleep(0.01)
+
+    await asyncio.wait_for(released(), 5)
+    assert client.calls == []
+
+
+async def test_create_capped_issue_reports_the_github_outcome(store):
+    client = FakeClient()
+    outcome: dict = {}
+    url, _ = await create_capped_issue(
+        store, client, guild_id=GUILD, user_id=1, outcome=outcome,
+        title="t", body="b", category="error", reporter="r",
+        reporter_display_name="R", reporter_user_id=1, server="s",
+    )
+    # CodeRabbit round 1: "sending" marks that the POST was sent.
+    assert outcome == {"sending": True, "outcome": "created", "url": url}

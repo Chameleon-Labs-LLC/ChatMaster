@@ -218,6 +218,27 @@
 ```
 - Stop automatic investigation for one project: its new issues carry `[skip-agent]`. Project names that share the same GitHub repo are all affected.
 
+```
+/report_admin add_repo name:MyBot repo:your-org/your-bot public:True private_repo:your-org/your-bot-private
+/report_admin edit_repo name:MyBot public:False
+/report_admin edit_repo name:MyBot public:False private_repo:none
+```
+- Admin only. Mark a project public so reports may be posted there in redacted form after the reporter agrees; everything else goes to the private repository. `public:True` needs a `private_repo` (given now or already stored) that differs from the repo, ignoring case.
+- Both repositories are checked against GitHub before anything is saved: the repo must be public and the private repo must be private. A refusal names the repository and the failed check, and nothing is stored. Setting `private_repo` without `public:True` is allowed, and the private repo is still checked. If someone else changes the same project while it is being checked, nothing is saved; run the command again. A change made while a report is being filed takes effect once that filing ends.
+- `public:False` stops redacted public posting and keeps the private repo, so every report then goes, in full, to the private repo. `private_repo:none` clears it, and is refused while the project is public; once it is cleared, full reports go to the main repo again, so the command is saved only when GitHub says the main repo is private (it is refused when GitHub says public or cannot be reached). The same check applies to turning `public` off on a project with no private repo, and to moving a project that had a private repo or was public to another repo without either. Moving a project that never had either is not checked, so its repo must be private. A public project moved while staying public needs the new repo to be public. An internal repository (every member of the enterprise can read it) is not accepted as private.
+- `/report_admin remove_repo` on a project that is public or has a private repo, and moving such a project to another repo, are checked against GitHub for the old repo only when that would leave another route filing full reports into it unprotected, and nothing else still protects it: another project in this server with no protection of its own (named in the refusal), an enabled default report target with none of its own, or a plain project in another server (never named). They are then saved only when GitHub says the repo is private. A blocked route does not count; a disabled plain project still files and counts.
+- A plain project (no private repo, not public) cannot be added for, or changed onto, a repository that another server has marked public or given a private repository. The refusal does not say which server; set a private repository for the project instead. Reports already decided for a protected project are never filed into a plain one: if the project loses its protection while a report is on its way, that report is saved and not posted.
+- The bot never sends a full report to a repository that has a private repository configured for it in the same server. A project with no private repository files full reports into its main repository, so that repository must be private.
+- Direct messages, and servers with no project of their own for a report, use the bot's `github_issues` settings and never inherit another server's private repository: when the server's own project for that repository gives it a private repository, the report goes there in full (this takes precedence when both are set); otherwise, when `github_issues.private_repo` is set, the report goes there in full; otherwise, if any server has marked that repository public or given it a private repository, such a report is saved and not posted to GitHub.
+- A disabled project marked public files nothing on GitHub, also when another project or the `github_issues` fallback names its repository.
+- Without a working decision model (the `decision_model:` settings and the `TYPESAFE_API_KEY` environment variable) every report to a public project files privately.
+
+```
+/report_admin list_repos
+```
+- Admin only, and only you see the reply. Lists each project with how it files full reports now, for the categories it lists: **public** (redacted posts; full reports in the private repository, named), **private-only** (full reports in the private repository, named), **plain** (full reports in the project's own repository) or **blocked** (its settings are not valid, or its repository is protected in another server, which is not named; reports are saved and not posted). A disabled public project shows "public (disabled: nothing is filed)". When a project takes its policy from another project of this server or the default report target on the same repository, the line says so and shows its own setting. Long lists come in several messages.
+- Filings run one at a time up to GitHub's answer, each bounded: when GitHub does not answer in time (about 25 seconds per request, 60 seconds up to GitHub's answer), the report is saved and the reporter is told it may or may not have reached GitHub. Recording the link afterwards is not cut short.
+
 ---
 
 ## SECTION 5: ASSET MANAGEMENT (2 minutes)

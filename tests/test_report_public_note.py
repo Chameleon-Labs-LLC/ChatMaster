@@ -28,6 +28,12 @@ class TestFormatPublicReportNote:
         note = _note(repo_is_public=False)
         assert note == "🐛 <@1> filed an error report #7 for **Widgets**"
 
+    def test_note_without_reporter(self):
+        note = _note(repo_is_public=True, name_reporter=False)
+        assert "<@1>" not in note
+        assert note.startswith("🐛 Filed an error report #7 for **Widgets**")
+        assert URL in note
+
     def test_public_repo_includes_title_and_link(self):
         note = _note(repo_is_public=True)
         assert "<@1> filed an error report #7 for **Widgets**: *Crash on /help*" in note
@@ -146,6 +152,11 @@ class TestInterviewDraftNoteChannel:
         bot.storage.update_draft_status = AsyncMock()
         bot._post_public_report_note = AsyncMock()
         bot.storage.transition_draft_status = AsyncMock(return_value=True)
+        # The target is read before the token check: this row's legacy target.
+        from app.report_visibility import ReportTarget
+        bot._report_target = AsyncMock(
+            return_value=ReportTarget(repo="acme/widgets", public=False, private_repo=None)
+        )
         return bot
 
     def _draft(self):

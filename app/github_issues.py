@@ -9,12 +9,18 @@ selected by repository owner:
 - GITHUB_TOKEN: legacy fallback if a per-owner token is not set
 """
 
+import asyncio
 import os
 import aiohttp
 import logging
-from typing import Optional
+from typing import Literal, Optional
 
 logger = logging.getLogger(__name__)
+
+# Report filing runs under a lock (see BBSBot._file_decided_report), so the
+# requests it makes, creating an issue and checking a repository's
+# visibility, are bounded well below that lock's 60-second limit.
+GITHUB_REQUEST_TIMEOUT_S = 25.0
 
 # Repo owners served by the org token; every other owner uses the personal token
 ORG_OWNERS = {"chameleon-labs-llc"}
@@ -56,6 +62,7 @@ USER_LABELS = {
     "P1: High": "Must do this sprint/week",
     "P2: Medium": "Important but not urgent",
     "P3: Low": "Nice to have, backlog",
+    "security": "Security-sensitive report",
 }
 
 # Priority aliases: shorthand -> full label name (case-insensitive lookup)
@@ -105,6 +112,16 @@ CLOSE_REASONS = {
 SKIP_AGENT_MARKER = "[skip-agent]"
 
 
+def issue_title(category: str, title: str) -> str:
+    """The title ``create_issue`` posts: the category as a prefix."""
+    return f"[{category.capitalize()}] {title}"
+
+
+def with_skip_agent_marker(body: str) -> str:
+    """``body`` as ``create_issue`` posts it with ``skip_agent``."""
+    return body + f"\n{SKIP_AGENT_MARKER}\n"
+
+
 class GitHubIssueClient:
     """Async client for creating GitHub issues."""
 
@@ -122,7 +139,8 @@ class GitHubIssueClient:
         self.api_base = "https://api.github.com"
         # Outcome of the last create_issue call: "not_sent", "created",
         # "rejected" (GitHub answered 4xx, so no issue exists) or "uncertain"
-        # (network error, 5xx, or an unreadable 201 body: the issue may exist).
+        # (network error, 5xx, or an unreadable 201 body: the issue may exist)
+        # or "timeout" (no answer within GITHUB_REQUEST_TIMEOUT_S: it may exist).
         self.last_create_outcome = "not_sent"
 
     @property
@@ -142,6 +160,7 @@ class GitHubIssueClient:
         server: str,
         extra_labels: list[str] | None = None,
         skip_agent: bool = False,
+        redacted: bool = False,
     ) -> Optional[str]:
         """
         Create a GitHub issue for a Discord report.
@@ -156,6 +175,8 @@ class GitHubIssueClient:
             server: Discord server name
             skip_agent: Add the ``[skip-agent]`` marker so the automatic
                 investigation pipeline ignores this issue (per-repo toggle)
+            redacted: ``body`` is already the complete public issue body; use
+                it exactly, with no reporter, category or server header
 
         Returns:
             GitHub issue URL if successful, None otherwise
@@ -168,7 +189,10 @@ class GitHubIssueClient:
         label = CATEGORY_TO_LABEL.get(category, "question")
 
         # Format the issue body - include display name and user ID for identification
-        issue_body = f"""## Discord Report by {reporter_display_name} ({reporter_user_id})
+        if redacted:
+            issue_body = body
+        else:
+            issue_body = f"""## Discord Report by {reporter_display_name} ({reporter_user_id})
 
 **Reporter**: {reporter}
 **Category**: {category.capitalize()}
@@ -182,7 +206,7 @@ class GitHubIssueClient:
 *Auto-created via ChatMaster `/report` command*
 """
         if skip_agent:
-            issue_body += f"\n{SKIP_AGENT_MARKER}\n"
+            issue_body = with_skip_agent_marker(issue_body)
 
         headers = {
             "Authorization": f"Bearer {self.token}",
@@ -197,7 +221,7 @@ class GitHubIssueClient:
                     labels.append(el)
 
         payload = {
-            "title": f"[{category.capitalize()}] {title}",
+            "title": issue_title(category, title),
             "body": issue_body,
             "labels": labels,
         }
@@ -206,7 +230,9 @@ class GitHubIssueClient:
 
         self.last_create_outcome = "uncertain"
         try:
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=GITHUB_REQUEST_TIMEOUT_S),
+            ) as session:
                 async with session.post(url, json=payload, headers=headers) as resp:
                     if resp.status == 201:
                         data = await resp.json()
@@ -224,6 +250,17 @@ class GitHubIssueClient:
                             f"Failed to create GitHub issue: {resp.status} - {error_text}"
                         )
                         return None
+        except asyncio.TimeoutError:
+            if self.last_create_outcome == "rejected":
+                # GitHub already answered 4xx; only its error body timed out.
+                logger.error("GitHub rejected the issue in %s (its error body timed out)", self.repo)
+                return None
+            self.last_create_outcome = "timeout"
+            logger.error(
+                "Creating a GitHub issue in %s got no answer within %.0f seconds; "
+                "it may or may not exist", self.repo, GITHUB_REQUEST_TIMEOUT_S,
+            )
+            return None
         except Exception as e:
             logger.error(f"Error creating GitHub issue: {e}")
             return None
@@ -563,18 +600,22 @@ class GitHubIssueClient:
             logger.error(f"Error reopening GitHub issue: {e}")
             return False
 
-    async def is_public_repo(self) -> bool:
+    async def repo_visibility(self) -> Literal["public", "private", "internal", "unknown"]:
         """
-        Check if the repository is public.
+        Ask GitHub whether the repository is public, private or internal.
 
-        Uses the GitHub API to get repository metadata. Public repos return
-        private=False, private repos return private=True.
+        GitHub's ``visibility`` field is read first. An internal repository
+        (GitHub Enterprise) reports ``private: true`` but every member of the
+        enterprise can read it, so it is "internal", never "private": every
+        check that requires "private" fails closed on it. The boolean
+        ``private`` field is used only when ``visibility`` is absent.
 
-        Returns:
-            True if repo is public, False if private or on error
+        Returns "unknown" for anything that is not a clear answer: not
+        configured, a non-200 status, an exception, an unrecognised
+        ``visibility``, or a 200 body without either field.
         """
         if not self.is_configured:
-            return False
+            return "unknown"
 
         headers = {
             "Authorization": f"Bearer {self.token}",
@@ -585,15 +626,40 @@ class GitHubIssueClient:
         url = f"{self.api_base}/repos/{self.repo}"
 
         try:
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=GITHUB_REQUEST_TIMEOUT_S),
+            ) as session:
                 async with session.get(url, headers=headers) as resp:
                     if resp.status == 200:
                         data = await resp.json()
-                        is_private = data.get("private", True)
-                        return not is_private
+                        if not isinstance(data, dict):
+                            logger.warning(f"Repo info for {self.repo} is not an object")
+                            return "unknown"
+                        visibility = data.get("visibility")
+                        if visibility is not None:
+                            if visibility in ("public", "private", "internal"):
+                                return visibility
+                            logger.warning(
+                                f"Repo info for {self.repo} has an unrecognised visibility"
+                            )
+                            return "unknown"
+                        is_private = data.get("private")
+                        if isinstance(is_private, bool):
+                            return "private" if is_private else "public"
+                        logger.warning(f"Repo info for {self.repo} has no boolean 'private' field")
+                        return "unknown"
                     else:
                         logger.warning(f"Failed to get repo info for {self.repo}: {resp.status}")
-                        return False
+                        return "unknown"
         except Exception as e:
-            logger.error(f"Error checking if repo is public: {e}")
-            return False
+            logger.error(f"Error checking repo visibility: {e}")
+            return "unknown"
+
+    async def is_public_repo(self) -> bool:
+        """
+        Check if the repository is public.
+
+        Returns:
+            True if repo is public, False if private or on any error
+        """
+        return await self.repo_visibility() == "public"

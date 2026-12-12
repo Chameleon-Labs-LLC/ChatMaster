@@ -1,9 +1,71 @@
 from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
+import logging
+import math
 import os, yaml
 
 from app.model_registry import resolve
+
+
+def _probability_or_nan(value: object) -> float:
+    """``public_max_probability`` as a float. A bool (YAML ``true`` is not
+    1.0), a non-number or a value that cannot be converted becomes NaN, which
+    the report decision treats as ``bad_threshold`` and startup logs as an
+    ERROR; it never raises."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return float("nan")
+    try:
+        return float(value)
+    except (OverflowError, ValueError):
+        return float("nan")
+
+
+log = logging.getLogger(__name__)
+
+_DEFAULT_DECISION_TIMEOUT_S = 8.0
+
+
+def _decision_timeout(value: object) -> float:
+    """``decision_model.timeout_s``: a positive finite number. Anything else
+    (a bool, text, zero, a negative number, infinity) logs an ERROR and
+    gives the default, never an exception."""
+    if value is None:
+        return _DEFAULT_DECISION_TIMEOUT_S
+    if not isinstance(value, bool) and isinstance(value, (int, float)):
+        try:
+            number = float(value)
+        except (OverflowError, ValueError):
+            number = float("nan")
+        if math.isfinite(number) and number > 0:
+            return number
+    log.error(
+        "decision_model.timeout_s %r is not a positive number; using %.0f seconds",
+        value, _DEFAULT_DECISION_TIMEOUT_S,
+    )
+    return _DEFAULT_DECISION_TIMEOUT_S
+
+
+def _strict_bool(value: object) -> tuple[bool, bool]:
+    """``(value, invalid)`` for a YAML flag that must be true or false.
+    Absent or null is False. Any other type (the string "false", 1, a list)
+    is invalid, never converted: ``bool("false")`` is True."""
+    if value is None:
+        return False, False
+    if isinstance(value, bool):
+        return value, False
+    return False, True
+
+
+def _strict_text(value: object) -> tuple[str, bool]:
+    """``(value, invalid)`` for a YAML setting that must be a string. Absent
+    or null is "". Any other type (false, 0, a list, a mapping) is invalid,
+    never converted: ``str(False or "")`` would read as "not set"."""
+    if value is None:
+        return "", False
+    if isinstance(value, str):
+        return value, False
+    return "", True
 
 @dataclass
 class BotCommandBridgeSettings:
@@ -217,6 +279,22 @@ class GitHubIssuesSettings:
     enabled: bool
     repo: str  # owner/repo format
     create_for_categories: list[str]  # e.g. ["error", "suggestion"]
+    public: bool = False  # the configured repo is public: file redacted issues
+    private_repo: str = ""  # owner/repo that receives the full report
+    public_max_probability: float = 0.2  # decision model: highest "sensitive" odds allowed in public
+    # The YAML gave a value of the wrong type (``public`` not true/false,
+    # ``private_repo`` not a string). Reports to this target are then saved
+    # and not posted to GitHub: a wrong type never reads as "not set".
+    public_invalid: bool = False
+    private_repo_invalid: bool = False
+
+@dataclass
+class DecisionModelSettings:
+    """Settings for the decision model service (yes/no questions about a text)."""
+    enabled: bool
+    provider: str      # "jev"
+    model: str         # default "jev-latest"
+    timeout_s: float   # default 8
 
 @dataclass
 class ReportAutomationSettings:
@@ -286,6 +364,7 @@ class AppConfig:
     compliance: ComplianceSettings | None
     chameleon_labs: ChameleonLabsSettings | None
     github_issues: GitHubIssuesSettings | None
+    decision_model: DecisionModelSettings | None
     report_automation: ReportAutomationSettings | None
     feedback: FeedbackSettings | None
     semantic_search: SemanticSearchSettings | None
@@ -385,10 +464,34 @@ class AppConfig:
         gi = data.get("github_issues", {})
         github_issues = None
         if gi and gi.get("enabled", False):
+            public, public_invalid = _strict_bool(gi.get("public"))
+            private_repo, private_repo_invalid = _strict_text(gi.get("private_repo"))
             github_issues = GitHubIssuesSettings(
                 enabled=True,
                 repo=str(gi.get("repo", "")),
                 create_for_categories=gi.get("create_for_categories", ["error"]),
+                public=public,
+                private_repo=private_repo,
+                public_max_probability=_probability_or_nan(gi.get("public_max_probability", 0.2)),
+                public_invalid=public_invalid,
+                private_repo_invalid=private_repo_invalid,
+            )
+
+        # Parse decision model settings if present (API key comes from env only)
+        dm = data.get("decision_model", {})
+        decision_model = None
+        dm_enabled, dm_enabled_invalid = _strict_bool(dm.get("enabled") if isinstance(dm, dict) else None)
+        if dm_enabled_invalid:
+            log.error(
+                "decision_model.enabled is not true or false; the decision model is off, so "
+                "reports to public targets are filed privately"
+            )
+        if dm and dm_enabled:
+            decision_model = DecisionModelSettings(
+                enabled=True,
+                provider=str(dm.get("provider", "jev")),
+                model=str(dm.get("model", "jev-latest")),
+                timeout_s=_decision_timeout(dm.get("timeout_s")),
             )
 
         # Parse report automation settings if present
@@ -566,6 +669,7 @@ class AppConfig:
             compliance=compliance,
             chameleon_labs=chameleon_labs,
             github_issues=github_issues,
+            decision_model=decision_model,
             report_automation=report_automation,
             feedback=feedback,
             semantic_search=semantic_search,
