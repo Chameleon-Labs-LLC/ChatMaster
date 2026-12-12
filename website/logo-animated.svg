@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="ChatMaster logo, blinking">
+  <style>
+    .eye{transform-box:fill-box;transform-origin:center;animation:blink 5.5s infinite}
+    .eye.r{animation-delay:.04s}
+    .pupil{animation:look 11s ease-in-out infinite}
+    .rim{animation:hum 4s ease-in-out infinite}
+    @keyframes blink{0%,93%,100%{transform:scaleY(1)}96.5%{transform:scaleY(.08)}}
+    @keyframes look{0%,40%,100%{transform:translate(0,0)}48%,62%{transform:translate(20px,-6px)}70%,86%{transform:translate(-22px,4px)}}
+    @keyframes hum{0%,100%{stroke:#09fefb}50%{stroke:#00d4ff}}
+    @media (prefers-reduced-motion:reduce){.eye,.pupil,.rim{animation:none}}
+  </style>
+  <defs>
+    <linearGradient id="b" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#176595"/><stop offset=".4" stop-color="#30508d"/>
+      <stop offset=".7" stop-color="#483988"/><stop offset="1" stop-color="#7a1f7c"/>
+    </linearGradient>
+    <filter id="g" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="8" result="x"/><feMerge><feMergeNode in="x"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+  </defs>
+  <path class="rim" d="M140 75H375A95 95 0 0 1 470 170V305A95 95 0 0 1 375 400H192L130 450Q112 462 112 440V396A95 95 0 0 1 45 305V170A95 95 0 0 1 140 75Z" fill="url(#b)" stroke="#09fefb" stroke-width="13" stroke-linejoin="round"/>
+  <g class="eye"><rect x="122" y="203" width="108" height="72" rx="22" fill="#faef61" filter="url(#g)"/><circle class="pupil" cx="176" cy="239" r="17" fill="#6f737f"/></g>
+  <g class="eye r"><rect x="283" y="203" width="108" height="72" rx="22" fill="#faef61" filter="url(#g)"/><circle class="pupil" cx="337" cy="239" r="17" fill="#6f737f"/></g>
+</svg>

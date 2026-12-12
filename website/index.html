@@ -1,0 +1,883 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ChatMaster</title>
+<meta name="claude:search" content="Home page for ChatMaster, an open-source Discord bot with retro BBS commands, private channels and a multi-personality AI chatbot. Tabs hold the features, a searchable reference of every command, the feature guides, and setup steps. A dark cyberpunk wireframe 3D grid world drifts behind the text, and an explore mode lets you fly through it with mouse, keyboard or touch. Links to the GitHub repository, the Chameleon Labs website and Discord.">
+<meta name="description" content="ChatMaster is an open-source Discord bot that combines retro BBS features, private channels, and an AI chatbot with multiple personalities.">
+<meta name="theme-color" content="#060818">
+<meta property="og:title" content="ChatMaster">
+<meta property="og:description" content="An open-source Discord bot with retro BBS features, private channels, and an AI chatbot with multiple personalities.">
+<meta property="og:type" content="website">
+<link rel="icon" href="logo.svg" type="image/svg+xml">
+<style>
+:root{
+  /* Layout: tabbed content in one readable centre column over a fixed canvas world.
+     In explore mode the content steps aside and the canvas is the whole page. */
+  --void:#060818;          /* page background, deeper than the Chameleon Labs navy */
+  --panel:rgba(8,12,34,.84);
+  --cyan:#09fefb;          /* logo rim */
+  --sky:#00d4ff;           /* Chameleon Labs cyan */
+  --magenta:#ff2da0;       /* Chameleon Labs magenta, lifted for dark backgrounds */
+  --violet:#a98bff;
+  --sun:#faef61;           /* logo eyes */
+  --phosphor:#3dffa2;      /* terminal green */
+  --text:#eaf6fb;
+  --muted:#a9c9d4;
+  --line:rgba(9,254,251,.26);
+  --mono:ui-monospace,"Cascadia Code","SF Mono",Menlo,Consolas,"Liberation Mono",monospace;
+  --sans:system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
+  color-scheme:dark;
+}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;background:var(--void);color:var(--text);font:17px/1.65 var(--sans);overflow-x:hidden}
+#grid{position:fixed;inset:0;width:100%;height:100%;z-index:0;display:block;
+  background:radial-gradient(120% 70% at 50% 44%,#141042 0,#0a0b2a 38%,var(--void) 75%)}
+.scrim{position:fixed;inset:0;z-index:1;pointer-events:none;
+  background:
+    repeating-linear-gradient(0deg,rgba(0,0,0,.2) 0 1px,transparent 1px 3px),
+    linear-gradient(90deg,rgba(6,8,24,0) 0,rgba(6,8,24,.8) calc(50% - 400px),rgba(6,8,24,.8) calc(50% + 400px),rgba(6,8,24,0) 100%)}
+.wrap{position:relative;z-index:2;max-width:1080px;margin:0 auto;padding:0 24px}
+a{color:var(--cyan);text-underline-offset:3px}
+a:hover{color:#fff}
+button{font-family:inherit}
+:focus-visible{outline:2px solid var(--sun);outline-offset:3px;border-radius:2px}
+.skip{position:absolute;left:-999px}
+.skip:focus{left:16px;top:12px;z-index:10;background:var(--void);padding:8px 12px}
+
+/* top bar and tabs */
+header.bar{position:sticky;top:0;z-index:5;background:rgba(6,8,24,.86);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);border-bottom:1px solid var(--line)}
+.bar .wrap{display:flex;align-items:center;gap:8px 20px;flex-wrap:wrap;padding-top:10px;padding-bottom:0}
+.brand{display:flex;align-items:center;gap:10px;font:700 18px var(--mono);color:var(--text);text-decoration:none;letter-spacing:.02em;padding-bottom:10px}
+.brand img{width:32px;height:32px}
+.tabs{display:flex;gap:2px;margin-left:auto;overflow-x:auto;max-width:100%}
+.tabs button{font:14px var(--mono);color:var(--muted);background:none;border:0;border-bottom:3px solid transparent;padding:10px 14px 9px;cursor:pointer;white-space:nowrap}
+.tabs button:hover{color:#fff}
+.tabs button[aria-selected="true"]{color:var(--cyan);border-bottom-color:var(--cyan);background:rgba(9,254,251,.07)}
+.tabs .go{color:var(--sun);border:1px solid rgba(250,239,97,.5);border-radius:3px;margin:0 0 8px 10px;padding:6px 12px}
+.tabs .go:hover{background:var(--sun);color:#04121c}
+
+/* hero */
+.hero{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(0,.75fr);gap:40px;align-items:center;padding:56px 0 40px}
+.eyebrow{font:14px var(--mono);color:var(--phosphor);margin:0 0 14px;letter-spacing:.04em}
+.eyebrow b{color:var(--sun);font-weight:400}
+h1{font:800 clamp(44px,8vw,84px)/1 var(--mono);letter-spacing:-.03em;margin:0 0 20px;
+  background:linear-gradient(92deg,var(--cyan) 0,var(--sky) 35%,var(--violet) 68%,var(--magenta) 100%);
+  -webkit-background-clip:text;background-clip:text;color:transparent;
+  filter:drop-shadow(0 0 18px rgba(9,254,251,.28))}
+.lead{font-size:20px;line-height:1.55;max-width:34em;margin:0 0 28px;text-shadow:0 1px 12px var(--void)}
+.cta{display:flex;flex-wrap:wrap;gap:12px;align-items:center}
+.btn{display:inline-flex;align-items:center;gap:8px;font:700 15px var(--mono);text-decoration:none;padding:12px 18px;border:1px solid var(--cyan);color:var(--cyan);background:rgba(9,254,251,.07);border-radius:3px;cursor:pointer;transition:background .15s,box-shadow .15s,color .15s}
+.btn:hover{background:rgba(9,254,251,.18);color:#fff;box-shadow:0 0 22px rgba(9,254,251,.35)}
+.btn.primary{background:var(--cyan);color:#04121c;box-shadow:0 0 24px rgba(9,254,251,.35)}
+.btn.primary:hover{background:#fff;color:#04121c}
+.btn.alt{border-color:var(--magenta);color:#ffd3ea;background:rgba(255,45,160,.1)}
+.btn.alt:hover{background:rgba(255,45,160,.25);box-shadow:0 0 22px rgba(255,45,160,.4)}
+.btn.sun{border-color:var(--sun);color:var(--sun);background:rgba(250,239,97,.08)}
+.btn.sun:hover{background:var(--sun);color:#04121c;box-shadow:0 0 22px rgba(250,239,97,.4)}
+.made{font:14px var(--mono);color:var(--muted);margin:22px 0 0}
+
+/* logo stage */
+.stage{display:flex;flex-direction:column;align-items:center;gap:14px}
+.botbtn{background:none;border:0;padding:0;cursor:pointer;width:min(100%,300px);display:block}
+.bot{width:100%;height:auto;display:block;overflow:visible;--px:0;--py:0}
+.moods{display:flex;flex-wrap:wrap;justify-content:center;gap:6px}
+.moods button,.chips button{font:13px var(--mono);color:var(--muted);background:rgba(8,12,34,.8);border:1px solid rgba(169,139,255,.4);border-radius:3px;padding:6px 10px;cursor:pointer}
+.moods button:hover,.chips button:hover{color:#fff;border-color:var(--violet)}
+.moods button[aria-pressed="true"],.chips button[aria-pressed="true"]{color:#04121c;background:var(--sun);border-color:var(--sun)}
+.hint{font:13px var(--mono);color:var(--muted);margin:0;text-align:center}
+
+/* the logo's moving parts */
+.bot .rim{stroke:var(--cyan);transition:stroke .25s,fill-opacity .25s}
+.bot .halo{stroke:var(--cyan);opacity:.55;transition:stroke .25s}
+.bot .eye{transform-box:fill-box;transform-origin:center;transition:transform .25s}
+.bot .lid{fill:var(--sun);transition:fill .25s}
+.bot .pupil{fill:#6f737f;transform:translate(calc(var(--px)*1px),calc(var(--py)*1px));transition:transform .12s linear}
+.bot .cross{stroke:#2a0610;stroke-width:9;stroke-linecap:round;opacity:0}
+.bot .code{stroke:var(--phosphor);stroke-width:5;stroke-linecap:round;opacity:0}
+.mood-idle .eye{animation:blink 5.5s infinite}
+.mood-idle .eye.r{animation-delay:.05s}
+.mood-thinking .pupil{animation:orbit 1.5s linear infinite}
+.mood-thinking .rim{stroke-dasharray:36 18;animation:march 1.2s linear infinite}
+.mood-reading .pupil{animation:scan 2.4s cubic-bezier(.45,0,.55,1) infinite}
+.mood-reading .code{opacity:.9;stroke-dasharray:140;animation:type 2.4s steps(14) infinite}
+.mood-wide .eye{transform:scale(1.16)}
+.mood-wide .pupil{r:11px}
+.mood-error .lid{fill:#ff3b5c}
+.mood-error .pupil{opacity:0}
+.mood-error .cross{opacity:1}
+.mood-error .rim,.mood-error .halo{stroke:var(--magenta)}
+.mood-error .shake{animation:shake .5s steps(2) 3}
+.mood-wire .rim{fill-opacity:0;stroke-width:5;stroke-dasharray:1500;animation:draw 3.2s ease-in-out infinite alternate}
+.mood-wire .lid{fill:none;stroke:var(--sun);stroke-width:5}
+.mood-wire .pupil{fill:none;stroke:var(--sun);stroke-width:4}
+.mood-wire .halo{opacity:.25}
+@keyframes blink{0%,93%,100%{transform:scaleY(1)}96.5%{transform:scaleY(.08)}}
+@keyframes orbit{0%{transform:translate(20px,0)}25%{transform:translate(0,12px)}50%{transform:translate(-20px,0)}75%{transform:translate(0,-12px)}100%{transform:translate(20px,0)}}
+@keyframes march{to{stroke-dashoffset:-54}}
+@keyframes scan{0%{transform:translate(-24px,8px)}80%{transform:translate(24px,8px)}100%{transform:translate(-24px,8px)}}
+@keyframes type{from{stroke-dashoffset:140}to{stroke-dashoffset:0}}
+@keyframes shake{0%{transform:translate(-5px,2px)}50%{transform:translate(5px,-2px)}100%{transform:none}}
+@keyframes draw{from{stroke-dashoffset:1500}to{stroke-dashoffset:0}}
+/* still poses when motion is off */
+.still .bot *{animation:none!important}
+.still .mood-thinking .pupil{transform:translate(16px,-10px)}
+.still .mood-reading .pupil{transform:translate(-14px,8px)}
+.still .mood-reading .code{stroke-dasharray:none}
+.still .mood-wire .rim{stroke-dasharray:none}
+
+/* panels */
+.panel{padding:28px 0 12px}
+.panel:focus{outline:none}
+.frame{background:var(--panel);border:1px solid var(--line);border-radius:3px;padding:30px 30px 32px;position:relative;margin-bottom:22px;
+  box-shadow:0 0 0 1px rgba(0,0,0,.4),0 18px 60px rgba(0,0,0,.45)}
+.frame::before,.frame::after{content:"";position:absolute;width:14px;height:14px;border:2px solid var(--cyan);pointer-events:none}
+.frame::before{top:-1px;left:-1px;border-right:0;border-bottom:0}
+.frame::after{bottom:-1px;right:-1px;border-left:0;border-top:0}
+.tag{font:13px var(--mono);color:var(--magenta);letter-spacing:.14em;text-transform:uppercase;margin:0 0 6px}
+h2{font:700 clamp(24px,3.4vw,32px)/1.2 var(--mono);margin:0 0 10px;text-wrap:balance;letter-spacing:-.01em}
+h3{font:700 18px/1.3 var(--mono);margin:28px 0 8px;color:var(--cyan)}
+.sub{color:var(--muted);max-width:42em;margin:0 0 24px}
+.prose p,.prose li{max-width:44em}
+.prose ul,.prose ol{padding-left:22px;margin:8px 0}
+.prose li{margin:4px 0}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:14px;list-style:none;margin:0;padding:0}
+.cards li{border:1px solid rgba(169,139,255,.28);border-left:3px solid var(--c,var(--cyan));background:rgba(12,16,44,.7);padding:16px 18px 18px;border-radius:2px;max-width:none}
+.cards h3{font-size:16px;margin:0 0 6px;color:var(--c,var(--cyan))}
+.cards p{margin:0;font-size:15.5px;line-height:1.55;color:#d6e8ee}
+code,kbd{font-family:var(--mono);font-size:.92em;color:var(--phosphor)}
+kbd{border:1px solid rgba(61,255,162,.4);border-radius:3px;padding:0 5px;color:var(--text)}
+.codebox{position:relative}
+pre{margin:0;font:14.5px/1.75 var(--mono);background:#04060f;border:1px solid rgba(61,255,162,.35);border-radius:3px;padding:16px 18px;overflow-x:auto;color:#d9f7e8}
+pre .c{color:#7f9aa6}
+.copy{position:absolute;top:8px;right:8px;font:13px var(--mono);color:var(--cyan);background:#0a1030;border:1px solid var(--line);border-radius:3px;padding:5px 10px;cursor:pointer}
+.copy:hover{color:#fff;border-color:var(--cyan)}
+
+/* command reference */
+.tools{display:flex;flex-wrap:wrap;gap:10px 14px;align-items:center;margin:0 0 8px}
+.tools label{font:13px var(--mono);color:var(--muted)}
+.tools input,.tools select{font:15px var(--mono);color:var(--text);background:#04060f;border:1px solid rgba(61,255,162,.4);border-radius:3px;padding:9px 12px}
+.tools input{flex:1 1 240px;min-width:0}
+.chips{display:flex;flex-wrap:wrap;gap:6px}
+.count{font:13px var(--mono);color:var(--muted);margin:10px 0 0}
+.cat{margin-top:22px}
+.cat h3{margin:0 0 8px;display:flex;justify-content:space-between;align-items:baseline;gap:12px;border-bottom:1px solid var(--line);padding-bottom:4px}
+.cat h3 span{font-weight:400;font-size:13px;color:var(--muted)}
+.cmd{border:1px solid rgba(169,139,255,.22);border-radius:2px;background:rgba(12,16,44,.6);margin:6px 0}
+.cmd[open]{border-color:var(--violet);background:rgba(12,16,44,.9)}
+.cmd summary{display:grid;grid-template-columns:minmax(150px,auto) 1fr auto;gap:4px 16px;align-items:baseline;padding:9px 14px;cursor:pointer;list-style:none}
+.cmd summary::-webkit-details-marker{display:none}
+.cmd summary:hover{background:rgba(9,254,251,.06)}
+.cmd .nm{font:700 15px var(--mono);color:var(--phosphor);white-space:nowrap}
+.cmd .ds{font-size:15px;color:#d6e8ee}
+.lv{font:12px var(--mono);border:1px solid;border-radius:3px;padding:1px 7px;white-space:nowrap}
+.lv0{color:var(--muted);border-color:rgba(169,201,212,.4)}
+.lv1{color:var(--sun)}
+.lv2{color:var(--magenta)}
+.cmd .body{padding:4px 14px 14px;border-top:1px dashed rgba(169,139,255,.25);font-size:15.5px}
+.cmd .body p{margin:10px 0;max-width:46em}
+.cmd .body pre{padding:10px 14px;font-size:14px;white-space:pre-wrap;overflow-wrap:anywhere}
+.cmd .note{font:13px var(--mono);color:var(--muted)}
+.none{color:var(--muted);font-family:var(--mono);margin:24px 0 0}
+
+/* guides */
+.guide{margin-top:22px;border-top:1px solid var(--line)}
+.guide h3{font-size:22px;margin:30px 0 10px;color:var(--cyan)}
+.guide h4{font:700 18px/1.3 var(--mono);margin:26px 0 8px;color:var(--sun)}
+.guide h5,.guide h6{font:700 16px/1.3 var(--mono);margin:20px 0 6px;color:var(--violet)}
+.guide hr{border:0;border-top:1px dashed rgba(169,139,255,.25);margin:26px 0}
+.guide pre{margin:12px 0;white-space:pre-wrap;overflow-wrap:anywhere}
+.guide blockquote{margin:14px 0;padding:2px 16px;border-left:3px solid var(--magenta);background:rgba(255,45,160,.07)}
+.guide em{color:var(--muted)}
+.tbl{overflow-x:auto;margin:12px 0}
+.guide table{border-collapse:collapse;width:100%;font-size:15.5px}
+.guide th,.guide td{text-align:left;vertical-align:top;padding:8px 12px;border:1px solid rgba(169,139,255,.28)}
+.guide th{font:700 14px var(--mono);color:var(--cyan);background:rgba(9,254,251,.07)}
+.guide-nav{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;margin:28px 0 0}
+
+/* join */
+.join{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:14px}
+.join a{display:block;text-decoration:none;border:1px solid var(--c);padding:18px;border-radius:2px;background:rgba(12,16,44,.7);color:var(--text);transition:box-shadow .15s,background .15s}
+.join a:hover{background:rgba(20,26,66,.9);box-shadow:0 0 26px -6px var(--c)}
+.join b{display:block;font:700 17px var(--mono);color:var(--c);margin-bottom:4px}
+.join span{font-size:15px;color:#cfe3ea}
+footer{position:relative;z-index:2;padding:24px 0 84px;text-align:center;font:14px var(--mono);color:var(--muted)}
+footer p{margin:4px 0}
+.motto{color:var(--violet)}
+.motion{position:fixed;right:14px;bottom:14px;z-index:6;font:13px var(--mono);color:var(--cyan);background:rgba(6,8,24,.9);border:1px solid var(--line);border-radius:3px;padding:8px 12px;cursor:pointer}
+.motion:hover{border-color:var(--cyan);color:#fff}
+
+/* explore mode: only the wireframes */
+.hud{display:none}
+.explore header.bar,.explore main,.explore footer,.explore .motion,.explore .skip{display:none}
+.explore .scrim{background:repeating-linear-gradient(0deg,rgba(0,0,0,.16) 0 1px,transparent 1px 3px)}
+.explore body{overflow:hidden}
+.explore #grid{touch-action:none;cursor:grab;z-index:3}
+.explore #grid.drag{cursor:grabbing}
+.explore .hud{display:block;position:fixed;inset:0;z-index:4;pointer-events:none;font:13px/1.6 var(--mono);color:var(--muted)}
+.hud>*{position:absolute;pointer-events:auto}
+.hud .help{left:14px;top:14px;max-width:min(340px,calc(100% - 120px));background:rgba(6,8,24,.78);border:1px solid var(--line);border-radius:3px;padding:10px 14px}
+.hud .help b{display:block;color:var(--cyan);letter-spacing:.14em}
+.hud .help p{margin:4px 0 0}
+.hud .help button{font:13px var(--mono);color:var(--muted);background:none;border:0;padding:0;margin-top:6px;text-decoration:underline;cursor:pointer}
+.hud .exit{right:14px;top:14px;font:700 14px var(--mono);color:#04121c;background:var(--cyan);border:0;border-radius:3px;padding:9px 14px;cursor:pointer}
+.hud .exit:hover{background:#fff}
+.hud .read{left:14px;bottom:14px;color:var(--phosphor);background:rgba(6,8,24,.7);border-radius:3px;padding:4px 10px;pointer-events:none;font-variant-numeric:tabular-nums}
+.hud .pings{right:14px;bottom:14px;color:var(--sun);background:rgba(6,8,24,.7);border-radius:3px;padding:4px 10px;pointer-events:none}
+.touch-only{display:none}
+@media (pointer:coarse){.touch-only{display:block}.key-only{display:none}}
+
+@media (max-width:820px){
+  body{font-size:16px}
+  .hero{grid-template-columns:1fr;padding:32px 0 24px;gap:28px}
+  .stage{order:-1}
+  .botbtn{width:190px}
+  .lead{font-size:18px}
+  .frame{padding:22px 18px 24px}
+  .wrap{padding:0 16px}
+  .scrim{background:repeating-linear-gradient(0deg,rgba(0,0,0,.2) 0 1px,transparent 1px 3px),rgba(6,8,24,.66)}
+  .tabs{margin-left:0;width:100%;flex-wrap:wrap}
+  .tabs button{padding:8px 10px 7px}
+  .tabs .go{margin:4px 0 8px auto}
+  .brand{padding-bottom:0}
+  .cmd summary{grid-template-columns:1fr auto}
+  .cmd .nm{grid-row:1;white-space:normal}
+  .guide table{font-size:14px}
+  .guide th,.guide td{padding:6px 8px}
+  .cmd .lv{grid-row:1;grid-column:2;justify-self:end}
+  .cmd .ds{grid-row:2;grid-column:1/-1}
+}
+@media (prefers-reduced-motion:reduce){.btn,.join a{transition:none}}
+</style>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<canvas id="grid" aria-hidden="true"></canvas>
+<div class="scrim" aria-hidden="true"></div>
+
+<header class="bar">
+  <div class="wrap">
+    <a class="brand" href="#home"><img src="logo.svg" alt="" width="32" height="32">ChatMaster</a>
+    <div class="tabs" role="tablist" aria-label="Sections">
+      <button type="button" role="tab" id="tab-home" data-tab="home" aria-controls="home" aria-selected="true">Home</button>
+      <button type="button" role="tab" id="tab-features" data-tab="features" aria-controls="features" aria-selected="false" tabindex="-1">Features</button>
+      <button type="button" role="tab" id="tab-commands" data-tab="commands" aria-controls="commands" aria-selected="false" tabindex="-1">Commands</button>
+      <button type="button" role="tab" id="tab-guides" data-tab="guides" aria-controls="guides" aria-selected="false" tabindex="-1">Guides</button>
+      <button type="button" role="tab" id="tab-quick-start" data-tab="quick-start" aria-controls="quick-start" aria-selected="false" tabindex="-1">Quick start</button>
+      <button type="button" class="go" data-explore>Explore the grid</button>
+    </div>
+  </div>
+</header>
+
+<main id="main">
+<div class="wrap">
+
+  <div class="panel" id="home" role="tabpanel" aria-labelledby="tab-home" tabindex="-1">
+    <div class="hero">
+      <div>
+        <p class="eyebrow">CONNECT 57600 <b>/</b> open source <b>/</b> Apache-2.0</p>
+        <h1>ChatMaster</h1>
+        <p class="lead">A Discord bot with the soul of a 1990s bulletin board. Retro BBS commands, private channels, and an AI chatbot with multiple personalities, in one bot you can run yourself.</p>
+        <div class="cta">
+          <a class="btn primary" href="https://github.com/Chameleon-Labs-LLC/ChatMaster">Get the source</a>
+          <a class="btn alt" href="https://discord.gg/chameleonlabs">Join our Discord</a>
+          <button class="btn sun" type="button" data-explore>Explore the grid</button>
+        </div>
+        <p class="made">Built by <a href="https://chameleonlabs.ai">Chameleon Labs</a>. Never blend, always adapt.</p>
+      </div>
+
+      <div class="stage">
+        <button class="botbtn" id="botbtn" type="button" aria-label="Change the ChatMaster logo's mood">
+          <svg class="bot mood-idle" id="bot" viewBox="0 0 512 512" aria-hidden="true">
+            <defs>
+              <linearGradient id="bot-body" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0" stop-color="#176595"/><stop offset=".4" stop-color="#30508d"/>
+                <stop offset=".7" stop-color="#483988"/><stop offset="1" stop-color="#7a1f7c"/>
+              </linearGradient>
+              <filter id="bot-glow" x="-40%" y="-40%" width="180%" height="180%">
+                <feGaussianBlur stdDeviation="9" result="x"/><feMerge><feMergeNode in="x"/><feMergeNode in="SourceGraphic"/></feMerge>
+              </filter>
+              <filter id="bot-blur" x="-20%" y="-20%" width="140%" height="140%"><feGaussianBlur stdDeviation="12"/></filter>
+            </defs>
+            <g class="shake">
+              <path class="halo" filter="url(#bot-blur)" fill="none" stroke-width="18" d="M140 75H375A95 95 0 0 1 470 170V305A95 95 0 0 1 375 400H192L130 450Q112 462 112 440V396A95 95 0 0 1 45 305V170A95 95 0 0 1 140 75Z"/>
+              <path class="rim" fill="url(#bot-body)" stroke-width="13" stroke-linejoin="round" d="M140 75H375A95 95 0 0 1 470 170V305A95 95 0 0 1 375 400H192L130 450Q112 462 112 440V396A95 95 0 0 1 45 305V170A95 95 0 0 1 140 75Z"/>
+              <g class="eye">
+                <rect class="lid" x="122" y="203" width="108" height="72" rx="22" filter="url(#bot-glow)"/>
+                <circle class="pupil" cx="176" cy="239" r="17"/>
+                <path class="cross" d="M158 223l36 32M194 223l-36 32"/>
+              </g>
+              <g class="eye r">
+                <rect class="lid" x="283" y="203" width="108" height="72" rx="22" filter="url(#bot-glow)"/>
+                <circle class="pupil" cx="337" cy="239" r="17"/>
+                <path class="cross" d="M319 223l36 32M355 223l-36 32"/>
+              </g>
+              <path class="code" fill="none" d="M150 318h70M240 318h36M150 342h44M214 342h80"/>
+            </g>
+          </svg>
+        </button>
+        <div class="moods" role="group" aria-label="Logo mood">
+          <button type="button" data-mood="idle" aria-pressed="true">idle</button>
+          <button type="button" data-mood="thinking" aria-pressed="false">thinking</button>
+          <button type="button" data-mood="reading" aria-pressed="false">reading</button>
+          <button type="button" data-mood="wide" aria-pressed="false">wide-eyed</button>
+          <button type="button" data-mood="error" aria-pressed="false">error</button>
+          <button type="button" data-mood="wire" aria-pressed="false">wireframe</button>
+        </div>
+        <p class="hint">Pick a mood. The eyes follow your pointer.</p>
+      </div>
+    </div>
+
+    <div class="frame">
+      <p class="tag">Stay connected</p>
+      <h2>Find us</h2>
+      <div class="join">
+        <a style="--c:var(--cyan)" href="https://github.com/Chameleon-Labs-LLC/ChatMaster"><b>GitHub</b><span>Read the code, open an issue, or send a pull request.</span></a>
+        <a style="--c:var(--magenta)" href="https://discord.gg/chameleonlabs"><b>Discord</b><span>Talk to ChatMaster and the people who build it.</span></a>
+        <a style="--c:var(--violet)" href="https://chameleonlabs.ai"><b>Chameleon Labs</b><span>See what else we make at chameleonlabs.ai.</span></a>
+      </div>
+    </div>
+  </div>
+
+  <div class="panel" id="features" role="tabpanel" aria-labelledby="tab-features" tabindex="-1">
+    <div class="frame">
+      <p class="tag">Main menu</p>
+      <h2>Everything on the board</h2>
+      <p class="sub">ChatMaster runs as a single Discord bot. Every feature works through slash commands or by mentioning the bot, and each server's data stays separate.</p>
+      <ul class="cards">
+        <li style="--c:var(--cyan)"><h3>AI chatbot</h3><p>Mention <code>@ChatMaster</code> or send a DM. It keeps context per channel, reads images, PDFs and code files, and reasons longer when you ask it to think deeply.</p></li>
+        <li style="--c:var(--magenta)"><h3>Personalities and multi-LLM</h3><p>Switch personas with <code>/be</code>, or ask several models at once. OpenAI, Anthropic and Gemini models all work through LiteLLM.</p></li>
+        <li style="--c:var(--sun)"><h3>BBS social</h3><p>See who is online with <code>/who</code>, look someone up with <code>/finger</code>, leave a <code>/plan</code>, page a friend, and read the boards and news.</p></li>
+        <li style="--c:var(--violet)"><h3>Private channels</h3><p>Every member gets a personal channel with <code>/private mine</code>. Invites, access keys and self-assignable roles control who gets in.</p></li>
+        <li style="--c:var(--phosphor)"><h3>Contests, polls and games</h3><p>Leaderboards, contests with goals, dice rolls, and polls with single, multiple or ranked-choice voting.</p></li>
+        <li style="--c:var(--sky)"><h3>Developer tools</h3><p>Index GitHub repositories for AI code search, and file GitHub issues from Discord with screenshots attached.</p></li>
+        <li style="--c:var(--magenta)"><h3>Memory and privacy</h3><p>The AI remembers what helps. Members see, export or delete their data with <code>/privacy</code>.</p></li>
+        <li style="--c:var(--cyan)"><h3>Moderation</h3><p>Anti-spam and anti-raid protection spots coordinated attacks and lets moderators ban with one click.</p></li>
+      </ul>
+    </div>
+  </div>
+
+  <div class="panel" id="commands" role="tabpanel" aria-labelledby="tab-commands" tabindex="-1">
+    <div class="frame">
+      <p class="tag">At the prompt</p>
+      <h2>Every command</h2>
+      <p class="sub">The full help for the bot, built from the same source as its <code>/help</code> command. It ships with the repository, so it works offline from a clone.</p>
+      <div class="tools">
+        <label for="q">Search</label>
+        <input id="q" type="search" placeholder="who, poll, privacy…" autocomplete="off">
+        <label for="cat">Category</label>
+        <select id="cat"><option value="">All categories</option></select>
+      </div>
+      <div class="chips" role="group" aria-label="Who can use it" id="levels">
+        <button type="button" data-lv="-1" aria-pressed="true">All levels</button>
+        <button type="button" data-lv="0" aria-pressed="false">Everyone</button>
+        <button type="button" data-lv="1" aria-pressed="false">Moderator</button>
+        <button type="button" data-lv="2" aria-pressed="false">Admin</button>
+      </div>
+      <p class="count" id="count" role="status"></p>
+      <div id="cmds"><noscript><p class="none">The command list needs JavaScript. The same reference is in the repository under Docs/Features.</p></noscript></div>
+    </div>
+  </div>
+
+  <div class="panel" id="guides" role="tabpanel" aria-labelledby="tab-guides" tabindex="-1">
+    <div class="frame">
+      <p class="tag">Read the manual</p>
+      <h2 id="guide-title">Feature guides</h2>
+      <p class="sub" id="guide-blurb">Step-by-step guides for every part of the bot, written for members and admins. They ship with the repository too.</p>
+      <div class="chips" role="group" aria-label="Choose a guide" id="guide-list"></div>
+      <article class="prose guide" id="guide-body"><noscript><p class="none">The guides need JavaScript here. The same text is in the repository under Docs/Features.</p></noscript></article>
+      <p class="guide-nav"><button class="btn" type="button" id="guide-prev">Previous guide</button><button class="btn" type="button" id="guide-next">Next guide</button></p>
+    </div>
+  </div>
+
+  <div class="panel" id="quick-start" role="tabpanel" aria-labelledby="tab-quick-start" tabindex="-1">
+    <div class="frame prose">
+      <p class="tag">Log on</p>
+      <h2>Run your own</h2>
+      <p class="sub">You need Python 3.10 or newer, a Discord bot token, and an API key for at least one LLM provider.</p>
+
+      <h3>1. Install</h3>
+      <div class="codebox">
+        <button class="copy" id="copy" type="button">Copy</button>
+<pre id="qs" tabindex="0">git clone https://github.com/Chameleon-Labs-LLC/ChatMaster.git
+cd ChatMaster
+python -m venv .venv &amp;&amp; source .venv/bin/activate
+pip install -r requirements.txt
+cp config.example.yaml config.yaml</pre>
+      </div>
+      <p>On Windows PowerShell, activate with <code>.\.venv\Scripts\Activate.ps1</code>.</p>
+
+      <h3>2. Create the Discord bot</h3>
+      <ul>
+        <li>Create one application with a bot in the Discord Developer Portal.</li>
+        <li>Turn on the Server Members, Presence and Message Content intents. Message Content lets the bot read follow-up messages that do not mention it.</li>
+        <li>Invite it with the <code>bot</code> and <code>applications.commands</code> scopes.</li>
+        <li>Give it these permissions: Manage Roles, Manage Channels, Send Messages, Read Message History, Use Application Commands.</li>
+        <li>Put the bot's role above the access role in the server's role list, so it can grant and remove that role.</li>
+      </ul>
+
+      <h3>3. Configure</h3>
+      <p>Edit <code>config.yaml</code>:</p>
+      <ul>
+        <li><code>discord.token</code>: the bot token. The <code>DISCORD_TOKEN</code> environment variable also works.</li>
+        <li><code>discord.guild_id</code>: your server ID.</li>
+        <li><code>discord.access_role_id</code>: the role that controls access to the private area.</li>
+        <li><code>discord.private_category_id</code>: optional. The category that holds private channels.</li>
+        <li><code>discord.command_scope</code>: <code>guild</code> for fast updates while testing, or <code>global</code>.</li>
+        <li><code>llm</code>: the model and API key. You can set <code>OPENAI_API_KEY</code>, <code>ANTHROPIC_API_KEY</code> or <code>GEMINI_API_KEY</code> in the environment instead.</li>
+      </ul>
+      <p>To copy an ID, turn on Developer Mode in Discord, then right-click the server, role or category.</p>
+
+      <h3>4. Run</h3>
+<pre tabindex="0">python main.py                 <span class="c"># uses discord.command_scope</span>
+python main.py --scope guild   <span class="c"># or override it: guild | global</span></pre>
+      <p>Then type <code>/help</code> in your server. The <a href="https://github.com/Chameleon-Labs-LLC/ChatMaster#readme">README</a> covers private channel setup and the rest.</p>
+    </div>
+  </div>
+
+</div>
+</main>
+
+<footer>
+  <div class="wrap">
+    <p>ChatMaster is open source under the <a href="https://github.com/Chameleon-Labs-LLC/ChatMaster/blob/main/LICENSE">Apache-2.0 license</a>.</p>
+    <p>© Chameleon Labs, LLC. <span class="motto">Never blend, always adapt.</span></p>
+  </div>
+</footer>
+
+<button class="motion" id="motion" type="button" aria-pressed="true">Motion: on</button>
+
+<div class="hud" id="hud">
+  <div class="help" id="hud-help">
+    <b>EXPLORE MODE</b>
+    <p class="key-only"><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> move. Drag or use the arrow keys to look. <kbd>E</kbd> and <kbd>Q</kbd> rise and sink. Hold <kbd>Shift</kbd> to boost. The wheel pushes you forward. <kbd>Esc</kbd> exits.</p>
+    <p class="touch-only">Drag on the left half to move. Drag on the right half to look. Pinch to rise and sink.</p>
+    <button type="button" id="hud-hide">Hide these tips</button>
+  </div>
+  <button class="exit" id="exit" type="button">Exit</button>
+  <div class="read" id="read" aria-hidden="true"></div>
+  <div class="pings" id="pings" role="status"></div>
+</div>
+
+<script src="help-data.js"></script>
+<script src="guides-data.js"></script>
+<script>
+(() => {
+  'use strict';
+  const root = document.documentElement;
+  const $ = (id) => document.getElementById(id);
+  const mq = matchMedia('(prefers-reduced-motion: reduce)');
+  const store = {
+    get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } },
+    set(k, v) { try { localStorage.setItem(k, v); } catch (e) { /* storage is optional */ } }
+  };
+  const el = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text !== undefined) n.textContent = text; return n; };
+
+  /* ---------- wireframe world ---------- */
+  const cv = $('grid');
+  const ctx = cv.getContext('2d');
+  const COL = ['9,254,251', '255,45,160', '150,110,255', '250,239,97', '0,170,255'];
+  const L = 120, HALF = L / 2, NEAR = 0.4, FLOOR = 3.4, CEIL = -10;   // the world repeats every L units in x and z
+  let seed = 20261211;
+  const rnd = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; };
+  const R = (a, b) => a + (b - a) * rnd();
+  const side = (a, b) => (rnd() < 0.5 ? -1 : 1) * R(a, b);
+  const wrap = (v) => ((v + HALF) % L + L) % L - HALF;
+  const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+
+  // Shapes: v = vertices, e = [from, to, accent?]
+  const mk = (v, e) => ({ v, e });
+  const byDist = (v, d) => { const e = []; for (let i = 0; i < v.length; i++) for (let j = i + 1; j < v.length; j++) { const a = v[i], b = v[j]; if (Math.abs(Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]) - d) < 0.01) e.push([i, j]); } return e; };
+  const cubeV = []; for (const x of [-1, 1]) for (const y of [-1, 1]) for (const z of [-1, 1]) cubeV.push([x, y, z]);
+  const CUBE = mk(cubeV, byDist(cubeV, 2));
+  const octV = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]];
+  const OCTA = mk(octV, byDist(octV, Math.SQRT2));
+  const P = (1 + Math.sqrt(5)) / 2, icoV = [];
+  for (const a of [-1, 1]) for (const b of [-P, P]) { icoV.push([0, a, b], [a, b, 0], [b, 0, a]); }
+  const ICOSA = mk(icoV.map(p => p.map(n => n / 1.9)), byDist(icoV, 2));
+  const tetV = [[1, 1, 1], [1, -1, -1], [-1, 1, -1], [-1, -1, 1]];
+  const TETRA = mk(tetV, byDist(tetV, 2 * Math.SQRT2));
+  const ring = (n) => { const v = [], e = []; for (let i = 0; i < n; i++) { const a = i / n * Math.PI * 2 + Math.PI / n; v.push([Math.cos(a), Math.sin(a), 0], [Math.cos(a) * 0.9, Math.sin(a) * 0.9, 0]); e.push([i * 2, ((i + 1) % n) * 2], [i * 2 + 1, ((i + 1) % n) * 2 + 1]); } return mk(v, e); };
+  const GATE = ring(6);
+  const tower = (levels) => { const v = [], e = []; for (let l = 0; l <= levels; l++) { const y = -l / levels, b = v.length; v.push([-1, y, -1], [1, y, -1], [1, y, 1], [-1, y, 1]); for (let i = 0; i < 4; i++) { e.push([b + i, b + (i + 1) % 4]); if (l) e.push([b + i, b + i - 4]); } } return mk(v, e); };
+  const TOWERS = [tower(2), tower(3), tower(5)];
+  // The logo bubble, extruded
+  const BUBBLE = (() => {
+    const pts = [], arc = (cx, cy, a0, a1) => { for (let i = 0; i <= 5; i++) { const a = (a0 + (a1 - a0) * i / 5) * Math.PI / 180; pts.push([cx + 95 * Math.cos(a), cy + 95 * Math.sin(a)]); } };
+    arc(375, 170, -90, 0); arc(375, 305, 0, 90);
+    pts.push([192, 400], [130, 450], [114, 453], [112, 396]);
+    arc(140, 305, 107, 180); arc(140, 170, 180, 270);
+    const n = pts.length, v = [], e = [], d = 0.16, N = p => [(p[0] - 256) / 215, (p[1] - 250) / 215];
+    for (const z of [-d, d]) for (const p of pts) v.push([...N(p), z]);
+    for (let i = 0; i < n; i++) { e.push([i, (i + 1) % n], [n + i, n + (i + 1) % n]); if (i % 3 === 0) e.push([i, n + i]); }
+    for (const x of [122, 283]) { const b = v.length; for (const c of [[x, 203], [x + 108, 203], [x + 108, 275], [x, 275]]) v.push([...N(c), -d]); for (let i = 0; i < 4; i++) e.push([b + i, b + (i + 1) % 4, 1]); }
+    return mk(v, e);
+  })();
+
+  let objs = [], motes = [], bots = 0;
+  function populate() {
+    seed = 20261211; objs = []; motes = []; bots = 0;
+    const k = innerWidth < 700 ? 0.6 : 1;
+    // The lane along x = 0 stays clear: the page view flies down it, behind the text.
+    for (let i = 0; i < 56 * k; i++) { const w = R(1, 2.6); objs.push({ s: TOWERS[i % 3], x: side(8, HALF), y: FLOOR, z: R(0, L), sc: [w, R(2, 11), w], rx: 0, ry: 0, vx: 0, vy: 0, c: i % 4 === 0 ? 1 : (i % 4 === 1 ? 2 : 4), a: 0.55 }); }
+    const solids = [CUBE, OCTA, ICOSA, TETRA, ICOSA, OCTA];
+    for (let i = 0; i < 44 * k; i++) { const s = R(0.8, 2.1); objs.push({ s: solids[i % 6], x: side(5, HALF), y: R(-7.5, 1.2), z: R(0, L), sc: [s, s, s], rx: R(0, 6), ry: R(0, 6), vx: R(-0.5, 0.5), vy: R(-0.6, 0.6), c: i % 5, a: 0.85 }); }
+    for (let i = 0; i < 6; i++) { bots++; objs.push({ s: BUBBLE, bot: true, x: (i % 2 ? 1 : -1) * R(5.5, 30), y: R(-4, 0.5), z: (i + 0.4) * L / 6, sc: [1.9, 1.9, 1.9], rx: 0, ry: R(0, 6), vx: 0, vy: R(0.35, 0.6) * (i % 2 ? 1 : -1), c: 0, a: 1, wob: true }); }
+    for (let i = 0; i < 3; i++) { objs.push({ s: GATE, x: 0, y: -1.6, z: (i + 0.7) * L / 3, sc: [11, 8, 1], rx: 0, ry: 0, vx: 0, vy: 0, c: i === 1 ? 1 : 2, a: 0.5, rz: 0 }); }
+    for (let i = 0; i < 240 * k; i++) motes.push({ x: R(-HALF, HALF), y: R(-9, 3), z: R(0, L), c: i % 5 });
+  }
+
+  let W = 0, H = 0, dpr = 1, f = 1, cx = 0, cy = 0;
+  const cam = { x: 0, y: 0, z: 0, yaw: 0, pitch: 0 };
+  let cyw = 1, syw = 0, cpt = 1, spt = 0, tX = 0, tY = 0, explore = false;
+  function resize() {
+    dpr = Math.min(window.devicePixelRatio || 1, 1.75);
+    W = cv.width = Math.round(innerWidth * dpr); H = cv.height = Math.round(innerHeight * dpr);
+    f = Math.max(W, H * 1.2) * 0.55; cx = W / 2;
+  }
+  // world offset from the camera -> camera space
+  const A = [0, 0, 0], Bv = [0, 0, 0];
+  function toCam(x, y, z, o) {
+    const x1 = x * cyw - z * syw, z1 = x * syw + z * cyw;
+    o[0] = x1; o[1] = y * cpt - z1 * spt; o[2] = y * spt + z1 * cpt;
+  }
+  // clip a camera-space segment against the near plane, project it, add it to a path or a bucket
+  function seg(p, q, out) {
+    let x1 = p[0], y1 = p[1], z1 = p[2], x2 = q[0], y2 = q[1], z2 = q[2];
+    if (z1 < NEAR && z2 < NEAR) return;
+    if (z1 < NEAR) { const t = (NEAR - z1) / (z2 - z1); x1 += (x2 - x1) * t; y1 += (y2 - y1) * t; z1 = NEAR; }
+    else if (z2 < NEAR) { const t = (NEAR - z2) / (z1 - z2); x2 += (x1 - x2) * t; y2 += (y1 - y2) * t; z2 = NEAR; }
+    const a = cx + x1 * f / z1, b = cy + y1 * f / z1, c = cx + x2 * f / z2, d = cy + y2 * f / z2;
+    if (out) out.push(a, b, c, d); else { ctx.moveTo(a, b); ctx.lineTo(c, d); }
+  }
+  function stroke(col, a) {
+    ctx.strokeStyle = 'rgba(' + col + ',' + (a * 0.16).toFixed(3) + ')'; ctx.lineWidth = 4 * dpr; ctx.stroke();
+    ctx.strokeStyle = 'rgba(' + col + ',' + a.toFixed(3) + ')'; ctx.lineWidth = 1.1 * dpr; ctx.stroke();
+  }
+  const NB = 8, buckets = Array.from({ length: NB }, () => []);
+  function gridSeg(ax, az, bx, bz, y) {
+    const mx = (ax + bx) / 2 - cam.x, mz = (az + bz) / 2 - cam.z, d = Math.hypot(mx, mz);
+    if (d >= HALF) return;
+    toCam(ax - cam.x, y, az - cam.z, A); toCam(bx - cam.x, y, bz - cam.z, Bv);
+    if (A[2] < NEAR && Bv[2] < NEAR) return;
+    seg(A, Bv, buckets[Math.min(NB - 1, Math.floor(Math.pow(1 - d / HALF, 1.5) * NB))]);
+  }
+  function plane(yw, step, col, amax) {
+    const y = yw - cam.y, sl = step * 2;
+    for (const b of buckets) b.length = 0;
+    const x0 = Math.floor((cam.x - HALF) / sl) * sl, z0 = Math.floor((cam.z - HALF) / sl) * sl;
+    for (let x = x0; x <= cam.x + HALF; x += step) for (let z = z0; z < cam.z + HALF; z += sl) gridSeg(x, z, x, z + sl, y);
+    for (let z = z0; z <= cam.z + HALF; z += step) for (let x = x0; x < cam.x + HALF; x += sl) gridSeg(x, z, x + sl, z, y);
+    ctx.lineWidth = 1.1 * dpr;
+    for (let i = 0; i < NB; i++) {
+      const b = buckets[i]; if (!b.length) continue;
+      ctx.beginPath(); for (let j = 0; j < b.length; j += 4) { ctx.moveTo(b[j], b[j + 1]); ctx.lineTo(b[j + 2], b[j + 3]); }
+      ctx.strokeStyle = 'rgba(' + col + ',' + (amax * (i + 0.6) / NB).toFixed(3) + ')'; ctx.stroke();
+    }
+  }
+  const tv = [], C = [0, 0, 0];
+  let pinged = 0;
+  function draw() {
+    cyw = Math.cos(cam.yaw); syw = Math.sin(cam.yaw); cpt = Math.cos(cam.pitch); spt = Math.sin(cam.pitch);
+    cy = H * (explore ? 0.5 : 0.44);
+    ctx.clearRect(0, 0, W, H);
+    ctx.globalCompositeOperation = 'lighter'; ctx.lineCap = 'round';
+    plane(CEIL, 8, COL[2], 0.2);
+    plane(FLOOR, 4, COL[0], 0.5);
+    for (const m of motes) {
+      const rx = wrap(m.x - cam.x), rz = wrap(m.z - cam.z), d = Math.hypot(rx, rz);
+      if (d > HALF) continue;
+      toCam(rx, m.y - cam.y, rz, C); if (C[2] < 1) continue;
+      const a = Math.min(1, (HALF - d) / 20) * 0.7, s = Math.max(1, 26 * dpr / C[2]);
+      ctx.fillStyle = 'rgba(' + COL[m.c] + ',' + a.toFixed(3) + ')';
+      ctx.fillRect(cx + C[0] * f / C[2], cy + C[1] * f / C[2], s, s);
+    }
+    for (const o of objs) {
+      const rx = wrap(o.x - cam.x), rz = wrap(o.z - cam.z), d = Math.hypot(rx, rz);
+      if (d > HALF) continue;
+      const ry0 = o.y - cam.y;
+      if (explore && o.bot && !o.hit && Math.hypot(rx, ry0, rz) < 4) { o.hit = true; pinged++; showPings(); }
+      toCam(rx, ry0, rz, C); if (C[2] < -12) continue;
+      const a = o.a * Math.min(1, (HALF - d) / 22);
+      if (a <= 0.01) continue;
+      const ry = o.wob ? Math.sin(o.ry) * 0.9 : o.ry;
+      const cy1 = Math.cos(ry), sy1 = Math.sin(ry), cx1 = Math.cos(o.rx), sx1 = Math.sin(o.rx);
+      const V = o.s.v;
+      for (let i = 0; i < V.length; i++) {
+        let x = V[i][0] * o.sc[0], y = V[i][1] * o.sc[1], z = V[i][2] * o.sc[2];
+        if (o.rz !== undefined) { const c = Math.cos(o.rz), s = Math.sin(o.rz), t = x * c - y * s; y = x * s + y * c; x = t; }
+        let t = x * cy1 + z * sy1; z = -x * sy1 + z * cy1; x = t;
+        t = y * cx1 - z * sx1; z = y * sx1 + z * cx1; y = t;
+        toCam(x + rx, y + ry0, z + rz, tv[i] || (tv[i] = [0, 0, 0]));
+      }
+      for (let pass = 0; pass < 2; pass++) {
+        let any = false; ctx.beginPath();
+        for (const e of o.s.e) { if ((e[2] ? 1 : 0) !== pass) continue; any = true; seg(tv[e[0]], tv[e[1]]); }
+        if (any) stroke(o.hit ? COL[pass ? 0 : 3] : (pass ? COL[3] : COL[o.c]), a);
+      }
+    }
+    ctx.globalCompositeOperation = 'source-over';
+  }
+  function spin(dt) { for (const o of objs) { o.rx += o.vx * dt; o.ry += o.vy * dt; if (o.rz !== undefined) o.rz += 0.12 * dt; } }
+
+  /* ---------- camera: page view ---------- */
+  let on = false, raf = 0, last = 0, sY = window.scrollY, pend = 0;
+  function stepPage(dt) {
+    const ns = window.scrollY; pend += ns - sY; sY = ns;
+    const take = pend * Math.min(1, dt * 6); pend -= take;
+    cam.z += 2.6 * dt + take * 0.022;
+    const k = Math.min(1, dt * 3);
+    cam.x += (tX - cam.x) * k; cam.y += (tY - cam.y) * k; cam.yaw += (0 - cam.yaw) * k; cam.pitch += (0 - cam.pitch) * k;
+  }
+
+  /* ---------- camera: explore mode ---------- */
+  const keys = new Set(), vel = { f: 0, s: 0, u: 0 }, stick = { f: 0, s: 0, u: 0 };
+  let lastInput = 0, readT = 0;
+  const read = $('read'), pings = $('pings');
+  const axis = (pos, neg) => (pos.some(k => keys.has(k)) ? 1 : 0) - (neg.some(k => keys.has(k)) ? 1 : 0);
+  function stepExplore(dt, t) {
+    let tf = axis(['w'], ['s']) + stick.f;
+    const ts = axis(['d'], ['a']) + stick.s, tu = axis(['e', ' '], ['q', 'c']) + stick.u;
+    const turn = axis(['arrowright'], ['arrowleft']), tilt = axis(['arrowdown'], ['arrowup']);
+    if (tf || ts || tu || turn || tilt) lastInput = t; else if (on && t - lastInput > 6000) tf = 0.16;   // idle: drift on
+    const sp = keys.has('shift') ? 24 : 10, k = Math.min(1, dt * 5);
+    vel.f += (clamp(tf, -1, 1) * sp - vel.f) * k; vel.s += (clamp(ts, -1, 1) * sp - vel.s) * k; vel.u += (clamp(tu, -1, 1) * sp * 0.6 - vel.u) * k;
+    cam.yaw += turn * 1.5 * dt; cam.pitch = clamp(cam.pitch + tilt * 1.2 * dt, -1.2, 1.2);
+    const s = Math.sin(cam.yaw), c = Math.cos(cam.yaw);
+    cam.x += (s * vel.f + c * vel.s) * dt; cam.z += (c * vel.f - s * vel.s) * dt;
+    cam.y = clamp(cam.y - vel.u * dt, CEIL + 1.2, FLOOR - 0.9);
+    if (t - readT > 120) {
+      readT = t;
+      const hdg = ((cam.yaw * 180 / Math.PI) % 360 + 360) % 360, pad = (n, w) => String(Math.round(n)).padStart(w, '0');
+      read.textContent = 'X ' + pad(((cam.x % 1000) + 1000) % 1000, 3) + '  Z ' + pad(((cam.z % 1000) + 1000) % 1000, 3) + '  ALT ' + pad((FLOOR - cam.y) * 10, 3) + '  HDG ' + pad(hdg, 3);
+    }
+  }
+  function showPings() { pings.textContent = pinged >= bots ? 'All ' + bots + ' bots pinged. Nice flying.' : 'Bots pinged: ' + pinged + ' / ' + bots; }
+
+  function frame(t) {
+    raf = 0;
+    if (!(on || explore) || document.hidden) return;
+    const dt = Math.min(0.05, (t - last) / 1000) || 0.016; last = t;
+    if (explore) stepExplore(dt, t); else stepPage(dt);
+    if (on) spin(dt);
+    draw();
+    raf = requestAnimationFrame(frame);
+  }
+  function kick() { if ((on || explore) && !raf && !document.hidden) { last = performance.now(); sY = window.scrollY; raf = requestAnimationFrame(frame); } }
+
+  const motionBtn = $('motion');
+  function setMotion(v) {
+    on = v; root.classList.toggle('still', !v);
+    motionBtn.setAttribute('aria-pressed', String(v)); motionBtn.textContent = 'Motion: ' + (v ? 'on' : 'off');
+    if (v) kick(); else { tX = tY = 0; draw(); }
+  }
+  motionBtn.addEventListener('click', () => { setMotion(!on); store.set('cm-motion', on ? 'on' : 'off'); });
+  mq.addEventListener('change', () => { if (!store.get('cm-motion')) setMotion(!mq.matches); });
+  document.addEventListener('visibilitychange', kick);
+  addEventListener('resize', () => { resize(); if (!raf) draw(); });
+
+  // keyboard
+  const GAME_KEYS = new Set(['w', 'a', 's', 'd', 'q', 'e', 'c', ' ', 'shift', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright']);
+  addEventListener('keydown', (ev) => {
+    if (!explore) return;
+    if (ev.key === 'Escape') { setExplore(false); return; }
+    if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+    const k = ev.key.toLowerCase();
+    // Space on a focused control (Exit, Hide tips) keeps its native job
+    if (k === ' ' && ev.target.closest && ev.target.closest('button, a, input, select, textarea')) return;
+    if (GAME_KEYS.has(k)) { keys.add(k); if (k !== 'shift') ev.preventDefault(); }
+  });
+  addEventListener('keyup', (ev) => keys.delete(ev.key.toLowerCase()));
+  addEventListener('blur', () => keys.clear());
+  // mouse and touch on the canvas
+  const ptrs = new Map();
+  let pinch = 0;
+  cv.addEventListener('pointerdown', (ev) => {
+    if (!explore) return;
+    try { cv.setPointerCapture(ev.pointerId); } catch (e) { /* capture is a nicety */ }
+    const move = ev.pointerType === 'touch' && ev.clientX < innerWidth / 2;
+    ptrs.set(ev.pointerId, { x: ev.clientX, y: ev.clientY, sx: ev.clientX, sy: ev.clientY, move });
+    cv.classList.add('drag'); pinch = 0; ev.preventDefault();
+  });
+  cv.addEventListener('pointermove', (ev) => {
+    const p = ptrs.get(ev.pointerId); if (!p) return;
+    const dx = ev.clientX - p.x, dy = ev.clientY - p.y; p.x = ev.clientX; p.y = ev.clientY;
+    lastInput = performance.now();
+    if (ptrs.size === 2 && ev.pointerType === 'touch') {           // pinch: rise and sink
+      const [a, b] = [...ptrs.values()], d = Math.hypot(a.x - b.x, a.y - b.y);
+      if (pinch) stick.u = clamp((d - pinch) / 80, -1, 1); else pinch = d;
+      stick.f = stick.s = 0; return;
+    }
+    if (p.move) { stick.s = clamp((p.x - p.sx) / 70, -1, 1); stick.f = clamp((p.sy - p.y) / 70, -1, 1); }
+    else { cam.yaw += dx * 0.0042; cam.pitch = clamp(cam.pitch + dy * 0.0042, -1.2, 1.2); }
+  });
+  const lift = (ev) => { ptrs.delete(ev.pointerId); stick.f = stick.s = stick.u = 0; pinch = 0; if (!ptrs.size) cv.classList.remove('drag'); };
+  cv.addEventListener('pointerup', lift); cv.addEventListener('pointercancel', lift);
+  cv.addEventListener('wheel', (ev) => { if (!explore) return; ev.preventDefault(); vel.f = clamp(vel.f - ev.deltaY * 0.06, -40, 40); lastInput = performance.now(); }, { passive: false });
+
+  let returnTab = 'home';
+  function setExplore(v, quiet) {
+    if (v === explore) return;
+    explore = v; root.classList.toggle('explore', v);
+    keys.clear(); ptrs.clear(); stick.f = stick.s = stick.u = 0; vel.f = vel.s = vel.u = 0;
+    if (v) { lastInput = performance.now(); showPings(); $('exit').focus(); kick(); setHash('explore'); }
+    else {
+      cam.x = wrap(cam.x); cam.yaw = Math.atan2(Math.sin(cam.yaw), Math.cos(cam.yaw));
+      if (!on) { cam.x = cam.y = cam.yaw = cam.pitch = 0; }
+      if (!quiet) show(returnTab, true);
+      if (!raf) draw();
+    }
+  }
+  document.querySelectorAll('[data-explore]').forEach(b => b.addEventListener('click', () => setExplore(true)));
+  $('exit').addEventListener('click', () => setExplore(false));
+  $('hud-hide').addEventListener('click', () => { $('hud-help').hidden = true; });
+
+  /* ---------- tabs ---------- */
+  const tabs = [...document.querySelectorAll('[role="tab"]')];
+  const names = tabs.map(t => t.dataset.tab);
+  function setHash(id) { try { if (location.hash !== '#' + id) history[location.hash ? 'pushState' : 'replaceState'](null, '', '#' + id); } catch (e) { /* sandboxed frames may refuse */ } }
+  function show(id, focus) {
+    if (!names.includes(id)) id = 'home';
+    returnTab = id;
+    tabs.forEach(t => { const sel = t.dataset.tab === id; t.setAttribute('aria-selected', String(sel)); t.tabIndex = sel ? 0 : -1; $(t.dataset.tab).hidden = !sel; });
+    window.scrollTo(0, 0); sY = 0; pend = 0;
+    setHash(id);
+    if (focus) $('tab-' + id).focus();
+  }
+  tabs.forEach((t, i) => {
+    t.addEventListener('click', () => show(t.dataset.tab));
+    t.addEventListener('keydown', (ev) => {
+      const step = ev.key === 'ArrowRight' ? 1 : ev.key === 'ArrowLeft' ? -1 : 0;
+      if (step) { ev.preventDefault(); show(names[(i + step + names.length) % names.length], true); }
+    });
+  });
+  document.querySelector('.brand').addEventListener('click', (ev) => { ev.preventDefault(); show('home'); });
+  function route(first) {
+    const h = location.hash.slice(1);
+    if (h === 'explore') { setExplore(true); return; }
+    if (!names.includes(h) && first !== true) return;   // not a tab: leave the page and the history alone
+    setExplore(false, true); show(h);
+  }
+  // "Skip to content" moves focus into the open tab without touching the hash
+  document.querySelector('.skip').addEventListener('click', (ev) => { ev.preventDefault(); $(returnTab).focus(); });
+  addEventListener('hashchange', route); addEventListener('popstate', route);
+
+  /* ---------- command reference ---------- */
+  const HELP = window.CM_HELP || [];
+  const LEVELS = ['Everyone', 'Moderator', 'Admin'];
+  const ORDER = ['General', 'AI', 'AI-Multi', 'BBS', 'Private Area', 'Keys', 'Invites', 'Games', 'Search', 'Assets', 'Privacy', 'Reports', 'Repository', 'Alert API', 'Moderation', 'Administration'];
+  const q = $('q'), catSel = $('cat'), box = $('cmds'), count = $('count');
+  let level = -1; const groups = [];
+  function buildHelp() {
+    if (!HELP.length) { box.append(el('p', 'none', 'The command data (help-data.js) did not load. Run python Scripts/build_website_help.py to create it.')); return; }
+    const cats = [...new Set(HELP.map(c => c.c))].sort((a, b) => (ORDER.indexOf(a) + 99) % 99 - (ORDER.indexOf(b) + 99) % 99);
+    for (const c of cats) {
+      catSel.append(new Option(c, c));
+      const sec = el('section', 'cat'), h = el('h3', '', c), n = el('span'); h.append(n); sec.append(h);
+      const items = [];
+      for (const cmd of HELP.filter(x => x.c === c).sort((a, b) => a.n.localeCompare(b.n))) {
+        const d = el('details', 'cmd'), s = el('summary');
+        s.append(el('span', 'nm', '/' + cmd.n), el('span', 'ds', cmd.d), el('span', 'lv lv' + cmd.v, LEVELS[cmd.v]));
+        const b = el('div', 'body');
+        if (cmd.l) b.append(el('p', '', cmd.l));
+        if (cmd.u) b.append(el('pre', '', cmd.u.join('\n')));
+        const notes = [];
+        if (cmd.e) notes.push('Only you see the reply.');
+        if (cmd.g) notes.push('Works in DMs.');
+        if (notes.length) b.append(el('p', 'note', notes.join(' ')));
+        if (!b.childNodes.length) b.append(el('p', 'note', 'No further details.'));
+        d.append(s, b); sec.append(d);
+        items.push({ node: d, cmd, text: (cmd.n + ' ' + cmd.d + ' ' + (cmd.l || '') + ' ' + (cmd.u || []).join(' ')).toLowerCase() });
+      }
+      groups.push({ sec, n, items, c }); box.append(sec);
+    }
+    box.append(Object.assign(el('p', 'none', 'No commands match. Clear the search or pick another level.'), { id: 'none', hidden: true }));
+    filterHelp();
+  }
+  function filterHelp() {
+    const words = q.value.trim().toLowerCase().replace(/^\//, '').split(/\s+/).filter(Boolean), cat = catSel.value;
+    let total = 0;
+    for (const g of groups) {
+      let n = 0;
+      for (const it of g.items) {
+        const ok = (!cat || g.c === cat) && (level < 0 || it.cmd.v === level) && words.every(w => it.text.includes(w));
+        it.node.hidden = !ok; if (ok) n++;
+      }
+      g.sec.hidden = !n; g.n.textContent = n + (n === 1 ? ' command' : ' commands'); total += n;
+    }
+    count.textContent = 'Showing ' + total + ' of ' + HELP.length + ' commands. Select one for details.';
+    const none = $('none'); if (none) none.hidden = total > 0;
+  }
+  q.addEventListener('input', filterHelp); catSel.addEventListener('change', filterHelp);
+  const lvBtns = [...document.querySelectorAll('#levels button')];
+  lvBtns.forEach(b => b.addEventListener('click', () => { level = +b.dataset.lv; lvBtns.forEach(x => x.setAttribute('aria-pressed', String(x === b))); filterHelp(); }));
+
+  /* ---------- feature guides ---------- */
+  const GUIDES = window.CM_GUIDES || [];
+  const gList = $('guide-list'), gBody = $('guide-body');
+  let gIdx = 0;
+  function showGuide(i, scroll) {
+    if (!GUIDES.length) return;
+    gIdx = (i + GUIDES.length) % GUIDES.length;
+    const g = GUIDES[gIdx];
+    $('guide-title').textContent = g.h; $('guide-blurb').textContent = g.d;
+    gBody.innerHTML = g.html;   // generated from Docs/Features by Scripts/build_website_help.py
+    [...gList.children].forEach((b, n) => b.setAttribute('aria-pressed', String(n === gIdx)));
+    store.set('cm-guide', g.id);
+    if (scroll) { window.scrollTo(0, 0); sY = 0; pend = 0; }
+  }
+  if (GUIDES.length) {
+    GUIDES.forEach((g, n) => { const b = el('button', '', g.t); b.type = 'button'; b.setAttribute('aria-pressed', 'false'); b.addEventListener('click', () => showGuide(n)); gList.append(b); });
+    $('guide-prev').addEventListener('click', () => showGuide(gIdx - 1, true));
+    $('guide-next').addEventListener('click', () => showGuide(gIdx + 1, true));
+    gBody.addEventListener('click', (ev) => {
+      const a = ev.target.closest('a[data-guide]'); if (!a) return;
+      ev.preventDefault(); showGuide(GUIDES.findIndex(g => g.id === a.dataset.guide), true);
+    });
+    showGuide(Math.max(0, GUIDES.findIndex(g => g.id === store.get('cm-guide'))));
+  } else {
+    gBody.append(el('p', 'none', 'The guide data (guides-data.js) did not load. Run python Scripts/build_website_help.py to create it.'));
+    document.querySelector('.guide-nav').hidden = true;
+  }
+
+  /* ---------- the logo ---------- */
+  const bot = $('bot');
+  const chips = [...document.querySelectorAll('.moods button')];
+  const order = chips.map(c => c.dataset.mood);
+  let mood = 'idle';
+  function setMood(m) {
+    mood = m; bot.setAttribute('class', 'bot mood-' + m);
+    chips.forEach(c => c.setAttribute('aria-pressed', String(c.dataset.mood === m)));
+  }
+  chips.forEach(c => c.addEventListener('click', () => setMood(c.dataset.mood)));
+  $('botbtn').addEventListener('click', () => setMood(order[(order.indexOf(mood) + 1) % order.length]));
+  addEventListener('pointermove', (ev) => {
+    if (!on || explore) return;
+    tX = (ev.clientX / innerWidth - 0.5) * 2.4; tY = (ev.clientY / innerHeight - 0.5) * 1.2;
+    const r = bot.getBoundingClientRect(); if (!r.width) return;
+    const dx = ev.clientX - (r.left + r.width / 2), dy = ev.clientY - (r.top + r.height * 0.47);
+    const d = Math.hypot(dx, dy) || 1, reach = Math.min(1, d / 260);
+    bot.style.setProperty('--px', (dx / d * 26 * reach).toFixed(1));
+    bot.style.setProperty('--py', (dy / d * 15 * reach).toFixed(1));
+  }, { passive: true });
+
+  /* ---------- copy ---------- */
+  const copy = $('copy'), qs = $('qs');
+  copy.addEventListener('click', async () => {
+    try { await navigator.clipboard.writeText(qs.textContent); copy.textContent = 'Copied'; }
+    catch (e) { const s = getSelection(), r = document.createRange(); r.selectNodeContents(qs); s.removeAllRanges(); s.addRange(r); copy.textContent = 'Selected. Press Ctrl+C'; }
+    setTimeout(() => { copy.textContent = 'Copy'; }, 2200);
+  });
+
+  resize(); populate(); buildHelp();
+  const saved = store.get('cm-motion');
+  setMotion(saved ? saved === 'on' : !mq.matches);
+  route(true);
+  addEventListener('load', () => { if (!explore) window.scrollTo(0, 0); });   // the browser scrolls to a #tab anchor on load
+  if (!raf) draw();
+})();
+</script>
+</body>
+</html>

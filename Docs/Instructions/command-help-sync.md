@@ -26,6 +26,11 @@ warnings), not a publishing step.
 5. Run `python Scripts/generate_help_docs.py` and verify no coverage warnings
    (validation only — its output is gitignored; the live site updates when the
    bot restarts).
+   Then run `python Scripts/build_website_help.py` and commit
+   `website/help-data.js` and `website/guides-data.js`: the landing site's
+   Commands and Guides tabs read them, so a clone has the full help offline
+   (`--check` reports whether they are stale). Run it after editing
+   `Docs/Features/*.md` too.
 6. If the change adds/removes a **top-level** command or command group, update
    `Docs/Discord_Command_Limits.md` (usage vs Discord's 100-command cap).
 7. Update `Scripts/Admin_Moderator_Features.md` or `Scripts/User_Features.md`
