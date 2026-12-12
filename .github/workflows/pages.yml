@@ -1,0 +1,68 @@
+# Publishes the website/ folder to GitHub Pages on every push to main that
+# touches the site or the sources its data files are generated from.
+#
+# The command and guide data are regenerated here (stdlib-only script), so the
+# published site never lags behind the docs, even if someone forgets to commit
+# website/help-data.js or website/guides-data.js.
+#
+# One-time repository setting: Settings > Pages > Source = "GitHub Actions".
+#
+# Same conventions as security.yml: actions pinned to full commit SHAs
+# (Dependabot proposes the bumps), never `pull_request_target`, and a read-only
+# token by default. Only the deploy job gets the two extra permissions Pages
+# needs.
+name: pages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "website/**"
+      - "Docs/Features/**"
+      - "Scripts/build_website_help.py"
+      - "Scripts/generate_help_docs.py"
+      - "app/command_validator.py"
+      - ".github/workflows/pages.yml"
+  # Republish by hand:
+  #   gh workflow run pages.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One deployment at a time. A running deployment is left to finish.
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: build site
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Regenerate command and guide data
+        run: python3 Scripts/build_website_help.py
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: website
+
+  deploy:
+    name: deploy to GitHub Pages
+    needs: build
+    # Never deploy from a manual run on another branch.
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
