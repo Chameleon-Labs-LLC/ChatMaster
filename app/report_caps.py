@@ -128,7 +128,8 @@ async def create_capped_issue(
     recorded against ``client.repo``. ``force_skip_agent`` adds the marker
     whatever that lookup says. ``outcome``, when given, receives the GitHub
     call's outcome under "outcome" (see ``GitHubIssueClient.last_create_outcome``)
-    and the URL under "url", as soon as GitHub has answered.
+    and the URL under "url", as soon as GitHub has answered; an
+    ``asyncio.Event`` under "answered" is then set.
 
     A cancellation while the slot is being reserved never leaks it: the
     reservation finishes and its slot is released.
@@ -173,6 +174,8 @@ async def create_capped_issue(
             guild_id, investigate_repo or client.repo,
         )
         sent = True
+        if outcome is not None:
+            outcome["sending"] = True  # from here GitHub may create the issue
         url = await client.create_issue(
             skip_agent=force_skip_agent or not investigable, **issue_kwargs,
         )
@@ -181,7 +184,13 @@ async def create_capped_issue(
             # caller lets the bookkeeping below finish rather than cancel it.
             outcome["outcome"] = client.last_create_outcome
             outcome["url"] = url
+            answered = outcome.get("answered")
+            if answered is not None:
+                answered.set()
     finally:
+        if outcome is not None and sent and "outcome" not in outcome:
+            # create_issue raised: what it knew of GitHub's answer.
+            outcome["outcome"] = client.last_create_outcome
         if url:
             try:
                 await storage.complete_report_issue_slot(slot_id, url)

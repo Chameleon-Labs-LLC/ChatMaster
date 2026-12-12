@@ -127,3 +127,39 @@ def test_consent_message_treats_carriage_returns_as_line_breaks():
     text, _ = build_consent_message(title="Crash\ron\r\nsave", category="Err\ror", public_body="b")
     assert "\r" not in text
     assert "Crash on" in text and "save" in text
+
+
+# --- CodeRabbit round 1 ---------------------------------------------------------
+
+
+import pytest  # noqa: E402
+
+
+@pytest.mark.parametrize("run", [3, 5, 8])
+def test_every_backtick_run_is_broken(run):
+    body = "a " + "`" * run + " b"
+    text, file = build_consent_message(title="T", category="C", public_body=body)
+    assert file is None
+    inner = text.split("```\n", 1)[1].rsplit("\n```", 1)[0]
+    assert "``" not in inner  # no two (so no three) adjacent backticks remain
+    assert inner.replace("\u200b", "") == body
+
+
+def test_long_backtick_run_attachment_is_unchanged():
+    body = "`" * 8 + "x" * 2100
+    _, file = build_consent_message(title="T", category="C", public_body=body)
+    assert file is not None and file.fp.read() == body.encode("utf-8")
+
+
+def test_unnumbered_preview_says_the_number_is_added():
+    from app.report_visibility import build_public_body
+
+    _, _ = build_consent_message(title="T", category="C", public_body="b")
+    text, _ = build_consent_message(
+        title="T", category="C", public_body=build_public_body(report_id=None, category="error", details="d"),
+    )
+    assert "report number" in text
+    numbered, _ = build_consent_message(
+        title="T", category="C", public_body=build_public_body(report_id=7, category="error", details="d"),
+    )
+    assert "report number" not in numbered

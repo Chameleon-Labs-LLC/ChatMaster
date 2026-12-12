@@ -8,6 +8,21 @@ from datetime import datetime, timedelta, timezone
 from contextlib import asynccontextmanager
 from app.time_utils import utcnow, now_iso
 
+_last_draft_stamp = ""
+
+
+def _draft_stamp() -> str:
+    """``now_iso()`` for a report draft's ``updated_at``, strictly later than
+    the last one this process wrote, so two writes within one clock tick
+    still differ (the interview's submit claim compares it)."""
+    global _last_draft_stamp
+    stamp = now_iso()
+    if stamp <= _last_draft_stamp:
+        last = datetime.fromisoformat(_last_draft_stamp.replace("Z", "+00:00"))
+        stamp = (last + timedelta(microseconds=1)).isoformat().replace("+00:00", "Z")
+    _last_draft_stamp = stamp
+    return stamp
+
 log = logging.getLogger(__name__)
 
 # Marks an optional argument that was not passed (None is a meaningful value).
@@ -2434,6 +2449,23 @@ class Storage:
             async with db.execute(sql + " LIMIT 1", params) as cur:
                 return await cur.fetchone() is not None
 
+    async def report_repo_named_elsewhere(self, repo: str, *, exclude_guild_id: int) -> bool:
+        """Whether any other server's report target names ``repo`` (ignoring
+        case and surrounding spaces), whatever its settings.
+
+        A deliberate cross-guild read (see Docs/Instructions/db-schema.md),
+        for an admin removing a target's protection: it answers only yes or
+        no, never which server, which project or which settings."""
+        if not (repo or "").strip():
+            return False
+        async with self.get_connection() as db:
+            async with db.execute(
+                "SELECT 1 FROM report_repos WHERE lower(trim(repo)) = lower(trim(?)) "
+                "AND guild_id <> ? LIMIT 1",
+                (repo, str(exclude_guild_id)),
+            ) as cur:
+                return await cur.fetchone() is not None
+
     async def get_report_repo_visibility(self, guild_id: int, name: str) -> tuple[bool, str | None]:
         """Return (public, private_repo) for a report target; (False, None) when it has no row."""
         found = await self.get_report_repo_visibility_or_none(guild_id, name)
@@ -2974,7 +3006,7 @@ class Storage:
         """
         import json
         async with self.get_connection() as db:
-            now = now_iso()
+            now = _draft_stamp()
             cur = await db.execute(
                 """INSERT INTO report_drafts
                    (guild_id, user_id, channel_id, thread_id, project, category, fields, attachments,
@@ -3064,7 +3096,7 @@ class Storage:
             return False
 
         async with self.get_connection() as db:
-            now = now_iso()
+            now = _draft_stamp()
 
             # Handle fields merging specially
             if "fields" in kwargs:
@@ -3180,7 +3212,7 @@ class Storage:
         """Add an attachment to a report draft."""
         import json
         async with self.get_connection() as db:
-            now = now_iso()
+            now = _draft_stamp()
             # Get current attachments
             cur = await db.execute(
                 "SELECT attachments FROM report_drafts WHERE id = ?",
@@ -3269,7 +3301,7 @@ class Storage:
         Valid statuses: active, submitting, abandoned, submitted
         """
         async with self.get_connection() as db:
-            now = now_iso()
+            now = _draft_stamp()
             cur = await db.execute(
                 "UPDATE report_drafts SET status = ?, updated_at = ? WHERE id = ?",
                 (status, now, draft_id),
@@ -3288,7 +3320,21 @@ class Storage:
         async with self.get_connection() as db:
             cur = await db.execute(
                 "UPDATE report_drafts SET status = ?, updated_at = ? WHERE id = ? AND status = ?",
-                (to_status, now_iso(), draft_id, from_status),
+                (to_status, _draft_stamp(), draft_id, from_status),
+            )
+            await db.commit()
+            return cur.rowcount > 0
+
+    async def claim_draft_if_unchanged(self, draft_id: int, updated_at: str | None) -> bool:
+        """Move an active draft to ``submitting`` only if its ``updated_at``
+        is still ``updated_at`` (no edit, attachment or status change since
+        it was read). One statement, so nothing can land between the check
+        and the claim. Returns True when this call claimed it."""
+        async with self.get_connection() as db:
+            cur = await db.execute(
+                "UPDATE report_drafts SET status = 'submitting', updated_at = ? "
+                "WHERE id = ? AND status = 'active' AND updated_at IS ?",
+                (_draft_stamp(), draft_id, updated_at),
             )
             await db.commit()
             return cur.rowcount > 0
@@ -3313,7 +3359,7 @@ class Storage:
                        ) THEN 'abandoned' ELSE 'active' END,
                        updated_at = ?
                    WHERE id = ? AND status = 'submitting'""",
-                (now_iso(), draft_id),
+                (_draft_stamp(), draft_id),
             )
             changed = cur.rowcount > 0
             await db.commit()

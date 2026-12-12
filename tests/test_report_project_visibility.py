@@ -159,13 +159,17 @@ class FakeModel:
 
 def make_interaction(*, consent: str | None = None):
     """A fake interaction. ``consent`` is how the reporter answers the consent
-    message: "public", "private", "cancel", "timeout" or "raise" (the send fails)."""
+    message: "public", "private", "cancel", "timeout" or "raise" (the send fails).
+    With no ``consent``, a consent message fails the test at once (it would
+    otherwise wait for an answer that never comes)."""
     sent: list = []
 
     async def followup_send(content=None, **kwargs):
         view = kwargs.get("view")
         if isinstance(view, ReportConsentView) and consent == "raise":
             raise RuntimeError("send failed")
+        if isinstance(view, ReportConsentView) and consent is None:
+            pytest.fail("a consent message opened, but this test gave no consent answer")
         message = SimpleNamespace(edit=AsyncMock())
         sent.append(SimpleNamespace(content=content, kwargs=kwargs, message=message))
         if isinstance(view, ReportConsentView):
@@ -1503,6 +1507,36 @@ async def admin_commands(env, lock):
     return edit
 
 
+DEADLINE = 5.0
+
+
+async def milestone(event: asyncio.Event, *workers, what: str) -> None:
+    """Wait (bounded) for ``event``; a worker that ends first surfaces its
+    exception, or fails the test."""
+    waiter = asyncio.ensure_future(event.wait())
+    try:
+        await asyncio.wait({waiter, *workers}, timeout=DEADLINE, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        waiter.cancel()
+    if event.is_set():
+        return
+    for worker in workers:
+        if worker.done():
+            worker.result()
+            pytest.fail(f"a worker finished before {what}")
+    pytest.fail(f"timed out waiting for {what}")
+
+
+async def finish(*tasks, barriers=()) -> None:
+    """Release every barrier, then cancel and await whatever is still running."""
+    for barrier in barriers:
+        barrier.set()
+    for task in tasks:
+        if not task.done():
+            task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+
+
 async def plain_public_repo_row(store):
     """A legacy target naming the repository that will be made public."""
     await store.add_report_repo(guild_id=GUILD, name=PROJECT, repo=PUBLIC_REPO, categories=["error"])
@@ -1533,13 +1567,18 @@ async def test_admin_edit_during_filing_lands_after_the_filing(env):
     env.monkeypatch.setattr(env.store, "update_report_repo", update)
     interaction = make_interaction()
     filing = asyncio.create_task(env.run(interaction))
-    await entered.wait()  # after the final resolve, before the POST
-    editing = asyncio.create_task(edit(public=True, private_repo=PRIVATE_REPO))
-    await waiting.wait()  # the edit passed its GitHub checks and waits for the lock
-    assert writes == [] and lock.locked()
-    release.set()
-    await filing
-    admin_reply = await editing
+    editing = None
+    try:
+        await milestone(entered, filing, what="the filing to reach its POST")  # after the final resolve
+        editing = asyncio.create_task(edit(public=True, private_repo=PRIVATE_REPO))
+        # The edit passed its GitHub checks and waits for the lock.
+        await milestone(waiting, filing, editing, what="the edit to wait for the lock")
+        assert writes == [] and lock.locked()
+        release.set()
+        await asyncio.wait_for(filing, DEADLINE)
+        admin_reply = await asyncio.wait_for(editing, DEADLINE)
+    finally:
+        await finish(filing, *([editing] if editing else []), barriers=(release,))
 
     assert writes == [1]  # stored only after the filing's POST
     (url, payload), = env.session.posts
@@ -1563,15 +1602,20 @@ async def test_filing_waiting_for_an_admin_write_uses_the_new_target(env):
 
     env.monkeypatch.setattr(env.store, "update_report_repo", update)
     editing = asyncio.create_task(edit(public=True, private_repo=PRIVATE_REPO))
-    await writing.wait()  # the admin holds the lock, mid-write
-    interaction = make_interaction(consent="public")
-    env.bot.decision_model = FakeModel()
-    filing = asyncio.create_task(env.run(interaction))
-    await waiting.wait()  # decided for the old target; its filing waits for the lock
-    assert env.session.posts == []
-    release.set()
-    await editing
-    await filing
+    filing = None
+    try:
+        await milestone(writing, editing, what="the admin write")  # it holds the lock, mid-write
+        interaction = make_interaction(consent="public")
+        env.bot.decision_model = FakeModel()
+        filing = asyncio.create_task(env.run(interaction))
+        # Decided for the old target; its filing waits for the lock.
+        await milestone(waiting, editing, filing, what="the filing to wait for the lock")
+        assert env.session.posts == []
+        release.set()
+        await asyncio.wait_for(editing, DEADLINE)
+        await asyncio.wait_for(filing, DEADLINE)
+    finally:
+        await finish(editing, *([filing] if filing else []), barriers=(release,))
 
     assert consent_messages(interaction) == []  # decided for the legacy target
     assert posts_to(env, PUBLIC_REPO) == []
@@ -1632,9 +1676,19 @@ async def test_filing_that_runs_too_long_files_nothing_further(env, caplog):
         await never.wait()
 
     env.monkeypatch.setattr(report_filing, "create_capped_issue", stuck)
+    locked_at_write: list = []
+    real_set = env.bot._set_report_visibility_safely
+
+    async def record_lock(*args, **kwargs):
+        locked_at_write.append((args[-1], env.bot._report_target_guard().locked()))
+        return await real_set(*args, **kwargs)
+
+    env.monkeypatch.setattr(env.bot, "_set_report_visibility_safely", record_lock, raising=False)
     interaction = make_interaction()
     with caplog.at_level(logging.ERROR):
         await env.run(interaction)
+    # CodeRabbit round 1: the filing_timeout write runs after the lock is released.
+    assert ("filing_timeout", False) in locked_at_write
 
     assert env.session.posts == []
     # Adversarial pass (V): a distinct reason, and a reply that says the
@@ -1678,11 +1732,16 @@ async def test_remove_repo_waits_for_the_lock(env):
     await lock.acquire()
     interaction = admin_interaction(ADMIN_ID, GUILD)
     removing = asyncio.create_task(admin["remove_repo"].callback(interaction, name=PROJECT))
-    await waiting.wait()
-    assert await env.store.get_report_repo(GUILD, PROJECT) is not None
-    interaction.response.defer.assert_awaited_once()
-    lock.release()
-    await removing
+    try:
+        await milestone(waiting, removing, what="remove_repo to wait for the lock")
+        assert await env.store.get_report_repo(GUILD, PROJECT) is not None
+        interaction.response.defer.assert_awaited_once()
+        lock.release()
+        await asyncio.wait_for(removing, DEADLINE)
+    finally:
+        if lock.locked() and not removing.done():
+            lock.release()
+        await finish(removing)
     assert await env.store.get_report_repo(GUILD, PROJECT) is None
     assert "Removed repo" in interaction.sent[0]
 
@@ -1786,29 +1845,78 @@ async def test_public_title_is_one_line_in_consent_and_issue(env):
     (url, payload), = env.session.posts
     assert url == f"https://api.github.com/repos/{PUBLIC_REPO}/issues"
     assert payload["title"] == "[Error] Settings crash on save"
+    # CodeRabbit round 1: the preview is the posted title and body exactly
+    # (category prefix and automation marker line included).
+    title_line = consent.content.split("\nTitle: ", 1)[1].split("\n", 1)[0]
+    assert title_line == payload["title"]
+    body = consent.content.split("```\n", 1)[1].rsplit("\n```", 1)[0]
+    assert body.rstrip("\n") == payload["body"].rstrip("\n")
 
 
 async def test_filing_that_got_its_url_keeps_it_past_the_time_limit(env):
-    # V(1): GitHub accepted the issue; slow bookkeeping after that is let
+    # V(1), CodeRabbit round 1: once GitHub has answered, the lock is
+    # released and the bookkeeping runs outside it; however slow, it is let
     # finish, so the URL is stored and shown, never reported as a timeout.
+    # The time limit is driven by signals, not by wall-clock budgets.
     await plain_public_repo_row(env.store)
-    shared_lock(env)
-    env.monkeypatch.setattr(dc, "_REPORT_FILING_LOCK_TIMEOUT", 0.05)
+    lock, _waiting = shared_lock(env)
+    edit = await admin_commands(env, lock)
+    bookkeeping, proceed = asyncio.Event(), asyncio.Event()
     real_complete = env.store.complete_report_issue_slot
 
     async def slow_complete(*args, **kwargs):
-        await asyncio.sleep(0.2)
+        bookkeeping.set()  # after the fake POST returned
+        await proceed.wait()
         return await real_complete(*args, **kwargs)
 
     env.monkeypatch.setattr(env.store, "complete_report_issue_slot", slow_complete)
     interaction = make_interaction()
-    await env.run(interaction)
+    filing = asyncio.create_task(env.run(interaction))
+    try:
+        await milestone(bookkeeping, filing, what="the bookkeeping after the POST")
+        # The lock is free: an admin write lands while the bookkeeping waits.
+        admin_reply = await asyncio.wait_for(edit(categories="error,other"), DEADLINE)
+        assert "Updated repo" in admin_reply.sent[0]
+        # The time limit runs out now, after GitHub answered: nothing changes.
+        env.monkeypatch.setattr(dc, "_REPORT_FILING_LOCK_TIMEOUT", 0)
+        proceed.set()
+        await asyncio.wait_for(filing, DEADLINE)
+    finally:
+        await finish(filing, barriers=(proceed,))
 
     issue_url = f"https://github.com/{PUBLIC_REPO}/issues/9"
     assert reply(interaction) == f"✅ Created report #1 for **{PROJECT}**\n🔗 GitHub issue: {issue_url}"
     row = await report_row(env.store)
     assert row[0] == issue_url and row[2] != "filing_timeout"
-    assert not env.bot._report_target_guard().locked()
+    assert not lock.locked()
+
+
+async def test_external_cancel_after_github_answered_keeps_the_url(env):
+    # CodeRabbit round 1 (A3): a filing cancelled from outside after GitHub
+    # accepted the issue still stores the issue's link on the saved report.
+    await plain_public_repo_row(env.store)
+    shared_lock(env)
+    bookkeeping, proceed = asyncio.Event(), asyncio.Event()
+    real_complete = env.store.complete_report_issue_slot
+
+    async def slow_complete(*args, **kwargs):
+        bookkeeping.set()
+        await proceed.wait()
+        return await real_complete(*args, **kwargs)
+
+    env.monkeypatch.setattr(env.store, "complete_report_issue_slot", slow_complete)
+    filing = asyncio.create_task(env.run(make_interaction()))
+    try:
+        await milestone(bookkeeping, filing, what="the bookkeeping after the POST")
+        filing.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(filing, DEADLINE)
+    finally:
+        await finish(filing, barriers=(proceed,))
+        # The bot's own filing task finishes its bookkeeping in the background.
+        for _ in range(50):
+            await asyncio.sleep(0)
+    assert (await report_row(env.store))[0] == f"https://github.com/{PUBLIC_REPO}/issues/9"
 
 
 async def test_github_not_answering_in_time_records_filing_timeout(env):
@@ -1840,3 +1948,128 @@ async def test_github_not_answering_in_time_records_filing_timeout(env):
         "it may or may not have reached GitHub."
     )
     assert (await report_row(env.store))[2] == "filing_timeout"
+
+
+# --- CodeRabbit round 1: an unlisted category on a disabled or blocked row -------
+
+
+async def _row_with_unlisted_category(store, *, repo, enabled=True, **visibility):
+    await store.add_report_repo(
+        guild_id=GUILD, name=PROJECT, repo=repo, categories=["suggestion"], **visibility,
+    )
+    if not enabled:
+        await store.update_report_repo(GUILD, PROJECT, enabled=False)
+
+
+async def test_blocked_row_on_the_fallback_repo_blocks_the_fallback(env):
+    # (a) Same repository: the row's policy applies, even when the config
+    # has a private repository of its own.
+    await _row_with_unlisted_category(env.store, repo=LEGACY_REPO)
+    async with env.store.get_connection() as db:
+        await db.execute("UPDATE report_repos SET private_repo = 'not a repo' WHERE name = ?", (PROJECT,))
+        await db.commit()
+    use_config(env, legacy_config(private_repo=CONFIG_PRIVATE))
+    interaction = make_interaction()
+    await env.run(interaction)
+
+    assert env.session.posts == []
+    assert await report_row(env.store) == (None, "private", "private_repo_invalid")
+
+
+async def test_disabled_public_row_on_the_fallback_repo_files_nothing(env):
+    # (a) Same repository: the disabled public row's policy (with its
+    # enabled flag) applies, so nothing is filed.
+    await _row_with_unlisted_category(
+        env.store, repo=LEGACY_REPO, enabled=False, public=True, private_repo=PRIVATE_REPO,
+    )
+    use_config(env, legacy_config())
+    interaction = make_interaction()
+    await env.run(interaction)
+
+    assert env.session.posts == []
+    assert await report_row(env.store) == (None, "private", "target_disabled")
+
+
+async def test_disabled_row_on_another_repo_leaves_the_fallback_to_its_own_policy(env):
+    # (b) A different repository: the config target under its own policy.
+    await _row_with_unlisted_category(
+        env.store, repo=PUBLIC_REPO, enabled=False, public=True, private_repo=PRIVATE_REPO,
+    )
+    use_config(env, legacy_config())
+    interaction = make_interaction()
+    await env.run(interaction)
+
+    (url, payload), = env.session.posts
+    assert url == f"https://api.github.com/repos/{LEGACY_REPO}/issues"
+    assert payload["body"] == private_body()
+
+
+# --- CodeRabbit round 1 (A2): an uncertain public filing never names the reporter
+
+
+def _post_fails(env, exc_factory):
+    real_post = env.session.post
+
+    def post(self, url, json=None, headers=None):
+        env.session.posts.append((url, json))
+        raise exc_factory()
+
+    env.monkeypatch.setattr(env.session, "post", post)
+    return real_post
+
+
+@pytest.mark.parametrize("failure", ["timeout", "uncertain"])
+async def test_uncertain_public_filing_note_does_not_name_reporter(env, failure):
+    import aiohttp
+
+    await add_public_target(env.store)
+    env.bot.decision_model = FakeModel()
+    _post_fails(
+        env,
+        aiohttp.ServerTimeoutError if failure == "timeout"
+        else (lambda: aiohttp.ClientConnectionError("connection reset")),
+    )
+    interaction = make_interaction(consent="public")
+    await env.run(interaction)
+
+    assert posts_to(env, PUBLIC_REPO) != []
+    text = note(interaction)
+    assert f"<@{USER_ID}>" not in text and "Alice" not in text
+    assert "https://github.com" not in text
+
+
+async def test_public_filing_rejected_by_github_still_names_reporter(env):
+    # Confirmed non-creation (GitHub said no): the note is as before.
+    env.monkeypatch.setattr(github_issues.aiohttp, "ClientSession", make_session(post_status=422))
+    env.session = github_issues.aiohttp.ClientSession
+    await add_public_target(env.store)
+    env.bot.decision_model = FakeModel()
+    interaction = make_interaction(consent="public")
+    await env.run(interaction)
+
+    assert f"<@{USER_ID}>" in note(interaction)
+
+
+async def test_public_filing_past_the_time_limit_note_does_not_name_reporter(env):
+    from app import report_filing
+
+    await add_public_target(env.store)
+    env.bot.decision_model = FakeModel()
+    shared_lock(env)
+    never = asyncio.Event()
+    started = asyncio.Event()
+
+    async def stuck(*args, **kwargs):
+        started.set()
+        await never.wait()
+
+    env.monkeypatch.setattr(report_filing, "create_capped_issue", stuck)
+    env.monkeypatch.setattr(dc, "_REPORT_FILING_LOCK_TIMEOUT", 0.01)
+    interaction = make_interaction(consent="public")
+    await env.run(interaction)
+
+    # Whether or not the POST had begun, the decision was public: the note
+    # is anonymous (fail closed).
+    assert (await report_row(env.store))[2] == "filing_timeout"
+    text = note(interaction)
+    assert f"<@{USER_ID}>" not in text and "Alice" not in text

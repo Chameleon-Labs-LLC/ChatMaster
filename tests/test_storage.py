@@ -1,3 +1,5 @@
+import sqlite3
+
 import pytest
 
 from app.storage import Storage
@@ -326,13 +328,20 @@ class _FailingDb:
         self._db = db
         self._fails = fails
         self.rolled_back = False
+        self.changes_before_failure = None
 
     def execute(self, sql, *args):
         if self._fails(sql, args):
-            import sqlite3
-
-            raise sqlite3.OperationalError("injected failure")
+            return self._fail()
         return self._db.execute(sql, *args)
+
+    async def _fail(self):
+        import sqlite3
+
+        # Rows this connection changed before the injected failure.
+        async with self._db.execute("SELECT total_changes()") as cur:
+            self.changes_before_failure = (await cur.fetchone())[0]
+        raise sqlite3.OperationalError("injected failure")
 
     async def commit(self):
         await self._db.commit()
@@ -378,8 +387,9 @@ async def test_a_failure_part_way_through_the_backfill_leaves_nothing_backfilled
         failing = _FailingDb(
             raw, lambda sql, args: sql.startswith("UPDATE report_drafts") and args and args[0] == ("9",),
         )
-        with pytest.raises(Exception):
+        with pytest.raises(sqlite3.OperationalError, match="injected failure"):
             await storage._migrate_report_drafts_from_thread(failing)
+        assert failing.changes_before_failure == 1  # guild 1's draft was updated first
         assert failing.rolled_back
     assert await _from_thread_values(path) == [("1", 0), ("9", 0)]
 
@@ -394,6 +404,35 @@ async def test_a_failing_visibility_alter_raises(tmp_path, migration):
     storage = Storage(path)
     async with aiosqlite.connect(path) as raw:
         failing = _FailingDb(raw, lambda sql, args: sql.lstrip().upper().startswith("ALTER"))
-        with pytest.raises(Exception):
+        with pytest.raises(sqlite3.OperationalError, match="injected failure"):
             await getattr(storage, migration)(failing)
         assert failing.rolled_back
+
+
+# --- CodeRabbit round 1 (A4): conditional draft claim ----------------------------
+
+
+@pytest.mark.asyncio
+async def test_draft_claim_is_conditional_on_updated_at(tmp_path):
+    storage = Storage(str(tmp_path / "claim.sqlite3"))
+    await storage.init()
+    try:
+        draft_id = await storage.create_report_draft(
+            guild_id=1, user_id=2, channel_id=3, project="P", category="error",
+        )
+        seen = (await storage.get_report_draft(draft_id))["updated_at"]
+        # Every draft writer moves updated_at, even within one clock tick.
+        await storage.add_draft_attachment(draft_id, filename="a.png", url="u", discord_url="u")
+        after_attachment = (await storage.get_report_draft(draft_id))["updated_at"]
+        assert after_attachment != seen
+        await storage.update_report_draft(draft_id, title="T")
+        after_title = (await storage.get_report_draft(draft_id))["updated_at"]
+        assert after_title not in (seen, after_attachment)
+
+        assert not await storage.claim_draft_if_unchanged(draft_id, seen)
+        assert (await storage.get_report_draft(draft_id))["status"] == "active"
+        assert await storage.claim_draft_if_unchanged(draft_id, after_title)
+        assert (await storage.get_report_draft(draft_id))["status"] == "submitting"
+        assert not await storage.claim_draft_if_unchanged(draft_id, after_title)
+    finally:
+        await storage.close_all_connections()

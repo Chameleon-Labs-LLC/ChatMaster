@@ -36,6 +36,10 @@ class FilingResult:
     # GitHub did not answer in time: the issue may or may not exist, and
     # ``filing_timeout`` was recorded.
     timed_out: bool = False
+    # A public post was attempted and GitHub did not confirm it was not
+    # created (it was, or the answer was lost or late): notes shown next to
+    # it must not name the reporter.
+    may_be_public: bool = False
 
 
 async def _record_visibility(
@@ -145,6 +149,7 @@ async def file_report_issue(
         return FilingResult(
             url=url, cap_notice=notice, filed_in="public" if url else "none", client=client,
             timed_out=_timed_out(url, outcome),
+            may_be_public=bool(url) or outcome.get("outcome") in _UNCERTAIN_OUTCOMES,
         )
 
     # visibility == "private": a configured private repository is binding,
@@ -165,6 +170,7 @@ async def file_report_issue(
             logger.exception("Visibility check for private repository %s failed", target.private_repo)
             repo_state = "unknown"
         if repo_state != "private":
+            # "internal" too: every member of the enterprise can read it.
             logger.error(
                 "Private repository %s is not verified private (GitHub says %s); "
                 "filing nothing for report %s",
@@ -195,6 +201,10 @@ async def file_report_issue(
         url=url, cap_notice=notice, filed_in="private" if url else "none", client=client,
         timed_out=_timed_out(url, outcome),
     )
+
+
+# create_issue outcomes after which the issue may exist.
+_UNCERTAIN_OUTCOMES = ("created", "uncertain", "timeout")
 
 
 def _timed_out(url: str | None, outcome: dict) -> bool:

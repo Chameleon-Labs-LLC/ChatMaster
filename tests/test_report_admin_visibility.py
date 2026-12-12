@@ -139,6 +139,8 @@ class FakeGitHub:
                 state = outer.private.get(path)
                 if state is None:
                     return _Resp(500, {})
+                if state == "internal":
+                    return _Resp(200, {"private": True, "visibility": "internal"})
                 return _Resp(200, {"private": state})
 
             async def __aenter__(self):
@@ -1010,7 +1012,9 @@ async def test_list_repos_shows_each_projects_visibility(env):
     interaction = make_interaction()
     await env.bot_admin["list_repos"].callback(interaction)
     text = text_of(interaction)
-    assert interaction.response.send_message.await_args.kwargs.get("ephemeral") is True
+    interaction.response.defer.assert_awaited_once()
+    assert interaction.response.defer.await_args.kwargs.get("ephemeral") is True
+    assert interaction.followup.send.await_args.kwargs.get("ephemeral") is True
     blocks = {line.split("**")[1]: line for line in text.split("• ")[1:]}
     assert "public:" in blocks["Pub"] and PRIVATE_REPO in blocks["Pub"]
     assert "private-only" in blocks["PrivOnly"] and PRIVATE_REPO in blocks["PrivOnly"]
@@ -1039,3 +1043,200 @@ async def test_admin_target_commands_always_defer(env):
     await env.bot_admin["remove_repo"].callback(interaction, name=NAME)
     interaction.response.defer.assert_awaited()
     assert "Removed repo" in text_of(interaction)
+
+
+# --- CodeRabbit round 1: internal repositories are not private ------------------
+
+
+async def test_internal_private_repo_is_refused(env):
+    env.gh.private[PRIVATE_REPO] = "internal"
+    interaction = await env.add(public=True, private_repo=PRIVATE_REPO)
+    text = text_of(interaction)
+    assert "internal" in text and "enterprise" in text
+    assert await env.store.get_report_repo(GUILD, NAME) is None
+
+
+async def test_internal_public_repo_is_refused(env):
+    env.gh.private[PUBLIC_REPO] = "internal"
+    interaction = await env.add(public=True, private_repo=PRIVATE_REPO)
+    text = text_of(interaction)
+    assert "internal" in text and "not public" in text
+    assert await env.store.get_report_repo(GUILD, NAME) is None
+
+
+async def test_clearing_private_repo_onto_an_internal_repo_is_refused(env):
+    await env.add(private_repo=PRIVATE_REPO)
+    env.gh.private[PUBLIC_REPO] = "internal"
+    interaction = await env.edit(private_repo="none")
+    text = text_of(interaction)
+    assert "internal" in text and "enterprise" in text
+    assert await stored(env.store) == (False, PRIVATE_REPO)
+
+
+async def test_config_private_repo_that_is_internal_is_an_error(env, caplog):
+    bot = _bot_with_config(model=SimpleNamespace(is_configured=True))
+    env.gh.private[PRIVATE_REPO] = "internal"
+    with caplog.at_level(logging.INFO, logger="discord"):
+        await bot._verify_config_private_repo()
+    problems = [r for r in caplog.records if r.name == "discord" and r.levelno >= logging.WARNING]
+    assert [r.levelno for r in problems] == [logging.ERROR]
+    assert PRIVATE_REPO in problems[0].getMessage() and "internal" in problems[0].getMessage()
+
+
+# --- CodeRabbit round 1: list_repos shows the effective policy, in pages -------
+
+
+async def _list_text(env) -> list[str]:
+    interaction = make_interaction()
+    await env.bot_admin["list_repos"].callback(interaction)
+    return interaction.sent
+
+
+def _blocks(pages) -> dict:
+    text = "\n".join(pages)
+    return {line.split("**")[1]: line for line in text.split("• ")[1:]}
+
+
+async def test_list_repos_shows_a_plain_alias_bound_by_another_project(env):
+    await env.add(name="Pub", public=True, private_repo=PRIVATE_REPO)
+    await env.store.add_report_repo(guild_id=GUILD, name="Alias", repo=PUBLIC_REPO, categories=["error"])
+    blocks = _blocks(await _list_text(env))
+    assert "public:" in blocks["Alias"] and PRIVATE_REPO in blocks["Alias"]
+    assert "from project **Pub**" in blocks["Alias"]
+    assert "set here: plain" in blocks["Alias"]
+
+
+async def test_list_repos_shows_a_repo_protected_in_another_server(env):
+    await env.store.add_report_repo(
+        guild_id=OTHER_GUILD, name="Theirs", repo="your-org/shared", categories=["error"],
+        private_repo="their-org/their-private",
+    )
+    await env.store.add_report_repo(guild_id=GUILD, name="Mine", repo="your-org/shared", categories=["error"])
+    pages = await _list_text(env)
+    blocks = _blocks(pages)
+    assert "protected in another server" in blocks["Mine"]
+    text = "\n".join(pages)
+    assert "Theirs" not in text and "their-private" not in text and str(OTHER_GUILD) not in text
+
+
+async def test_list_repos_shows_a_disabled_public_project_files_nothing(env):
+    await env.add(name="Pub", public=True, private_repo=PRIVATE_REPO)
+    await env.store.update_report_repo(GUILD, "Pub", enabled=False)
+    blocks = _blocks(await _list_text(env))
+    assert "public (disabled: nothing is filed)" in blocks["Pub"]
+
+
+async def test_list_repos_splits_long_lists_at_project_boundaries(env):
+    for i in range(40):
+        await env.store.add_report_repo(
+            guild_id=GUILD, name=f"Project{i:02d}", repo=f"your-org/repository-number-{i:02d}",
+            categories=["error", "suggestion", "other"],
+        )
+    interaction = make_interaction()
+    await env.bot_admin["list_repos"].callback(interaction)
+    pages = interaction.sent
+    assert len(pages) >= 2
+    assert all(len(page) <= 2000 for page in pages)
+    for call in interaction.followup.send.await_args_list:
+        assert call.kwargs.get("ephemeral") is True
+    interaction.response.send_message.assert_not_awaited()
+    # Every project appears once, whole, on one page.
+    for i in range(40):
+        name = f"**Project{i:02d}**"
+        assert sum(page.count(name) for page in pages) == 1
+        (page,) = [p for p in pages if name in p]
+        assert f"your-org/repository-number-{i:02d}" in page
+
+
+# --- CodeRabbit round 1 (A1): removing or moving the last protection -----------
+
+
+async def _remove(env, name=NAME):
+    interaction = make_interaction()
+    await env.bot_admin["remove_repo"].callback(interaction, name=name)
+    return interaction
+
+
+async def _protected_row(env, name=NAME, repo=PUBLIC_REPO):
+    await env.store.add_report_repo(
+        guild_id=GUILD, name=name, repo=repo, categories=["error"], public=True,
+        private_repo=PRIVATE_REPO,
+    )
+
+
+async def test_remove_with_a_same_server_alias_on_a_public_repo_is_refused(env):
+    await _protected_row(env)
+    await env.store.add_report_repo(guild_id=GUILD, name="Alias", repo=PUBLIC_REPO, categories=["error"])
+    interaction = await _remove(env)
+    reply = text_of(interaction)
+    assert "Not saved" in reply and "**Alias**" in reply
+    assert await env.store.get_report_repo(GUILD, NAME) is not None
+
+
+async def test_remove_with_the_fallback_on_the_same_repo_is_refused(env):
+    await _protected_row(env)
+    env.bot.cfg = SimpleNamespace(github_issues=SimpleNamespace(
+        repo=PUBLIC_REPO, public=False, private_repo="", create_for_categories=["error"],
+    ))
+    interaction = await _remove(env)
+    reply = text_of(interaction)
+    assert "Not saved" in reply and "the default report target" in reply
+    assert await env.store.get_report_repo(GUILD, NAME) is not None
+
+
+async def test_remove_with_no_other_route_asks_github_nothing(env):
+    await _protected_row(env)
+    interaction = await _remove(env)
+    assert "Removed repo" in text_of(interaction)
+    assert env.gh.visibility_gets() == []
+    assert await env.store.get_report_repo(GUILD, NAME) is None
+
+
+async def test_remove_with_another_route_on_a_private_repo_is_allowed(env):
+    repo = "your-org/closed"
+    env.gh.private[repo] = True
+    await _protected_row(env, repo=repo)
+    await env.store.add_report_repo(guild_id=GUILD, name="Alias", repo=repo, categories=["error"])
+    interaction = await _remove(env)
+    assert "Removed repo" in text_of(interaction)
+    assert env.gh.visibility_gets() == [f"https://api.github.com/repos/{repo}"]
+
+
+async def test_remove_with_another_servers_plain_row_is_refused_without_naming_it(env, caplog):
+    await _protected_row(env)
+    await env.store.add_report_repo(
+        guild_id=OTHER_GUILD, name="TheirSecretProject", repo=PUBLIC_REPO, categories=["error"],
+    )
+    with caplog.at_level(logging.DEBUG):
+        interaction = await _remove(env)
+    reply = text_of(interaction)
+    assert "Not saved" in reply and "another route" in reply
+    for text in [reply] + [r.getMessage() for r in caplog.records]:
+        assert "TheirSecretProject" not in text and str(OTHER_GUILD) not in text
+    assert await env.store.get_report_repo(GUILD, NAME) is not None
+
+
+async def test_remove_of_a_plain_row_is_not_checked(env):
+    await env.store.add_report_repo(guild_id=GUILD, name=NAME, repo=PUBLIC_REPO, categories=["error"])
+    await env.store.add_report_repo(guild_id=GUILD, name="Alias", repo=PUBLIC_REPO, categories=["error"])
+    interaction = await _remove(env)
+    assert "Removed repo" in text_of(interaction)
+    assert env.gh.visibility_gets() == []
+
+
+async def test_moving_a_protected_row_away_from_a_public_repo_with_an_alias_is_refused(env):
+    await _protected_row(env)
+    await env.store.add_report_repo(guild_id=GUILD, name="Alias", repo=PUBLIC_REPO, categories=["error"])
+    env.gh.private["your-org/elsewhere"] = False
+    interaction = await env.edit(repo="your-org/elsewhere")
+    reply = text_of(interaction)
+    assert "Not saved" in reply and "**Alias**" in reply
+    assert (await env.store.get_report_repo(GUILD, NAME))[2] == PUBLIC_REPO
+
+
+async def test_moving_a_protected_row_with_no_other_route_is_unchanged(env):
+    await _protected_row(env)
+    env.gh.private["your-org/elsewhere"] = False
+    interaction = await env.edit(repo="your-org/elsewhere")
+    assert "Updated repo" in text_of(interaction)
+    assert (await env.store.get_report_repo(GUILD, NAME))[2] == "your-org/elsewhere"

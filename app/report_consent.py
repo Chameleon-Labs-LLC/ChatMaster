@@ -32,9 +32,17 @@ def _strip_surrogates(text: str) -> str:
     return _SURROGATES.sub("", text)
 
 
+_BACKTICK_RUN = re.compile("`{3,}")
+# The posted issue title carries a category prefix ("[Suggestion] ").
+_MAX_ISSUE_TITLE_CHARS = _MAX_TITLE_CHARS + 20
+_NUMBER_PLACEHOLDER = "## Report #(assigned on filing)"
+NUMBER_NOTE = "The report number is filled in when the issue is posted."
+
+
 def _neutralise_fences(text: str) -> str:
-    """Break up triple backticks so the text cannot close its code block."""
-    return text.replace("```", "`\u200b`\u200b`")
+    """Break up every run of three or more backticks (a zero-width space
+    between each), so the text cannot close its code block."""
+    return _BACKTICK_RUN.sub(lambda m: "\u200b".join(m.group(0)), text)
 
 
 def public_report_title(title: str | None) -> str:
@@ -50,15 +58,20 @@ def public_report_title(title: str | None) -> str:
 def build_consent_message(
     *, title: str, category: str, public_body: str
 ) -> tuple[str, Optional[discord.File]]:
-    """Return the consent text and, when it does not fit, the full-text file."""
+    """Return the consent text and, when it does not fit, the full-text file.
+
+    ``title`` and ``public_body`` should be the issue's title and body as
+    they will be posted (``BBSBot._ask_report_consent`` passes them so). A
+    body whose report number is still a placeholder gets a one-line note."""
     title = _strip_surrogates(title or "").replace("\r", " ").replace("\n", " ").strip()
-    if len(title) > _MAX_TITLE_CHARS:
-        title = title[: _MAX_TITLE_CHARS - 1] + "\u2026"
+    if len(title) > _MAX_ISSUE_TITLE_CHARS:
+        title = title[: _MAX_ISSUE_TITLE_CHARS - 1] + "\u2026"
     category = _strip_surrogates(category or "").replace("\r", " ").replace("\n", " ").strip()
     body = _strip_surrogates(public_body or "")
 
+    number_note = f"{NUMBER_NOTE}\n" if _NUMBER_PLACEHOLDER in body else ""
     header = (
-        f"{PUBLIC_WARNING}\n{IDENTITY_NOTE}\n\n"
+        f"{PUBLIC_WARNING}\n{IDENTITY_NOTE}\n{number_note}\n"
         f"Title: {title}\n"
         f"Category: {category}\n"
     )

@@ -1165,7 +1165,13 @@ def build_help_entries() -> tuple[dict, set]:
     _add_help(
         name="report_admin remove_repo",
         description="[Admin] Remove a GitHub repo from reports.",
-        long="Remove a previously configured repository from the reports system.",
+        long=(
+            "Remove a previously configured repository from the reports system. "
+            "A project that is public or has a private repository protects every other "
+            "route to its repository; while another route still names that repository "
+            "(another project here, the default report target, or a project in another "
+            "server), removing it is saved only when GitHub says the repository is private."
+        ),
         usages=["/report_admin remove_repo name:ImageAI"],
         category="Reports",
         requires_administrator=True,
@@ -1176,9 +1182,14 @@ def build_help_entries() -> tuple[dict, set]:
         name="report_admin list_repos",
         description="[Admin] List configured GitHub repos for reports.",
         long=(
-            "Show all GitHub repositories configured to receive reports, and for each one how "
-            "full reports are filed: public (redacted posts, full reports in its private "
-            "repository), private-only, plain, or blocked. Only you see the reply."
+            "Show all GitHub repositories configured to receive reports in this server, and for "
+            "each one how full reports in the categories it lists are filed now: public "
+            "(redacted posts, full reports in its private repository), private-only, plain, or "
+            "blocked. When a project takes its policy from another project of this server or "
+            "from the default report target on the same repository, the reply says so and "
+            "shows the project's own setting. A repository protected in another server shows "
+            "as blocked, without naming that server; a disabled public project files nothing. "
+            "Long lists come in several messages. Only you see the reply."
         ),
         usages=["/report_admin list_repos"],
         category="Reports",

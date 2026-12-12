@@ -1174,10 +1174,15 @@ async def test_interview_public_title_is_the_same_capped_line_in_consent_and_iss
     assert len(LONG_TITLE) == 240 and len(PUBLIC_LONG_TITLE) == 200
     assert model.calls == [report_model_state(screening_text_for_draft(draft))]  # the full title is screened
     (consent,) = consent_messages(interaction)
-    assert f"Title: {PUBLIC_LONG_TITLE}\n" in consent.content
+    # CodeRabbit round 1: the preview shows the title exactly as posted.
+    assert f"Title: [Error] {PUBLIC_LONG_TITLE}\n" in consent.content
     (url, payload), = env.session.posts
     assert url == f"https://api.github.com/repos/{PUBLIC_REPO}/issues"
     assert payload["title"] == f"[Error] {PUBLIC_LONG_TITLE}"
+    assert consent_title(consent) == payload["title"]
+    assert consent_body(consent).rstrip("\n") == payload["body"].rstrip("\n").replace(
+        "## Report #1", "## Report #(assigned on filing)", 1,
+    )
 
 
 async def test_interview_private_filing_keeps_the_full_title(env):
@@ -1369,3 +1374,81 @@ async def test_interview_protected_target_changed_to_private_only_is_redecided(e
 
     assert env.issue_calls == [(PRIVATE_REPO, private_issue_kwargs(draft))]
     assert (await report_rows(env.store))[0][2] == "private"
+
+
+def consent_title(consent) -> str:
+    return consent.content.split("\nTitle: ", 1)[1].split("\n", 1)[0]
+
+
+def consent_body(consent) -> str:
+    return consent.content.split("```\n", 1)[1].rsplit("\n```", 1)[0]
+
+
+# --- CodeRabbit round 1 (A4): the claim needs the draft unchanged --------------
+
+
+@pytest.mark.parametrize("public", [True, False])
+async def test_attachment_added_before_the_claim_submits_nothing(env, public):
+    await add_target(env.store, public=public)
+    env.bot.decision_model = FakeModel()
+    draft = await make_draft(env.store)
+    view = await show_preview(env, draft)
+    interaction = make_interaction(consent="public")
+    real_claim = env.store.claim_draft_if_unchanged
+
+    async def claim(draft_id, updated_at):
+        # An attachment lands after the last re-read, just before the claim.
+        await env.store.add_draft_attachment(
+            draft_id, filename="late.png", url="https://cdn.example/late.png",
+            discord_url="https://cdn.example/late.png",
+        )
+        return await real_claim(draft_id, updated_at)
+
+    env.monkeypatch.setattr(env.store, "claim_draft_if_unchanged", claim)
+    await press_submit(view, interaction)
+
+    assert reply(interaction) == dc.INTERVIEW_DRAFT_CHANGED_NOTE
+    assert env.session.posts == [] and await report_rows(env.store) == []
+    assert (await env.store.get_report_draft(draft["id"]))["status"] == "active"
+    assert not view.is_finished()
+
+
+# --- CodeRabbit round 1 (A3): an uncertain filing never reopens the draft -------
+
+
+@pytest.mark.parametrize("public", [True, False])
+async def test_failure_after_github_was_asked_keeps_the_draft_submitted(env, public):
+    await add_target(env.store, public=public)
+    env.bot.decision_model = FakeModel()
+    draft = await make_draft(env.store)
+    view = await show_preview(env, draft)
+    interaction = make_interaction(consent="public")
+
+    async def dropped(self, **kwargs):
+        self.last_create_outcome = "uncertain"
+        raise RuntimeError("connection dropped after the request was sent")
+
+    env.monkeypatch.setattr(github_issues.GitHubIssueClient, "create_issue", dropped)
+    await press_submit(view, interaction)
+
+    text = reply(interaction)
+    assert "may or may not have reached GitHub" in text and "Report #1" in text
+    assert (await env.store.get_report_draft(draft["id"]))["status"] == "submitted"
+    assert len(await report_rows(env.store)) == 1  # the report stays saved
+
+
+@pytest.mark.parametrize("outcome", ["not_sent", "rejected"])
+async def test_confirmed_non_creation_still_hands_the_draft_back(env, outcome):
+    await add_target(env.store, public=False)
+    draft = await make_draft(env.store)
+    view = await show_preview(env, draft)
+    interaction = make_interaction()
+
+    async def refused(self, **kwargs):
+        self.last_create_outcome = outcome
+        raise RuntimeError("refused")
+
+    env.monkeypatch.setattr(github_issues.GitHubIssueClient, "create_issue", refused)
+    with pytest.raises(RuntimeError):
+        await press_submit(view, interaction)
+    assert (await env.store.get_report_draft(draft["id"]))["status"] == "active"

@@ -258,9 +258,13 @@ async def _file_directly(bot):
 
 
 async def test_relay_failure_does_not_fail_a_filed_report(monkeypatch):
-    result = await _file_directly(_direct_bot(monkeypatch, configured=True, issue_url="https://x/1"))
+    bot = _direct_bot(monkeypatch, configured=True, issue_url="https://x/1")
+    result = await _file_directly(bot)
     assert result.startswith("✅ Created report **#7**")
     assert "failed" not in result
+    # CodeRabbit round 1 (A5): the URL was stored, and the relay was tried once.
+    bot.storage.update_report_github_url.assert_awaited_once_with(7, "https://x/1")
+    bot._log_chat_report_notification.assert_awaited_once()
 
 
 async def test_github_failure_is_reported(monkeypatch):

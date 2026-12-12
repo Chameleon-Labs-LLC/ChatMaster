@@ -545,6 +545,8 @@ async def test_cancel_during_slot_reservation_releases_the_slot(store, monkeypat
     real_reserve = store.reserve_report_issue_slot
     entered = asyncio.Event()
     proceed = asyncio.Event()
+    reserved = asyncio.Event()
+    slots: list = []
 
     async def slow_reserve(**kwargs):
         # Like aiosqlite: the work runs elsewhere (its thread) and finishes
@@ -554,6 +556,8 @@ async def test_cancel_during_slot_reservation_releases_the_slot(store, monkeypat
         async def worker():
             await proceed.wait()
             result = await real_reserve(**kwargs)
+            slots.append(result[0])
+            reserved.set()
             if not answer.cancelled():
                 answer.set_result(result)
 
@@ -568,17 +572,21 @@ async def test_cancel_during_slot_reservation_releases_the_slot(store, monkeypat
         title="t", body="b", category="error", reporter="r",
         reporter_display_name="R", reporter_user_id=1, server="s",
     ))
-    await entered.wait()
+    await asyncio.wait_for(entered.wait(), 5)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
-        await task
+        await asyncio.wait_for(task, 5)
     proceed.set()
-    for _ in range(50):
-        await asyncio.sleep(0.01)
-        if await store.count_report_issues(GUILD) == 0:
-            break
+    # The reservation really took a slot (after the cancel) ...
+    await asyncio.wait_for(reserved.wait(), 5)
+    assert slots and slots[0] is not None
+    # ... and the clean-up released it.
+    async def released():
+        while await store.count_report_issues(GUILD) != 0:
+            await asyncio.sleep(0.01)
+
+    await asyncio.wait_for(released(), 5)
     assert client.calls == []
-    assert await store.count_report_issues(GUILD) == 0
 
 
 async def test_create_capped_issue_reports_the_github_outcome(store):
@@ -589,4 +597,5 @@ async def test_create_capped_issue_reports_the_github_outcome(store):
         title="t", body="b", category="error", reporter="r",
         reporter_display_name="R", reporter_user_id=1, server="s",
     )
-    assert outcome == {"outcome": "created", "url": url}
+    # CodeRabbit round 1: "sending" marks that the POST was sent.
+    assert outcome == {"sending": True, "outcome": "created", "url": url}

@@ -112,6 +112,16 @@ CLOSE_REASONS = {
 SKIP_AGENT_MARKER = "[skip-agent]"
 
 
+def issue_title(category: str, title: str) -> str:
+    """The title ``create_issue`` posts: the category as a prefix."""
+    return f"[{category.capitalize()}] {title}"
+
+
+def with_skip_agent_marker(body: str) -> str:
+    """``body`` as ``create_issue`` posts it with ``skip_agent``."""
+    return body + f"\n{SKIP_AGENT_MARKER}\n"
+
+
 class GitHubIssueClient:
     """Async client for creating GitHub issues."""
 
@@ -196,7 +206,7 @@ class GitHubIssueClient:
 *Auto-created via ChatMaster `/report` command*
 """
         if skip_agent:
-            issue_body += f"\n{SKIP_AGENT_MARKER}\n"
+            issue_body = with_skip_agent_marker(issue_body)
 
         headers = {
             "Authorization": f"Bearer {self.token}",
@@ -211,7 +221,7 @@ class GitHubIssueClient:
                     labels.append(el)
 
         payload = {
-            "title": f"[{category.capitalize()}] {title}",
+            "title": issue_title(category, title),
             "body": issue_body,
             "labels": labels,
         }
@@ -241,6 +251,10 @@ class GitHubIssueClient:
                         )
                         return None
         except asyncio.TimeoutError:
+            if self.last_create_outcome == "rejected":
+                # GitHub already answered 4xx; only its error body timed out.
+                logger.error("GitHub rejected the issue in %s (its error body timed out)", self.repo)
+                return None
             self.last_create_outcome = "timeout"
             logger.error(
                 "Creating a GitHub issue in %s got no answer within %.0f seconds; "
@@ -586,13 +600,19 @@ class GitHubIssueClient:
             logger.error(f"Error reopening GitHub issue: {e}")
             return False
 
-    async def repo_visibility(self) -> Literal["public", "private", "unknown"]:
+    async def repo_visibility(self) -> Literal["public", "private", "internal", "unknown"]:
         """
-        Ask GitHub whether the repository is public or private.
+        Ask GitHub whether the repository is public, private or internal.
+
+        GitHub's ``visibility`` field is read first. An internal repository
+        (GitHub Enterprise) reports ``private: true`` but every member of the
+        enterprise can read it, so it is "internal", never "private": every
+        check that requires "private" fails closed on it. The boolean
+        ``private`` field is used only when ``visibility`` is absent.
 
         Returns "unknown" for anything that is not a clear answer: not
-        configured, a non-200 status, an exception, or a 200 body without a
-        boolean ``private`` field.
+        configured, a non-200 status, an exception, an unrecognised
+        ``visibility``, or a 200 body without either field.
         """
         if not self.is_configured:
             return "unknown"
@@ -612,7 +632,18 @@ class GitHubIssueClient:
                 async with session.get(url, headers=headers) as resp:
                     if resp.status == 200:
                         data = await resp.json()
-                        is_private = data.get("private") if isinstance(data, dict) else None
+                        if not isinstance(data, dict):
+                            logger.warning(f"Repo info for {self.repo} is not an object")
+                            return "unknown"
+                        visibility = data.get("visibility")
+                        if visibility is not None:
+                            if visibility in ("public", "private", "internal"):
+                                return visibility
+                            logger.warning(
+                                f"Repo info for {self.repo} has an unrecognised visibility"
+                            )
+                            return "unknown"
+                        is_private = data.get("private")
                         if isinstance(is_private, bool):
                             return "private" if is_private else "public"
                         logger.warning(f"Repo info for {self.repo} has no boolean 'private' field")

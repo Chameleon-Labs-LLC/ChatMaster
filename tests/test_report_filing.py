@@ -157,6 +157,21 @@ async def test_private_repo_that_is_public_files_nothing(store, monkeypatch, rec
     assert "Full private details" not in caplog.text
 
 
+async def test_internal_private_repo_files_nothing(store, monkeypatch, recorded, caplog):
+    class S(make_session()):
+        def get(self, url, headers=None):
+            S.gets.append(url)
+            return _Resp(200, {"private": True, "visibility": "internal"})
+
+    monkeypatch.setattr(github_issues.aiohttp, "ClientSession", S)
+    with caplog.at_level(logging.ERROR):
+        res = await _file(store, PUB_TARGET, "private")
+    assert res.filed_in == "none" and res.url is None
+    assert S.posts == []
+    assert recorded.calls == [(7, "private", "private_repo_unsafe")]
+    assert "internal" in caplog.text
+
+
 async def test_private_repo_unknown_files_nothing(store, monkeypatch, recorded):
     S = make_session(visibility_status=500)
     monkeypatch.setattr(github_issues.aiohttp, "ClientSession", S)
@@ -245,6 +260,13 @@ async def test_cap_hit_returns_notice_and_files_nothing(store, monkeypatch, reco
     (200, {}, "unknown"),
     (200, {"private": "no"}, "unknown"),
     (404, {}, "unknown"),
+    # CodeRabbit round 1: GitHub's visibility field wins over the boolean;
+    # an internal repository (private: true) is not private.
+    (200, {"private": True, "visibility": "internal"}, "internal"),
+    (200, {"private": True, "visibility": "private"}, "private"),
+    (200, {"private": False, "visibility": "public"}, "public"),
+    (200, {"private": True, "visibility": "something-new"}, "unknown"),
+    (200, {"private": True, "visibility": None}, "private"),
 ])
 async def test_repo_visibility_outcomes(monkeypatch, status, data, expected):
     class S(make_session()):
@@ -464,3 +486,37 @@ async def test_public_filing_without_main_repo_token_files_nothing(store, monkey
     assert S.posts == [] and S.gets == []
     assert recorded.calls == [(7, "private", "repo_token_missing")]
     assert PUBLIC in caplog.text
+
+
+# --- CodeRabbit round 1 ---------------------------------------------------------
+
+
+@pytest.mark.parametrize("status, expected", [(422, "rejected"), (502, "timeout"), (201, "timeout")])
+async def test_a_stalled_body_keeps_a_known_rejection(store, monkeypatch, status, expected):
+    # A 4xx is a known rejection even when its error body then times out:
+    # the cap slot is released. Otherwise a stalled body is a timeout.
+    import asyncio
+
+    from app.report_caps import create_capped_issue
+
+    class _Stalled(_Resp):
+        async def text(self):
+            raise asyncio.TimeoutError()
+
+        async def json(self):
+            raise asyncio.TimeoutError()
+
+    class S(make_session()):
+        def post(self, url, json=None, headers=None):
+            return _Stalled(status, {})
+
+    monkeypatch.setattr(github_issues.aiohttp, "ClientSession", S)
+    client = github_issues.GitHubIssueClient(repo=PRIVATE)
+    outcome: dict = {}
+    url, _ = await create_capped_issue(
+        store, client, guild_id=GUILD, user_id=1, outcome=outcome,
+        title="t", body="b", category="error", reporter="r",
+        reporter_display_name="R", reporter_user_id=1, server="s",
+    )
+    assert url is None and outcome["outcome"] == expected
+    assert await store.count_report_issues(GUILD) == (0 if expected == "rejected" else 1)
