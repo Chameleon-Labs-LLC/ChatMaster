@@ -27,13 +27,13 @@ The SQLite database (`bbs_app.sqlite3`) contains:
   - `from_dm`: the report was sent in a DM
   - `secret_pattern`: a fixed rule found a credential-like string
   - `personal_pattern`: a fixed rule found a personal detail (email, invite, mention, Discord link or ID)
-  - `model_unavailable`: no decision model is configured or its key is missing
+  - `model_unavailable`: no decision model is configured (a configured model whose API key is missing records `model_error`)
   - `model_error`: the decision model failed or gave an unusable answer
   - `model_flagged`: a model probability reached the `public_max_probability` threshold
   - `bad_threshold`: `public_max_probability` is not a number in (0, 1]
   - `consented`: the reporter agreed to post publicly (the only reason recorded with `public`)
   - `consent_declined`: the reporter cancelled or did not answer; nothing was filed
-  - `target_disabled`: the project is disabled for this category; nothing was filed on GitHub
+  - `target_disabled`: the project is flagged public and is disabled; nothing was filed on GitHub
   - `private_repo_unsafe`: the private repository is public, unreachable or has no token; nothing was filed
   - `public_without_private_repo`: a public target with no usable private repository; nothing was filed
 - `report_repos`: Per-guild report targets; `public` (0/1) marks a public repo whose issues are redacted, `private_repo` (owner/repo) receives the full report (`guild_id` scopes it)

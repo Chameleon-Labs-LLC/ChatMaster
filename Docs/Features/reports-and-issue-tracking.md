@@ -52,7 +52,7 @@ Some projects have a public GitHub repository and post reports there in redacted
 
 **What is posted publicly:** the title, the category, and the description and fields you wrote, plus a report number. **Not posted:** your name or username, your user ID, the server's name, attachments, links to screenshots, and the AI's description of a screenshot. The channel note for a public report shows the title and link without mentioning you.
 
-**What is always private.** These reports are filed in the private repository without asking you to post them, and the reply says only that the report was filed privately because it may contain personal or sensitive details. It does not name the rule that applied or the private repository:
+**What is always private.** These reports are filed in the private repository without asking you to post them, and the reply says that the report was filed privately. When the report's content is the reason, it adds that the report may contain personal or sensitive details. It does not name the rule that applied or the private repository:
 
 - anything with an attachment or screenshot
 - reports sent in a DM

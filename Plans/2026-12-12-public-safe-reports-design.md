@@ -461,5 +461,5 @@ command-help places.
 - The reporter's reply and confirmation DM do not show the private repository's link on a public target.
 - The interview on a public target files the stored draft.
 - Decision model failures log the HTTP status only, not the provider's error text, because an error body can echo the report.
-- Extra fixed rules were added beyond section 3: email addresses, Discord invite links and user, role and channel mentions, Discord message and channel links, bare Discord snowflakes, JSON Web Tokens, credentials in a URL, "key is <value>" phrasing, and provider key prefixes (GitHub, Slack, AWS, Stripe, `sk-`).
+- Extra fixed rules were added beyond section 3: Slack tokens (`xox`, `xapp-`), Stripe webhook secrets (`whsec_`), `Bearer` tokens, key=value forms with prefixed or quoted names (such as `DB_PASSWORD=`), Discord message and channel links, bare Discord snowflakes (17 to 20 digits), JSON Web Tokens, credentials in a URL, and "key is <value>" phrasing.
 - Reason codes added beyond section 3's list: `bad_threshold`, `consented`, `consent_declined`, `target_disabled`, `private_repo_unsafe`, `public_without_private_repo`.

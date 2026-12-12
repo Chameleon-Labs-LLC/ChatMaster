@@ -98,7 +98,7 @@ Some projects post reports in a public GitHub repository, in redacted form. For 
 - **File privately** - submits the draft to the project's private repository.
 - **Cancel** (or no answer in 5 minutes) - nothing is submitted and your draft stays open, so you can edit it or press Submit again. If the Submit button has expired, use `/report resume` and say `done` for a new one.
 
-Your draft is filed privately without being asked when it has an attachment, when it was started in a DM, when it contains something that looks like a token, password, email address or Discord invite or mention, or when it may contain personal or sensitive details. Reports converted from a thread are always private. The reply says only that the report was filed privately because it may contain personal or sensitive details; it does not name the rule that applied or the private repository.
+Your draft is filed privately without being asked when it has an attachment, when it was started in a DM, when it contains something that looks like a token, password, email address or Discord invite or mention, or when it may contain personal or sensitive details. Reports converted from a thread are always private. The reply says that your report was filed privately; when the report's content is the reason, it adds that the report may contain personal or sensitive details. It does not name the rule that applied or the private repository.
 
 When a decision model is turned on, a report's title and details are sent to TypeSafe, the service that makes the call, so it can judge whether the report is safe to post publicly. The reporter's Discord identity and the server name are not sent. Nothing is sent for a report that a fixed rule has already made private.
 
