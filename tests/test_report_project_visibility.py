@@ -1,0 +1,589 @@
+"""/report project: public-safe filing (decide, ask the reporter, file).
+
+The real command callback is driven: the /report group is harvested once by
+running BBSBot.setup_hook on a bare bot with a recording command tree, as in
+tests/test_repo_visibility_round36.py. GitHub is faked at the aiohttp layer.
+"""
+from __future__ import annotations
+
+import logging
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+from discord import app_commands
+
+import app.discord_client as dc
+from app import github_issues
+from app.config import GitHubIssuesSettings
+from app.github_issues import SKIP_AGENT_MARKER, GitHubIssueClient
+from app.report_consent import ReportConsentView
+from app.report_visibility import REPORT_QUESTIONS, build_public_body, screening_text
+from app.storage import Storage
+
+GUILD = 4242
+PROJECT = "Proj"
+PUBLIC_REPO = "Org/PublicRepo"
+PRIVATE_REPO = "Org/PrivateRepo"
+SERVER = "Secret Guild Name"
+TITLE = "Bot stops answering"
+DETAILS = "After I switch personality with /be, the bot stops replying."
+USER_ID = 1001
+FLAGGED_SENTENCE = (
+    "Your report was filed privately because it may contain personal or sensitive details."
+)
+
+
+# --- harvesting the real /report project command -----------------------------
+
+_HARVEST: dict = {}
+
+
+async def _report_project_cmd():
+    if _HARVEST:
+        return _HARVEST["bot"], _HARVEST["cmd"]
+    import app.llm_models as llm_models
+    import app.model_registry as model_registry
+    from app.discord_client import BBSBot
+
+    class _Stop(Exception):
+        pass
+
+    class _Tree:
+        def __init__(self):
+            self.added = []
+
+        def add_command(self, command, guild=None):
+            self.added.append(command)
+
+        async def sync(self, *args, **kwargs):
+            raise _Stop()
+
+        def command(self, *args, **kwargs):
+            keep = {k: v for k, v in kwargs.items() if k in ("name", "description")}
+            return app_commands.command(**keep)
+
+        def __getattr__(self, name):
+            return MagicMock()
+
+    saved = (llm_models.ensure_loaded, model_registry.get_registry)
+    llm_models.ensure_loaded = lambda: None
+    model_registry.get_registry = lambda: None
+    try:
+        bot = object.__new__(BBSBot)
+        tree = _Tree()
+        bot._BotBase__tree = tree
+        bot.cfg = MagicMock()
+        bot.cfg.discord.command_scope = "global"
+        bot.cfg.discord.guild_id = None
+        bot.cfg.llm.admin_user_ids = []
+        bot.llm_client = None
+        try:
+            await bot.setup_hook()
+        except _Stop:
+            pass
+    finally:
+        llm_models.ensure_loaded, model_registry.get_registry = saved
+    group = next(c for c in tree.added if getattr(c, "name", None) == "report")
+    cmd = next(c for c in group.commands if c.name == "project")
+    _HARVEST.update(bot=bot, cmd=cmd)
+    return bot, cmd
+
+
+# --- fakes -------------------------------------------------------------------
+
+
+class _Resp:
+    def __init__(self, status, data):
+        self.status = status
+        self._data = data
+
+    async def json(self):
+        return self._data
+
+    async def text(self):
+        return ""
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *a):
+        return False
+
+
+def make_session(private_repo_is_private: bool = True):
+    """A fake aiohttp.ClientSession class with its own record of requests."""
+
+    class Session:
+        posts: list = []
+        gets: list = []
+
+        def __init__(self, *a, **k):
+            pass
+
+        def post(self, url, json=None, headers=None):
+            Session.posts.append((url, json))
+            repo = url.split("/repos/")[1].rsplit("/issues", 1)[0]
+            return _Resp(201, {"html_url": f"https://github.com/{repo}/issues/9", "number": 9})
+
+        def get(self, url, headers=None):
+            Session.gets.append(url)
+            repo = url.split("/repos/")[1]
+            if repo == PRIVATE_REPO:
+                return _Resp(200, {"private": private_repo_is_private})
+            return _Resp(200, {"private": repo != PUBLIC_REPO})
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+    return Session
+
+
+class FakeModel:
+    def __init__(self, probabilities: dict[str, float] | None = None):
+        self.calls: list[str] = []
+        self.probabilities = probabilities or {name: 0.01 for name in REPORT_QUESTIONS}
+
+    async def decide(self, state, questions):
+        self.calls.append(state)
+        return dict(self.probabilities)
+
+
+def make_interaction(*, consent: str | None = None):
+    """A fake interaction. ``consent`` is how the reporter answers the consent
+    message: "public", "private", "cancel", "timeout" or "raise" (the send fails)."""
+    sent: list = []
+
+    async def followup_send(content=None, **kwargs):
+        view = kwargs.get("view")
+        if isinstance(view, ReportConsentView) and consent == "raise":
+            raise RuntimeError("send failed")
+        message = SimpleNamespace(edit=AsyncMock())
+        sent.append(SimpleNamespace(content=content, kwargs=kwargs, message=message))
+        if isinstance(view, ReportConsentView):
+            if consent == "timeout":
+                await view.on_timeout()
+            elif consent is not None:
+                view.choice = consent
+                view._done.set()
+                view.stop()
+        return message
+
+    user = SimpleNamespace(
+        id=USER_ID, display_name="Alice Full", name="alice_the_reporter",
+        discriminator="0", mention=f"<@{USER_ID}>",
+    )
+    return SimpleNamespace(
+        user=user,
+        guild=SimpleNamespace(id=GUILD, name=SERVER),
+        channel=SimpleNamespace(send=AsyncMock()),
+        response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock()),
+        followup=SimpleNamespace(send=AsyncMock(side_effect=followup_send)),
+        sent=sent,
+    )
+
+
+def consent_messages(interaction):
+    return [s for s in interaction.sent if isinstance(s.kwargs.get("view"), ReportConsentView)]
+
+
+def reply(interaction) -> str:
+    replies = [s for s in interaction.sent if not isinstance(s.kwargs.get("view"), ReportConsentView)]
+    assert len(replies) == 1, replies
+    return replies[0].content
+
+
+def note(interaction) -> str:
+    interaction.channel.send.assert_awaited_once()
+    return interaction.channel.send.await_args.args[0]
+
+
+async def report_row(store, report_id=1):
+    async with store.get_connection() as db:
+        async with db.execute(
+            "SELECT github_issue_url, visibility, visibility_reason FROM reports WHERE id = ?",
+            (report_id,),
+        ) as cur:
+            return await cur.fetchone()
+
+
+@pytest.fixture
+async def env(tmp_path, monkeypatch):
+    store = Storage(str(tmp_path / "t.sqlite3"))
+    await store.init()
+    bot, cmd = await _report_project_cmd()
+    monkeypatch.setattr(github_issues, "resolve_github_token", lambda repo: "t")
+    session = make_session()
+    monkeypatch.setattr(github_issues.aiohttp, "ClientSession", session)
+    monkeypatch.setattr(dc, "upload_report_asset", AsyncMock(return_value=(None, None)))
+    bot.storage = store
+    bot.llm_client = None
+    bot.github_issues = None
+    bot.decision_model = None
+    bot.cfg = SimpleNamespace(github_issues=None)
+    bot._notify_admins_mods_report = AsyncMock()
+
+    async def run(interaction, *, category="error", title=TITLE, details=DETAILS,
+                  label=None, visibility=None, screenshot=None):
+        kwargs = dict(
+            project=PROJECT,
+            category=app_commands.Choice(name=category.capitalize(), value=category),
+            title=title, details=details, screenshot=screenshot,
+            label=app_commands.Choice(name=label, value=label) if label else None,
+        )
+        if visibility is not None:
+            kwargs["visibility"] = app_commands.Choice(name=visibility.capitalize(), value=visibility)
+        await cmd.callback(interaction, **kwargs)
+
+    yield SimpleNamespace(bot=bot, store=store, session=session, run=run, monkeypatch=monkeypatch)
+    del bot._notify_admins_mods_report
+    await store.close_all_connections()
+
+
+def notified_url(env):
+    env.bot._notify_admins_mods_report.assert_awaited_once()
+    return env.bot._notify_admins_mods_report.await_args.kwargs["github_url"]
+
+
+async def add_public_target(store, categories=("error",)):
+    await store.add_report_repo(
+        guild_id=GUILD, name=PROJECT, repo=PUBLIC_REPO, categories=list(categories),
+        public=True, private_repo=PRIVATE_REPO,
+    )
+
+
+def private_body(*, label_line: str = "") -> str:
+    return (
+        f"## Discord Report by Alice Full ({USER_ID})\n\n"
+        "**Reporter**: alice_the_reporter\n"
+        "**Category**: Error\n"
+        f"**Server**: {SERVER}\n\n"
+        "### Details\n\n"
+        f"**Reported by:** Alice Full (`alice_the_reporter`)\n\n{DETAILS}\n\n"
+        "---\n"
+        "*Auto-created via ChatMaster `/report` command*\n"
+    )
+
+
+# --- regression: a target that is not public behaves exactly as before -------
+
+
+async def test_private_target_flow_unchanged(env):
+    await env.store.add_report_repo(
+        guild_id=GUILD, name=PROJECT, repo=PRIVATE_REPO, categories=["error"],
+    )
+    model = FakeModel()
+    env.bot.decision_model = model
+    interaction = make_interaction()
+    await env.run(interaction, label="P1: High")
+
+    assert consent_messages(interaction) == []
+    assert model.calls == []
+    (url, payload), = env.session.posts
+    assert url == f"https://api.github.com/repos/{PRIVATE_REPO}/issues"
+    assert payload == {
+        "title": f"[Error] {TITLE}",
+        "body": private_body(),
+        "labels": ["bug", "from-discord", "P1: High"],
+    }
+    assert reply(interaction) == (
+        f"✅ Created report #1 for **{PROJECT}**\n"
+        f"🔗 GitHub issue: https://github.com/{PRIVATE_REPO}/issues/9"
+    )
+    assert "https://github.com" not in note(interaction)
+    assert f"<@{USER_ID}>" in note(interaction)
+    row = await report_row(env.store)
+    assert row[0] == f"https://github.com/{PRIVATE_REPO}/issues/9"
+    assert notified_url(env) == f"https://github.com/{PRIVATE_REPO}/issues/9"
+
+
+async def test_private_config_fallback_flow_unchanged(env):
+    env.bot.cfg = SimpleNamespace(github_issues=GitHubIssuesSettings(
+        enabled=True, repo=PRIVATE_REPO, create_for_categories=["error"],
+    ))
+    env.bot.github_issues = GitHubIssueClient(repo=PRIVATE_REPO)
+    model = FakeModel()
+    env.bot.decision_model = model
+    interaction = make_interaction()
+    await env.run(interaction)
+
+    assert consent_messages(interaction) == []
+    assert model.calls == []
+    (url, payload), = env.session.posts
+    assert url == f"https://api.github.com/repos/{PRIVATE_REPO}/issues"
+    assert payload == {
+        "title": f"[Error] {TITLE}",
+        "body": private_body(),
+        "labels": ["bug", "from-discord"],
+    }
+    assert reply(interaction) == (
+        f"✅ Created report #1\n🔗 GitHub issue: https://github.com/{PRIVATE_REPO}/issues/9"
+    )
+
+
+# --- a public target ---------------------------------------------------------
+
+
+async def test_eligible_report_asks_then_posts_publicly(env, caplog):
+    await add_public_target(env.store)
+    model = FakeModel()
+    env.bot.decision_model = model
+    interaction = make_interaction(consent="public")
+    with caplog.at_level(logging.INFO):
+        await env.run(interaction)
+
+    assert model.calls == [screening_text(TITLE, DETAILS)]
+    (consent,) = consent_messages(interaction)
+    assert consent.kwargs["ephemeral"] is True
+    assert "PUBLICLY" in consent.content and DETAILS in consent.content
+    mentions = consent.kwargs["allowed_mentions"]
+    assert not (mentions.everyone or mentions.users or mentions.roles)
+
+    (url, payload), = env.session.posts
+    assert url == f"https://api.github.com/repos/{PUBLIC_REPO}/issues"
+    assert payload["body"] == (
+        build_public_body(report_id=1, category="error", details=DETAILS)
+        + f"\n{SKIP_AGENT_MARKER}\n"
+    )
+    for private in ("Alice Full", "alice_the_reporter", SERVER, str(USER_ID)):
+        assert private not in payload["body"] and private not in payload["title"]
+
+    public_url = f"https://github.com/{PUBLIC_REPO}/issues/9"
+    assert public_url in reply(interaction)
+    assert FLAGGED_SENTENCE not in reply(interaction)
+    assert await report_row(env.store) == (public_url, "public", "consented")
+    assert notified_url(env) == public_url
+
+    decision_lines = [r for r in caplog.records if "visibility decision" in r.getMessage()]
+    assert len(decision_lines) == 1 and decision_lines[0].levelno == logging.INFO
+    line = decision_lines[0].getMessage()
+    assert "Report 1 " in line and "public" in line and "consented" in line and "personal_data" in line
+    assert TITLE not in caplog.text and DETAILS not in caplog.text
+
+
+async def test_consent_private_files_in_private_repo(env):
+    await add_public_target(env.store)
+    env.bot.decision_model = FakeModel()
+    interaction = make_interaction(consent="private")
+    await env.run(interaction)
+
+    assert len(consent_messages(interaction)) == 1
+    (url, payload), = env.session.posts
+    assert url == f"https://api.github.com/repos/{PRIVATE_REPO}/issues"
+    assert payload["body"].startswith("## Discord Report by Alice Full")
+    assert any(g.endswith(f"/repos/{PRIVATE_REPO}") for g in env.session.gets)
+    private_url = f"https://github.com/{PRIVATE_REPO}/issues/9"
+    assert private_url in reply(interaction)
+    assert FLAGGED_SENTENCE not in reply(interaction)
+    assert await report_row(env.store) == (private_url, "private", "reporter_choice")
+    # A private filing on a public target never shows the link in the channel.
+    assert "https://github.com" not in note(interaction)
+    assert f"<@{USER_ID}>" in note(interaction)
+
+
+@pytest.mark.parametrize("answer", ["cancel", "timeout", "raise"])
+async def test_consent_declined_files_nothing(env, answer):
+    await add_public_target(env.store)
+    env.bot.decision_model = FakeModel()
+    interaction = make_interaction(consent=answer)
+    await env.run(interaction)
+
+    assert env.session.posts == []
+    text = reply(interaction)
+    assert "#1" in text and "not posted to GitHub" in text
+    assert "https://github.com" not in text
+    assert await report_row(env.store) == (None, "private", "consent_declined")
+    assert notified_url(env) is None
+    if answer == "timeout":
+        (consent,) = consent_messages(interaction)
+        consent.message.edit.assert_awaited_once_with(view=None)
+
+
+async def test_consent_cancel_files_nothing(env):
+    await add_public_target(env.store)
+    env.bot.decision_model = FakeModel()
+    interaction = make_interaction(consent="cancel")
+    await env.run(interaction)
+    assert env.session.posts == []
+    assert "saved" in reply(interaction) and "not posted to GitHub" in reply(interaction)
+    row = await env.store.get_report(1)
+    assert row[4] == TITLE
+
+
+async def test_consent_timeout_files_nothing(env):
+    await add_public_target(env.store)
+    env.bot.decision_model = FakeModel()
+    interaction = make_interaction(consent="timeout")
+    await env.run(interaction)
+    assert env.session.posts == []
+    assert await report_row(env.store) == (None, "private", "consent_declined")
+
+
+async def test_visibility_private_option_skips_model(env):
+    await add_public_target(env.store)
+    model = FakeModel()
+    env.bot.decision_model = model
+    interaction = make_interaction()
+    await env.run(interaction, visibility="private")
+
+    assert model.calls == []
+    assert consent_messages(interaction) == []
+    (url, _payload), = env.session.posts
+    assert url == f"https://api.github.com/repos/{PRIVATE_REPO}/issues"
+    assert FLAGGED_SENTENCE not in reply(interaction)
+    assert (await report_row(env.store))[1:] == ("private", "reporter_choice")
+
+
+async def test_security_label_forces_private(env):
+    await add_public_target(env.store)
+    model = FakeModel()
+    env.bot.decision_model = model
+    interaction = make_interaction()
+    await env.run(interaction, label="security")
+
+    assert model.calls == []
+    assert consent_messages(interaction) == []
+    (url, payload), = env.session.posts
+    assert url == f"https://api.github.com/repos/{PRIVATE_REPO}/issues"
+    assert "security" in payload["labels"]
+    assert FLAGGED_SENTENCE in reply(interaction)
+    assert (await report_row(env.store))[1:] == ("private", "security_label")
+
+
+async def test_screenshot_forces_private(env):
+    await add_public_target(env.store)
+    model = FakeModel()
+    env.bot.decision_model = model
+    shot = SimpleNamespace(
+        content_type="image/png", filename="shot.png", size=100,
+        url="https://cdn.discordapp.com/attachments/1/2/shot.png",
+        read=AsyncMock(return_value=b"png"),
+    )
+    interaction = make_interaction()
+    await env.run(interaction, screenshot=shot)
+
+    assert model.calls == []
+    assert consent_messages(interaction) == []
+    (url, _payload), = env.session.posts
+    assert url == f"https://api.github.com/repos/{PRIVATE_REPO}/issues"
+    assert FLAGGED_SENTENCE in reply(interaction)
+    assert (await report_row(env.store))[1:] == ("private", "has_attachment")
+
+
+async def test_flagged_report_reply(env):
+    await add_public_target(env.store)
+    probabilities = {name: 0.01 for name in REPORT_QUESTIONS}
+    probabilities["personal_data"] = 0.9
+    env.bot.decision_model = FakeModel(probabilities)
+    interaction = make_interaction()
+    await env.run(interaction)
+
+    assert consent_messages(interaction) == []
+    (url, _payload), = env.session.posts
+    assert url == f"https://api.github.com/repos/{PRIVATE_REPO}/issues"
+    text = reply(interaction)
+    assert FLAGGED_SENTENCE in text
+    assert "model_flagged" not in text
+    assert (await report_row(env.store))[1:] == ("private", "model_flagged")
+
+
+async def test_unsafe_private_repo_reply(env):
+    env.monkeypatch.setattr(
+        github_issues.aiohttp, "ClientSession", make_session(private_repo_is_private=False),
+    )
+    await add_public_target(env.store)
+    env.bot.decision_model = FakeModel()
+    interaction = make_interaction(consent="private")
+    await env.run(interaction)
+    text = reply(interaction)
+    assert "#1" in text and "could not be posted to GitHub" in text
+    assert (await report_row(env.store))[1:] == ("private", "private_repo_unsafe")
+
+
+async def test_category_not_filed_skips_consent_and_model(env):
+    await add_public_target(env.store, categories=["error"])
+    model = FakeModel()
+    env.bot.decision_model = model
+    interaction = make_interaction(consent="public")
+    await env.run(interaction, category="suggestion")
+
+    assert model.calls == []
+    assert consent_messages(interaction) == []
+    assert env.session.posts == []
+    assert reply(interaction) == f"✅ Created report #1 for **{PROJECT}**"
+    assert await report_row(env.store) == (None, None, None)
+
+
+async def test_public_note_does_not_name_reporter(env):
+    await add_public_target(env.store)
+    env.bot.decision_model = FakeModel()
+    interaction = make_interaction(consent="public")
+    await env.run(interaction)
+
+    text = note(interaction)
+    assert f"<@{USER_ID}>" not in text and "Alice" not in text
+    assert f"https://github.com/{PUBLIC_REPO}/issues/9" in text
+    kwargs = interaction.channel.send.await_args.kwargs
+    assert kwargs["suppress_embeds"] is False
+
+
+async def test_config_fallback_target_can_be_public(env):
+    env.bot.cfg = SimpleNamespace(github_issues=GitHubIssuesSettings(
+        enabled=True, repo=PUBLIC_REPO, create_for_categories=["error"],
+        public=True, private_repo=PRIVATE_REPO, public_max_probability=0.5,
+    ))
+    env.bot.github_issues = GitHubIssueClient(repo=PUBLIC_REPO)
+    # Above the default 0.2 but below this deployment's 0.5: still eligible.
+    env.bot.decision_model = FakeModel({name: 0.3 for name in REPORT_QUESTIONS})
+    interaction = make_interaction(consent="public")
+    await env.run(interaction)
+
+    assert len(consent_messages(interaction)) == 1
+    (url, _payload), = env.session.posts
+    assert url == f"https://api.github.com/repos/{PUBLIC_REPO}/issues"
+    assert (await report_row(env.store))[1:] == ("public", "consented")
+
+
+async def test_public_target_without_model_files_privately(env):
+    await add_public_target(env.store)
+    interaction = make_interaction(consent="public")
+    await env.run(interaction)
+    assert consent_messages(interaction) == []
+    (url, _payload), = env.session.posts
+    assert url == f"https://api.github.com/repos/{PRIVATE_REPO}/issues"
+    assert FLAGGED_SENTENCE in reply(interaction)
+    assert (await report_row(env.store))[1:] == ("private", "model_unavailable")
+
+
+# --- _report_target ------------------------------------------------------------
+
+
+@pytest.mark.parametrize("private_repo, expected", [
+    (PRIVATE_REPO, PRIVATE_REPO),
+    (f"  {PRIVATE_REPO}  ", PRIVATE_REPO),
+    ("", None),
+    ("   ", None),
+    (PUBLIC_REPO.upper(), None),
+])
+async def test_report_target_normalises_private_repo(env, private_repo, expected):
+    await env.store.add_report_repo(
+        guild_id=GUILD, name=PROJECT, repo=PUBLIC_REPO, categories=["error"],
+        public=True, private_repo=private_repo,
+    )
+    target = await env.bot._report_target(GUILD, PROJECT)
+    assert (target.repo, target.public, target.private_repo) == (PUBLIC_REPO, True, expected)
+
+    env.bot.cfg = SimpleNamespace(github_issues=GitHubIssuesSettings(
+        enabled=True, repo=PUBLIC_REPO, create_for_categories=["error"],
+        public=True, private_repo=private_repo,
+    ))
+    target = await env.bot._report_target(None, None)
+    assert (target.repo, target.public, target.private_repo) == (PUBLIC_REPO, True, expected)
+
+
+async def test_report_target_without_any_config(env):
+    target = await env.bot._report_target(GUILD, "Nope")
+    assert target.is_public is False and target.public is False

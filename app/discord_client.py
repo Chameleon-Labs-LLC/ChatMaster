@@ -69,6 +69,15 @@ from app.thinking_phrases import get_thinking_phrase, format_thinking_message
 from app.github_issues import GitHubIssueClient
 from app.report_caps import create_capped_issue, format_cap, get_report_caps, set_report_caps
 from app.report_assets import upload_report_asset
+from app.decision_model import DecisionModel, build_decision_model
+from app.report_consent import ReportConsentView, build_consent_message
+from app.report_filing import FilingResult, file_report_issue
+from app.report_visibility import (
+    ReportTarget,
+    build_public_body,
+    decide_report_visibility,
+    screening_text,
+)
 from app.report_notes import (
     PRIVATE_LINK_NOTE,
     format_public_report_note,
@@ -85,6 +94,18 @@ def _format_attachment_line(filename: str, discord_url: str, s3_uri: str | None)
     if s3_uri:
         line += f"Stored at: `{s3_uri}`\n"
     return line
+
+
+# Reasons a report went private because of what it contains (or how it was
+# sent). The reply never names the reason.
+_CONTENT_PRIVATE_REASONS = frozenset({
+    "security_label", "has_attachment", "from_dm", "secret_pattern",
+    "personal_pattern", "model_unavailable", "model_error", "model_flagged",
+    "bad_threshold",
+})
+REPORT_FILED_PRIVATELY_NOTE = (
+    "Your report was filed privately because it may contain personal or sensitive details."
+)
 
 
 from app.report_interview import (
@@ -811,6 +832,12 @@ class BBSBot(commands.Bot):
                 log.info("GitHub Issues client initialized (repo=%s)", cfg.github_issues.repo)
             else:
                 log.warning("GitHub Issues enabled but no token set (GITHUB_TOKEN_CL/GITHUB_TOKEN_PE/GITHUB_TOKEN) - issues won't be created")
+
+        # Decision model: may turn a public report private, never the reverse
+        self.decision_model: DecisionModel | None = build_decision_model(
+            getattr(cfg, "decision_model", None)
+        )
+        log.info("Decision model %s", "ready" if self.decision_model else "off")
 
         self.report_automation = getattr(cfg, "report_automation", None)
 
@@ -4864,12 +4891,17 @@ class BBSBot(commands.Bot):
             details="Describe the issue or suggestion",
             screenshot="Attach a screenshot (PNG, JPEG, GIF, WebP - max 10MB)",
             label="Optional label/priority (e.g., P1, bug, enhancement)",
+            visibility="Optional: for a public project, post publicly or file privately",
         )
         @app_commands.choices(
             category=[
                 app_commands.Choice(name="Error", value="error"),
                 app_commands.Choice(name="Suggestion", value="suggestion"),
                 app_commands.Choice(name="Other", value="other"),
+            ],
+            visibility=[
+                app_commands.Choice(name="Public", value="public"),
+                app_commands.Choice(name="Private", value="private"),
             ],
             label=[
                 app_commands.Choice(name="P0: Critical", value="P0: Critical"),
@@ -4880,6 +4912,7 @@ class BBSBot(commands.Bot):
                 app_commands.Choice(name="Enhancement", value="enhancement"),
                 app_commands.Choice(name="Documentation", value="documentation"),
                 app_commands.Choice(name="Question", value="question"),
+                app_commands.Choice(name="Security", value="security"),
             ],
         )
         @app_commands.autocomplete(project=_project_autocomplete)
@@ -4891,6 +4924,7 @@ class BBSBot(commands.Bot):
             details: str,
             screenshot: discord.Attachment | None = None,
             label: app_commands.Choice[str] | None = None,
+            visibility: app_commands.Choice[str] | None = None,
         ):
             cat = category.value
             extra_labels = [label.value] if label else None
@@ -5146,17 +5180,33 @@ class BBSBot(commands.Bot):
                     if ai_description and ai_description != "Screenshot attached":
                         issue_details += f"\n\n**AI Description:** {ai_description}"
 
-                if repo_config and cat in target_categories:
-                    # Use per-repo GitHub client
-                    repo_client = GitHubIssueClient(repo=target_repo)
-                    issue_client = repo_client
-                    if repo_client.is_configured:
-                        github_url, cap_notice = await create_capped_issue(
-                            self.storage,
-                            repo_client,
-                            guild_id=interaction.guild.id if interaction.guild else None,
-                            user_id=interaction.user.id,
-                            report_id=rid,
+                # Where the issue goes, and whether one is filed at all. A
+                # disabled project still files as it always has; a disabled
+                # public one files nothing, so it never asks or publishes.
+                target = await self._report_target(guild_id, project)
+                if repo_config:
+                    will_file = cat in target_categories and (repo_config[4] or not target.public)
+                else:
+                    # Fallback to legacy single-repo from config
+                    will_file = bool(
+                        self.github_issues and self.github_issues.is_configured
+                        and self.cfg.github_issues
+                        and cat in self.cfg.github_issues.create_for_categories
+                    )
+                filing: FilingResult | None = None
+                privacy_note: str | None = None
+                if will_file and GitHubIssueClient(repo=target.repo).is_configured:
+                    filing, privacy_note = await self._decide_and_file_report(
+                        interaction,
+                        target=target,
+                        report_id=rid,
+                        title=title.strip()[:200],
+                        details=details.strip(),
+                        category=cat,
+                        extra_labels=extra_labels,
+                        reporter_choice=visibility.value if visibility else None,
+                        has_attachment=screenshot is not None,
+                        private_issue_kwargs=dict(
                             title=title.strip()[:200],
                             body=issue_details,
                             category=cat,
@@ -5165,30 +5215,12 @@ class BBSBot(commands.Bot):
                             reporter_user_id=interaction.user.id,
                             server=interaction.guild.name if interaction.guild else "DM",
                             extra_labels=extra_labels,
-                        )
+                        ),
+                    )
+                    if filing is not None:
+                        github_url, cap_notice, issue_client = filing.url, filing.cap_notice, filing.client
                         if github_url:
                             await self.storage.update_report_github_url(rid, github_url)
-                elif (self.github_issues and self.github_issues.is_configured and
-                      self.cfg.github_issues and cat in self.cfg.github_issues.create_for_categories):
-                    # Fallback to legacy single-repo from config
-                    issue_client = self.github_issues
-                    github_url, cap_notice = await create_capped_issue(
-                        self.storage,
-                        self.github_issues,  # create_capped_issue copies it per call
-                        guild_id=interaction.guild.id if interaction.guild else None,
-                        user_id=interaction.user.id,
-                        report_id=rid,
-                        title=title.strip()[:200],
-                        body=issue_details,
-                        category=cat,
-                        reporter=reporter_full,
-                        reporter_display_name=reporter_name,
-                        reporter_user_id=interaction.user.id,
-                        server=interaction.guild.name if interaction.guild else "DM",
-                        extra_labels=extra_labels,
-                    )
-                    if github_url:
-                        await self.storage.update_report_github_url(rid, github_url)
 
                 # Send success message
                 msg = f"✅ Created report #{rid}"
@@ -5198,6 +5230,8 @@ class BBSBot(commands.Bot):
                     msg += f"\n🔗 GitHub issue: {github_url}"
                 if cap_notice:
                     msg += f"\n{cap_notice}"
+                if privacy_note:
+                    msg += f"\n{privacy_note}"
                 if screenshot_data:
                     msg += f"\n📸 Screenshot attached"
                     if ai_description and ai_description != "Screenshot attached":
@@ -5221,7 +5255,16 @@ class BBSBot(commands.Bot):
                     except discord.NotFound:
                         log.warning("Could not send report success message - webhook expired")
 
-                # Public note in the channel; link only for a public repo (#90, #48)
+                # Public note in the channel; link only for a public repo (#90, #48).
+                # A public filing never names the reporter; a private filing on a
+                # public target never shows its private link.
+                filed_publicly = filing is not None and filing.filed_in == "public"
+                if filed_publicly:
+                    note_is_public = True
+                elif target.public:
+                    note_is_public = False
+                else:
+                    note_is_public = bool(github_url) and await repo_is_public(issue_client)
                 await self._post_public_report_note(
                     interaction.channel,
                     interaction.user,
@@ -5230,7 +5273,8 @@ class BBSBot(commands.Bot):
                     title=title.strip()[:200],
                     report_id=rid,
                     github_url=github_url,
-                    is_public=bool(github_url) and await repo_is_public(issue_client),
+                    is_public=note_is_public,
+                    name_reporter=not filed_publicly,
                 )
             else:
                 # Support existing and add optional comment
@@ -18923,6 +18967,147 @@ class BBSBot(commands.Bot):
         except Exception:
             log.exception("Failed to relay report start for draft %s", draft["id"])
 
+    async def _report_target(self, guild_id: int | None, project: str | None) -> ReportTarget:
+        """Where a report for ``project`` goes: the guild's report_repos row,
+        otherwise the github_issues config. A private repository that is blank
+        or names the main repository counts as none."""
+        def _target(repo: str, public: bool, private_repo: str | None) -> ReportTarget:
+            private_repo = (private_repo or "").strip()
+            if not private_repo or private_repo.lower() == (repo or "").strip().lower():
+                private_repo = None
+            return ReportTarget(repo=repo, public=bool(public), private_repo=private_repo)
+
+        if guild_id and project:
+            row = await self.storage.get_report_repo(guild_id, project)
+            if row:
+                public, private_repo = await self.storage.get_report_repo_visibility(guild_id, row[1])
+                return _target(row[2], public, private_repo)
+        gi = getattr(self.cfg, "github_issues", None)
+        if gi:
+            return _target(gi.repo, gi.public, gi.private_repo)
+        return ReportTarget(repo="", public=False, private_repo=None)
+
+    async def _ask_report_consent(
+        self,
+        interaction: discord.Interaction,
+        *,
+        report_id: int,
+        title: str,
+        category: str,
+        public_body: str,
+    ) -> str:
+        """Show the reporter the public text and wait for their choice:
+        "public", "private", "cancel" or "timeout". A failed send is "timeout"."""
+        text, file = build_consent_message(
+            title=title, category=category.capitalize(), public_body=public_body,
+        )
+        view = ReportConsentView(owner_id=interaction.user.id, timeout=300)
+        send_kwargs: dict = {
+            "view": view,
+            "ephemeral": True,
+            "wait": True,
+            "allowed_mentions": discord.AllowedMentions.none(),
+        }
+        if file is not None:
+            send_kwargs["file"] = file
+        try:
+            message = await interaction.followup.send(_sanitize(text), **send_kwargs)
+        except Exception:
+            log.warning("Could not send the consent message for report %s", report_id, exc_info=True)
+            view.stop()
+            return "timeout"
+        try:
+            choice = await asyncio.wait_for(view.wait_for_choice(), timeout=330)
+        except (asyncio.TimeoutError, TimeoutError):
+            choice = "timeout"
+        if choice == "timeout":
+            view.stop()
+            try:
+                await message.edit(view=None)
+            except Exception:
+                log.warning("Could not remove the consent buttons for report %s", report_id, exc_info=True)
+        return choice
+
+    async def _decide_and_file_report(
+        self,
+        interaction: discord.Interaction,
+        *,
+        target: ReportTarget,
+        report_id: int,
+        title: str,
+        details: str,
+        category: str,
+        extra_labels: list[str] | None,
+        reporter_choice: str | None,
+        has_attachment: bool,
+        private_issue_kwargs: dict,
+    ) -> tuple[FilingResult | None, str | None]:
+        """Decide where a /report project issue goes, ask the reporter when it
+        may be public, and file it.
+
+        Returns the filing (None when the reporter did not consent) and a line
+        for the reporter's reply, or None when the reply needs nothing extra.
+        """
+        gi = getattr(self.cfg, "github_issues", None)
+        decision = await decide_report_visibility(
+            target=target,
+            text=screening_text(title, details),
+            reporter_choice=reporter_choice,
+            labels=extra_labels or [],
+            has_attachment=has_attachment,
+            from_dm=interaction.guild is None,
+            from_thread=False,
+            can_ask_consent=True,
+            decision_model=self.decision_model,
+            max_probability=gi.public_max_probability if gi else 0.2,
+        )
+        visibility, reason = decision.visibility, decision.reason
+        public_body = build_public_body(report_id=report_id, category=category, details=details)
+        if visibility == "public":
+            choice = await self._ask_report_consent(
+                interaction, report_id=report_id, title=title, category=category,
+                public_body=public_body,
+            )
+            if choice == "public":
+                reason = "consented"
+            elif choice == "private":
+                visibility, reason = "private", "reporter_choice"
+            else:
+                log.info(
+                    "Report %s visibility decision: not filed (consent_declined), probabilities=%s",
+                    report_id, decision.probabilities,
+                )
+                try:
+                    await self.storage.set_report_visibility(report_id, "private", "consent_declined")
+                except Exception:
+                    log.exception("Could not record visibility for report %s", report_id)
+                return None, f"Report #{report_id} was saved here and not posted to GitHub."
+
+        log.info(
+            "Report %s visibility decision: %s (%s), probabilities=%s",
+            report_id, visibility, reason, decision.probabilities,
+        )
+        filing = await file_report_issue(
+            self.storage,
+            target=target,
+            visibility=visibility,
+            reason=reason,
+            guild_id=interaction.guild.id if interaction.guild else None,
+            user_id=interaction.user.id,
+            report_id=report_id,
+            private_issue_kwargs=private_issue_kwargs,
+            public_title=title,
+            public_body=public_body,
+            category=category,
+            extra_labels=extra_labels,
+        )
+        if filing.filed_in == "none" and filing.client is None:
+            # The private repository is missing or not verified private.
+            return filing, f"Report #{report_id} was saved here but could not be posted to GitHub."
+        if reason in _CONTENT_PRIVATE_REASONS:
+            return filing, REPORT_FILED_PRIVATELY_NOTE
+        return filing, None
+
     async def _post_public_report_note(
         self,
         channel,
@@ -18934,6 +19119,7 @@ class BBSBot(commands.Bot):
         report_id: int | None = None,
         github_url: str | None = None,
         is_public: bool = False,
+        name_reporter: bool = True,
     ) -> None:
         """Tell the channel a report was filed (issues #90, #48).
 
@@ -18954,6 +19140,7 @@ class BBSBot(commands.Bot):
                 report_id=report_id,
                 github_url=github_url,
                 repo_is_public=is_public,
+                name_reporter=name_reporter,
             )
             await channel.send(
                 _sanitize(note),
