@@ -1187,3 +1187,62 @@ async def test_interview_private_filing_keeps_the_full_title(env):
 
     assert env.issue_calls == [(PRIVATE_REPO, private_issue_kwargs(draft))]
     assert env.issue_calls[0][1]["title"] == LONG_TITLE
+
+
+# --- third council pass: thread drafts made before the from_thread flag ------
+
+
+async def _set_from_thread(store, draft_id, value):
+    async with store.get_connection() as db:
+        await db.execute("UPDATE report_drafts SET from_thread = ? WHERE id = ?", (value, draft_id))
+        await db.commit()
+
+
+async def test_old_thread_draft_with_flag_zero_files_privately(env):
+    """A /report from-thread draft stored with 0 by an earlier build: its
+    contributors still mark it as from a thread."""
+    await add_target(env.store, public=True)
+    model = FakeModel()
+    env.bot.decision_model = model
+    draft = await convert_thread(env, contributors=True)
+    await _set_from_thread(env.store, draft["id"], 0)
+    draft = await env.store.get_report_draft(draft["id"])
+    assert draft["from_thread"] is False and draft["contributors"]
+    interaction = make_interaction(consent="public")
+    await press_preview_submit(env, draft, interaction)
+
+    assert model.calls == [] and consent_messages(interaction) == []
+    (url, _), = env.session.posts
+    assert url == f"https://api.github.com/repos/{PRIVATE_REPO}/issues"
+    assert await report_rows(env.store) == [(1, PRIVATE_URL, "private", "thread_source")]
+
+
+async def test_draft_of_unknown_origin_files_privately(env):
+    """A draft made before the column (NULL, no contributors) may be a thread
+    draft: it is never public."""
+    await add_target(env.store, public=True)
+    model = FakeModel()
+    env.bot.decision_model = model
+    draft = await make_draft(env.store)
+    await _set_from_thread(env.store, draft["id"], None)
+    draft = await env.store.get_report_draft(draft["id"])
+    assert draft["from_thread"] is True
+    interaction = make_interaction(consent="public")
+    await press_preview_submit(env, draft, interaction)
+
+    assert model.calls == [] and consent_messages(interaction) == []
+    assert await report_rows(env.store) == [(1, PRIVATE_URL, "private", "thread_source")]
+
+
+async def test_new_ordinary_draft_can_still_be_public(env):
+    await add_target(env.store, public=True)
+    env.bot.decision_model = FakeModel()
+    draft = await make_draft(env.store)
+    assert draft["from_thread"] is False
+    interaction = make_interaction(consent="public")
+    await press_preview_submit(env, draft, interaction)
+
+    assert len(consent_messages(interaction)) == 1
+    (url, _), = env.session.posts
+    assert url == f"https://api.github.com/repos/{PUBLIC_REPO}/issues"
+    assert (await report_rows(env.store))[0][2:] == ("public", "consented")

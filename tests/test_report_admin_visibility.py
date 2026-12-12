@@ -774,3 +774,53 @@ async def test_by_other_user_still_uses_the_body_search_only(env):
                           url=f"https://github.com/{PUBLIC_REPO}/issues/2")
     interaction = await run_list(env, by=str(OTHER_USER_ID))
     assert listed_numbers(interaction) == [5]
+
+
+# --- third council pass: raw config types -------------------------------------
+
+
+def _bot_from_yaml(tmp_path, extra: str):
+    from app.config import AppConfig
+    from app.discord_client import BBSBot
+    from tests.test_config import _MINIMAL
+
+    cfg_path = tmp_path / "cfg.yaml"
+    cfg_path.write_text(
+        _MINIMAL + f"\ngithub_issues:\n  enabled: true\n  repo: {PUBLIC_REPO}\n" + extra,
+        encoding="utf-8",
+    )
+    bot = object.__new__(BBSBot)
+    bot.cfg = SimpleNamespace(github_issues=AppConfig.load(str(cfg_path)).github_issues)
+    bot.decision_model = SimpleNamespace(is_configured=True)
+    return bot
+
+
+@pytest.mark.parametrize("extra, reason", [
+    ("  private_repo: false\n", "private_repo_invalid"),
+    ("  private_repo: 0\n", "private_repo_invalid"),
+    ("  private_repo: []\n", "private_repo_invalid"),
+    ("  private_repo: {}\n", "private_repo_invalid"),
+    ('  public: "false"\n', "public_flag_invalid"),
+    ("  public: 1\n", "public_flag_invalid"),
+    ('  public: "yes"\n', "public_flag_invalid"),
+])
+async def test_startup_error_and_blocked_target_for_raw_config_types(env, tmp_path, caplog, extra, reason):
+    bot = _bot_from_yaml(tmp_path, extra)
+    with caplog.at_level(logging.INFO, logger="discord"):
+        bot._log_report_target_config()
+        await bot._verify_config_private_repo()
+    errors = _records(caplog, logging.ERROR)
+    assert len(errors) == 1
+    message = errors[0].getMessage()
+    assert PUBLIC_REPO in message and "saved and not posted" in message
+    assert bot._config_report_target().blocked == reason
+    assert env.gh.gets == []
+
+
+async def test_startup_quiet_for_absent_or_null_config_values(tmp_path, caplog):
+    bot = _bot_from_yaml(tmp_path, "  public: null\n  private_repo: null\n")
+    with caplog.at_level(logging.INFO, logger="discord"):
+        bot._log_report_target_config()
+    assert _records(caplog, logging.ERROR) == [] and _records(caplog, logging.WARNING) == []
+    target = bot._config_report_target()
+    assert (target.public, target.private_repo, target.blocked) == (False, None, None)

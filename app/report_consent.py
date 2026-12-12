@@ -40,9 +40,11 @@ def _neutralise_fences(text: str) -> str:
 def public_report_title(title: str | None) -> str:
     """The one-line title a public issue carries: line breaks become spaces,
     surrogates are dropped, and it is capped at the length the consent
-    message shows in full, so the reporter sees exactly what is posted."""
+    message shows in full, so the reporter sees exactly what is posted. A
+    title that is empty once normalised (only spaces or line breaks) is
+    "Untitled Report"."""
     text = _strip_surrogates(title or "").replace("\r", " ").replace("\n", " ").strip()
-    return text[:_MAX_TITLE_CHARS].rstrip()
+    return text[:_MAX_TITLE_CHARS].rstrip() or "Untitled Report"
 
 
 def build_consent_message(

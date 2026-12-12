@@ -162,14 +162,25 @@ def _public_target_note(private_repo: str | None) -> str:
 _NOT_POSTED_NOTE = "was saved here and not posted to GitHub."
 
 
-def _normalised_report_target(repo: str, public: bool, private_repo: str | None) -> ReportTarget:
+def _normalised_report_target(repo: str, public: object, private_repo: object) -> ReportTarget:
     """A report target from stored or configured values.
 
     A blank private repository is absent (None): with ``public`` off that is
     the legacy target. A non-blank one that is not owner/name shaped, or that
     names the main repository (ignoring case), is unusable: the target is
     blocked (``private_repo_invalid``) and files nothing on GitHub, never the
-    legacy target."""
+    legacy target.
+
+    Values of the wrong type are never converted: a ``private_repo`` that is
+    not a string (or None) blocks the target (``private_repo_invalid``), and
+    a ``public`` that is not a bool, 0, 1 or None blocks it
+    (``public_flag_invalid``)."""
+    if private_repo is not None and not isinstance(private_repo, str):
+        return ReportTarget(repo=repo, public=False, private_repo=None, blocked="private_repo_invalid")
+    if public is None:
+        public = False
+    elif not isinstance(public, bool) and not (type(public) is int and public in (0, 1)):
+        return ReportTarget(repo=repo, public=False, private_repo=None, blocked="public_flag_invalid")
     given = (private_repo or "").strip()
     if not given:
         return ReportTarget(repo=repo, public=bool(public), private_repo=None)
@@ -178,6 +189,16 @@ def _normalised_report_target(repo: str, public: bool, private_repo: str | None)
             repo=repo, public=bool(public), private_repo=None, blocked="private_repo_invalid",
         )
     return ReportTarget(repo=repo, public=bool(public), private_repo=given)
+
+
+def _config_target_from_settings(gi) -> ReportTarget:
+    """The report target the github_issues config describes. A setting the
+    YAML gave with the wrong type blocks it (see ``GitHubIssuesSettings``)."""
+    if getattr(gi, "private_repo_invalid", False):
+        return ReportTarget(repo=gi.repo, public=False, private_repo=None, blocked="private_repo_invalid")
+    if getattr(gi, "public_invalid", False):
+        return ReportTarget(repo=gi.repo, public=False, private_repo=None, blocked="public_flag_invalid")
+    return _normalised_report_target(gi.repo, gi.public, gi.private_repo)
 
 
 def _report_target_fileable(target: ReportTarget | None) -> bool:
@@ -19267,12 +19288,18 @@ class BBSBot(commands.Bot):
         used, to notice that the row is gone. The target itself is always
         read fresh (``_resolve_report_target``). When the row is gone the
         target is blocked (``target_changed``) and files nothing on GitHub."""
-        target, _enabled = await self._resolve_report_target(
+        target, enabled = await self._resolve_report_target(
             guild_id, project, started_repo=row[2] if row else None,
         )
         if target is None:
             return ReportTarget(
                 repo=row[2] if row else "", public=True, private_repo=None, blocked="target_changed",
+            )
+        if target.public and not enabled:
+            # The policy came from a disabled project marked public: as on
+            # the /report project path, nothing is asked or filed.
+            return ReportTarget(
+                repo=target.repo, public=False, private_repo=None, blocked="target_disabled",
             )
         return target
 
@@ -19286,7 +19313,11 @@ class BBSBot(commands.Bot):
     ) -> tuple[ReportTarget | None, bool]:
         """The effective target for a report, from one current read of every
         report target of the guild: ``(target, enabled)``. A None target
-        files nothing on GitHub. ``enabled`` is the project row's flag (True for the config).
+        files nothing on GitHub. ``enabled`` is False when the project's row
+        is disabled or the policy adopted for the repository (see
+        ``_binding_report_target``) comes from a disabled row; True otherwise
+        (the config counts as enabled). A disabled target marked public files
+        nothing.
 
         With ``category`` (the /report project path) the project's row files
         the report when it lists the category, otherwise the github_issues
@@ -19303,6 +19334,12 @@ class BBSBot(commands.Bot):
         policy of every target of this guild (and the config) naming that
         same repository, all from the same snapshot: a configured private
         repository is binding for full reports.
+
+        The config fallback needs no GitHub token of its own here: the
+        target is resolved first, and only the legacy target needs the main
+        repository's token (``_report_target_fileable``). A private-only or
+        public target is checked by ``file_report_issue`` against the
+        repository it would actually use.
 
         A report that falls back to the config (a DM, or a server with no
         target of its own for it) never inherits another server's private
@@ -19328,19 +19365,18 @@ class BBSBot(commands.Bot):
                     project, guild_id,
                 )
             if category is None or category in categories:
-                target = self._binding_report_target(
+                target, adopted_enabled = self._binding_report_target(
                     _normalised_report_target(repo, public, private_repo),
                     rows=rows, from_row=True, prefer=project,
                 )
                 if target.is_public:
                     self._warn_public_target_without_model(guild_id, project)
-                return target, enabled
+                return target, bool(enabled) and adopted_enabled
         if category is not None:
             gi = getattr(self.cfg, "github_issues", None)
-            client = getattr(self, "github_issues", None)
-            if not (client and client.is_configured and gi and category in gi.create_for_categories):
+            if not (gi and category in (gi.create_for_categories or [])):
                 return None, True
-        target = self._binding_report_target(
+        target, adopted_enabled = self._binding_report_target(
             self._config_report_target(), rows=rows, from_row=False, prefer=project,
         )
         if target.is_legacy and await self.storage.report_repo_protected_anywhere(target.repo):
@@ -19348,7 +19384,7 @@ class BBSBot(commands.Bot):
                 repo=target.repo, public=False, private_repo=None,
                 blocked="target_protected_elsewhere",
             )
-        return target, True
+        return target, adopted_enabled
 
     def _binding_report_target(
         self,
@@ -19357,8 +19393,10 @@ class BBSBot(commands.Bot):
         rows: list[tuple],
         from_row: bool,
         prefer: str | None,
-    ) -> ReportTarget:
-        """``target`` under the policy that binds its repository.
+    ) -> tuple[ReportTarget, bool]:
+        """``target`` under the policy that binds its repository, with the
+        ``enabled`` flag of the row that policy came from (True for
+        ``target`` itself and for the config): ``(target, enabled)``.
 
         ``rows`` is this guild's snapshot from ``list_report_target_rows``.
         A blocked ``target`` stays blocked. Otherwise every policy naming the
@@ -19371,32 +19409,36 @@ class BBSBot(commands.Bot):
         blocked one wins, then the first marked public (both file nothing).
         Otherwise ``target`` stands. A deployment that sets no ``public`` and
         no ``private_repo`` anywhere gets ``target`` unchanged.
+
+        Adopting a disabled row's policy carries its ``enabled`` False, so a
+        disabled project marked public never allows a public post through
+        another project or the config fallback.
         """
         if target.blocked:
-            return target
+            return target, True
         key = (target.repo or "").strip().lower()
         if not key:
-            return target
-        candidates: list[ReportTarget] = [target] if from_row else []
+            return target, True
+        candidates: list[tuple[ReportTarget, bool]] = [(target, True)] if from_row else []
         same = [r for r in rows if (r[1] or "").strip().lower() == key]
         same.sort(key=lambda r: r[0] != prefer)  # stable: by name otherwise
         candidates += [
-            _normalised_report_target(repo, public, private_repo)
-            for _name, repo, _enabled, _categories, public, private_repo in same
+            (_normalised_report_target(repo, public, private_repo), bool(enabled))
+            for _name, repo, enabled, _categories, public, private_repo in same
         ]
         gi = getattr(self.cfg, "github_issues", None)
         if gi and (gi.repo or "").strip().lower() == key:
-            candidates.append(_normalised_report_target(gi.repo, gi.public, gi.private_repo))
+            candidates.append((_config_target_from_settings(gi), True))
         for candidate in candidates:
-            if candidate.private_repo:
+            if candidate[0].private_repo:
                 return candidate
         for candidate in candidates:
-            if candidate.blocked:
+            if candidate[0].blocked:
                 return candidate
         for candidate in candidates:
-            if candidate.public:
+            if candidate[0].public:
                 return candidate
-        return target
+        return target, True
 
 
     def _report_target_resolver(
@@ -19580,7 +19622,14 @@ class BBSBot(commands.Bot):
                 "reports to a public target are filed privately until it is fixed",
                 threshold,
             )
-        target = _normalised_report_target(gi.repo, gi.public, gi.private_repo)
+        target = _config_target_from_settings(gi)
+        if target.blocked == "public_flag_invalid":
+            log.error(
+                "github_issues.public for %s is not true or false; reports to it will be saved "
+                "and not posted to GitHub until this is fixed",
+                gi.repo,
+            )
+            return
         if target.blocked == "private_repo_invalid":
             # Checked whatever github_issues.public says: a private repository
             # that is set is binding, and an unusable one files nothing.
@@ -19615,7 +19664,7 @@ class BBSBot(commands.Bot):
                 return
             # Whatever github_issues.public says: a usable private repository,
             # once set, is binding for full reports.
-            target = _normalised_report_target(gi.repo, gi.public, gi.private_repo)
+            target = _config_target_from_settings(gi)
             if not target.private_repo:
                 return  # none set, or unusable (logged as an error at startup)
             client = GitHubIssueClient(repo=target.private_repo)
@@ -19650,7 +19699,7 @@ class BBSBot(commands.Bot):
         """The legacy single-repository target from the github_issues config."""
         gi = getattr(self.cfg, "github_issues", None)
         if gi:
-            return _normalised_report_target(gi.repo, gi.public, gi.private_repo)
+            return _config_target_from_settings(gi)
         return ReportTarget(repo="", public=False, private_repo=None)
 
     async def _set_report_visibility_safely(self, report_id: int, visibility: str, reason: str) -> None:
@@ -20287,8 +20336,15 @@ class BBSBot(commands.Bot):
     @staticmethod
     def _interview_draft_flags(draft: dict, stored: dict | None) -> tuple[bool, bool]:
         """``(from_thread, has_attachment)`` for an interview draft, from this
-        copy and the stored one (this copy may predate either)."""
-        from_thread = bool(draft.get("from_thread")) or bool(stored and stored.get("from_thread"))
+        copy and the stored one (this copy may predate either).
+
+        A draft with contributors is from a thread even when its flag says
+        otherwise: only /report from-thread writes contributors, and drafts it
+        made before the flag existed may carry 0."""
+        from_thread = (
+            bool(draft.get("from_thread")) or bool(stored and stored.get("from_thread"))
+            or bool(draft.get("contributors")) or bool(stored and stored.get("contributors"))
+        )
         has_attachment = bool(draft.get("attachments")) or bool(stored and stored.get("attachments"))
         return from_thread, has_attachment
 

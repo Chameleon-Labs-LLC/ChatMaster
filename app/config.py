@@ -18,6 +18,28 @@ def _probability_or_nan(value: object) -> float:
     except (OverflowError, ValueError):
         return float("nan")
 
+
+def _strict_bool(value: object) -> tuple[bool, bool]:
+    """``(value, invalid)`` for a YAML flag that must be true or false.
+    Absent or null is False. Any other type (the string "false", 1, a list)
+    is invalid, never converted: ``bool("false")`` is True."""
+    if value is None:
+        return False, False
+    if isinstance(value, bool):
+        return value, False
+    return False, True
+
+
+def _strict_text(value: object) -> tuple[str, bool]:
+    """``(value, invalid)`` for a YAML setting that must be a string. Absent
+    or null is "". Any other type (false, 0, a list, a mapping) is invalid,
+    never converted: ``str(False or "")`` would read as "not set"."""
+    if value is None:
+        return "", False
+    if isinstance(value, str):
+        return value, False
+    return "", True
+
 @dataclass
 class BotCommandBridgeSettings:
     enabled: bool
@@ -233,6 +255,11 @@ class GitHubIssuesSettings:
     public: bool = False  # the configured repo is public: file redacted issues
     private_repo: str = ""  # owner/repo that receives the full report
     public_max_probability: float = 0.2  # decision model: highest "sensitive" odds allowed in public
+    # The YAML gave a value of the wrong type (``public`` not true/false,
+    # ``private_repo`` not a string). Reports to this target are then saved
+    # and not posted to GitHub: a wrong type never reads as "not set".
+    public_invalid: bool = False
+    private_repo_invalid: bool = False
 
 @dataclass
 class DecisionModelSettings:
@@ -410,13 +437,17 @@ class AppConfig:
         gi = data.get("github_issues", {})
         github_issues = None
         if gi and gi.get("enabled", False):
+            public, public_invalid = _strict_bool(gi.get("public"))
+            private_repo, private_repo_invalid = _strict_text(gi.get("private_repo"))
             github_issues = GitHubIssuesSettings(
                 enabled=True,
                 repo=str(gi.get("repo", "")),
                 create_for_categories=gi.get("create_for_categories", ["error"]),
-                public=bool(gi.get("public", False)),
-                private_repo=str(gi.get("private_repo", "") or ""),
+                public=public,
+                private_repo=private_repo,
                 public_max_probability=_probability_or_nan(gi.get("public_max_probability", 0.2)),
+                public_invalid=public_invalid,
+                private_repo_invalid=private_repo_invalid,
             )
 
         # Parse decision model settings if present (API key comes from env only)

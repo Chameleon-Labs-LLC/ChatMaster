@@ -115,6 +115,8 @@ class TestReportVisibility:
                     VALUES ('1', 'CM', 'o/r', '[]', 'x');
                 INSERT INTO report_drafts(guild_id, user_id, created_at, updated_at)
                     VALUES ('1', '2', 'x', 'x');
+                INSERT INTO report_drafts(guild_id, user_id, contributors, created_at, updated_at)
+                    VALUES ('9', '2', '[{"display_name": "Bob"}]', 'x', 'x');
                 """
             )
             await db.commit()
@@ -132,8 +134,15 @@ class TestReportVisibility:
                 assert await cur.fetchone() == (0, None)
             async with db.execute("SELECT visibility, visibility_reason FROM reports") as cur:
                 assert await cur.fetchone() == (None, None)
-            async with db.execute("SELECT from_thread FROM report_drafts") as cur:
-                assert await cur.fetchone() == (0,)
+            # Origin unknown for the plain old draft (NULL, read as from a
+            # thread); the one with contributors came from /report from-thread.
+            async with db.execute("SELECT from_thread FROM report_drafts ORDER BY id") as cur:
+                assert await cur.fetchall() == [(None,), (1,)]
+        assert (await s.get_report_draft(1))["from_thread"] is True
+        assert (await s.get_report_draft(2))["from_thread"] is True
+        new_id = await s.create_report_draft(guild_id=1, user_id=2)
+        assert (await s.get_report_draft(new_id))["from_thread"] is False
+        await s.close_all_connections()
 
     @pytest.mark.asyncio
     async def test_migrations_are_idempotent(self, tmp_path):
@@ -178,6 +187,35 @@ class TestReportVisibility:
             ("Plain", "o/r", True, ["error", "suggestion"], False, None),
         ]
         assert await storage.list_report_target_rows(3) == []  # guild-scoped
+
+    @pytest.mark.asyncio
+    async def test_list_report_target_rows_never_converts_wrongly_typed_values(self, storage):
+        await storage.add_report_repo(guild_id=1, name="A", repo="o/a")
+        await storage.add_report_repo(guild_id=1, name="B", repo="o/b")
+        async with storage.get_connection() as db:
+            await db.execute("UPDATE report_repos SET private_repo = ? WHERE name = 'A'", (b"o/p",))
+            await db.execute("UPDATE report_repos SET public = 'false' WHERE name = 'B'")
+            await db.commit()
+        rows = {r[0]: r for r in await storage.list_report_target_rows(1)}
+        assert rows["A"][5] == b"o/p" and rows["A"][4] is False
+        assert rows["B"][4] == "false" and rows["B"][5] is None
+        assert await storage.report_repo_protected_anywhere("o/b") is True
+
+    @pytest.mark.asyncio
+    async def test_from_thread_backfill_is_idempotent_and_per_row(self, storage):
+        thread_id = await storage.create_report_draft(guild_id=1, user_id=2)
+        plain_id = await storage.create_report_draft(guild_id=1, user_id=2)
+        async with storage.get_connection() as db:
+            await db.execute(
+                "UPDATE report_drafts SET contributors = '[{\"display_name\": \"Bob\"}]' WHERE id = ?",
+                (thread_id,),
+            )
+            await db.commit()
+        for _ in range(2):
+            async with storage.get_connection() as db:
+                await storage._migrate_report_drafts_from_thread(db)
+            assert (await storage.get_report_draft(thread_id))["from_thread"] is True
+            assert (await storage.get_report_draft(plain_id))["from_thread"] is False
 
     @pytest.mark.asyncio
     async def test_report_repo_protected_anywhere_answers_only_yes_or_no(self, storage):

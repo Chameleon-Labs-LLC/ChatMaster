@@ -373,3 +373,51 @@ def test_github_issues_private_repo_parsed(tmp_path):
     )
     gi = AppConfig.load(str(cfg_path)).github_issues
     assert gi.private_repo == "o/priv"
+
+
+# --- third council pass: raw types of private_repo and public ----------------
+
+
+def _gi_with(tmp_path, extra: str):
+    cfg_path = tmp_path / "cfg.yaml"
+    cfg_path.write_text(
+        _MINIMAL + "\ngithub_issues:\n  enabled: true\n  repo: o/r\n" + extra, encoding="utf-8",
+    )
+    return AppConfig.load(str(cfg_path)).github_issues
+
+
+@pytest.mark.parametrize("raw", ["false", "true", "0", "1", "[]", "{}", "[o/p]", "{a: b}", "1.5"])
+def test_github_issues_non_string_private_repo_is_invalid(tmp_path, raw):
+    gi = _gi_with(tmp_path, f"  private_repo: {raw}\n")
+    assert gi.private_repo_invalid is True
+    assert gi.private_repo == ""
+
+
+@pytest.mark.parametrize("extra, value", [
+    ("", ""),
+    ("  private_repo: null\n", ""),
+    ("  private_repo: ''\n", ""),
+    ("  private_repo: '   '\n", "   "),
+    ("  private_repo: o/p\n", "o/p"),
+    ("  private_repo: 'not a repo'\n", "not a repo"),  # a string: validated later
+])
+def test_github_issues_string_or_absent_private_repo_is_kept(tmp_path, extra, value):
+    gi = _gi_with(tmp_path, extra)
+    assert gi.private_repo_invalid is False
+    assert gi.private_repo == value
+
+
+@pytest.mark.parametrize("raw", ['"false"', '"true"', "1", "0", '"yes"', "[]", "{}"])
+def test_github_issues_non_bool_public_is_invalid(tmp_path, raw):
+    gi = _gi_with(tmp_path, f"  public: {raw}\n")
+    assert gi.public_invalid is True
+    assert gi.public is False
+
+
+@pytest.mark.parametrize("extra, value", [
+    ("", False), ("  public: null\n", False), ("  public: false\n", False), ("  public: true\n", True),
+])
+def test_github_issues_bool_or_absent_public_is_kept(tmp_path, extra, value):
+    gi = _gi_with(tmp_path, extra)
+    assert gi.public_invalid is False
+    assert gi.public is value

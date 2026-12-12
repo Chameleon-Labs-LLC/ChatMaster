@@ -5,6 +5,7 @@ from app.report_consent import (
     DISCORD_MESSAGE_LIMIT,
     ReportConsentView,
     build_consent_message,
+    public_report_title,
 )
 
 WARNING = "This report will be posted PUBLICLY on GitHub, where anyone can read it."
@@ -109,3 +110,13 @@ async def test_buttons_disabled_after_choice():
 async def test_button_order_and_labels():
     view = ReportConsentView(owner_id=1)
     assert [c.label for c in view.children] == ["Post publicly", "File privately", "Cancel"]
+
+
+def test_public_report_title_is_one_capped_line():
+    assert public_report_title("a\nb\r\nc") == "a b  c"
+    assert public_report_title("x" * 250) == "x" * 200
+
+
+def test_public_report_title_blank_after_normalising_is_untitled():
+    for blank in (None, "", "   ", "\n", " \r\n \n "):
+        assert public_report_title(blank) == "Untitled Report"

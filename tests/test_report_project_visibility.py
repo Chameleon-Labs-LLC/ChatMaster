@@ -1287,3 +1287,175 @@ async def test_server_falling_back_to_a_repo_another_server_protected_files_noth
     assert env.session.posts == [] and env.session.gets == []
     assert reply(interaction) == f"✅ Created report #1\n{NOT_POSTED}"
     assert await report_row(env.store) == (None, "private", "target_protected_elsewhere")
+
+
+# --- third council pass -------------------------------------------------------
+
+CONFIG_PRIVATE = "Org/ConfigPrivate"
+
+
+def config_private_url() -> str:
+    return f"https://api.github.com/repos/{CONFIG_PRIVATE}/issues"
+
+
+# H: the config fallback is resolved before any main-repository token check.
+
+
+async def test_dm_fallback_files_to_config_private_repo_without_main_token(env):
+    tokens_for(env, CONFIG_PRIVATE)
+    use_config(env, legacy_config(private_repo=CONFIG_PRIVATE))
+    interaction = in_dm(make_interaction())
+    await env.run(interaction)
+
+    (url, payload), = env.session.posts
+    assert url == config_private_url()
+    assert payload["body"] == dm_body()
+    assert posts_to(env, LEGACY_REPO) == []
+
+
+async def test_server_without_rows_files_to_config_private_repo_without_main_token(env):
+    tokens_for(env, CONFIG_PRIVATE)
+    use_config(env, legacy_config(private_repo=CONFIG_PRIVATE))
+    interaction = make_interaction()
+    await env.run(interaction)
+
+    (url, payload), = env.session.posts
+    assert url == config_private_url()
+    assert payload["body"] == private_body()
+    assert posts_to(env, LEGACY_REPO) == []
+
+
+async def test_excluded_category_fallback_files_to_config_private_repo_without_main_token(env):
+    await env.store.add_report_repo(
+        guild_id=GUILD, name=PROJECT, repo=PRIVATE_REPO, categories=["suggestion"],
+    )
+    tokens_for(env, CONFIG_PRIVATE)
+    use_config(env, legacy_config(private_repo=CONFIG_PRIVATE))
+    interaction = make_interaction()
+    await env.run(interaction)
+
+    (url, payload), = env.session.posts
+    assert url == config_private_url()
+    assert payload["body"] == private_body()
+    assert posts_to(env, LEGACY_REPO) == [] and posts_to(env, PRIVATE_REPO) == []
+
+
+async def test_public_config_without_main_token_records_why_and_says_not_posted(env):
+    tokens_for(env, PRIVATE_REPO)
+    use_config(env, legacy_config(public=True, private_repo=PRIVATE_REPO))
+    env.bot.decision_model = FakeModel()
+    interaction = make_interaction(consent="public")
+    await env.run(interaction)
+
+    assert len(consent_messages(interaction)) == 1
+    assert env.session.posts == []
+    assert reply(interaction) == f"✅ Created report #1\n{NOT_POSTED}"
+    assert await report_row(env.store) == (None, "private", "repo_token_missing")
+
+
+async def test_invalid_config_without_main_token_records_why_and_says_not_posted(env):
+    tokens_for(env)
+    use_config(env, legacy_config(private_repo="not-a-repo"))
+    interaction = make_interaction()
+    await env.run(interaction)
+
+    assert env.session.posts == [] and env.session.gets == []
+    assert reply(interaction) == f"✅ Created report #1\n{NOT_POSTED}"
+    assert await report_row(env.store) == (None, "private", "private_repo_invalid")
+
+
+async def test_legacy_config_without_main_token_files_nothing_as_before(env):
+    tokens_for(env)
+    use_config(env, legacy_config())
+    interaction = make_interaction()
+    await env.run(interaction)
+
+    assert env.session.posts == [] and env.session.gets == []
+    assert reply(interaction) == "✅ Created report #1"
+    assert await report_row(env.store) == (None, None, None)
+
+
+# G: raw config types reach a blocked target on the report path.
+
+
+@pytest.mark.parametrize("field, reason", [
+    ("private_repo_invalid", "private_repo_invalid"), ("public_invalid", "public_flag_invalid"),
+])
+async def test_config_with_a_wrongly_typed_value_files_nothing(env, field, reason):
+    cfg = legacy_config()
+    setattr(cfg.github_issues, field, True)
+    use_config(env, cfg)
+    interaction = in_dm(make_interaction())
+    await env.run(interaction)
+
+    assert env.session.posts == [] and env.session.gets == []
+    assert reply(interaction) == f"✅ Created report #1\n{NOT_POSTED}"
+    assert await report_row(env.store) == (None, "private", reason)
+
+
+@pytest.mark.parametrize("public, private_repo, blocked", [
+    (True, 7, "private_repo_invalid"),
+    (False, b"Org/Private", "private_repo_invalid"),
+    ("false", None, "public_flag_invalid"),
+    (2, None, "public_flag_invalid"),
+    (1.0, None, "public_flag_invalid"),
+    (None, None, None),
+    (1, "Org/Private", None),
+])
+def test_normalised_target_rejects_wrongly_typed_values(public, private_repo, blocked):
+    target = dc._normalised_report_target("Org/Main", public, private_repo)
+    assert target.blocked == blocked
+
+
+# I: a fallback adopting a disabled public row's policy never posts publicly.
+
+
+async def disabled_public_row(store):
+    await add_public_target(store, categories=["error"])
+    await store.update_report_repo(GUILD, PROJECT, enabled=False)
+
+
+async def test_fallback_adopting_a_disabled_public_row_files_nothing(env):
+    await disabled_public_row(env.store)
+    use_config(env, config_naming_public_repo())
+    model = FakeModel()
+    env.bot.decision_model = model
+    interaction = make_interaction(consent="public")
+    await env.run(interaction, category="suggestion")
+
+    assert model.calls == [] and consent_messages(interaction) == []
+    assert env.session.posts == []
+    assert "not posted to GitHub" in reply(interaction)
+    assert await report_row(env.store) == (None, "private", "target_disabled")
+    target, enabled = await env.bot._resolve_report_target(GUILD, PROJECT, category="suggestion")
+    assert (target.public, target.private_repo, enabled) == (True, PRIVATE_REPO, False)
+
+
+async def test_fallback_row_disabled_during_consent_never_posts_publicly(env):
+    await add_public_target(env.store, categories=["error"])
+    use_config(env, config_naming_public_repo())
+    env.bot.decision_model = FakeModel()
+    interaction = make_interaction(consent="public")
+    edit_row_during_consent(env, interaction, enabled=False)
+    await env.run(interaction, category="suggestion")
+
+    assert len(consent_messages(interaction)) == 1
+    assert env.session.posts == []
+    assert "not be posted to GitHub" in reply(interaction)
+    assert await report_row(env.store) == (None, "private", "target_changed")
+
+
+async def test_interview_target_adopting_a_disabled_public_row_is_blocked(env):
+    await disabled_public_row(env.store)
+    await env.store.add_report_repo(
+        guild_id=GUILD, name="Other", repo=PUBLIC_REPO, categories=["error"],
+    )
+    target = await env.bot._report_target(GUILD, "Other")
+    assert target.blocked == "target_disabled" and not target.is_public
+
+
+async def test_enabled_public_row_through_the_fallback_still_asks(env):
+    await add_public_target(env.store, categories=["error"])
+    use_config(env, config_naming_public_repo())
+    target, enabled = await env.bot._resolve_report_target(GUILD, PROJECT, category="suggestion")
+    assert target.is_public and enabled is True

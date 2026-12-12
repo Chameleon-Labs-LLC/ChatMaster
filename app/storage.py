@@ -23,6 +23,20 @@ _STORED_GITHUB_ID_SQL = (
 )
 
 
+# A report draft with contributors: only /report from-thread writes them.
+_HAS_CONTRIBUTORS_SQL = (
+    "(json_valid(contributors) AND json_type(contributors) = 'array' "
+    "AND json_array_length(contributors) > 0)"
+)
+
+
+def _draft_from_thread(value: object) -> bool:
+    """A draft's stored ``from_thread``: NULL means unknown (a draft made
+    before the column existed) and is treated as from a thread, so it is
+    never filed publicly."""
+    return True if value is None else bool(value)
+
+
 def _valid_github_id(value: object) -> bool:
     """True for a GitHub repository id: a positive int (bool excluded)."""
     return isinstance(value, int) and not isinstance(value, bool) and value > 0
@@ -480,7 +494,7 @@ CREATE TABLE IF NOT EXISTS asset_versions (
         missing_fields JSON,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
-        from_thread INTEGER DEFAULT 0 -- 1 = the draft was built from a Discord thread
+        from_thread INTEGER -- 1 = built from a Discord thread, 0 = not; NULL = unknown (made before the column), treated as 1
     );
     CREATE INDEX IF NOT EXISTS idx_report_drafts_user ON report_drafts(guild_id, user_id);
     CREATE INDEX IF NOT EXISTS idx_report_drafts_status ON report_drafts(status);
@@ -1373,13 +1387,33 @@ class Storage:
             log.exception("reports visibility migration failed")
 
     async def _migrate_report_drafts_from_thread(self, db: aiosqlite.Connection):
-        """Add the from_thread column to report_drafts if missing."""
+        """Add the from_thread column to report_drafts if missing, and mark
+        drafts known to come from /report from-thread.
+
+        Drafts made before the column cannot all be told apart: the column is
+        added with no default, so their value is NULL (unknown), which reads
+        as from a thread (never public). New drafts store an explicit 0.
+
+        A draft with contributors came from /report from-thread (the only
+        writer of that column), so it is marked 1 on every start: this also
+        corrects a draft an earlier build stored with 0. Idempotent; each
+        guild's rows are updated on their own and only from their own data."""
         try:
             async with db.execute("PRAGMA table_info(report_drafts)") as cur:
                 cols = [r[1] for r in await cur.fetchall()]
-            if cols and "from_thread" not in cols:
-                await db.execute("ALTER TABLE report_drafts ADD COLUMN from_thread INTEGER DEFAULT 0")
-                await db.commit()
+            if not cols:
+                return
+            if "from_thread" not in cols:
+                await db.execute("ALTER TABLE report_drafts ADD COLUMN from_thread INTEGER")
+            async with db.execute("SELECT DISTINCT guild_id FROM report_drafts") as cur:
+                guild_ids = [r[0] for r in await cur.fetchall()]
+            for guild_id in guild_ids:
+                await db.execute(
+                    "UPDATE report_drafts SET from_thread = 1 WHERE guild_id = ? "
+                    "AND from_thread IS NOT 1 AND " + _HAS_CONTRIBUTORS_SQL,
+                    (guild_id,),
+                )
+            await db.commit()
         except Exception:
             log.exception("report_drafts from_thread migration failed")
 
@@ -2292,7 +2326,12 @@ class Storage:
         """Every report target of this guild, read in a single query so a
         target and the policies of the targets sharing its repository come
         from one snapshot, ordered by name:
-        [(name, repo, enabled, categories, public, private_repo)]."""
+        [(name, repo, enabled, categories, public, private_repo)].
+
+        ``public`` 0 or 1 is returned as a bool and a NULL ``private_repo`` as
+        None. A value of any other type (written to the table by hand) is
+        returned unchanged, never converted, so the caller blocks the target
+        instead of reading it as "not set"."""
         import json
         async with self.get_connection() as db:
             async with db.execute(
@@ -2304,7 +2343,8 @@ class Storage:
         return [
             (
                 str(r[0]), str(r[1]), bool(r[2]), json.loads(r[3]) if r[3] else [],
-                bool(r[4]), str(r[5]) if r[5] else None,
+                bool(r[4]) if r[4] in (0, 1) and not isinstance(r[4], float) else r[4],
+                r[5] if r[5] is None or not isinstance(r[5], str) else (r[5] or None),
             )
             for r in rows
         ]
@@ -2323,7 +2363,7 @@ class Storage:
         async with self.get_connection() as db:
             async with db.execute(
                 "SELECT 1 FROM report_repos WHERE lower(trim(repo)) = lower(trim(?)) "
-                "AND (COALESCE(public, 0) = 1 OR trim(COALESCE(private_repo, '')) <> '') LIMIT 1",
+                "AND (COALESCE(public, 0) <> 0 OR trim(COALESCE(private_repo, '')) <> '') LIMIT 1",
                 (repo,),
             ) as cur:
                 return await cur.fetchone() is not None
@@ -2872,8 +2912,8 @@ class Storage:
             cur = await db.execute(
                 """INSERT INTO report_drafts
                    (guild_id, user_id, channel_id, thread_id, project, category, fields, attachments,
-                    contributors, status, messages_count, created_at, updated_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    contributors, status, messages_count, created_at, updated_at, from_thread)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     str(guild_id),
                     str(user_id),
@@ -2888,6 +2928,7 @@ class Storage:
                     0,  # messages_count
                     now,
                     now,
+                    0,  # from_thread: not from a thread (NULL means unknown)
                 ),
             )
             await db.commit()
@@ -2930,7 +2971,7 @@ class Storage:
                 "missing_fields": json.loads(row[15]) if row[15] else None,
                 "created_at": row[16],
                 "updated_at": row[17],
-                "from_thread": bool(row[18]),
+                "from_thread": _draft_from_thread(row[18]),
             }
 
     async def update_report_draft(self, draft_id: int, **kwargs) -> bool:
@@ -3059,7 +3100,7 @@ class Storage:
                 "missing_fields": json.loads(row[15]) if row[15] else None,
                 "created_at": row[16],
                 "updated_at": row[17],
-                "from_thread": bool(row[18]),
+                "from_thread": _draft_from_thread(row[18]),
             }
 
     async def add_draft_attachment(
@@ -3151,7 +3192,7 @@ class Storage:
                     "missing_fields": json.loads(r[15]) if r[15] else None,
                     "created_at": r[16],
                     "updated_at": r[17],
-                    "from_thread": bool(r[18]),
+                    "from_thread": _draft_from_thread(r[18]),
                 }
                 for r in rows
             ]
