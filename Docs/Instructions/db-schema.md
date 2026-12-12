@@ -17,7 +17,7 @@ The SQLite database (`bbs_app.sqlite3`) contains:
 - `bot_interactions`: Command usage logs
 - `rate_limits`: Per-user per-guild rate limiting
 - `report_issue_log`: GitHub issues filed from reports, for the per-user and per-guild daily caps (`guild_id` is `'0'` for DMs)
-- `reports`: User reports; `visibility` (`public`/`private`) and `visibility_reason` record the decision about where the GitHub issue goes and why (`guild_id` scopes it). `visibility` is the decision, not proof of filing: an empty `github_issue_url` means no issue was filed. Reason codes:
+- `reports`: User reports; `visibility` (`public`/`private`) and `visibility_reason` record the decision about where the GitHub issue goes and why (`guild_id` scopes it). `visibility` is the decision, not proof of filing, and an empty `github_issue_url` does not prove that no issue was filed: after `filing_timeout`, or a filing that failed after GitHub was asked, the issue may exist on GitHub without a stored link. Reason codes:
   - `target_private`: the target is not a public target
   - `thread_source`: the report was converted from a thread
   - `no_consent`: the path cannot ask the reporter for consent (for example the AI chat tool)
@@ -42,8 +42,8 @@ The SQLite database (`bbs_app.sqlite3`) contains:
   - `public_flag_invalid`: the target's public flag is neither true nor false (a wrong YAML type in `github_issues.public`, or a value other than 0 or 1 in the table); nothing was filed
   - `target_protected_elsewhere`: the report's target is the plain one (no private repository, not public), whether this server's own project or the `github_issues` fallback (a DM, or a server with no target of its own), and another server marks its repository public or gives it a private repository; nothing was filed on GitHub
   - `repo_token_missing`: a public filing's repository has no GitHub token; nothing is filed on GitHub
-  - `filing_timeout`: GitHub did not answer the filing in time (each request is bounded, and the whole filing at 60 seconds); the issue may or may not exist on GitHub, and the report is saved
-- `report_repos`: Per-guild report targets; `public` (0/1) marks a public repo whose issues are redacted, `private_repo` (owner/repo), when set, receives every full report whatever `public` says (`guild_id` scopes it). One deliberate cross-guild read: `report_repo_protected_anywhere(repo, exclude_guild_id=None)` answers only yes or no (does any server, optionally leaving one out, mark that repository public or give it a private repository), so no plain target, a server's own or the fallback, sends a full report into a repository another server protects, and an admin cannot add or move a plain project onto one; it returns no server, name or setting
+  - `filing_timeout`: GitHub did not answer the filing in time (each request is bounded, and the part of a filing that holds the report target lock, up to GitHub's answer, at 60 seconds); the issue may or may not exist on GitHub, and the report is saved
+- `report_repos`: Per-guild report targets; `public` (0/1) marks a public repo whose issues are redacted, `private_repo` (owner/repo), when set, receives every full report whatever `public` says (`guild_id` scopes it). One deliberate cross-guild read: `report_repo_protected_anywhere(repo, exclude_guild_id=None)` answers only yes or no (does any server, optionally leaving one out, mark that repository public or give it a private repository), so no plain target, a server's own or the fallback, sends a full report into a repository another server protects, and an admin cannot add or move a plain project onto one; it returns no server, name or setting. A second one: `report_repo_named_elsewhere(repo, exclude_guild_id)` answers only yes or no (does any other server have a target naming that repository, whatever its settings), so an admin cannot remove, or move away, the last protection of a repository that another route still files into unless GitHub says it is private; it returns no server, name or setting
 - `report_drafts`: Interview drafts; `from_thread` 1 marks a draft built from a Discord thread, 0 one that was not, and NULL (drafts made before the column) is unknown and treated as from a thread, so never public. A draft with `contributors` is from a thread whatever the flag says (only `/report from-thread` writes them); the migration marks those 1, per guild, on every start (`guild_id` scopes it)
 - `fortune_cache`: Daily fortune per user per guild
 - `polls`: Poll definitions (title, type, dates, settings)
@@ -65,6 +65,9 @@ Most tables include a `guild_id` column to separate data:
 - `feedback_outbox` (`guild_id` is nullable — DM feedback has none; the
   rate-limit and duplicate-guard queries are deliberately keyed per `user_id`
   across guilds)
+- `report_repos` (two deliberate cross-guild reads, both yes or no only:
+  `report_repo_protected_anywhere` and `report_repo_named_elsewhere`, described
+  above; neither returns a server, name or setting)
 
 ### Isolated by scope_id
 Tables using `scope_id` (equivalent to guild_id):
