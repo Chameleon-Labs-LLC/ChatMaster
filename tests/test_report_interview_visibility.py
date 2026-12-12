@@ -24,6 +24,7 @@ from app.report_notes import PRIVATE_LINK_NOTE
 from app.report_visibility import (
     REPORT_QUESTIONS,
     build_public_body_for_draft,
+    report_model_state,
     screening_text_for_draft,
 )
 from app.storage import Storage
@@ -475,7 +476,7 @@ async def test_interview_eligible_asks_then_posts_publicly(env, path, caplog):
             draft, _ = await suggest_and_submit(env, interaction)
             category = "suggestion"
 
-    assert model.calls == [screening_text_for_draft(draft)]
+    assert model.calls == [report_model_state(screening_text_for_draft(draft))]
     (consent,) = consent_messages(interaction)
     assert consent.kwargs["ephemeral"] is True
     mentions = consent.kwargs["allowed_mentions"]
@@ -669,7 +670,7 @@ async def test_model_flagged_draft_is_private(env):
     interaction = make_interaction(consent="public")
     await press_preview_submit(env, draft, interaction)
 
-    assert model.calls == [screening_text_for_draft(draft)]
+    assert model.calls == [report_model_state(screening_text_for_draft(draft))]
     assert consent_messages(interaction) == []
     (url, _), = env.session.posts
     assert url == f"https://api.github.com/repos/{PRIVATE_REPO}/issues"
@@ -1061,10 +1062,11 @@ async def test_interview_target_moved_during_the_wait_never_files_to_the_old_rep
     interaction.followup.send = AsyncMock(side_effect=send)
     await press_preview_submit(env, draft, interaction)
 
-    assert posted_repos(env) == [LEGACY_REPO]
-    assert env.issue_calls[0][1]["body"] == private_issue_kwargs(draft)["body"]
-    rows = await report_rows(env.store)
-    assert rows[0][2] == "private"
+    # Adversarial pass (O): decided for a protected target, never downgraded
+    # in flight onto the plain one: nothing is filed.
+    assert posted_repos(env) == [] and env.issue_calls == []
+    assert await report_rows(env.store) == [(1, None, "private", "target_changed")]
+    assert "https://github.com" not in reply(interaction)
 
 
 async def test_interview_target_deleted_before_filing_files_nothing(env, caplog):
@@ -1170,7 +1172,7 @@ async def test_interview_public_title_is_the_same_capped_line_in_consent_and_iss
     await press_preview_submit(env, draft, interaction)
 
     assert len(LONG_TITLE) == 240 and len(PUBLIC_LONG_TITLE) == 200
-    assert model.calls == [screening_text_for_draft(draft)]  # the full title is screened
+    assert model.calls == [report_model_state(screening_text_for_draft(draft))]  # the full title is screened
     (consent,) = consent_messages(interaction)
     assert f"Title: {PUBLIC_LONG_TITLE}\n" in consent.content
     (url, payload), = env.session.posts
@@ -1289,3 +1291,81 @@ async def test_resolver_returns_the_blocked_disabled_target(env):
     resolve = env.bot._report_target_resolver(GUILD, PROJECT)
     target = await resolve()
     assert target is not None and target.blocked == "target_disabled"
+
+
+# --- adversarial pass ----------------------------------------------------------
+
+SHARED_REPO = "Org/SharedRepo"
+OTHER_GUILD = 5151
+
+
+async def shared_plain_row(store, *, protected_elsewhere: bool):
+    """This server's plain row on SHARED_REPO; another server names the same
+    repository (in another case), protected or not."""
+    await store.add_report_repo(
+        guild_id=GUILD, name=PROJECT, repo=SHARED_REPO, categories=["error", "suggestion"],
+    )
+    extra = {"public": True, "private_repo": "their-org/their-private"} if protected_elsewhere else {}
+    await store.add_report_repo(
+        guild_id=OTHER_GUILD, name="Theirs", repo=SHARED_REPO.lower(), categories=["error"], **extra,
+    )
+
+
+async def _run_path(env, path):
+    """File through one entry path; return (interaction or None, draft or None)."""
+    if path == "interview":
+        draft = await make_draft(env.store)
+        interaction = make_interaction()
+        await press_preview_submit(env, draft, interaction)
+        return interaction, draft
+    if path == "thread":
+        draft = await convert_thread(env)
+        interaction = make_interaction()
+        await press_preview_submit(env, draft, interaction)
+        return interaction, draft
+    if path == "chat_direct":
+        await chat_direct(env)
+        return None, None
+    return await chat_confirmed(env), None
+
+
+@pytest.mark.parametrize("path", ["interview", "thread", "chat_direct", "chat_confirmed"])
+async def test_own_plain_row_on_a_repo_protected_elsewhere_files_nothing(env, path, caplog):
+    await shared_plain_row(env.store, protected_elsewhere=True)
+    with caplog.at_level(logging.INFO):
+        interaction, _ = await _run_path(env, path)
+
+    assert env.issue_calls == [] and env.session.posts == []
+    assert await report_rows(env.store) == [(1, None, "private", "target_protected_elsewhere")]
+    assert "their-org" not in caplog.text and str(OTHER_GUILD) not in caplog.text
+    if interaction is not None:
+        assert "https://github.com" not in reply(interaction)
+
+
+@pytest.mark.parametrize("path", ["interview", "thread", "chat_direct", "chat_confirmed"])
+async def test_own_plain_row_with_nothing_protected_files_the_exact_legacy_payload(env, path):
+    await shared_plain_row(env.store, protected_elsewhere=False)
+    _, draft = await _run_path(env, path)
+
+    expected = private_issue_kwargs(draft) if draft is not None else chat_issue_kwargs()
+    assert env.issue_calls == [(SHARED_REPO, expected)]
+
+
+async def test_interview_protected_target_changed_to_private_only_is_redecided(env):
+    # O: a change between protected targets keeps the re-decision.
+    await add_target(env.store, public=True)
+    env.bot.decision_model = FakeModel()
+    draft = await make_draft(env.store)
+    interaction = make_interaction(consent="public")
+    real_send = interaction.followup.send.side_effect
+
+    async def send(content=None, **kwargs):
+        if kwargs.get("view") is not None:
+            await env.store.update_report_repo(GUILD, PROJECT, public=False)
+        return await real_send(content, **kwargs)
+
+    interaction.followup.send = AsyncMock(side_effect=send)
+    await press_preview_submit(env, draft, interaction)
+
+    assert env.issue_calls == [(PRIVATE_REPO, private_issue_kwargs(draft))]
+    assert (await report_rows(env.store))[0][2] == "private"

@@ -9,12 +9,18 @@ selected by repository owner:
 - GITHUB_TOKEN: legacy fallback if a per-owner token is not set
 """
 
+import asyncio
 import os
 import aiohttp
 import logging
 from typing import Literal, Optional
 
 logger = logging.getLogger(__name__)
+
+# Report filing runs under a lock (see BBSBot._file_decided_report), so the
+# requests it makes, creating an issue and checking a repository's
+# visibility, are bounded well below that lock's 60-second limit.
+GITHUB_REQUEST_TIMEOUT_S = 25.0
 
 # Repo owners served by the org token; every other owner uses the personal token
 ORG_OWNERS = {"chameleon-labs-llc"}
@@ -123,7 +129,8 @@ class GitHubIssueClient:
         self.api_base = "https://api.github.com"
         # Outcome of the last create_issue call: "not_sent", "created",
         # "rejected" (GitHub answered 4xx, so no issue exists) or "uncertain"
-        # (network error, 5xx, or an unreadable 201 body: the issue may exist).
+        # (network error, 5xx, or an unreadable 201 body: the issue may exist)
+        # or "timeout" (no answer within GITHUB_REQUEST_TIMEOUT_S: it may exist).
         self.last_create_outcome = "not_sent"
 
     @property
@@ -213,7 +220,9 @@ class GitHubIssueClient:
 
         self.last_create_outcome = "uncertain"
         try:
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=GITHUB_REQUEST_TIMEOUT_S),
+            ) as session:
                 async with session.post(url, json=payload, headers=headers) as resp:
                     if resp.status == 201:
                         data = await resp.json()
@@ -231,6 +240,13 @@ class GitHubIssueClient:
                             f"Failed to create GitHub issue: {resp.status} - {error_text}"
                         )
                         return None
+        except asyncio.TimeoutError:
+            self.last_create_outcome = "timeout"
+            logger.error(
+                "Creating a GitHub issue in %s got no answer within %.0f seconds; "
+                "it may or may not exist", self.repo, GITHUB_REQUEST_TIMEOUT_S,
+            )
+            return None
         except Exception as e:
             logger.error(f"Error creating GitHub issue: {e}")
             return None
@@ -590,7 +606,9 @@ class GitHubIssueClient:
         url = f"{self.api_base}/repos/{self.repo}"
 
         try:
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=GITHUB_REQUEST_TIMEOUT_S),
+            ) as session:
                 async with session.get(url, headers=headers) as resp:
                     if resp.status == 200:
                         data = await resp.json()

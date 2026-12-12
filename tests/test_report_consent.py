@@ -120,3 +120,10 @@ def test_public_report_title_is_one_capped_line():
 def test_public_report_title_blank_after_normalising_is_untitled():
     for blank in (None, "", "   ", "\n", " \r\n \n "):
         assert public_report_title(blank) == "Untitled Report"
+
+
+def test_consent_message_treats_carriage_returns_as_line_breaks():
+    # Adversarial pass (R): the title and category are one line each.
+    text, _ = build_consent_message(title="Crash\ron\r\nsave", category="Err\ror", public_body="b")
+    assert "\r" not in text
+    assert "Crash on" in text and "save" in text

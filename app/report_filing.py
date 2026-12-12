@@ -33,6 +33,9 @@ class FilingResult:
     cap_notice: str | None
     filed_in: Literal["public", "private", "none"]
     client: GitHubIssueClient | None  # the client used, for the channel note
+    # GitHub did not answer in time: the issue may or may not exist, and
+    # ``filing_timeout`` was recorded.
+    timed_out: bool = False
 
 
 async def _record_visibility(
@@ -60,8 +63,14 @@ async def file_report_issue(
     public_body: str,
     category: str,
     extra_labels: list[str] | None,
+    progress: dict | None = None,
 ) -> FilingResult:
     """File the report where ``visibility`` says, and record that decision.
+
+    ``progress``, when given, is filled in once GitHub has answered the
+    issue POST (see ``create_capped_issue``'s ``outcome``), so a caller with
+    a time limit can tell a filing still waiting on GitHub from one only
+    finishing its bookkeeping.
 
     ``public``: the redacted body goes to ``target.repo`` (only for a target
     with a private repository and marked public). ``private``: the full body
@@ -107,6 +116,7 @@ async def file_report_issue(
             return FilingResult(url=None, cap_notice=None, filed_in="none", client=None)
         url: str | None = None
         notice: str | None = None
+        outcome: dict = progress if progress is not None else {}
         try:
             # No reporter, server or user id reaches a public issue: the
             # redacted body is used as is. report_id is withheld so the
@@ -114,7 +124,7 @@ async def file_report_issue(
             url, notice = await create_capped_issue(
                 storage, client,
                 guild_id=guild_id, user_id=user_id, report_id=None,
-                force_skip_agent=True,
+                force_skip_agent=True, outcome=outcome,
                 title=public_title, body=public_body, category=public_category_key(category),
                 reporter="", reporter_display_name="", reporter_user_id=0, server="",
                 extra_labels=extra_labels, redacted=True,
@@ -131,9 +141,10 @@ async def file_report_issue(
                         f"Report {report_id} not found; capped issue text not saved"
                     )
         finally:
-            await _record_visibility(storage, report_id, visibility, reason)
+            await _record_visibility(storage, report_id, visibility, _recorded_reason(url, outcome, reason))
         return FilingResult(
             url=url, cap_notice=notice, filed_in="public" if url else "none", client=client,
+            timed_out=_timed_out(url, outcome),
         )
 
     # visibility == "private": a configured private repository is binding,
@@ -170,15 +181,27 @@ async def file_report_issue(
 
     url = None
     notice = None
+    outcome = progress if progress is not None else {}
     try:
         url, notice = await create_capped_issue(
             storage, client,
             guild_id=guild_id, user_id=user_id, report_id=report_id,
-            investigate_repo=investigate_repo,
+            investigate_repo=investigate_repo, outcome=outcome,
             **private_issue_kwargs,
         )
     finally:
-        await _record_visibility(storage, report_id, visibility, reason)
+        await _record_visibility(storage, report_id, visibility, _recorded_reason(url, outcome, reason))
     return FilingResult(
         url=url, cap_notice=notice, filed_in="private" if url else "none", client=client,
+        timed_out=_timed_out(url, outcome),
     )
+
+
+def _timed_out(url: str | None, outcome: dict) -> bool:
+    return url is None and outcome.get("outcome") == "timeout"
+
+
+def _recorded_reason(url: str | None, outcome: dict, reason: str) -> str:
+    """The decided reason, or ``filing_timeout`` when GitHub did not answer
+    in time (the issue may or may not exist)."""
+    return "filing_timeout" if _timed_out(url, outcome) else reason

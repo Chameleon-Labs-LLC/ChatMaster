@@ -1178,7 +1178,21 @@ class Storage:
         self._repo_knowledge: Optional[Any] = None  # Cached RepositoryKnowledge instance
 
     async def init(self):
-        """Initialize database with proper migrations preserving data."""
+        """Initialize database with proper migrations preserving data.
+
+        A failed migration raises out of here, after the pooled connections
+        are closed: an open connection's thread would otherwise keep the
+        process alive, hanging instead of failing."""
+        try:
+            await self._init_schema()
+        except Exception:
+            try:
+                await self.close_all_connections(checkpoint=False)
+            except Exception:
+                log.warning("Failed to close DB connections after a failed init", exc_info=True)
+            raise
+
+    async def _init_schema(self):
         async with self.get_connection() as db:
             # Check if this is a fresh database
             async with db.execute("SELECT name FROM sqlite_master WHERE type='table'") as cur:
@@ -1374,7 +1388,11 @@ class Storage:
             log.exception("report_repos investigate migration failed")
 
     async def _migrate_report_repos_visibility(self, db: aiosqlite.Connection):
-        """Add public and private_repo columns to report_repos if missing."""
+        """Add public and private_repo columns to report_repos if missing.
+
+        Fails loudly (rollback, then raise), like ``_migrate_user_keys``: the
+        bot must not run on a half-migrated schema that has no place to keep
+        a target's protection."""
         try:
             async with db.execute("PRAGMA table_info(report_repos)") as cur:
                 cols = [r[1] for r in await cur.fetchall()]
@@ -1386,10 +1404,16 @@ class Storage:
                 await db.execute("ALTER TABLE report_repos ADD COLUMN private_repo TEXT")
             await db.commit()
         except Exception:
-            log.exception("report_repos visibility migration failed")
+            log.exception("report_repos visibility migration failed; rolling back")
+            try:
+                await db.rollback()
+            except Exception:
+                pass
+            raise
 
     async def _migrate_reports_visibility(self, db: aiosqlite.Connection):
-        """Add visibility and visibility_reason columns to reports if missing."""
+        """Add visibility and visibility_reason columns to reports if missing.
+        Fails loudly (rollback, then raise), like ``_migrate_user_keys``."""
         try:
             async with db.execute("PRAGMA table_info(reports)") as cur:
                 cols = [r[1] for r in await cur.fetchall()]
@@ -1401,7 +1425,12 @@ class Storage:
                 await db.execute("ALTER TABLE reports ADD COLUMN visibility_reason TEXT")
             await db.commit()
         except Exception:
-            log.exception("reports visibility migration failed")
+            log.exception("reports visibility migration failed; rolling back")
+            try:
+                await db.rollback()
+            except Exception:
+                pass
+            raise
 
     async def _migrate_report_drafts_from_thread(self, db: aiosqlite.Connection):
         """Add the from_thread column to report_drafts if missing, and mark
@@ -1414,7 +1443,11 @@ class Storage:
         A draft with contributors came from /report from-thread (the only
         writer of that column), so it is marked 1 on every start: this also
         corrects a draft an earlier build stored with 0. Idempotent; each
-        guild's rows are updated on their own and only from their own data."""
+        guild's rows are updated on their own and only from their own data.
+
+        The backfill is one transaction: all of it or none. A failure rolls
+        back and raises, like ``_migrate_user_keys``, so the bot never runs
+        with drafts it cannot tell apart."""
         try:
             async with db.execute("PRAGMA table_info(report_drafts)") as cur:
                 cols = [r[1] for r in await cur.fetchall()]
@@ -1422,6 +1455,7 @@ class Storage:
                 return
             if "from_thread" not in cols:
                 await db.execute("ALTER TABLE report_drafts ADD COLUMN from_thread INTEGER")
+                await db.commit()
             async with db.execute("SELECT DISTINCT guild_id FROM report_drafts") as cur:
                 guild_ids = [r[0] for r in await cur.fetchall()]
             for guild_id in guild_ids:
@@ -1432,7 +1466,12 @@ class Storage:
                 )
             await db.commit()
         except Exception:
-            log.exception("report_drafts from_thread migration failed")
+            log.exception("report_drafts from_thread migration failed; rolling back")
+            try:
+                await db.rollback()
+            except Exception:
+                pass
+            raise
 
     async def _migrate_reports_github_issue(self, db: aiosqlite.Connection):
         """Add github_issue_url and target_repo columns to reports table if missing."""
@@ -2369,10 +2408,13 @@ class Storage:
             for r in rows
         ]
 
-    async def report_repo_protected_anywhere(self, repo: str) -> bool:
+    async def report_repo_protected_anywhere(
+        self, repo: str, *, exclude_guild_id: int | None = None,
+    ) -> bool:
         """Whether any server's report target names ``repo`` (ignoring case and
         surrounding spaces) with ``public`` set or a non-blank private
-        repository.
+        repository. ``exclude_guild_id`` leaves one server's own targets out
+        (an admin command: that server's targets bind each other anyway).
 
         A deliberate cross-guild read (see Docs/Instructions/db-schema.md): it
         answers only yes or no, never which server or which settings, so a DM
@@ -2380,12 +2422,16 @@ class Storage:
         repository another server protects."""
         if not (repo or "").strip():
             return False
+        sql = (
+            "SELECT 1 FROM report_repos WHERE lower(trim(repo)) = lower(trim(?)) "
+            "AND (COALESCE(public, 0) <> 0 OR trim(COALESCE(private_repo, '')) <> '')"
+        )
+        params: tuple = (repo,)
+        if exclude_guild_id is not None:
+            sql += " AND guild_id <> ?"
+            params = (repo, str(exclude_guild_id))
         async with self.get_connection() as db:
-            async with db.execute(
-                "SELECT 1 FROM report_repos WHERE lower(trim(repo)) = lower(trim(?)) "
-                "AND (COALESCE(public, 0) <> 0 OR trim(COALESCE(private_repo, '')) <> '') LIMIT 1",
-                (repo,),
-            ) as cur:
+            async with db.execute(sql + " LIMIT 1", params) as cur:
                 return await cur.fetchone() is not None
 
     async def get_report_repo_visibility(self, guild_id: int, name: str) -> tuple[bool, str | None]:

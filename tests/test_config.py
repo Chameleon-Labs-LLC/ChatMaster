@@ -421,3 +421,40 @@ def test_github_issues_bool_or_absent_public_is_kept(tmp_path, extra, value):
     gi = _gi_with(tmp_path, extra)
     assert gi.public_invalid is False
     assert gi.public is value
+
+
+# --- adversarial pass (T): decision_model settings are parsed strictly ----------
+
+
+@pytest.mark.parametrize("value", ['"yes"', "1", '"true"', "[true]"])
+def test_decision_model_enabled_must_be_a_bool(tmp_path, caplog, value):
+    import logging
+
+    cfg_path = tmp_path / "cfg.yaml"
+    cfg_path.write_text(_MINIMAL + f"\ndecision_model:\n  enabled: {value}\n", encoding="utf-8")
+    with caplog.at_level(logging.ERROR):
+        assert AppConfig.load(str(cfg_path)).decision_model is None
+    assert any("decision_model.enabled" in r.getMessage() for r in caplog.records if r.levelno == logging.ERROR)
+
+
+@pytest.mark.parametrize("value", ["0", "-3", ".inf", ".nan", '"fast"', "true", "[1]"])
+def test_decision_model_bad_timeout_uses_the_default(tmp_path, caplog, value):
+    import logging
+
+    cfg_path = tmp_path / "cfg.yaml"
+    cfg_path.write_text(
+        _MINIMAL + f"\ndecision_model:\n  enabled: true\n  timeout_s: {value}\n", encoding="utf-8",
+    )
+    with caplog.at_level(logging.ERROR):
+        dm = AppConfig.load(str(cfg_path)).decision_model
+    assert dm is not None and dm.timeout_s == 8.0
+    assert any("timeout_s" in r.getMessage() for r in caplog.records if r.levelno == logging.ERROR)
+
+
+@pytest.mark.parametrize("value, expected", [("2", 2.0), ("2.5", 2.5)])
+def test_decision_model_valid_timeout_is_kept(tmp_path, value, expected):
+    cfg_path = tmp_path / "cfg.yaml"
+    cfg_path.write_text(
+        _MINIMAL + f"\ndecision_model:\n  enabled: true\n  timeout_s: {value}\n", encoding="utf-8",
+    )
+    assert AppConfig.load(str(cfg_path)).decision_model.timeout_s == expected

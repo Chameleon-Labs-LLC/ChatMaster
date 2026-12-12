@@ -224,7 +224,7 @@ async def env(tmp_path, monkeypatch):
 
     yield SimpleNamespace(
         bot=bot, store=store, gh=gh, add=add, edit=edit, list_cmd=list_cmd,
-        monkeypatch=monkeypatch,
+        monkeypatch=monkeypatch, bot_admin=admin,
     )
     await store.close_all_connections()
 
@@ -421,15 +421,37 @@ async def test_edit_repo_clearing_private_repo_while_public_is_refused(env):
     assert await stored(env.store) == (True, PRIVATE_REPO)
 
 
-async def test_edit_repo_can_clear_private_repo_when_not_public(env):
+# Adversarial pass (N): clearing the private repository makes the target the
+# plain one, filing full reports in its repository. These two tests used to
+# clear it on a repository GitHub says is public (and asserted that it saved).
+
+
+async def test_edit_repo_clearing_private_repo_on_a_public_github_repo_is_refused(env):
     await env.add(private_repo=PRIVATE_REPO)
+    interaction = await env.edit(private_repo="none")
+    text = text_of(interaction)
+    assert "Not saved" in text and "public on GitHub" in text
+    assert await stored(env.store) == (False, PRIVATE_REPO)
+
+
+async def test_edit_repo_turning_public_off_and_clearing_on_a_public_github_repo_is_refused(env):
+    await env.add(public=True, private_repo=PRIVATE_REPO)
+    interaction = await env.edit(public=False, private_repo="none")
+    assert "public on GitHub" in text_of(interaction)
+    assert await stored(env.store) == (True, PRIVATE_REPO)
+
+
+async def test_edit_repo_can_clear_private_repo_when_repo_is_private_on_github(env):
+    await env.add(private_repo=PRIVATE_REPO)
+    env.gh.private[PUBLIC_REPO] = True
     interaction = await env.edit(private_repo="none")
     assert "Updated repo" in text_of(interaction)
     assert await stored(env.store) == (False, None)
 
 
-async def test_edit_repo_can_turn_public_off_and_clear_together(env):
+async def test_edit_repo_can_turn_public_off_and_clear_together_on_a_private_github_repo(env):
     await env.add(public=True, private_repo=PRIVATE_REPO)
+    env.gh.private[PUBLIC_REPO] = True
     interaction = await env.edit(public=False, private_repo="none")
     assert "Updated repo" in text_of(interaction)
     assert await stored(env.store) == (False, None)
@@ -834,3 +856,186 @@ async def test_edit_refused_when_stored_values_have_the_wrong_type(env):
     interaction = await env.edit(public=True)
     assert "stored private repository" in text_of(interaction)
     assert env.gh.gets == []
+
+
+# --- adversarial pass ----------------------------------------------------------
+# N: a command whose result is the plain target (full reports filed in the
+# repository itself) and that takes protection away needs GitHub to say the
+# repository is private; a plain target for a repository another server
+# protects is refused without naming that server.
+
+
+async def test_clearing_private_repo_refused_when_github_does_not_answer(env):
+    await env.add(private_repo=PRIVATE_REPO)
+    env.gh.private[PUBLIC_REPO] = None
+    interaction = await env.edit(private_repo="none")
+    assert "could not check" in text_of(interaction)
+    assert await stored(env.store) == (False, PRIVATE_REPO)
+
+
+async def test_clearing_private_repo_refused_without_a_token(env):
+    await env.add(private_repo=PRIVATE_REPO)
+    env.gh.no_token.add(PUBLIC_REPO)
+    interaction = await env.edit(private_repo="none")
+    assert "Not saved" in text_of(interaction)
+    assert await stored(env.store) == (False, PRIVATE_REPO)
+
+
+async def test_turning_public_off_without_private_repo_needs_a_private_github_repo(env):
+    # A row stored public with no private repository (blocked today).
+    await env.add()
+    await env.store.update_report_repo(GUILD, NAME, public=True)
+    interaction = await env.edit(public=False)
+    assert "public on GitHub" in text_of(interaction)
+    assert await stored(env.store) == (True, None)
+    env.gh.private[PUBLIC_REPO] = True
+    interaction = await env.edit(public=False)
+    assert "Updated repo" in text_of(interaction)
+    assert await stored(env.store) == (False, None)
+
+
+async def test_moving_a_protected_row_onto_a_public_repo_and_clearing_is_refused(env):
+    await env.add(public=True, private_repo=PRIVATE_REPO)
+    env.gh.private["your-org/other-public"] = False
+    interaction = await env.edit(repo="your-org/other-public", public=False, private_repo="none")
+    assert "public on GitHub" in text_of(interaction)
+    row = await env.store.get_report_repo(GUILD, NAME)
+    assert row[2] == PUBLIC_REPO
+    assert await stored(env.store) == (True, PRIVATE_REPO)
+
+
+async def test_new_plain_row_is_not_checked_on_github(env):
+    interaction = await env.add()
+    assert "Added repo" in text_of(interaction)
+    assert env.gh.visibility_gets() == []
+    assert await stored(env.store) == (False, None)
+
+
+async def test_plain_row_editing_categories_is_not_checked(env):
+    await env.add()
+    env.gh.gets.clear()
+    interaction = await env.edit(categories="error,other")
+    assert "Updated repo" in text_of(interaction)
+    assert env.gh.gets == []
+
+
+async def _protect_elsewhere(store, repo=PUBLIC_REPO):
+    await store.add_report_repo(
+        guild_id=OTHER_GUILD, name="Theirs", repo=repo, categories=["error"],
+        public=True, private_repo="their-org/their-private",
+    )
+
+
+async def test_add_plain_row_for_a_repo_protected_elsewhere_is_refused(env):
+    await _protect_elsewhere(env.store, repo="Your-Org/Your-Bot")
+    interaction = await env.add()
+    text = text_of(interaction)
+    assert "set up for public reports elsewhere" in text
+    assert "their-org" not in text and "Theirs" not in text and str(OTHER_GUILD) not in text
+    assert await env.store.get_report_repo(GUILD, NAME) is None
+
+
+async def test_add_row_with_private_repo_for_a_repo_protected_elsewhere_is_allowed(env):
+    await _protect_elsewhere(env.store)
+    interaction = await env.add(private_repo=PRIVATE_REPO)
+    assert "Added repo" in text_of(interaction)
+    assert await stored(env.store) == (False, PRIVATE_REPO)
+
+
+async def test_edit_onto_a_repo_protected_elsewhere_as_plain_is_refused(env):
+    await env.add(repo="your-org/elsewhere")
+    await _protect_elsewhere(env.store)
+    interaction = await env.edit(repo=PUBLIC_REPO)
+    assert "set up for public reports elsewhere" in text_of(interaction)
+    row = await env.store.get_report_repo(GUILD, NAME)
+    assert row[2] == "your-org/elsewhere"
+
+
+async def test_own_protected_row_does_not_count_as_elsewhere(env):
+    # The rollback command on this server's own row: its own protection is
+    # not "elsewhere" (that row binds the others of this server anyway).
+    await env.add(public=True, private_repo=PRIVATE_REPO)
+    env.gh.private[PUBLIC_REPO] = True
+    interaction = await env.edit(public=False, private_repo="none")
+    assert "Updated repo" in text_of(interaction)
+
+
+async def test_protected_anywhere_can_leave_out_one_server(env):
+    await _protect_elsewhere(env.store)
+    assert await env.store.report_repo_protected_anywhere(PUBLIC_REPO)
+    assert not await env.store.report_repo_protected_anywhere(PUBLIC_REPO, exclude_guild_id=OTHER_GUILD)
+    assert await env.store.report_repo_protected_anywhere(PUBLIC_REPO, exclude_guild_id=GUILD)
+
+
+# S: a stored public flag that is not a bool is flagged, never called public.
+
+
+async def _set_raw_public(store, value):
+    async with store.get_connection() as db:
+        await db.execute(
+            "UPDATE report_repos SET public = ? WHERE guild_id = ? AND name = ?",
+            (value, str(GUILD), NAME),
+        )
+        await db.commit()
+
+
+async def test_edit_warns_when_stored_public_flag_is_invalid(env, caplog):
+    await env.add(private_repo=PRIVATE_REPO)
+    await _set_raw_public(env.store, "yes")
+    with caplog.at_level(logging.WARNING):
+        interaction = await env.edit(categories="error,other")
+    text = text_of(interaction)
+    assert "Updated repo" in text and "not valid" in text
+    assert "full reports go" not in text  # never the public-target note
+    assert any("invalid stored public flag" in r.getMessage() for r in caplog.records)
+
+
+async def test_refusal_ignores_a_stored_private_repo_that_is_not_text(env):
+    refusal = await env.bot._report_target_refusal(
+        name=NAME, repo=PUBLIC_REPO, public=False, stored_private=12345,
+        private_repo=PRIVATE_REPO,
+    )
+    assert refusal is None
+
+
+# U: list_repos says, per project, how reports are filed.
+
+
+async def test_list_repos_shows_each_projects_visibility(env):
+    await env.add(name="Pub", public=True, private_repo=PRIVATE_REPO)
+    await env.add(name="PrivOnly", repo="your-org/priv-only", private_repo=PRIVATE_REPO)
+    await env.add(name="Plain", repo="your-org/plain")
+    await env.add(name="Broken", repo="your-org/broken")
+    await _set_raw_public_named(env.store, "Broken", "yes")
+    interaction = make_interaction()
+    await env.bot_admin["list_repos"].callback(interaction)
+    text = text_of(interaction)
+    assert interaction.response.send_message.await_args.kwargs.get("ephemeral") is True
+    blocks = {line.split("**")[1]: line for line in text.split("• ")[1:]}
+    assert "public:" in blocks["Pub"] and PRIVATE_REPO in blocks["Pub"]
+    assert "private-only" in blocks["PrivOnly"] and PRIVATE_REPO in blocks["PrivOnly"]
+    assert "plain" in blocks["Plain"]
+    assert "blocked" in blocks["Broken"]
+
+
+async def _set_raw_public_named(store, name, value):
+    async with store.get_connection() as db:
+        await db.execute(
+            "UPDATE report_repos SET public = ? WHERE guild_id = ? AND name = ?",
+            (value, str(GUILD), name),
+        )
+        await db.commit()
+
+
+# V(4): the admin commands always defer before taking the report target lock.
+
+
+async def test_admin_target_commands_always_defer(env):
+    interaction = await env.add()
+    interaction.response.defer.assert_awaited()
+    interaction = await env.edit(categories="error")
+    interaction.response.defer.assert_awaited()
+    interaction = make_interaction()
+    await env.bot_admin["remove_repo"].callback(interaction, name=NAME)
+    interaction.response.defer.assert_awaited()
+    assert "Removed repo" in text_of(interaction)

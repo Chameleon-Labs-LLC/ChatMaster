@@ -1,6 +1,8 @@
 from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
+import logging
+import math
 import os, yaml
 
 from app.model_registry import resolve
@@ -17,6 +19,31 @@ def _probability_or_nan(value: object) -> float:
         return float(value)
     except (OverflowError, ValueError):
         return float("nan")
+
+
+log = logging.getLogger(__name__)
+
+_DEFAULT_DECISION_TIMEOUT_S = 8.0
+
+
+def _decision_timeout(value: object) -> float:
+    """``decision_model.timeout_s``: a positive finite number. Anything else
+    (a bool, text, zero, a negative number, infinity) logs an ERROR and
+    gives the default, never an exception."""
+    if value is None:
+        return _DEFAULT_DECISION_TIMEOUT_S
+    if not isinstance(value, bool) and isinstance(value, (int, float)):
+        try:
+            number = float(value)
+        except (OverflowError, ValueError):
+            number = float("nan")
+        if math.isfinite(number) and number > 0:
+            return number
+    log.error(
+        "decision_model.timeout_s %r is not a positive number; using %.0f seconds",
+        value, _DEFAULT_DECISION_TIMEOUT_S,
+    )
+    return _DEFAULT_DECISION_TIMEOUT_S
 
 
 def _strict_bool(value: object) -> tuple[bool, bool]:
@@ -453,12 +480,18 @@ class AppConfig:
         # Parse decision model settings if present (API key comes from env only)
         dm = data.get("decision_model", {})
         decision_model = None
-        if dm and dm.get("enabled", False):
+        dm_enabled, dm_enabled_invalid = _strict_bool(dm.get("enabled") if isinstance(dm, dict) else None)
+        if dm_enabled_invalid:
+            log.error(
+                "decision_model.enabled is not true or false; the decision model is off, so "
+                "reports to public targets are filed privately"
+            )
+        if dm and dm_enabled:
             decision_model = DecisionModelSettings(
                 enabled=True,
                 provider=str(dm.get("provider", "jev")),
                 model=str(dm.get("model", "jev-latest")),
-                timeout_s=float(dm.get("timeout_s", 8)),
+                timeout_s=_decision_timeout(dm.get("timeout_s")),
             )
 
         # Parse report automation settings if present

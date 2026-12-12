@@ -225,6 +225,8 @@ def _direct_bot(monkeypatch, *, configured: bool, issue_url):
     bot.storage.list_report_target_rows = AsyncMock(
         return_value=[("ChatMaster", "owner/repo", True, ["error"], False, None)]
     )
+    # No other server protects owner/repo, so the plain target files as before.
+    bot.storage.report_repo_protected_anywhere = AsyncMock(return_value=False)
     bot.storage.set_report_visibility = AsyncMock()
     bot.decision_model = None
     bot._notify_admins_mods_report = AsyncMock()

@@ -1175,7 +1175,11 @@ def build_help_entries() -> tuple[dict, set]:
     _add_help(
         name="report_admin list_repos",
         description="[Admin] List configured GitHub repos for reports.",
-        long="Show all GitHub repositories configured to receive reports.",
+        long=(
+            "Show all GitHub repositories configured to receive reports, and for each one how "
+            "full reports are filed: public (redacted posts, full reports in its private "
+            "repository), private-only, plain, or blocked. Only you see the reply."
+        ),
         usages=["/report_admin list_repos"],
         category="Reports",
         requires_administrator=True,

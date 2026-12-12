@@ -284,3 +284,116 @@ class TestReportVisibility:
         assert (await storage.get_report_draft(did))["from_thread"] is True
         assert (await storage.get_active_draft_for_user(1, 2))["from_thread"] is True
         assert (await storage.list_user_drafts(1, 2))[0]["from_thread"] is True
+
+
+# --- adversarial pass (P): the visibility migrations fail loudly -----------------
+
+_OLD_REPORT_SCHEMA = """
+CREATE TABLE reports (id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id TEXT,
+    user_id TEXT NOT NULL, category TEXT NOT NULL, title TEXT NOT NULL,
+    details TEXT, status TEXT NOT NULL DEFAULT 'open', duplicate_of INTEGER,
+    github_issue_url TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE report_repos (id INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id TEXT NOT NULL, name TEXT NOT NULL, repo TEXT NOT NULL,
+    categories TEXT NOT NULL, enabled INTEGER DEFAULT 1, created_at TEXT NOT NULL,
+    investigate INTEGER DEFAULT 1, UNIQUE(guild_id, name));
+CREATE TABLE report_drafts (id INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id TEXT NOT NULL, user_id TEXT NOT NULL, channel_id TEXT, thread_id TEXT,
+    project TEXT, category TEXT, title TEXT, description TEXT, fields JSON,
+    attachments JSON DEFAULT '[]', contributors JSON DEFAULT '[]',
+    status TEXT DEFAULT 'active', messages_count INTEGER DEFAULT 0,
+    last_extraction JSON, missing_fields JSON,
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+INSERT INTO report_drafts(guild_id, user_id, contributors, created_at, updated_at)
+    VALUES ('1', '2', '[{"display_name": "Bob"}]', 'x', 'x');
+INSERT INTO report_drafts(guild_id, user_id, contributors, created_at, updated_at)
+    VALUES ('9', '2', '[{"display_name": "Eve"}]', 'x', 'x');
+"""
+
+
+async def _old_db(path):
+    import aiosqlite
+
+    async with aiosqlite.connect(path) as db:
+        await db.executescript(_OLD_REPORT_SCHEMA)
+        await db.commit()
+
+
+class _FailingDb:
+    """A connection that raises on the statements ``fails`` picks."""
+
+    def __init__(self, db, fails):
+        self._db = db
+        self._fails = fails
+        self.rolled_back = False
+
+    def execute(self, sql, *args):
+        if self._fails(sql, args):
+            import sqlite3
+
+            raise sqlite3.OperationalError("injected failure")
+        return self._db.execute(sql, *args)
+
+    async def commit(self):
+        await self._db.commit()
+
+    async def rollback(self):
+        self.rolled_back = True
+        await self._db.rollback()
+
+
+async def _from_thread_values(path):
+    import aiosqlite
+
+    async with aiosqlite.connect(path) as db:
+        async with db.execute("SELECT guild_id, from_thread FROM report_drafts ORDER BY id") as cur:
+            return await cur.fetchall()
+
+
+@pytest.mark.asyncio
+async def test_init_fails_when_the_from_thread_backfill_fails(tmp_path, monkeypatch):
+    import app.storage as storage_module
+
+    path = str(tmp_path / "old.sqlite3")
+    await _old_db(path)
+    monkeypatch.setattr(storage_module, "_HAS_CONTRIBUTORS_SQL", "no_such_function(contributors)")
+    with pytest.raises(Exception):
+        await Storage(path).init()
+    # The column may exist, but no draft was half backfilled.
+    assert await _from_thread_values(path) == [("1", None), ("9", None)]
+
+
+@pytest.mark.asyncio
+async def test_a_failure_part_way_through_the_backfill_leaves_nothing_backfilled(tmp_path):
+    import aiosqlite
+
+    path = str(tmp_path / "part.sqlite3")
+    await _old_db(path)
+    async with aiosqlite.connect(path) as db:
+        await db.execute("ALTER TABLE report_drafts ADD COLUMN from_thread INTEGER")
+        await db.execute("UPDATE report_drafts SET from_thread = 0")
+        await db.commit()
+    storage = Storage(path)
+    async with aiosqlite.connect(path) as raw:
+        failing = _FailingDb(
+            raw, lambda sql, args: sql.startswith("UPDATE report_drafts") and args and args[0] == ("9",),
+        )
+        with pytest.raises(Exception):
+            await storage._migrate_report_drafts_from_thread(failing)
+        assert failing.rolled_back
+    assert await _from_thread_values(path) == [("1", 0), ("9", 0)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("migration", ["_migrate_report_repos_visibility", "_migrate_reports_visibility"])
+async def test_a_failing_visibility_alter_raises(tmp_path, migration):
+    import aiosqlite
+
+    path = str(tmp_path / "alter.sqlite3")
+    await _old_db(path)
+    storage = Storage(path)
+    async with aiosqlite.connect(path) as raw:
+        failing = _FailingDb(raw, lambda sql, args: sql.lstrip().upper().startswith("ALTER"))
+        with pytest.raises(Exception):
+            await getattr(storage, migration)(failing)
+        assert failing.rolled_back

@@ -51,10 +51,10 @@ def build_consent_message(
     *, title: str, category: str, public_body: str
 ) -> tuple[str, Optional[discord.File]]:
     """Return the consent text and, when it does not fit, the full-text file."""
-    title = _strip_surrogates(title or "").replace("\n", " ").strip()
+    title = _strip_surrogates(title or "").replace("\r", " ").replace("\n", " ").strip()
     if len(title) > _MAX_TITLE_CHARS:
         title = title[: _MAX_TITLE_CHARS - 1] + "\u2026"
-    category = _strip_surrogates(category or "").replace("\n", " ").strip()
+    category = _strip_surrogates(category or "").replace("\r", " ").replace("\n", " ").strip()
     body = _strip_surrogates(public_body or "")
 
     header = (

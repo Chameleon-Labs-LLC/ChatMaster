@@ -19,7 +19,7 @@ from app import github_issues
 from app.config import GitHubIssuesSettings
 from app.github_issues import SKIP_AGENT_MARKER, GitHubIssueClient
 from app.report_consent import ReportConsentView
-from app.report_visibility import REPORT_QUESTIONS, build_public_body, screening_text
+from app.report_visibility import REPORT_QUESTIONS, build_public_body, report_model_state, screening_text
 from app.storage import Storage
 
 GUILD = 4242
@@ -347,7 +347,7 @@ async def test_eligible_report_asks_then_posts_publicly(env, caplog):
     with caplog.at_level(logging.INFO):
         await env.run(interaction)
 
-    assert model.calls == [screening_text(TITLE, DETAILS)]
+    assert model.calls == [report_model_state(screening_text(TITLE, DETAILS))]
     (consent,) = consent_messages(interaction)
     assert consent.kwargs["ephemeral"] is True
     assert "PUBLICLY" in consent.content and DETAILS in consent.content
@@ -956,6 +956,8 @@ async def test_row_moved_to_another_repo_before_decision_never_files_to_the_old_
 
 
 async def test_row_moved_to_another_repo_during_consent_never_files_to_the_old_one(env, caplog):
+    # Adversarial pass (O): decided for a protected target, the report is
+    # never downgraded in flight onto the plain one: nothing is filed.
     await add_public_target(env.store)
     env.bot.decision_model = FakeModel()
     interaction = make_interaction(consent="public")
@@ -964,12 +966,9 @@ async def test_row_moved_to_another_repo_during_consent_never_files_to_the_old_o
         await env.run(interaction)
 
     assert len(consent_messages(interaction)) == 1
-    assert posts_to(env, PUBLIC_REPO) == [] and posts_to(env, PRIVATE_REPO) == []
-    (url, payload), = env.session.posts
-    assert url == f"https://api.github.com/repos/{LEGACY_REPO}/issues"
-    assert payload["body"] == private_body()  # re-decided without asking: private
-    visibility = (await report_row(env.store))[1]
-    assert visibility == "private"
+    assert env.session.posts == []
+    assert (await report_row(env.store))[1:] == ("private", "target_changed")
+    assert NOT_POSTED in reply(interaction)
     assert TITLE not in caplog.text and DETAILS not in caplog.text
 
 
@@ -1638,7 +1637,14 @@ async def test_filing_that_runs_too_long_files_nothing_further(env, caplog):
         await env.run(interaction)
 
     assert env.session.posts == []
-    assert reply(interaction) == f"✅ Created report #1 for **{PROJECT}**\n{NOT_POSTED}"
+    # Adversarial pass (V): a distinct reason, and a reply that says the
+    # report may or may not have reached GitHub.
+    assert reply(interaction) == (
+        f"✅ Created report #1 for **{PROJECT}**\n"
+        "Report #1 was saved here, but posting it to GitHub timed out: "
+        "it may or may not have reached GitHub."
+    )
+    assert (await report_row(env.store))[2] == "filing_timeout"
     assert any("did not finish" in r.getMessage() for r in caplog.records if r.levelno == logging.ERROR)
     assert not env.bot._report_target_guard().locked()
 
@@ -1679,3 +1685,158 @@ async def test_remove_repo_waits_for_the_lock(env):
     await removing
     assert await env.store.get_report_repo(GUILD, PROJECT) is None
     assert "Removed repo" in interaction.sent[0]
+
+
+# --- adversarial pass ----------------------------------------------------------
+
+SHARED_REPO = "Org/SharedRepo"
+
+
+async def plain_shared_row(store):
+    """This server's own plain row on a repository another server may protect."""
+    await store.add_report_repo(guild_id=GUILD, name=PROJECT, repo=SHARED_REPO, categories=["error"])
+
+
+async def test_own_plain_row_on_a_repo_protected_elsewhere_files_nothing(env, caplog):
+    # M: the shared resolver blocks every resolved legacy target whose
+    # repository another server protects, rows as well as the fallback.
+    await plain_shared_row(env.store)
+    await protect_elsewhere(env.store, repo=SHARED_REPO.lower())
+    interaction = make_interaction()
+    with caplog.at_level(logging.INFO):
+        await env.run(interaction)
+
+    assert env.session.posts == [] and env.session.gets == []
+    assert reply(interaction) == f"✅ Created report #1 for **{PROJECT}**\n{NOT_POSTED}"
+    assert await report_row(env.store) == (None, "private", "target_protected_elsewhere")
+    assert PRIVATE_REPO not in caplog.text and str(OTHER_GUILD) not in caplog.text
+
+
+async def test_own_plain_row_with_nothing_protected_files_the_exact_legacy_payload(env):
+    await plain_shared_row(env.store)
+    await env.store.add_report_repo(
+        guild_id=OTHER_GUILD, name="Theirs", repo=SHARED_REPO, categories=["error"],
+    )
+    interaction = make_interaction()
+    await env.run(interaction)
+
+    (url, payload), = env.session.posts
+    assert url == f"https://api.github.com/repos/{SHARED_REPO}/issues"
+    assert payload == {
+        "title": f"[Error] {TITLE}", "body": private_body(), "labels": ["bug", "from-discord"],
+    }
+    assert reply(interaction) == (
+        f"✅ Created report #1 for **{PROJECT}**\n"
+        f"🔗 GitHub issue: https://github.com/{SHARED_REPO}/issues/9"
+    )
+
+
+async def test_protected_target_changed_to_another_protected_one_is_redecided(env):
+    # O: a change between protected targets keeps the re-decision (private).
+    await add_public_target(env.store)
+    env.bot.decision_model = FakeModel()
+    interaction = make_interaction(consent="public")
+    edit_row_during_consent(env, interaction, public=False)
+    await env.run(interaction)
+
+    (url, payload), = env.session.posts
+    assert url == f"https://api.github.com/repos/{PRIVATE_REPO}/issues"
+    assert payload["body"] == private_body()
+    assert (await report_row(env.store))[1] == "private"
+
+
+async def test_protected_target_downgraded_before_filing_files_nothing(env):
+    # O: the filing-time read itself sees the downgrade (no consent wait).
+    await add_public_target(env.store)
+    env.bot.decision_model = FakeModel()
+    real_resolver = env.bot._report_target_resolver
+
+    def resolver(*args, **kwargs):
+        resolve = real_resolver(*args, **kwargs)
+
+        async def downgraded():
+            await env.store.update_report_repo(
+                GUILD, PROJECT, repo=LEGACY_REPO, public=False, clear_private_repo=True,
+            )
+            return await resolve()
+
+        return downgraded
+
+    env.monkeypatch.setattr(env.bot, "_report_target_resolver", resolver, raising=False)
+    interaction = make_interaction(consent="private")
+    await env.run(interaction)
+
+    assert env.session.posts == []
+    assert (await report_row(env.store))[1:] == ("private", "target_changed")
+
+
+async def test_public_title_is_one_line_in_consent_and_issue(env):
+    # R: the public title is public_report_title(title) in the consent
+    # message and the public issue; screening keeps the title as given.
+    await add_public_target(env.store)
+    model = FakeModel()
+    env.bot.decision_model = model
+    raw_title = "Settings\rcrash on save"
+    interaction = make_interaction(consent="public")
+    await env.run(interaction, title=raw_title)
+
+    assert model.calls == [report_model_state(screening_text(raw_title, DETAILS))]
+    (consent,) = consent_messages(interaction)
+    assert "Settings crash on save" in consent.content and "\r" not in consent.content
+    (url, payload), = env.session.posts
+    assert url == f"https://api.github.com/repos/{PUBLIC_REPO}/issues"
+    assert payload["title"] == "[Error] Settings crash on save"
+
+
+async def test_filing_that_got_its_url_keeps_it_past_the_time_limit(env):
+    # V(1): GitHub accepted the issue; slow bookkeeping after that is let
+    # finish, so the URL is stored and shown, never reported as a timeout.
+    await plain_public_repo_row(env.store)
+    shared_lock(env)
+    env.monkeypatch.setattr(dc, "_REPORT_FILING_LOCK_TIMEOUT", 0.05)
+    real_complete = env.store.complete_report_issue_slot
+
+    async def slow_complete(*args, **kwargs):
+        await asyncio.sleep(0.2)
+        return await real_complete(*args, **kwargs)
+
+    env.monkeypatch.setattr(env.store, "complete_report_issue_slot", slow_complete)
+    interaction = make_interaction()
+    await env.run(interaction)
+
+    issue_url = f"https://github.com/{PUBLIC_REPO}/issues/9"
+    assert reply(interaction) == f"✅ Created report #1 for **{PROJECT}**\n🔗 GitHub issue: {issue_url}"
+    row = await report_row(env.store)
+    assert row[0] == issue_url and row[2] != "filing_timeout"
+    assert not env.bot._report_target_guard().locked()
+
+
+async def test_github_not_answering_in_time_records_filing_timeout(env):
+    # V(2): the request's own time limit (no answer from GitHub).
+    import aiohttp
+
+    await plain_public_repo_row(env.store)
+
+    class _NoAnswer:
+        def __init__(self, *a, **k):
+            pass
+
+        def post(self, *a, **k):
+            raise aiohttp.ServerTimeoutError()
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+    env.monkeypatch.setattr(github_issues.aiohttp, "ClientSession", _NoAnswer)
+    interaction = make_interaction()
+    await env.run(interaction)
+
+    assert reply(interaction) == (
+        f"✅ Created report #1 for **{PROJECT}**\n"
+        "Report #1 was saved here, but posting it to GitHub timed out: "
+        "it may or may not have reached GitHub."
+    )
+    assert (await report_row(env.store))[2] == "filing_timeout"

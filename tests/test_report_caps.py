@@ -536,3 +536,57 @@ async def test_create_issue_body_unchanged_without_redacted(monkeypatch):
         skip_agent=True,
     )
     assert _Session.sent[1]["body"] == expected + f"\n{SKIP_AGENT_MARKER}\n"
+
+
+# --- adversarial pass (V3): a cancel during slot reservation never leaks it -----
+
+
+async def test_cancel_during_slot_reservation_releases_the_slot(store, monkeypatch):
+    real_reserve = store.reserve_report_issue_slot
+    entered = asyncio.Event()
+    proceed = asyncio.Event()
+
+    async def slow_reserve(**kwargs):
+        # Like aiosqlite: the work runs elsewhere (its thread) and finishes
+        # even when the awaiting caller is cancelled.
+        answer = asyncio.get_running_loop().create_future()
+
+        async def worker():
+            await proceed.wait()
+            result = await real_reserve(**kwargs)
+            if not answer.cancelled():
+                answer.set_result(result)
+
+        asyncio.ensure_future(worker())
+        entered.set()
+        return await answer
+
+    monkeypatch.setattr(store, "reserve_report_issue_slot", slow_reserve)
+    client = FakeClient()
+    task = asyncio.ensure_future(create_capped_issue(
+        store, client, guild_id=GUILD, user_id=1,
+        title="t", body="b", category="error", reporter="r",
+        reporter_display_name="R", reporter_user_id=1, server="s",
+    ))
+    await entered.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    proceed.set()
+    for _ in range(50):
+        await asyncio.sleep(0.01)
+        if await store.count_report_issues(GUILD) == 0:
+            break
+    assert client.calls == []
+    assert await store.count_report_issues(GUILD) == 0
+
+
+async def test_create_capped_issue_reports_the_github_outcome(store):
+    client = FakeClient()
+    outcome: dict = {}
+    url, _ = await create_capped_issue(
+        store, client, guild_id=GUILD, user_id=1, outcome=outcome,
+        title="t", body="b", category="error", reporter="r",
+        reporter_display_name="R", reporter_user_id=1, server="s",
+    )
+    assert outcome == {"outcome": "created", "url": url}

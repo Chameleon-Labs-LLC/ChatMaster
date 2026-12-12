@@ -19,6 +19,7 @@ is never lost.
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import logging
 from typing import TYPE_CHECKING, Any
@@ -109,6 +110,7 @@ async def create_capped_issue(
     report_id: int | None = None,
     investigate_repo: str | None = None,
     force_skip_agent: bool = False,
+    outcome: dict | None = None,
     **issue_kwargs: Any,
 ) -> tuple[str | None, str | None]:
     """File a GitHub issue if the caps allow it.
@@ -124,16 +126,26 @@ async def create_capped_issue(
     ``investigate_repo`` names the repo whose ``investigate`` flag decides the
     skip-agent marker (default: the client's repo); the cap slot is always
     recorded against ``client.repo``. ``force_skip_agent`` adds the marker
-    whatever that lookup says.
+    whatever that lookup says. ``outcome``, when given, receives the GitHub
+    call's outcome under "outcome" (see ``GitHubIssueClient.last_create_outcome``)
+    and the URL under "url", as soon as GitHub has answered.
+
+    A cancellation while the slot is being reserved never leaks it: the
+    reservation finishes and its slot is released.
     """
     user_cap, guild_cap = await get_report_caps(storage, guild_id)
-    slot_id, full = await storage.reserve_report_issue_slot(
+    reserving = asyncio.ensure_future(storage.reserve_report_issue_slot(
         guild_id=guild_id,
         user_id=user_id,
         repo=client.repo,
         user_cap=user_cap,
         guild_cap=guild_cap,
-    )
+    ))
+    try:
+        slot_id, full = await asyncio.shield(reserving)
+    except asyncio.CancelledError:
+        reserving.add_done_callback(lambda done: _release_abandoned_slot(storage, done))
+        raise
     if slot_id is None:
         log.info(
             "Report issue cap hit (%s) for user %s in guild %s, repo %s",
@@ -164,6 +176,11 @@ async def create_capped_issue(
         url = await client.create_issue(
             skip_agent=force_skip_agent or not investigable, **issue_kwargs,
         )
+        if outcome is not None:
+            # Set with no await after GitHub's answer: from here on the
+            # caller lets the bookkeeping below finish rather than cancel it.
+            outcome["outcome"] = client.last_create_outcome
+            outcome["url"] = url
     finally:
         if url:
             try:
@@ -181,6 +198,24 @@ async def create_capped_issue(
                 "Uncertain GitHub issue result for %s; keeping cap slot %s", client.repo, slot_id,
             )
     return url, None
+
+
+def _release_abandoned_slot(storage: "Storage", done: "asyncio.Future") -> None:
+    """Release a slot whose reservation finished after its filing was
+    cancelled: no issue was sent for it."""
+    if done.cancelled() or done.exception() is not None:
+        return
+    slot_id, _full = done.result()
+    if slot_id is None:
+        return
+
+    async def release() -> None:
+        try:
+            await storage.release_report_issue_slot(slot_id)
+        except Exception:
+            log.exception("Could not release abandoned cap slot %s", slot_id)
+
+    asyncio.ensure_future(release())
 
 
 def _definitely_not_filed(client: "GitHubIssueClient", sent: bool) -> bool:
