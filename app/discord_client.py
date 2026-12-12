@@ -134,7 +134,9 @@ from app.anti_spam import (
 log = logging.getLogger("discord")
 log_interactions = logging.getLogger("llm.interactions")
 
-# Replies for a report on a public target that went to the private repository.
+# Replies for a report on a public target that went to the private repository:
+# the first when its content or how it was sent made it private, the second for
+# any other reason (the reporter's choice, a thread source, no way to ask).
 # They never name the reason or the private repository.
 REPORT_FILED_PRIVATELY_NOTE = (
     "Your report was filed privately because it may contain personal or sensitive details."
@@ -149,6 +151,20 @@ def _normalised_report_target(repo: str, public: bool, private_repo: str | None)
     if not private_repo or private_repo.lower() == (repo or "").strip().lower():
         private_repo = None
     return ReportTarget(repo=repo, public=bool(public), private_repo=private_repo)
+
+
+# Replies to an interview Submit press that left the draft open.
+INTERVIEW_KEPT_OPEN_NOTE = (
+    "Nothing was submitted. Your draft is still open: edit it, or submit it again when you are ready."
+)
+INTERVIEW_DRAFT_CHANGED_NOTE = (
+    "Your draft changed while you were deciding, so nothing was submitted. "
+    "It is still open: please submit it again."
+)
+INTERVIEW_SUBMIT_PENDING_NOTE = "ℹ️ This draft is already being submitted."
+INTERVIEW_DRAFT_STILL_OPEN = frozenset({
+    INTERVIEW_KEPT_OPEN_NOTE, INTERVIEW_DRAFT_CHANGED_NOTE, INTERVIEW_SUBMIT_PENDING_NOTE,
+})
 
 
 # Bot IDs allowed to interact with ChatMaster (bypass the on_message bot filter).
@@ -5566,7 +5582,8 @@ class BBSBot(commands.Bot):
                     await itx.response.defer(ephemeral=True)
                     result = await _self._submit_interview_with_consent(itx, self.draft)
                     await itx.followup.send(result, ephemeral=True)
-                    self.stop()
+                    if result not in INTERVIEW_DRAFT_STILL_OPEN:
+                        self.stop()
 
                 @discord.ui.button(label="Keep editing (interview)", style=discord.ButtonStyle.blurple, emoji="✏️")
                 async def edit_btn(self, itx: discord.Interaction, button: discord.ui.Button):
@@ -19048,13 +19065,14 @@ class BBSBot(commands.Bot):
         self,
         interaction: discord.Interaction,
         *,
-        report_id: int,
+        ref: str,
         title: str,
         category: str,
         public_body: str,
     ) -> str:
         """Show the reporter the public text and wait for their choice:
-        "public", "private", "cancel" or "timeout". A failed send is "timeout"."""
+        "public", "private", "cancel" or "timeout". A failed send is "timeout".
+        ``ref`` names the report or draft in log lines."""
         text, file = build_consent_message(
             title=title, category=category.capitalize(), public_body=public_body,
         )
@@ -19070,7 +19088,7 @@ class BBSBot(commands.Bot):
         try:
             message = await interaction.followup.send(_sanitize(text), **send_kwargs)
         except Exception:
-            log.warning("Could not send the consent message for report %s", report_id, exc_info=True)
+            log.warning("Could not send the consent message for %s", ref, exc_info=True)
             view.stop()
             return "timeout"
         try:
@@ -19082,56 +19100,36 @@ class BBSBot(commands.Bot):
             try:
                 await message.edit(view=None)
             except Exception:
-                log.warning("Could not remove the consent buttons for report %s", report_id, exc_info=True)
+                log.warning("Could not remove the consent buttons for %s", ref, exc_info=True)
         return choice
 
-    async def _decide_and_file_report(
+    async def _decide_report(
         self,
         interaction: discord.Interaction | None,
         *,
         target: ReportTarget,
-        report_id: int,
+        text: str,
         title: str,
-        details: str | None,
         category: str,
+        public_body: str,
         extra_labels: list[str] | None,
         reporter_choice: str | None,
         has_attachment: bool,
-        private_issue_kwargs: dict,
-        draft: dict | None = None,
+        from_dm: bool,
         from_thread: bool = False,
-        guild_id: int | None = None,
-        user_id: int | None = None,
-    ) -> tuple[FilingResult | None, str | None, bool]:
-        """Decide where a report's issue goes, ask the reporter when it may be
-        public, and file it.
+        ref: str,
+    ) -> tuple[str | None, str, dict[str, float]]:
+        """Decide where a report may be filed and, when it may be public, ask
+        the reporter (shown ``title`` and ``public_body``).
 
         ``interaction`` is the reporter's own interaction, used to ask them.
         Without one there is no one to ask, so the report is never filed
-        publicly (``no_consent``); ``guild_id`` and ``user_id`` then say whose
-        report it is (with one, they default to the interaction's). A
-        ``draft`` (an interview report) is screened and published with its
-        structured fields, under ``title``; ``details`` is then unused.
+        publicly (``no_consent``). ``ref`` names the report or draft in log
+        lines.
 
-        Returns the filing (None when the reporter did not consent), a line for
-        the reporter's reply (None when it needs nothing extra), and whether the
-        reply may show the issue link. A link into the private repository of a
-        public target is never shown.
+        Returns ``(visibility, reason, probabilities)``; ``visibility`` is None
+        when the reporter cancelled or did not answer (``consent_declined``).
         """
-        if interaction is not None:
-            if guild_id is None and interaction.guild is not None:
-                guild_id = interaction.guild.id
-            if user_id is None:
-                user_id = interaction.user.id
-            from_dm = interaction.guild is None
-        else:
-            from_dm = guild_id is None
-        if draft is not None:
-            text = screening_text_for_draft(draft)
-            public_body = build_public_body_for_draft(report_id=report_id, draft=draft)
-        else:
-            text = screening_text(title, details)
-            public_body = build_public_body(report_id=report_id, category=category, details=details)
         gi = getattr(self.cfg, "github_issues", None)
         decision = await decide_report_visibility(
             target=target,
@@ -19145,28 +19143,46 @@ class BBSBot(commands.Bot):
             decision_model=self.decision_model,
             max_probability=gi.public_max_probability if gi else 0.2,
         )
-        visibility, reason = decision.visibility, decision.reason
+        visibility: str | None = decision.visibility
+        reason = decision.reason
         if visibility == "public":
             assert interaction is not None  # decide_report_visibility: no_consent
             choice = await self._ask_report_consent(
-                interaction, report_id=report_id, title=title, category=category,
-                public_body=public_body,
+                interaction, ref=ref, title=title, category=category, public_body=public_body,
             )
             if choice == "public":
                 reason = "consented"
             elif choice == "private":
                 visibility, reason = "private", "reporter_choice"
             else:
-                log.info(
-                    "Report %s visibility decision: not filed (consent_declined), probabilities=%s",
-                    report_id, decision.probabilities,
-                )
-                await self._set_report_visibility_safely(report_id, "private", "consent_declined")
-                return None, f"Report #{report_id} was saved here and not posted to GitHub.", False
+                visibility, reason = None, "consent_declined"
+        return visibility, reason, decision.probabilities
 
+    async def _file_decided_report(
+        self,
+        *,
+        target: ReportTarget,
+        visibility: str,
+        reason: str,
+        probabilities: dict[str, float],
+        report_id: int,
+        guild_id: int | None,
+        user_id: int,
+        title: str,
+        public_body: str,
+        category: str,
+        extra_labels: list[str] | None,
+        private_issue_kwargs: dict,
+    ) -> tuple[FilingResult, str | None, bool]:
+        """File a saved report where its decision says.
+
+        Returns the filing, a line for the reporter's reply (None when it
+        needs nothing extra), and whether the reply may show the issue link.
+        A link into the private repository of a public target is never shown.
+        """
         log.info(
             "Report %s visibility decision: %s (%s), probabilities=%s",
-            report_id, visibility, reason, decision.probabilities,
+            report_id, visibility, reason, probabilities,
         )
         filing = await file_report_issue(
             self.storage,
@@ -19193,12 +19209,82 @@ class BBSBot(commands.Bot):
         if filing.url:
             if reason in CONTENT_PRIVATE_REASONS:
                 return filing, REPORT_FILED_PRIVATELY_NOTE, False
-            if reason == "reporter_choice":
-                return filing, REPORT_CHOSE_PRIVATE_NOTE, False
-            return filing, None, False
+            # The reporter's choice, a thread source, or no way to ask.
+            return filing, REPORT_CHOSE_PRIVATE_NOTE, False
         if filing.cap_notice:
             return filing, None, False  # the cap notice says why
         return filing, not_posted, False
+
+    async def _decide_and_file_report(
+        self,
+        interaction: discord.Interaction | None,
+        *,
+        target: ReportTarget,
+        report_id: int,
+        title: str,
+        details: str | None,
+        category: str,
+        extra_labels: list[str] | None,
+        reporter_choice: str | None,
+        has_attachment: bool,
+        private_issue_kwargs: dict,
+        guild_id: int | None = None,
+        user_id: int | None = None,
+    ) -> tuple[FilingResult | None, str | None, bool]:
+        """Decide where a saved report's issue goes, ask the reporter when it
+        may be public, and file it (/report project and the AI chat tool).
+
+        Without ``interaction`` nothing is filed publicly (``no_consent``);
+        ``guild_id`` and ``user_id`` then say whose report it is (with one,
+        they default to the interaction's).
+
+        Returns the filing (None when the reporter did not consent), a line for
+        the reporter's reply (None when it needs nothing extra), and whether the
+        reply may show the issue link.
+        """
+        if interaction is not None:
+            if guild_id is None and interaction.guild is not None:
+                guild_id = interaction.guild.id
+            if user_id is None:
+                user_id = interaction.user.id
+            from_dm = interaction.guild is None
+        else:
+            from_dm = guild_id is None
+        public_body = build_public_body(report_id=report_id, category=category, details=details)
+        visibility, reason, probabilities = await self._decide_report(
+            interaction,
+            target=target,
+            text=screening_text(title, details),
+            title=title,
+            category=category,
+            public_body=public_body,
+            extra_labels=extra_labels,
+            reporter_choice=reporter_choice,
+            has_attachment=has_attachment,
+            from_dm=from_dm,
+            ref=f"report {report_id}",
+        )
+        if visibility is None:
+            log.info(
+                "Report %s visibility decision: not filed (consent_declined), probabilities=%s",
+                report_id, probabilities,
+            )
+            await self._set_report_visibility_safely(report_id, "private", "consent_declined")
+            return None, f"Report #{report_id} was saved here and not posted to GitHub.", False
+        return await self._file_decided_report(
+            target=target,
+            visibility=visibility,
+            reason=reason,
+            probabilities=probabilities,
+            report_id=report_id,
+            guild_id=guild_id,
+            user_id=user_id,
+            title=title,
+            public_body=public_body,
+            category=category,
+            extra_labels=extra_labels,
+            private_issue_kwargs=private_issue_kwargs,
+        )
 
     async def _file_chat_report_issue(
         self,
@@ -19521,7 +19607,8 @@ class BBSBot(commands.Bot):
                 await interaction.response.defer()
                 result = await _self._submit_interview_with_consent(interaction, _draft)
                 await interaction.followup.send(result, ephemeral=True)
-                self.stop()
+                if result not in INTERVIEW_DRAFT_STILL_OPEN:
+                    self.stop()
 
             @discord.ui.button(label="Edit", style=discord.ButtonStyle.secondary, emoji="✏️")
             async def edit_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -19551,6 +19638,14 @@ class BBSBot(commands.Bot):
         view = SubmitView()
         await message.reply(embed=embed, view=view, mention_author=False)
 
+    @staticmethod
+    def _interview_draft_flags(draft: dict, stored: dict | None) -> tuple[bool, bool]:
+        """``(from_thread, has_attachment)`` for an interview draft, from this
+        copy and the stored one (this copy may predate either)."""
+        from_thread = bool(draft.get("from_thread")) or bool(stored and stored.get("from_thread"))
+        has_attachment = bool(draft.get("attachments")) or bool(stored and stored.get("attachments"))
+        return from_thread, has_attachment
+
     async def _submit_interview_with_consent(
         self,
         interaction: discord.Interaction,
@@ -19558,12 +19653,75 @@ class BBSBot(commands.Bot):
     ) -> str:
         """Submit an interview draft from a Submit button press.
 
-        ``interaction`` is that press: when the report may be filed publicly,
-        the reporter is asked through it. Both Submit views call this.
+        ``interaction`` is that press. The decision runs first, before any
+        report row exists or the draft is claimed; when the report may be
+        filed publicly, the reporter is asked through this interaction.
+        Cancel, no answer, or a draft edited while they decided submits
+        nothing and leaves the draft open, so a restart during the wait
+        loses nothing. Both Submit views call this.
         """
-        return await self._submit_interview_draft(
-            draft, interaction.user, channel=interaction.channel, interaction=interaction,
-        )
+        from app.github_issues import GitHubIssueClient
+
+        if str(draft.get("user_id")) != str(interaction.user.id):
+            return "❌ Only the person who started this report can submit it."
+        pending = getattr(self, "_pending_interview_submits", None)
+        if pending is None:
+            pending = self._pending_interview_submits = set()
+        if draft["id"] in pending:
+            return INTERVIEW_SUBMIT_PENDING_NOTE
+        pending.add(draft["id"])
+        try:
+            decision = None
+            project = draft.get("project")
+            repo_config = (
+                await self.storage.get_report_repo(draft["guild_id"], project) if project else None
+            )
+            if (repo_config and repo_config[4]
+                    and GitHubIssueClient(repo=repo_config[2]).is_configured):
+                before = await self.storage.get_report_draft(draft["id"])
+                if before is None or before.get("status") != "active":
+                    return "ℹ️ This report draft was already submitted or closed."
+                target = await self._report_target(draft["guild_id"], project, row=repo_config)
+                from_thread, has_attachment = self._interview_draft_flags(draft, before)
+                ref = f"draft {draft['id']}"
+                visibility, reason, probabilities = await self._decide_report(
+                    interaction,
+                    target=target,
+                    text=screening_text_for_draft(draft),
+                    title=draft.get("title") or "Untitled Report",
+                    category=draft.get("category") or "other",
+                    public_body=build_public_body_for_draft(report_id=None, draft=draft),
+                    extra_labels=None,
+                    reporter_choice=None,
+                    has_attachment=has_attachment,
+                    from_dm=interaction.guild is None,
+                    from_thread=from_thread,
+                    ref=ref,
+                )
+                if visibility is None:
+                    log.info(
+                        "Report %s visibility decision: not submitted (consent_declined), "
+                        "probabilities=%s", ref, probabilities,
+                    )
+                    return INTERVIEW_KEPT_OPEN_NOTE
+                # These reasons mean the reporter was asked (reporter_choice
+                # comes only from the consent step here).
+                if reason in ("consented", "reporter_choice"):
+                    after = await self.storage.get_report_draft(draft["id"])
+                    if (after is None
+                            or screening_text_for_draft(after) != screening_text_for_draft(before)
+                            or after.get("title") != before.get("title")):
+                        log.info(
+                            "Report %s visibility decision: not submitted (draft_changed), "
+                            "probabilities=%s", ref, probabilities,
+                        )
+                        return INTERVIEW_DRAFT_CHANGED_NOTE
+                decision = (target, visibility, reason, probabilities)
+            return await self._submit_interview_draft(
+                draft, interaction.user, channel=interaction.channel, decision=decision,
+            )
+        finally:
+            pending.discard(draft["id"])
 
     async def _submit_interview_draft(
         self,
@@ -19571,7 +19729,7 @@ class BBSBot(commands.Bot):
         user: discord.User | discord.Member,
         channel=None,
         *,
-        interaction: discord.Interaction | None = None,
+        decision: tuple | None = None,
     ) -> str:
         """Submit a draft as a GitHub issue.
 
@@ -19580,11 +19738,10 @@ class BBSBot(commands.Bot):
         another channel, and a title given in a private one must not be
         announced in the public channel where the draft began.
 
-        ``interaction`` is the Submit press, used to ask the reporter before a
-        public filing. Without it nothing is filed publicly. The draft is
-        claimed and the report saved before the reporter is asked, so no
-        other press can file it meanwhile, and a restart while they decide
-        leaves the report saved and unfiled (nothing files it later).
+        ``decision`` is ``(target, visibility, reason, probabilities)`` from
+        ``_submit_interview_with_consent``, made before this saves anything.
+        Without it, or when the target changed since, the decision is made
+        here with no one to ask, so nothing is filed publicly.
         """
         from app.report_interview import format_draft_for_github
         from app.github_issues import GitHubIssueClient
@@ -19667,22 +19824,43 @@ class BBSBot(commands.Bot):
             show_link = True  # False: the reporter must not see the issue link
             if client.is_configured:
                 target = await self._report_target(guild_id, project, row=repo_config)
-                # A thread draft summarises other people's messages: never
-                # public. Read the flag from storage too, in case this copy
-                # of the draft predates it.
-                stored = await self.storage.get_report_draft(draft["id"])
-                from_thread = bool(draft.get("from_thread")) or bool(stored and stored.get("from_thread"))
-                has_attachment = bool(attachments) or bool(stored and stored.get("attachments"))
-                filing, privacy_note, show_link = await self._decide_and_file_report(
-                    interaction,
+                title = draft.get("title") or "Untitled Report"
+                category = draft.get("category") or "other"
+                if decision is not None and decision[0] == target:
+                    _, visibility, reason, probabilities = decision
+                else:
+                    # A thread draft summarises other people's messages:
+                    # never public. The stored copy may carry the flag when
+                    # this one predates it.
+                    stored = await self.storage.get_report_draft(draft["id"])
+                    from_thread, has_attachment = self._interview_draft_flags(draft, stored)
+                    visibility, reason, probabilities = await self._decide_report(
+                        None,
+                        target=target,
+                        text=screening_text_for_draft(draft),
+                        title=title,
+                        category=category,
+                        public_body=build_public_body_for_draft(report_id=None, draft=draft),
+                        extra_labels=None,
+                        reporter_choice=None,
+                        has_attachment=has_attachment,
+                        from_dm=not guild_id,
+                        from_thread=from_thread,
+                        ref=f"report {report_id}",
+                    )
+                filing, privacy_note, show_link = await self._file_decided_report(
                     target=target,
+                    visibility=visibility,
+                    reason=reason,
+                    probabilities=probabilities,
                     report_id=report_id,
-                    title=draft.get("title") or "Untitled Report",
-                    details=draft.get("description"),
-                    category=draft.get("category") or "other",
+                    # The draft's own guild, even when that guild is not cached
+                    guild_id=int(guild_id) if guild_id else None,
+                    user_id=user.id,
+                    title=title,
+                    public_body=build_public_body_for_draft(report_id=report_id, draft=draft),
+                    category=category,
                     extra_labels=None,
-                    reporter_choice=None,
-                    has_attachment=has_attachment,
                     private_issue_kwargs=dict(
                         title=draft.get("title", "Untitled Report"),
                         body=body,
@@ -19692,16 +19870,10 @@ class BBSBot(commands.Bot):
                         reporter_user_id=user.id,
                         server=guild.name if guild else "Direct Message",
                     ),
-                    draft=draft,
-                    from_thread=from_thread,
-                    # The draft's own guild, even when that guild is not cached
-                    guild_id=int(guild_id) if guild_id else None,
-                    user_id=user.id,
                 )
-                if filing is not None:
-                    github_url, cap_notice = filing.url, filing.cap_notice
-                    if github_url:
-                        await self.storage.update_report_github_url(report_id, github_url)
+                github_url, cap_notice = filing.url, filing.cap_notice
+                if github_url:
+                    await self.storage.update_report_github_url(report_id, github_url)
 
         except BaseException:
             # An issue that exists must not be filed again on retry. Otherwise

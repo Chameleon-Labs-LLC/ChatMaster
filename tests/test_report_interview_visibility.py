@@ -210,7 +210,7 @@ async def suggest_and_submit(env, interaction, *, title=TITLE, description=DETAI
     view = sent.kwargs["view"]
     submit = next(item for item in view.children if getattr(item, "label", None) == "Submit")
     await submit.callback(interaction)
-    return await env.store.get_report_draft(1)
+    return await env.store.get_report_draft(1), view
 
 
 async def convert_thread(env, *, contributors=True) -> dict:
@@ -333,7 +333,7 @@ async def test_interview_private_target_unchanged(env, path):
         await press_preview_submit(env, draft, interaction)
         category = "error"
     else:
-        draft = await suggest_and_submit(env, interaction)
+        draft, _ = await suggest_and_submit(env, interaction)
         category = "suggestion"
 
     assert consent_messages(interaction) == []
@@ -433,7 +433,7 @@ async def test_interview_eligible_asks_then_posts_publicly(env, path, caplog):
             await press_preview_submit(env, draft, interaction)
             category = "error"
         else:
-            draft = await suggest_and_submit(env, interaction)
+            draft, _ = await suggest_and_submit(env, interaction)
             category = "suggestion"
 
     assert model.calls == [screening_text_for_draft(draft)]
@@ -442,7 +442,9 @@ async def test_interview_eligible_asks_then_posts_publicly(env, path, caplog):
     mentions = consent.kwargs["allowed_mentions"]
     assert not (mentions.everyone or mentions.users or mentions.roles)
     public_body = build_public_body_for_draft(report_id=1, draft=draft)
-    assert DETAILS in consent.content and "Report #1" in consent.content
+    # The preview has no report number yet; the posted body differs only there.
+    assert DETAILS in consent.content and "Report #(assigned on filing)" in consent.content
+    assert "Report #1" not in consent.content
 
     (url, payload), = env.session.posts
     assert url == f"https://api.github.com/repos/{PUBLIC_REPO}/issues"
@@ -475,7 +477,7 @@ async def test_interview_consent_private_files_in_private_repo(env, path):
         draft = await make_draft(env.store)
         await press_preview_submit(env, draft, interaction)
     else:
-        draft = await suggest_and_submit(env, interaction)
+        draft, _ = await suggest_and_submit(env, interaction)
 
     assert len(consent_messages(interaction)) == 1
     (url, payload), = env.session.posts
@@ -494,41 +496,53 @@ async def test_interview_consent_private_files_in_private_repo(env, path):
 
 @pytest.mark.parametrize("path", ["preview", "suggest"])
 @pytest.mark.parametrize("answer", ["cancel", "timeout", "raise"])
-async def test_interview_consent_declined_saves_report_unfiled(env, path, answer):
+async def test_interview_consent_declined_keeps_draft_open(env, path, answer):
     await add_target(env.store, public=True)
-    env.bot.decision_model = FakeModel()
+    model = FakeModel()
+    env.bot.decision_model = model
     interaction = make_interaction(consent=answer)
     if path == "preview":
         draft = await make_draft(env.store)
-        await press_preview_submit(env, draft, interaction)
+        view = await press_preview_submit(env, draft, interaction)
     else:
-        draft = await suggest_and_submit(env, interaction)
+        draft, view = await suggest_and_submit(env, interaction)
 
-    assert env.session.posts == []
-    text = reply(interaction)
-    assert "#1" in text and "not posted to GitHub" in text
-    assert "https://github.com" not in text
-    assert await report_rows(env.store) == [(1, None, "private", "consent_declined")]
-    # The report is saved, so its draft is closed: a second press files nothing.
-    assert (await env.store.get_report_draft(draft["id"]))["status"] == "submitted"
-    kwargs = notified(env)
-    assert kwargs["github_url"] is None and kwargs["full_text"]
+    assert env.session.posts == [] and env.session.gets == []
+    assert reply(interaction) == dc.INTERVIEW_KEPT_OPEN_NOTE
+    assert await report_rows(env.store) == []
+    assert (await env.store.get_report_draft(draft["id"]))["status"] == "active"
+    env.bot._notify_admins_mods_report.assert_not_awaited()
+    interaction.channel.send.assert_not_awaited()
+    assert not view.is_finished()  # the Submit button still works
     if answer == "timeout":
         (consent,) = consent_messages(interaction)
         consent.message.edit.assert_awaited_once_with(view=None)
 
+    # Submitting again and posting publicly files once, with one report row.
     again = make_interaction(consent="public")
-    assert "already submitted" in await env.bot._submit_interview_with_consent(again, draft)
-    assert consent_messages(again) == []
-    assert len(await report_rows(env.store)) == 1
+    submit = next(item for item in view.children if getattr(item, "label", None) == "Submit")
+    await submit.callback(again)
+    assert len(consent_messages(again)) == 1
+    assert len(model.calls) == 2  # one decision per submit
+    (url, payload), = env.session.posts
+    assert url == f"https://api.github.com/repos/{PUBLIC_REPO}/issues"
+    stored = await env.store.get_report_draft(draft["id"])
+    assert payload["body"] == (
+        build_public_body_for_draft(report_id=1, draft=stored) + f"\n{SKIP_AGENT_MARKER}\n"
+    )
+    assert await report_rows(env.store) == [(1, PUBLIC_URL, "public", "consented")]
+    assert stored["status"] == "submitted"
+    assert view.is_finished()
 
 
-async def test_report_is_saved_before_the_consent_wait(env):
+async def test_nothing_is_saved_during_the_consent_wait(env):
+    """A restart while the reporter decides loses nothing: the draft is still
+    open and no report row exists."""
     await add_target(env.store, public=True)
     env.bot.decision_model = FakeModel()
     draft = await make_draft(env.store)
     seen: dict = {}
-    interaction = make_interaction(consent="cancel")
+    interaction = make_interaction(consent="public")
     real_send = interaction.followup.send.side_effect
 
     async def send(content=None, **kwargs):
@@ -539,9 +553,55 @@ async def test_report_is_saved_before_the_consent_wait(env):
 
     interaction.followup.send = AsyncMock(side_effect=send)
     await env.bot._submit_interview_with_consent(interaction, draft)
-    # While the reporter decides, the report exists unfiled and the draft is
-    # claimed, so no other press can file it.
-    assert seen == {"rows": [(1, None, None, None)], "status": "submitting"}
+    assert seen == {"rows": [], "status": "active"}
+    assert await report_rows(env.store) == [(1, PUBLIC_URL, "public", "consented")]
+
+
+async def test_draft_edited_during_the_wait_is_not_filed(env):
+    await add_target(env.store, public=True)
+    env.bot.decision_model = FakeModel()
+    draft = await make_draft(env.store)
+    interaction = make_interaction(consent="public")
+    real_send = interaction.followup.send.side_effect
+
+    async def send(content=None, **kwargs):
+        if kwargs.get("view") is not None:
+            await env.store.update_report_draft(draft["id"], description="It also breaks on Load")
+        return await real_send(content, **kwargs)
+
+    interaction.followup.send = AsyncMock(side_effect=send)
+    result = await env.bot._submit_interview_with_consent(interaction, draft)
+
+    assert result == dc.INTERVIEW_DRAFT_CHANGED_NOTE
+    assert env.session.posts == []
+    assert await report_rows(env.store) == []
+    assert (await env.store.get_report_draft(draft["id"]))["status"] == "active"
+
+
+async def test_double_press_while_waiting_files_once(env):
+    await add_target(env.store, public=True)
+    model = FakeModel()
+    env.bot.decision_model = model
+    draft = await make_draft(env.store)
+    first = make_interaction(consent="public")
+    second = make_interaction(consent="public")
+    real_send = first.followup.send.side_effect
+    seen: dict = {}
+
+    async def send(content=None, **kwargs):
+        if kwargs.get("view") is not None:
+            seen["second"] = await env.bot._submit_interview_with_consent(second, draft)
+        return await real_send(content, **kwargs)
+
+    first.followup.send = AsyncMock(side_effect=send)
+    await env.bot._submit_interview_with_consent(first, draft)
+
+    assert seen["second"] == dc.INTERVIEW_SUBMIT_PENDING_NOTE
+    assert consent_messages(second) == []
+    assert len(model.calls) == 1
+    assert len(env.session.posts) == 1
+    assert await report_rows(env.store) == [(1, PUBLIC_URL, "public", "consented")]
+    assert env.bot._pending_interview_submits == set()
 
 
 async def test_secret_in_structured_field_is_private(env):
@@ -618,7 +678,7 @@ async def test_thread_conversion_is_private(env, contributors):
     assert url == f"https://api.github.com/repos/{PRIVATE_REPO}/issues"
     assert payload["body"].startswith("## Discord Report by Alice Full")
     text = reply(interaction)
-    assert text == f"✅ Created report **#1** for **{PROJECT}**"
+    assert text == f"✅ Created report **#1** for **{PROJECT}**\n{CHOSE_PRIVATE_SENTENCE}"
     assert_no_private_repo(text)
     assert await report_rows(env.store) == [(1, PRIVATE_URL, "private", "thread_source")]
     kwargs = notified(env)
@@ -656,6 +716,7 @@ async def test_chat_tool_confirmed_branch_is_private_on_public_target(env):
     assert env.issue_calls == [(PRIVATE_REPO, chat_issue_kwargs())]
     text = reply(interaction)
     assert text.startswith(f"✅ Created report **#1** for **{PROJECT}**")
+    assert text.endswith(f"\n{CHOSE_PRIVATE_SENTENCE}")
     assert_no_private_repo(text)
     assert await report_rows(env.store) == [(1, PRIVATE_URL, "private", "no_consent")]
     kwargs = notified(env)
@@ -674,6 +735,7 @@ async def test_chat_tool_direct_branch_is_private_on_public_target(env):
     assert model.calls == []
     assert env.issue_calls == [(PRIVATE_REPO, chat_issue_kwargs())]
     assert result.startswith(f"✅ Created report **#1** for **{PROJECT}**")
+    assert f"\n{CHOSE_PRIVATE_SENTENCE}" in result
     assert_no_private_repo(result)
     assert PRIVATE_LINK_NOTE not in result  # it promises the reporter the link
     assert await report_rows(env.store) == [(1, PRIVATE_URL, "private", "no_consent")]
