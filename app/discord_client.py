@@ -5134,6 +5134,7 @@ class BBSBot(commands.Bot):
             github_url = None
             issue_client: GitHubIssueClient | None = None
             cap_notice = None
+            show_link = True  # False: the reporter must not see the issue link
             if rid is None:
                 # Create report in database
                 rid = await self.storage.create_report(
@@ -5201,7 +5202,6 @@ class BBSBot(commands.Bot):
                     target = self._config_report_target()
                 filing: FilingResult | None = None
                 privacy_note: str | None = None
-                show_link = True
                 if target_disabled:
                     await self._set_report_visibility_safely(rid, "private", "target_disabled")
                     privacy_note = f"Report #{rid} was saved here and not posted to GitHub."
@@ -5320,6 +5320,7 @@ class BBSBot(commands.Bot):
                 is_new=is_new_report,
                 comment=comment_val if comment_val else None,
                 github_url=github_url,
+                reporter_sees_link=show_link,
             )
 
         # Root help entry for the /report group so it gets its own doc card
@@ -23161,8 +23162,13 @@ class BBSBot(commands.Bot):
         guild: discord.Guild | None = None,
         reporter: discord.User | discord.Member | None = None,
         full_text: str | None = None,
+        reporter_sees_link: bool = True,
     ):
         """Send DM notifications about a project report.
+
+        ``reporter_sees_link=False`` keeps ``github_url`` out of the reporter's
+        confirmation (a private-repository issue for a public target); admins
+        and moderators still get it.
 
         ``full_text``, when given, is attached to each admin DM as a Markdown
         file, for reports with more than the embed can hold and no GitHub
@@ -23190,7 +23196,7 @@ class BBSBot(commands.Bot):
         reporter_embed.add_field(name="Report ID", value=f"#{report_id}", inline=True)
         reporter_embed.add_field(name="Category", value=category.capitalize(), inline=True)
         reporter_embed.add_field(name="Title", value=title[:256], inline=False)
-        if github_url:
+        if github_url and reporter_sees_link:
             reporter_embed.add_field(name="GitHub Issue", value=f"[View Issue]({github_url})", inline=False)
         reporter_embed.set_footer(text=f"Server: {guild.name}")
 

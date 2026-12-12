@@ -249,7 +249,8 @@ async def env(tmp_path, monkeypatch):
         await cmd.callback(interaction, **kwargs)
 
     yield SimpleNamespace(bot=bot, store=store, session=session, run=run, monkeypatch=monkeypatch)
-    del bot._notify_admins_mods_report
+    for name in ("_notify_admins_mods_report", "fetch_user"):
+        bot.__dict__.pop(name, None)
     await store.close_all_connections()
 
 
@@ -729,3 +730,83 @@ async def test_report_target_uses_prefetched_row(env):
     env.monkeypatch.setattr(env.store, "get_report_repo", spy)
     target = await env.bot._report_target(GUILD, PROJECT, row=row)
     assert (target.repo, target.public, target.private_repo) == (PUBLIC_REPO, True, PRIVATE_REPO)
+
+
+# --- review round 2 ----------------------------------------------------------
+
+
+async def test_public_filing_rejected_by_github_says_not_posted(env):
+    rejecting = make_session(post_status=500)
+    env.monkeypatch.setattr(github_issues.aiohttp, "ClientSession", rejecting)
+    await add_public_target(env.store)
+    env.bot.decision_model = FakeModel()
+    interaction = make_interaction(consent="public")
+    await env.run(interaction)
+
+    (url, _payload), = rejecting.posts
+    assert url == f"https://api.github.com/repos/{PUBLIC_REPO}/issues"
+    text = reply(interaction)
+    assert text == (
+        f"✅ Created report #1 for **{PROJECT}**\n"
+        "Report #1 was saved here but could not be posted to GitHub."
+    )
+
+
+ADMIN_ID = 2002
+
+
+def use_real_notifier(env, interaction):
+    """Run the real _notify_admins_mods_report with a fake guild: the reporter
+    and one administrator, each with a recording DM."""
+    del env.bot._notify_admins_mods_report
+    env.bot.cfg.llm = SimpleNamespace(admin_user_ids=[])
+    interaction.user.bot = False
+    interaction.user.send = AsyncMock()
+    admin = SimpleNamespace(
+        id=ADMIN_ID, bot=False, send=AsyncMock(),
+        guild_permissions=SimpleNamespace(administrator=True, manage_roles=False, manage_channels=False),
+    )
+    interaction.guild.members = [interaction.user, admin]
+    env.bot.fetch_user = AsyncMock(return_value=admin)
+    return admin
+
+
+def dm_text(send_mock) -> str:
+    send_mock.assert_awaited_once()
+    return str(send_mock.await_args.kwargs["embed"].to_dict())
+
+
+async def test_reporter_dm_hides_private_link_on_public_target(env):
+    await add_public_target(env.store)
+    env.bot.decision_model = FakeModel()
+    interaction = make_interaction(consent="private")
+    admin = use_real_notifier(env, interaction)
+    await env.run(interaction)
+
+    private_url = f"https://github.com/{PRIVATE_REPO}/issues/9"
+    reporter_dm = dm_text(interaction.user.send)
+    assert "Report Submitted" in reporter_dm and "#1" in reporter_dm
+    assert "github.com" not in reporter_dm and "GitHub Issue" not in reporter_dm
+    assert PRIVATE_REPO not in reporter_dm and PRIVATE_REPO.split("/")[1] not in reporter_dm
+    assert private_url in dm_text(admin.send)
+
+
+async def test_reporter_dm_unchanged_on_private_target(env):
+    await env.store.add_report_repo(
+        guild_id=GUILD, name=PROJECT, repo=PRIVATE_REPO, categories=["error"],
+    )
+    interaction = make_interaction()
+    admin = use_real_notifier(env, interaction)
+    await env.run(interaction)
+
+    private_url = f"https://github.com/{PRIVATE_REPO}/issues/9"
+    embed = interaction.user.send.await_args.kwargs["embed"]
+    interaction.user.send.assert_awaited_once()
+    assert [(f.name, f.value) for f in embed.fields] == [
+        ("Report ID", "#1"),
+        ("Category", "Error"),
+        ("Title", TITLE),
+        ("GitHub Issue", f"[View Issue]({private_url})"),
+    ]
+    assert embed.footer.text == f"Server: {SERVER}"
+    assert private_url in dm_text(admin.send)
