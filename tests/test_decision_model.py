@@ -156,6 +156,18 @@ async def test_timeout_raises(model, session):
         await model.decide("text", QUESTIONS)
 
 
+class _HangingResp(_Resp):
+    async def __aenter__(self):
+        await asyncio.Event().wait()  # never completes
+
+
+async def test_total_budget_covers_a_reply_that_never_completes(session):
+    session.replies = [_HangingResp()]
+    model = JevDecisionModel(model="jev-latest", timeout_s=0.05)
+    with pytest.raises(DecisionModelError):
+        await model.decide("text", QUESTIONS)
+
+
 async def test_body_not_json_raises(model, session, caplog):
     session.replies = [_Resp(200, not_json=True)]
     with caplog.at_level(logging.ERROR):

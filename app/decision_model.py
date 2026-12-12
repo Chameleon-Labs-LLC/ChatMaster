@@ -93,9 +93,10 @@ class JevDecisionModel:
         }
         headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
         try:
-            async with asyncio.timeout(self._timeout_s):
-                body = await self._post_with_retries(payload, headers)
-        except TimeoutError:
+            body = await asyncio.wait_for(
+                self._post_with_retries(payload, headers), timeout=self._timeout_s
+            )
+        except (asyncio.TimeoutError, TimeoutError):
             logger.error("Decision model request timed out after %ss", self._timeout_s)
             raise DecisionModelError("decision model timed out") from None
         except aiohttp.ClientError as e:
