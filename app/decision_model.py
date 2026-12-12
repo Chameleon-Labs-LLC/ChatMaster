@@ -15,6 +15,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+API_KEY_ENV = "TYPESAFE_API_KEY"
 _RETRY_STATUSES = (429, 529)
 _MAX_RETRIES = 2
 _DEFAULT_BACKOFF_S = 0.5
@@ -73,15 +74,20 @@ class JevDecisionModel:
         self._api_key = api_key
         self._url = base_url.rstrip("/") + "/v1/systemone"
 
+    @property
+    def is_configured(self) -> bool:
+        """Whether an API key is available (the key itself is never exposed)."""
+        return bool(self._api_key or os.environ.get(API_KEY_ENV))
+
     async def decide(self, state: str, questions: dict[str, Question]) -> dict[str, float]:
         if not questions:
             raise DecisionModelError("no questions to decide")
         for name, q in questions.items():
             if q.type != "noul":
                 raise DecisionModelError(f"question '{name}' has unsupported type '{q.type}'")
-        key = self._api_key or os.environ.get("TYPESAFE_API_KEY")
+        key = self._api_key or os.environ.get(API_KEY_ENV)
         if not key:
-            raise DecisionModelError("TYPESAFE_API_KEY is not set")
+            raise DecisionModelError(f"{API_KEY_ENV} is not set")
 
         payload = {
             "model": self._model,
@@ -137,3 +143,17 @@ def build_decision_model(settings: "DecisionModelSettings | None") -> DecisionMo
         return JevDecisionModel(model=settings.model, timeout_s=settings.timeout_s)
     logger.error("Unknown decision model provider '%s'; decision model is off", settings.provider)
     return None
+
+
+def log_startup_state(model: DecisionModel | None) -> None:
+    """Log once at startup whether the decision model can be used. Never logs the key."""
+    if model is None:
+        logger.info("Decision model off")
+    elif getattr(model, "is_configured", True):
+        logger.info("Decision model ready")
+    else:
+        logger.warning(
+            "Decision model is configured but %s is not set; "
+            "public report targets will file every report privately",
+            API_KEY_ENV,
+        )

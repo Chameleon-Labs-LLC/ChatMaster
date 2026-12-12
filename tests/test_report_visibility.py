@@ -328,3 +328,18 @@ def test_rules_run_in_linear_time_on_long_runs(unit):
     for pattern in [*_SECRET_PATTERNS, *_PERSONAL_PATTERNS]:
         pattern.search(text)
     assert time.perf_counter() - start < 1.0
+
+
+def test_every_reason_is_classified():
+    import inspect
+    import re
+
+    from app.report_visibility import CONTENT_PRIVATE_REASONS
+
+    source = inspect.getsource(decide_report_visibility)
+    reasons = set(re.findall(r'private\("([a-z_]+)"', source))
+    reasons |= set(re.findall(r'VisibilityDecision\("public", "([a-z_]+)"', source))
+    other = {"target_private", "thread_source", "no_consent", "reporter_choice", "eligible"}
+    assert isinstance(CONTENT_PRIVATE_REASONS, frozenset)
+    assert not (CONTENT_PRIVATE_REASONS & other)
+    assert reasons == CONTENT_PRIVATE_REASONS | other

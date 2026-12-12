@@ -224,3 +224,38 @@ def test_build_unknown_provider_returns_none_and_logs_error(caplog):
 def test_build_jev():
     settings = DecisionModelSettings(enabled=True, provider="jev", model="jev-latest", timeout_s=8)
     assert isinstance(build_decision_model(settings), JevDecisionModel)
+
+
+def test_is_configured_follows_the_key_variable(monkeypatch):
+    assert decision_model.API_KEY_ENV == "TYPESAFE_API_KEY"
+    monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
+    model = JevDecisionModel(model="jev-latest", timeout_s=8)
+    assert model.is_configured is False
+    monkeypatch.setenv("TYPESAFE_API_KEY", "k" * 8)
+    assert model.is_configured is True
+
+
+@pytest.mark.parametrize("key, level, words", [
+    (None, logging.WARNING, ["TYPESAFE_API_KEY", "privately"]),
+    ("k" * 8, logging.INFO, ["ready"]),
+])
+def test_startup_state_logging(monkeypatch, caplog, key, level, words):
+    if key is None:
+        monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
+    else:
+        monkeypatch.setenv("TYPESAFE_API_KEY", key)
+    model = JevDecisionModel(model="jev-latest", timeout_s=8)
+    with caplog.at_level(logging.INFO, logger="app.decision_model"):
+        decision_model.log_startup_state(model)
+    (record,) = [r for r in caplog.records if r.name == "app.decision_model"]
+    assert record.levelno == level
+    for word in words:
+        assert word in record.getMessage()
+    assert "k" * 8 not in caplog.text
+
+
+def test_startup_state_logging_when_off(caplog):
+    with caplog.at_level(logging.INFO, logger="app.decision_model"):
+        decision_model.log_startup_state(None)
+    (record,) = [r for r in caplog.records if r.name == "app.decision_model"]
+    assert record.levelno == logging.INFO and "off" in record.getMessage()

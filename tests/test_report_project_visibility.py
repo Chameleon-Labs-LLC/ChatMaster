@@ -29,9 +29,11 @@ SERVER = "Secret Guild Name"
 TITLE = "Bot stops answering"
 DETAILS = "After I switch personality with /be, the bot stops replying."
 USER_ID = 1001
+LEGACY_REPO = "Org/LegacyRepo"
 FLAGGED_SENTENCE = (
     "Your report was filed privately because it may contain personal or sensitive details."
 )
+CHOSE_PRIVATE_SENTENCE = "Your report was filed privately."
 
 
 # --- harvesting the real /report project command -----------------------------
@@ -111,7 +113,7 @@ class _Resp:
         return False
 
 
-def make_session(private_repo_is_private: bool = True):
+def make_session(private_repo_is_private: bool = True, post_status: int = 201):
     """A fake aiohttp.ClientSession class with its own record of requests."""
 
     class Session:
@@ -124,6 +126,8 @@ def make_session(private_repo_is_private: bool = True):
         def post(self, url, json=None, headers=None):
             Session.posts.append((url, json))
             repo = url.split("/repos/")[1].rsplit("/issues", 1)[0]
+            if post_status != 201:
+                return _Resp(post_status, {})
             return _Resp(201, {"html_url": f"https://github.com/{repo}/issues/9", "number": 9})
 
         def get(self, url, headers=None):
@@ -194,6 +198,12 @@ def reply(interaction) -> str:
     replies = [s for s in interaction.sent if not isinstance(s.kwargs.get("view"), ReportConsentView)]
     assert len(replies) == 1, replies
     return replies[0].content
+
+
+def assert_no_private_repo(text: str) -> None:
+    assert "https://github.com" not in text
+    assert "🔗" not in text
+    assert PRIVATE_REPO not in text and PRIVATE_REPO.split("/")[1] not in text
 
 
 def note(interaction) -> str:
@@ -376,9 +386,11 @@ async def test_consent_private_files_in_private_repo(env):
     assert payload["body"].startswith("## Discord Report by Alice Full")
     assert any(g.endswith(f"/repos/{PRIVATE_REPO}") for g in env.session.gets)
     private_url = f"https://github.com/{PRIVATE_REPO}/issues/9"
-    assert private_url in reply(interaction)
-    assert FLAGGED_SENTENCE not in reply(interaction)
+    text = reply(interaction)
+    assert text == f"✅ Created report #1 for **{PROJECT}**\n{CHOSE_PRIVATE_SENTENCE}"
+    assert_no_private_repo(text)
     assert await report_row(env.store) == (private_url, "private", "reporter_choice")
+    assert notified_url(env) == private_url  # admins still get the private link
     # A private filing on a public target never shows the link in the channel.
     assert "https://github.com" not in note(interaction)
     assert f"<@{USER_ID}>" in note(interaction)
@@ -433,7 +445,9 @@ async def test_visibility_private_option_skips_model(env):
     assert consent_messages(interaction) == []
     (url, _payload), = env.session.posts
     assert url == f"https://api.github.com/repos/{PRIVATE_REPO}/issues"
+    assert CHOSE_PRIVATE_SENTENCE in reply(interaction)
     assert FLAGGED_SENTENCE not in reply(interaction)
+    assert_no_private_repo(reply(interaction))
     assert (await report_row(env.store))[1:] == ("private", "reporter_choice")
 
 
@@ -450,6 +464,7 @@ async def test_security_label_forces_private(env):
     assert url == f"https://api.github.com/repos/{PRIVATE_REPO}/issues"
     assert "security" in payload["labels"]
     assert FLAGGED_SENTENCE in reply(interaction)
+    assert_no_private_repo(reply(interaction))
     assert (await report_row(env.store))[1:] == ("private", "security_label")
 
 
@@ -485,8 +500,9 @@ async def test_flagged_report_reply(env):
     (url, _payload), = env.session.posts
     assert url == f"https://api.github.com/repos/{PRIVATE_REPO}/issues"
     text = reply(interaction)
-    assert FLAGGED_SENTENCE in text
+    assert text == f"✅ Created report #1 for **{PROJECT}**\n{FLAGGED_SENTENCE}"
     assert "model_flagged" not in text
+    assert_no_private_repo(text)
     assert (await report_row(env.store))[1:] == ("private", "model_flagged")
 
 
@@ -587,3 +603,129 @@ async def test_report_target_normalises_private_repo(env, private_repo, expected
 async def test_report_target_without_any_config(env):
     target = await env.bot._report_target(GUILD, "Nope")
     assert target.is_public is False and target.public is False
+
+
+# --- review round 1 ----------------------------------------------------------
+
+
+@pytest.mark.parametrize("choice", ["private", None])
+async def test_private_filing_failed_at_github_says_not_posted(env, choice):
+    env.monkeypatch.setattr(
+        github_issues.aiohttp, "ClientSession", make_session(post_status=500),
+    )
+    await add_public_target(env.store)
+    probabilities = {name: 0.01 for name in REPORT_QUESTIONS}
+    probabilities["secret"] = 0.9
+    env.bot.decision_model = FakeModel(probabilities)
+    interaction = make_interaction()
+    await env.run(interaction, visibility=choice)
+
+    text = reply(interaction)
+    assert "#1" in text and "could not be posted to GitHub" in text
+    assert "filed privately" not in text
+    assert_no_private_repo(text)
+
+
+async def test_private_filing_cap_hit_keeps_cap_wording(env):
+    await add_public_target(env.store)
+    env.bot.decision_model = FakeModel()
+    env.monkeypatch.setattr(
+        env.store, "reserve_report_issue_slot", AsyncMock(return_value=(None, "user")),
+    )
+    interaction = make_interaction()
+    await env.run(interaction, visibility="private")
+
+    text = reply(interaction)
+    assert "No GitHub issue was filed" in text
+    assert "filed privately" not in text and "could not be posted" not in text
+    assert_no_private_repo(text)
+
+
+def legacy_config(*, public=False, private_repo=""):
+    return SimpleNamespace(github_issues=GitHubIssuesSettings(
+        enabled=True, repo=LEGACY_REPO, create_for_categories=["error"],
+        public=public, private_repo=private_repo,
+    ))
+
+
+async def test_guild_row_excluding_category_falls_back_to_config(env):
+    await env.store.add_report_repo(
+        guild_id=GUILD, name=PROJECT, repo=PRIVATE_REPO, categories=["suggestion"],
+    )
+    env.bot.cfg = legacy_config()
+    env.bot.github_issues = GitHubIssueClient(repo=LEGACY_REPO)
+    model = FakeModel()
+    env.bot.decision_model = model
+    interaction = make_interaction()
+    await env.run(interaction)
+
+    assert model.calls == [] and consent_messages(interaction) == []
+    (url, payload), = env.session.posts
+    assert url == f"https://api.github.com/repos/{LEGACY_REPO}/issues"
+    assert payload == {
+        "title": f"[Error] {TITLE}",
+        "body": private_body(),
+        "labels": ["bug", "from-discord"],
+    }
+    assert reply(interaction) == (
+        f"✅ Created report #1 for **{PROJECT}**\n"
+        f"🔗 GitHub issue: https://github.com/{LEGACY_REPO}/issues/9"
+    )
+
+
+async def test_guild_row_excluding_category_uses_public_config_target(env):
+    await env.store.add_report_repo(
+        guild_id=GUILD, name=PROJECT, repo=PRIVATE_REPO, categories=["suggestion"],
+    )
+    env.bot.cfg = legacy_config(public=True, private_repo=PRIVATE_REPO)
+    env.bot.github_issues = GitHubIssueClient(repo=LEGACY_REPO)
+    env.bot.decision_model = FakeModel()
+    interaction = make_interaction(consent="public")
+    await env.run(interaction)
+
+    assert len(consent_messages(interaction)) == 1
+    (url, payload), = env.session.posts
+    assert url == f"https://api.github.com/repos/{LEGACY_REPO}/issues"
+    assert payload["body"].startswith("## Report #1")
+    assert (await report_row(env.store))[1:] == ("public", "consented")
+
+
+async def test_disabled_public_project_files_nothing(env):
+    await add_public_target(env.store)
+    await env.store.update_report_repo(GUILD, PROJECT, enabled=False)
+    model = FakeModel()
+    env.bot.decision_model = model
+    interaction = make_interaction(consent="public")
+    await env.run(interaction)
+
+    assert model.calls == [] and consent_messages(interaction) == []
+    assert env.session.posts == []
+    text = reply(interaction)
+    assert "#1" in text and "not posted to GitHub" in text
+    assert await report_row(env.store) == (None, "private", "target_disabled")
+
+
+async def test_disabled_private_project_files_as_today(env):
+    await env.store.add_report_repo(
+        guild_id=GUILD, name=PROJECT, repo=PRIVATE_REPO, categories=["error"],
+    )
+    await env.store.update_report_repo(GUILD, PROJECT, enabled=False)
+    interaction = make_interaction()
+    await env.run(interaction)
+
+    (url, payload), = env.session.posts
+    assert url == f"https://api.github.com/repos/{PRIVATE_REPO}/issues"
+    assert payload["body"] == private_body()
+    assert reply(interaction) == (
+        f"✅ Created report #1 for **{PROJECT}**\n"
+        f"🔗 GitHub issue: https://github.com/{PRIVATE_REPO}/issues/9"
+    )
+
+
+async def test_report_target_uses_prefetched_row(env):
+    await add_public_target(env.store)
+    row = await env.store.get_report_repo(GUILD, PROJECT)
+    spy = AsyncMock(side_effect=AssertionError("row looked up twice"))
+    env.monkeypatch.setattr(env.store, "get_report_repo", spy)
+    target = await env.bot._report_target(GUILD, PROJECT, row=row)
+    assert (target.repo, target.public, target.private_repo) == (PUBLIC_REPO, True, PRIVATE_REPO)

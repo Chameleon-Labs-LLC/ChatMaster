@@ -97,6 +97,16 @@ def _valid_probabilities(result: Any) -> bool:
     return True
 
 
+# Reasons a report goes private because of what it contains or how it was
+# sent (as opposed to the target, the source or the reporter's own choice).
+# The reporter is told only that it may contain sensitive details.
+CONTENT_PRIVATE_REASONS = frozenset({
+    "security_label", "has_attachment", "from_dm", "secret_pattern",
+    "personal_pattern", "model_unavailable", "model_error", "model_flagged",
+    "bad_threshold",
+})
+
+
 async def decide_report_visibility(
     *,
     target: ReportTarget,
