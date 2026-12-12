@@ -54,20 +54,27 @@ REPORT_QUESTIONS: dict[str, Question] = {
     ),
 }
 
+_NB = r"(?<![A-Za-z0-9])"
 _SECRET_PATTERNS = [
-    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}"),
-    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}"),
-    re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}"),
-    re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
-    re.compile(r"\bsk-[A-Za-z0-9_-]{20,}"),
-    re.compile(r"\b[sr]k_(?:live|test)_[A-Za-z0-9]{16,}"),
+    re.compile(_NB + r"gh[pousr]_[A-Za-z0-9]{20,}"),
+    re.compile(_NB + r"github_pat_[A-Za-z0-9_]{20,}"),
+    re.compile(_NB + r"xox[abprs]-[A-Za-z0-9-]{10,}"),
+    re.compile(_NB + r"xapp-[A-Za-z0-9-]{10,}"),
+    re.compile(_NB + r"(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9])"),
+    re.compile(_NB + r"sk-[A-Za-z0-9_-]{20,}"),
+    re.compile(_NB + r"[sr]k_(?:live|test)_[A-Za-z0-9]{16,}"),
+    re.compile(_NB + r"whsec_[A-Za-z0-9]{16,}"),
+    re.compile(r"(?i)\bBearer\s+\S{16,}"),
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY"),
-    re.compile(r"(?i)\b(?:password|passwd|pwd|api[_-]?key|secret|token)\s*[=:]\s*\S{3,}"),
+    re.compile(
+        r"(?i)(?<![A-Za-z0-9])(?:password|passwd|pwd|api[_-]?key|secret|token)"
+        r"[\w-]*[\"']?\s*[=:]\s*\S{3,}"
+    ),
     re.compile(r"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{23,28}\.[A-Za-z0-9_-]{6,7}\.[A-Za-z0-9_-]{27,40}(?![A-Za-z0-9_-])"),
 ]
 
 _PERSONAL_PATTERNS = [
-    re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+"),
+    re.compile(r"(?<![\w.+-])[\w.+-]{1,64}@[\w-]+(?:\.[\w-]+)+"),
     re.compile(r"(?i)\bdiscord\.gg/\S+"),
     re.compile(r"(?i)\bdiscord(?:app)?\.com/invite/\S+"),
     re.compile(r"<(?:@[!&]?|#)\d{15,25}>"),
@@ -108,13 +115,17 @@ async def decide_report_visibility(
 
     if not target.is_public:
         return private("target_private")
+    if not (math.isfinite(max_probability) and 0 < max_probability <= 1):
+        logger.error("Report visibility threshold is invalid; filing privately")
+        return private("bad_threshold")
     if from_thread:
         return private("thread_source")
     if not can_ask_consent:
         return private("no_consent")
-    if reporter_choice == "private":
+    choice = None if reporter_choice is None else str(reporter_choice).strip().lower()
+    if choice not in (None, "public"):  # "private" or anything unrecognised
         return private("reporter_choice")
-    if any(str(label).lower() == "security" for label in labels):
+    if any(str(label).strip().lower() == "security" for label in labels):
         return private("security_label")
     if has_attachment:
         return private("has_attachment")
@@ -152,9 +163,14 @@ def _field_values(value: Any) -> list[str]:
     return [str(value)] if value else []
 
 
+def _fields(draft: dict) -> dict:
+    fields = draft.get("fields")
+    return fields if isinstance(fields, dict) else {}
+
+
 def screening_text_for_draft(draft: dict) -> str:
     parts = [str(draft.get("title") or ""), str(draft.get("description") or "")]
-    for value in (draft.get("fields") or {}).values():
+    for value in _fields(draft).values():
         parts.extend(_field_values(value))
     return "\n".join(p for p in parts if p)
 
@@ -164,7 +180,9 @@ def _header(report_id: int | None) -> str:
 
 
 def build_public_body(*, report_id: int | None, category: str, details: str | None) -> str:
-    lines = [_header(report_id), "", f"**Category**: {category.capitalize()}", ""]
+    key = str(category).strip().lower()
+    label = key.capitalize() if key in ("error", "suggestion", "other") else "Other"
+    lines = [_header(report_id), "", f"**Category**: {label}", ""]
     if details:
         lines += ["### Details", "", details[:MAX_PUBLIC_DETAILS], ""]
     lines.append(_FOOTER)
@@ -172,10 +190,15 @@ def build_public_body(*, report_id: int | None, category: str, details: str | No
 
 
 def build_public_body_for_draft(*, report_id: int | None, draft: dict) -> str:
-    category = draft.get("category", "other")
-    template = CATEGORY_TEMPLATES.get(category, CATEGORY_TEMPLATES["other"])
-    fields = draft.get("fields") or {}
-    lines = [_header(report_id), "", f"**Category**: {str(category).capitalize()}", ""]
+    category = draft.get("category")
+    if isinstance(category, str) and category in CATEGORY_TEMPLATES:
+        template = CATEGORY_TEMPLATES[category]
+        label = template.get("display_name") or category.capitalize()
+    else:
+        template = CATEGORY_TEMPLATES["other"]
+        label = "Other"
+    fields = _fields(draft)
+    lines = [_header(report_id), "", f"**Category**: {label}", ""]
     description = draft.get("description")
     if description:
         lines += [str(description), ""]

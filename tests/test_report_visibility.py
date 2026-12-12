@@ -160,6 +160,17 @@ def _fake_secrets():
         "pass" + "word = hunter22",
         "api" + "_key=" + "abcd1234",
         "a" * 24 + "." + "b" * 6 + "." + "c" * 27,
+        "DB_PASS" + "WORD=hunter22",
+        "DISCORD_TOK" + "EN=abcdef123",
+        "aws_secret" + "_access_key = abcdef123",
+        "client_sec" + "ret: abcdef",
+        "access_tok" + "en=abcdef",
+        '"pass' + 'word": "hunter22"',
+        "{'api" + "_key': 'abcd1234'}",
+        "my_" + "ghp_" + "a" * 36,
+        "Authorization: Bear" + "er " + "a" * 20,
+        "whs" + "ec_" + "a" * 24,
+        "xap" + "p-" + "1-" + "a" * 20,
     ]
 
 
@@ -244,3 +255,64 @@ def test_screening_text_for_draft_includes_every_field():
     text = screening_text_for_draft(_draft())
     for part in ("Crash", "It crashes on start.", "open it", "click go", "Boom 42", "stray value"):
         assert part in text
+
+
+@pytest.mark.parametrize("bad", [float("nan"), 0, -0.1, 1.5, float("inf")])
+async def test_bad_threshold_is_private_and_skips_model(bad, spy_model, caplog):
+    with caplog.at_level(logging.ERROR):
+        d = await decide(max_probability=bad, decision_model=spy_model)
+    assert (d.visibility, d.reason) == ("private", "bad_threshold")
+    assert spy_model.calls == 0
+    assert len(caplog.records) == 1
+
+
+async def test_bad_threshold_does_not_change_private_target():
+    d = await decide(target=ReportTarget("o/r", False, None), max_probability=float("nan"))
+    assert d.reason == "target_private"
+
+
+async def test_long_run_without_at_is_fast_and_unflagged():
+    import time
+    spy = FakeModel()
+    start = time.perf_counter()
+    d = await decide(text="a" * 50000, decision_model=spy)
+    assert time.perf_counter() - start < 1.0
+    assert d.reason == "eligible"
+
+
+def test_public_body_category_is_whitelisted():
+    body = build_public_body(report_id=1, category="@everyone evil", details="x")
+    assert "**Category**: Other" in body and "evil" not in body
+    assert "**Category**: Suggestion" in build_public_body(report_id=1, category="suggestion", details="x")
+
+
+def test_draft_category_is_whitelisted():
+    d = _draft()
+    d["category"] = "@everyone evil"
+    body = build_public_body_for_draft(report_id=1, draft=d)
+    assert "**Category**: Other" in body and "evil" not in body
+    assert "**Category**: Bug Report" in build_public_body_for_draft(report_id=1, draft=_draft())
+
+
+@pytest.mark.parametrize("choice", ["Private", " private ", "PRIVATE", "bogus", ""])
+async def test_reporter_choice_is_normalised_and_fails_closed(choice):
+    d = await decide(reporter_choice=choice)
+    assert (d.visibility, d.reason) == ("private", "reporter_choice")
+
+
+async def test_reporter_choice_public_any_case_is_ok():
+    d = await decide(reporter_choice=" Public ")
+    assert d.reason == "eligible"
+
+
+async def test_security_label_is_normalised():
+    d = await decide(labels=[" Security "])
+    assert d.reason == "security_label"
+
+
+@pytest.mark.parametrize("fields", [None, "text", ["a"], 5])
+def test_non_dict_fields_are_empty(fields):
+    d = _draft()
+    d["fields"] = fields
+    assert "It crashes" in screening_text_for_draft(d)
+    assert "Report #1" in build_public_body_for_draft(report_id=1, draft=d)
