@@ -352,6 +352,12 @@ picks a shared one in `/personality edit` is offered a **Copy to this server**
 button, and then edits the server's copy. `/llm upgrade` follows the same rule.
 `<name>` below is a personality this server owns.
 
+**Personality models:** `/personality create` and `/personality edit` accept a
+model only from OpenAI, Anthropic, or Google (a family ref such as
+`anthropic/opus`, or a model from the autocomplete list). A model naming any
+other provider, or containing a URL, is refused. A stored personality whose
+model fails this rule chats on the bot's default model instead.
+
 **Commands to demonstrate:**
 ```
 /personality show personality:<name>

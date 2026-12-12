@@ -3643,22 +3643,42 @@ class RepositoryKnowledge:
         from app.repo_config_parser import RepoConfig, RepoConfigParser
 
         for name in (".chatmaster.yaml", ".chatmaster.yml"):
-            if (clone_path / name).is_file():
+            # A symlinked config counts as present; the parser refuses it and
+            # fails closed instead of reading through the link.
+            if (clone_path / name).is_symlink() or (clone_path / name).is_file():
                 return RepoConfigParser.load(clone_path)
 
         aiignore = clone_path / ".aiignore"
+        if aiignore.is_symlink():
+            # The link could point at a host file outside the checkout.
+            log.warning("Refusing symlinked .aiignore; failing closed (all files ignored)")
+            return RepoConfig(ignore_patterns=["*"], strict_mode=True)
         if aiignore.is_file():
-            patterns: List[str] = []
+            # Same bound as .chatmaster.yaml: every pattern is matched against
+            # every file, so an oversized list from a third-party repository
+            # is refused. An unreadable or oversized file fails closed.
+            limit = RepoConfigParser.MAX_CONFIG_BYTES
             try:
-                for raw_line in aiignore.read_text(
-                    encoding="utf-8", errors="ignore"
-                ).splitlines():
-                    line = raw_line.strip()
-                    if not line or line.startswith("#"):
-                        continue
-                    patterns.append(line)
+                with open(aiignore, "rb") as f:
+                    raw = f.read(limit + 1)
             except OSError as e:
-                log.warning(f"Failed to read .aiignore: {e}")
+                log.warning(
+                    "Failed to read .aiignore (%s); failing closed (all files ignored)",
+                    type(e).__name__,
+                )
+                return RepoConfig(ignore_patterns=["*"], strict_mode=True)
+            if len(raw) > limit:
+                log.warning(
+                    ".aiignore exceeds the %d-byte limit; failing closed (all files ignored)",
+                    limit,
+                )
+                return RepoConfig(ignore_patterns=["*"], strict_mode=True)
+            patterns: List[str] = []
+            for raw_line in raw.decode("utf-8", errors="ignore").splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                patterns.append(line)
             return RepoConfig(ignore_patterns=patterns)
 
         return RepoConfig()

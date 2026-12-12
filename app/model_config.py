@@ -893,6 +893,70 @@ def resolve_family_ref(model: Optional[str]) -> Optional[str]:
     return concrete  # litellm infers OpenAI from gpt-*/o*/chatgpt-*
 
 
+# litellm routes a "provider/model" string to that provider's endpoint, so a
+# personality's model_override (set by any guild moderator) picks which host
+# the bot's HTTP client talks to: "ollama/x" connects to localhost:11434, and
+# other prefixes reach endpoints the operator never chose. Those responses
+# feed httpx's decoders (SNYK-PYTHON-HTTPX-23352778 / -23352826, no fix).
+# Overrides may only route to the providers ChatMaster supports. "google" is
+# ChatMaster's own name for Gemini (normalize_provider); litellm has no route
+# for it, so it never reaches the network.
+ALLOWED_OVERRIDE_PROVIDERS = frozenset({"openai", "anthropic", "gemini", "google"})
+
+
+def is_allowed_model_override(model: Optional[str]) -> bool:
+    """Return True when a user-supplied model override routes to a supported provider.
+
+    Checks the string litellm will actually receive (after alias and family
+    resolution). A prefixed id must name an allowed provider. A bare id is
+    routed the way litellm itself would route it (its hosted-model tables:
+    "grok-3", "anthropic.claude-..." for Bedrock), and must land on an
+    allowed provider; a bare id litellm cannot route is refused (litellm
+    would fail on it anyway). Anything containing a URL or whitespace is
+    refused.
+    """
+    if not isinstance(model, str):
+        return False
+    model = model.strip()  # callers store and use the stripped value
+    if not model:
+        return False
+    if "://" in model or any(ch.isspace() for ch in model):
+        return False
+    resolved = resolve_model_name(model)
+    if not resolved or "://" in resolved:
+        return False
+    if "/" in resolved:
+        provider = resolved.split("/", 1)[0].lower()
+        return provider in ALLOWED_OVERRIDE_PROVIDERS
+    try:
+        import litellm  # type: ignore
+
+        inferred = litellm.get_llm_provider(resolved)[1]
+    except Exception:
+        return False
+    return inferred in _ALLOWED_INFERRED_PROVIDERS
+
+
+# litellm's names for the allowed providers when it infers them from a bare
+# id ("gpt-3.5-turbo-instruct" is OpenAI's completions endpoint).
+_ALLOWED_INFERRED_PROVIDERS = frozenset(
+    {"openai", "anthropic", "gemini", "text-completion-openai"}
+)
+
+
+def safe_model_override(model: Optional[str]) -> Optional[str]:
+    """Return a stored model override if it is allowed, else None (use the default)."""
+    if not model:
+        return None
+    if isinstance(model, str) and is_allowed_model_override(model.strip()):
+        return model.strip()
+    log.warning(
+        "Ignoring model override %r: it does not route to a supported provider (%s)",
+        model, ", ".join(sorted(ALLOWED_OVERRIDE_PROVIDERS)),
+    )
+    return None
+
+
 def resolve_model_name(model: str) -> str:
     """Resolve model aliases and ensure proper provider prefixes.
 
