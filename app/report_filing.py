@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
 from app.github_issues import GitHubIssueClient
-from app.report_caps import create_capped_issue
+from app.report_caps import CAPPED_DETAILS_PREFIX, create_capped_issue
 
 if TYPE_CHECKING:  # pragma: no cover
     from app.report_visibility import ReportTarget
@@ -56,29 +56,64 @@ async def file_report_issue(
     extra_labels: list[str] | None,
 ) -> FilingResult:
     """File the report where ``visibility`` says, and record that decision."""
+    if target.public and not target.private_repo:
+        # An admin declared the repository public but gave no private one to
+        # hold the full text: the full-identity report has nowhere safe to go.
+        logger.error(
+            "Repository %s is marked public but has no private repository; "
+            "filing nothing for report %s",
+            target.repo, report_id,
+        )
+        await _record_visibility(storage, report_id, "private", "public_without_private_repo")
+        return FilingResult(url=None, cap_notice=None, filed_in="none", client=None)
+
     if visibility == "public" and not target.is_public:
         raise ValueError("a public filing needs a target with a private repository")
 
     if visibility == "public":
         client = GitHubIssueClient(repo=target.repo)
-        # No reporter, server or user id reaches a public issue: the redacted
-        # body is used as is. report_id is withheld so a cap hit never
-        # overwrites the report's full text with the redacted body.
-        url, notice = await create_capped_issue(
-            storage, client,
-            guild_id=guild_id, user_id=user_id, report_id=None,
-            force_skip_agent=True,
-            title=public_title, body=public_body, category=category,
-            reporter="", reporter_display_name="", reporter_user_id=0, server="",
-            extra_labels=extra_labels, redacted=True,
+        url: str | None = None
+        notice: str | None = None
+        try:
+            # No reporter, server or user id reaches a public issue: the
+            # redacted body is used as is. report_id is withheld so the
+            # redacted body is never stored as the report's details.
+            url, notice = await create_capped_issue(
+                storage, client,
+                guild_id=guild_id, user_id=user_id, report_id=None,
+                force_skip_agent=True,
+                title=public_title, body=public_body, category=category,
+                reporter="", reporter_display_name="", reporter_user_id=0, server="",
+                extra_labels=extra_labels, redacted=True,
+            )
+            if notice is not None:
+                # Same guarantee as a private cap hit: keep the full text
+                # (with attachment paths) on the report, and fail if unsaved.
+                full_body = private_issue_kwargs.get("body") or ""
+                saved = await storage.update_report_details(
+                    report_id, CAPPED_DETAILS_PREFIX + full_body,
+                )
+                if not saved:
+                    raise RuntimeError(
+                        f"Report {report_id} not found; capped issue text not saved"
+                    )
+        finally:
+            await _record_visibility(storage, report_id, visibility, reason)
+        return FilingResult(
+            url=url, cap_notice=notice, filed_in="public" if url else "none", client=client,
         )
-        filed_in: Literal["public", "private", "none"] = "public" if url else "none"
-        await _record_visibility(storage, report_id, visibility, reason)
-        return FilingResult(url=url, cap_notice=notice, filed_in=filed_in, client=client)
 
     # visibility == "private"
     if target.is_public:
         client = GitHubIssueClient(repo=target.private_repo)
+        if not client.is_configured:
+            logger.error(
+                "No GitHub token is configured for private repository %s; "
+                "filing nothing for report %s",
+                target.private_repo, report_id,
+            )
+            await _record_visibility(storage, report_id, "private", "private_repo_unsafe")
+            return FilingResult(url=None, cap_notice=None, filed_in="none", client=None)
         try:
             repo_state = await client.repo_visibility()
         except Exception:
@@ -97,13 +132,17 @@ async def file_report_issue(
         client = GitHubIssueClient(repo=target.repo)
         investigate_repo = None
 
-    url, notice = await create_capped_issue(
-        storage, client,
-        guild_id=guild_id, user_id=user_id, report_id=report_id,
-        investigate_repo=investigate_repo,
-        **private_issue_kwargs,
-    )
-    await _record_visibility(storage, report_id, visibility, reason)
+    url = None
+    notice = None
+    try:
+        url, notice = await create_capped_issue(
+            storage, client,
+            guild_id=guild_id, user_id=user_id, report_id=report_id,
+            investigate_repo=investigate_repo,
+            **private_issue_kwargs,
+        )
+    finally:
+        await _record_visibility(storage, report_id, visibility, reason)
     return FilingResult(
         url=url, cap_notice=notice, filed_in="private" if url else "none", client=client,
     )

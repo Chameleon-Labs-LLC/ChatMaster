@@ -230,10 +230,13 @@ async def test_cap_hit_returns_notice_and_files_nothing(store, monkeypatch, reco
     await set_report_caps(store, GUILD, user_cap=1)
     first = await _file(store, PUB_TARGET, "public")
     assert first.url
-    res = await _file(store, PUB_TARGET, "public", report_id=8)
+    rid = await store.create_report(
+        guild_id=GUILD, user_id=1, category="error", title="t", details="orig",
+    )
+    res = await _file(store, PUB_TARGET, "public", report_id=rid)
     assert res.url is None and res.cap_notice and res.filed_in == "none"
     assert len(S.posts) == 1
-    assert recorded.calls[-1] == (8, "public", "r")
+    assert recorded.calls[-1] == (rid, "public", "r")
 
 
 @pytest.mark.parametrize("status,data,expected", [
@@ -263,3 +266,78 @@ async def test_repo_visibility_exception_and_unconfigured(monkeypatch):
     assert await github_issues.GitHubIssueClient(repo=PRIVATE).repo_visibility() == "unknown"
     monkeypatch.setattr(github_issues, "resolve_github_token", lambda repo: None)
     assert await github_issues.GitHubIssueClient(repo=PRIVATE).repo_visibility() == "unknown"
+
+
+async def test_public_cap_hit_keeps_full_text_on_report(store, monkeypatch):
+    from app.report_caps import CAPPED_DETAILS_PREFIX
+
+    S = make_session()
+    monkeypatch.setattr(github_issues.aiohttp, "ClientSession", S)
+    await set_report_caps(store, GUILD, user_cap=1)
+    await _file(store, PUB_TARGET, "public", report_id=100)  # uses the slot
+    rid = await store.create_report(
+        guild_id=GUILD, user_id=1, category="error", title="t", details="orig",
+    )
+    res = await _file(store, PUB_TARGET, "public", report_id=rid)
+    assert res.url is None and res.cap_notice
+    details = (await store.get_report(rid))[5]
+    assert details == CAPPED_DETAILS_PREFIX + "Full private details"
+    assert "Redacted text" not in details
+    assert len(S.posts) == 1
+
+
+async def test_public_cap_hit_unsaved_text_raises(store, monkeypatch, recorded):
+    monkeypatch.setattr(github_issues.aiohttp, "ClientSession", make_session())
+    await set_report_caps(store, GUILD, user_cap=1)
+    await _file(store, PUB_TARGET, "public")
+    with pytest.raises(RuntimeError):
+        await _file(store, PUB_TARGET, "public", report_id=999999)
+    assert recorded.calls[-1] == (999999, "public", "r")
+
+
+async def test_public_target_without_private_repo_files_nothing(store, monkeypatch, recorded, caplog):
+    S = make_session()
+    monkeypatch.setattr(github_issues.aiohttp, "ClientSession", S)
+    bad = ReportTarget(repo=PUBLIC, public=True, private_repo=None)
+    for vis in ("private", "public"):
+        recorded.calls.clear()
+        with caplog.at_level(logging.ERROR):
+            res = await _file(store, bad, vis)
+        assert res == FilingResult(url=None, cap_notice=None, filed_in="none", client=None)
+        assert recorded.calls == [(7, "private", "public_without_private_repo")]
+    assert S.posts == [] and S.gets == []
+    assert PUBLIC in caplog.text and "Full private details" not in caplog.text
+    empty = ReportTarget(repo=PUBLIC, public=True, private_repo="")
+    assert (await _file(store, empty, "private")).filed_in == "none"
+
+
+async def test_non_public_target_still_files_as_before(store, monkeypatch, recorded):
+    S = make_session()
+    monkeypatch.setattr(github_issues.aiohttp, "ClientSession", S)
+    res = await _file(store, ReportTarget(repo=PRIVATE, public=False, private_repo="Org/Other"), "private")
+    assert res.filed_in == "private" and S.posts[0][0].endswith(f"/repos/{PRIVATE}/issues")
+
+
+@pytest.mark.parametrize("vis", ["public", "private"])
+async def test_visibility_recorded_when_filing_raises(store, monkeypatch, recorded, vis):
+    monkeypatch.setattr(github_issues.aiohttp, "ClientSession", make_session())
+
+    async def boom(*a, **k):
+        raise KeyError("filing blew up")
+
+    monkeypatch.setattr("app.report_filing.create_capped_issue", boom)
+    with pytest.raises(KeyError):
+        await _file(store, PUB_TARGET, vis, reason="why", report_id=5)
+    assert recorded.calls == [(5, vis, "why")]
+
+
+async def test_unconfigured_private_repo_logs_distinct_error(store, monkeypatch, recorded, caplog):
+    S = make_session()
+    monkeypatch.setattr(github_issues.aiohttp, "ClientSession", S)
+    monkeypatch.setattr(github_issues, "resolve_github_token", lambda repo: None)
+    with caplog.at_level(logging.ERROR):
+        res = await _file(store, PUB_TARGET, "private")
+    assert res.filed_in == "none" and S.posts == [] and S.gets == []
+    assert recorded.calls == [(7, "private", "private_repo_unsafe")]
+    assert "No GitHub token" in caplog.text and PRIVATE in caplog.text
+    assert "not verified private" not in caplog.text
