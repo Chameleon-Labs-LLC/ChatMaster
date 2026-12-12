@@ -382,20 +382,20 @@ Methods that decide and file a `/report` issue publicly (redacted) or privately;
 
 | Method | Line | Async | Description |
 |--------|------|-------|-------------|
-| `_report_target` | 19224 | Yes | Interview, thread and chat paths: `_resolve_report_target` without a category; a removed row gives a blocked target (`target_changed`) |
-| `_resolve_report_target` | 19247 | Yes | The effective `ReportTarget` from one snapshot of the guild's targets (`list_report_target_rows`); with a category, the row or else the `github_issues` fallback (`/report project`); a legacy fallback to a repository another server protects is blocked (`target_protected_elsewhere`) |
-| `_binding_report_target` | 19321 | No | Applies the policy binding a repository within the guild's snapshot: a private repository configured for it by a row of that guild or the config wins |
-| `_report_target_resolver` | 19370 | No | An async callable that resolves the same target again at filing time |
-| `_report_target_refusal` | 19390 | Yes | Reason text when a target cannot be filed to (public flag without a usable private repository) |
-| `_with_own_report_issues` | 19483 | Yes | `/reports list by:me`: adds the user's public redacted issues from the main repository |
-| `_log_report_target_config` | 19535 | No | Startup log lines for an unusable config private repository, misconfigured public targets and thresholds |
-| `_verify_config_private_repo` | 19577 | Yes | Startup check that the fallback target's private repository, whenever one is set, is private |
-| `_config_report_target` | 19617 | No | The `github_issues` config as a `ReportTarget` |
-| `_ask_report_consent` | 19632 | Yes | Asks the reporter (ephemeral, `ReportConsentView`) to post publicly, file privately or cancel |
-| `_decide_report` | 19674 | Yes | Fixed rules, decision model and consent: returns visibility, reason, probabilities |
-| `_file_decided_report` | 19729 | Yes | Re-resolves the target, then files the decided report through `file_report_issue` and builds the reporter's reply; a changed target never files publicly |
-| `_decide_and_file_report` | 19821 | Yes | `_decide_report` then `_file_decided_report`; consent declined files nothing |
-| `_file_chat_report_issue` | 19895 | Yes | AI chat report tool filing (always private, `no_consent`) |
+| `_report_target` | 19245 | Yes | Interview, thread and chat paths: `_resolve_report_target` without a category; a removed row gives a blocked target (`target_changed`) |
+| `_resolve_report_target` | 19274 | Yes | The effective `ReportTarget` from one snapshot of the guild's targets (`list_report_target_rows`); with a category, the row or else the `github_issues` fallback (`/report project`); a legacy fallback to a repository another server protects is blocked (`target_protected_elsewhere`) |
+| `_binding_report_target` | 19357 | No | Applies the policy binding a repository within the guild's snapshot: a private repository configured for it by a row of that guild or the config wins; returns the adopted row's `enabled` too |
+| `_report_target_resolver` | 19412 | No | An async callable that resolves the same target again at filing time |
+| `_report_target_refusal` | 19432 | Yes | Reason text when a target cannot be filed to (public flag without a usable private repository) |
+| `_with_own_report_issues` | 19525 | Yes | `/reports list by:me`: adds the user's public redacted issues from the main repository |
+| `_log_report_target_config` | 19577 | No | Startup log lines for an unusable config private repository, misconfigured public targets and thresholds |
+| `_verify_config_private_repo` | 19626 | Yes | Startup check that the fallback target's private repository, whenever one is set, is private |
+| `_config_report_target` | 19666 | No | The `github_issues` config as a `ReportTarget` |
+| `_ask_report_consent` | 19681 | Yes | Asks the reporter (ephemeral, `ReportConsentView`) to post publicly, file privately or cancel |
+| `_decide_report` | 19723 | Yes | Fixed rules, decision model and consent: returns visibility, reason, probabilities |
+| `_file_decided_report` | 19778 | Yes | Re-resolves the target, then files the decided report through `file_report_issue` and builds the reporter's reply; a changed target never files publicly |
+| `_decide_and_file_report` | 19870 | Yes | `_decide_report` then `_file_decided_report`; consent declined files nothing |
+| `_file_chat_report_issue` | 19944 | Yes | AI chat report tool filing (always private, `no_consent`) |
 | `_submit_interview_with_consent` | 20017 | Yes | Interview Submit: files the stored draft after the visibility decision |
 
 Module constant `_NOT_POSTED_NOTE` (159): shared "saved here and not posted to GitHub" wording.
@@ -643,7 +643,7 @@ Async SQLite persistence layer (aiosqlite) — a single `Storage` class exposing
 | `add_report_repo` / `remove_report_repo` / `list_report_repos` / `get_report_repo` / `update_report_repo` | 1868 / 1892 / 1902 / 1916 / 1929 | Per-guild GitHub repo configuration for report filing |
 | `set_report_visibility` | 2002 | Records a report's visibility decision and reason code |
 | `get_report_repo_visibility_or_none` / `get_report_repo_visibility` | 2275 / 2331 | `(public, private_repo)` for a target; the first returns None when there is no row |
-| `list_report_target_rows` / `report_repo_protected_anywhere` | 2289 / 2312 | Every target of a guild `(name, repo, enabled, categories, public, private_repo)` in one query; a yes/no cross-guild check that any server protects a repository |
+| `list_report_target_rows` / `report_repo_protected_anywhere` | 2323 / 2352 | Every target of a guild `(name, repo, enabled, categories, public, private_repo)` in one query; a yes/no cross-guild check that any server protects a repository |
 | `add_report_attachment` / `get_report_attachments` | 1967 / 1990 | Screenshot attachments with AI descriptions |
 | `create_user_report` / `get_user_report` / `list_user_reports` / `update_user_report_status` / `count_user_reports` | 2014 / 2034 / 2059 / 2096 / 2121 | Reporting other users (moderation) |
 | `get_report_notification_prefs` / `set_report_notification_pref` / `reset_report_notification_pref` | 2139 / 2161 / 2204 | Per-user report-notification opt-outs |
@@ -1827,7 +1827,7 @@ Module data: `CATEGORY_TEMPLATES` (line 20, per-category required/optional field
 
 | Item | Line | Async | Description |
 |------|------|-------|-------------|
-| public_report_title / build_consent_message | 40 / 48 | No | One-line public title (capped at 200); message text with the redacted body |
+| public_report_title / build_consent_message | 40 / 50 | No | One-line public title (capped at 200); message text with the redacted body |
 | `ReportConsentView` | 76 | Yes | Buttons view; 5-minute timeout posts nothing |
 
 #### session_state

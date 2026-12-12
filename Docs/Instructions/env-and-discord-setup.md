@@ -57,11 +57,13 @@ A report target can be marked public. Reports to it may then be posted on GitHub
 
 Without a working decision model (not configured, or its key missing) a public target files every report privately.
 
-The bot never sends a full report to a repository that has a private repository configured for it in the same server. A target with no private repository files full reports into its main repository, so its main repository must be private. A private repository is binding whatever the public flag says: with `public: false` and a `private_repo`, every report goes, in full, to the private repository. Within one server, when several projects (or that server's reports that fall back to `github_issues`) name the same repository, a private repository configured for any of them applies to all of them; it never applies in another server.
+The bot never sends a full report to a repository that has a private repository configured for it in the same server. A target with no private repository files full reports into its main repository, so its main repository must be private. A private repository is binding whatever the public flag says: with `public: false` and a `private_repo`, every report goes, in full, to the private repository. Within one server, when several projects (or that server's reports that fall back to `github_issues`) name the same repository, a private repository configured for any of them applies to all of them. A server project's private repository never applies in another server; `github_issues.private_repo` is different: it applies in every server (and in direct messages) whose reports use `github_issues`, and to every server project naming the `github_issues` repository.
 
 Direct messages, and servers that have no report project of their own for a report, use `github_issues`. They never inherit another server's private repository: if any server marks the `github_issues` repository public or gives it a private repository, a full report from a direct message or such a server is saved and not posted to GitHub (reason `target_protected_elsewhere`). So when the `github_issues` repository is public, set `private_repo` in `github_issues:` itself; full reports then go there.
 
-A `private_repo` that is set but unusable (not in owner/name form, or the same repository as `repo`, ignoring case) never means "no private repository": reports to that target are saved and not posted to GitHub (reason `private_repo_invalid`) until it is fixed.
+A `private_repo` that is set but unusable (not in owner/name form, or the same repository as `repo`, ignoring case) never means "no private repository": reports to that target are saved and not posted to GitHub (reason `private_repo_invalid`) until it is fixed. The same holds for a YAML value of the wrong type: `private_repo` must be a string (`false`, `0`, `[]` or `{}` block the target, `private_repo_invalid`), and `public` must be `true` or `false` (a quoted string such as `"false"`, or a number such as `1`, blocks it, `public_flag_invalid`). Leaving a setting out, or `null`, means not set.
+
+The `github_issues` fallback for `/report project` needs no token for `repo` when `private_repo` is set: full reports go to the private repository with its own token. Only a fallback with no private repository and `public` off still needs the token for `repo`.
 
 ### Before rolling back
 
@@ -79,6 +81,7 @@ Older versions of the bot ignore both `public` and `private_repo`: they file ful
 ### What the bot logs at startup and in use
 
 - `github_issues.private_repo` set but unusable (not owner/name, or the same as `repo`), whatever `public` says: an ERROR naming the repository. Reports to it are saved and not posted to GitHub until this is fixed.
+- `github_issues.private_repo` or `github_issues.public` given with the wrong YAML type (see above): an ERROR naming the repository. Reports to it are saved and not posted to GitHub until this is fixed.
 - `github_issues.public` set with a blank `private_repo`: an ERROR naming the repository. Reports to it are saved and not posted to GitHub until this is fixed.
 - `github_issues.public` set with no decision model, or one without its key: a WARNING, "public report target configured without a decision model". Every report files privately.
 - `public_max_probability` outside (0, 1] or not a number: an ERROR; reports file privately.
