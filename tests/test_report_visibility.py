@@ -316,3 +316,15 @@ def test_non_dict_fields_are_empty(fields):
     d["fields"] = fields
     assert "It crashes" in screening_text_for_draft(d)
     assert "Report #1" in build_public_body_for_draft(report_id=1, draft=d)
+
+
+@pytest.mark.parametrize("unit", ["token_", "pwd_", "password-", "a", "a.b+c-", "Bearer ", "sk-", "<@"])
+def test_rules_run_in_linear_time_on_long_runs(unit):
+    import time
+
+    from app.report_visibility import _PERSONAL_PATTERNS, _SECRET_PATTERNS
+    text = unit * (50000 // len(unit))
+    start = time.perf_counter()
+    for pattern in [*_SECRET_PATTERNS, *_PERSONAL_PATTERNS]:
+        pattern.search(text)
+    assert time.perf_counter() - start < 1.0

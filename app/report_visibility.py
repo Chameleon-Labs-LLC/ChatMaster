@@ -64,11 +64,11 @@ _SECRET_PATTERNS = [
     re.compile(_NB + r"sk-[A-Za-z0-9_-]{20,}"),
     re.compile(_NB + r"[sr]k_(?:live|test)_[A-Za-z0-9]{16,}"),
     re.compile(_NB + r"whsec_[A-Za-z0-9]{16,}"),
-    re.compile(r"(?i)\bBearer\s+\S{16,}"),
+    re.compile(_NB + r"(?i:Bearer)\s+\S{16,}"),
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY"),
     re.compile(
         r"(?i)(?<![A-Za-z0-9])(?:password|passwd|pwd|api[_-]?key|secret|token)"
-        r"[\w-]*[\"']?\s*[=:]\s*\S{3,}"
+        r"[\w-]{0,40}[\"']?\s*[=:]\s*\S{3,}"
     ),
     re.compile(r"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{23,28}\.[A-Za-z0-9_-]{6,7}\.[A-Za-z0-9_-]{27,40}(?![A-Za-z0-9_-])"),
 ]
