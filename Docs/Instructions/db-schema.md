@@ -36,7 +36,7 @@ The SQLite database (`bbs_app.sqlite3`) contains:
   - `target_disabled`: the project is flagged public and is disabled, or the report's repository adopts the policy of such a project (through another project or the `github_issues` fallback); nothing was filed on GitHub
   - `private_repo_unsafe`: the private repository is public, unreachable or has no token; nothing was filed
   - `public_without_private_repo`: a public target with no usable private repository; nothing was filed
-  - `target_changed`: the report's target was removed (or stopped filing its category) between the decision and filing; nothing was filed
+  - `target_changed`: the report's target was removed, or no longer files the report's category, between the decision and filing; nothing was filed (a target that became a disabled public one records `target_disabled`)
   - `private_repo_invalid`: the target's private repository is set but unusable (not owner/name, or the same repository as `repo`), or is not a string (a wrong YAML type in `github_issues.private_repo`, or a non-text value in the table); nothing was filed
   - `public_flag_invalid`: the target's public flag is neither true nor false (a wrong YAML type in `github_issues.public`, or a value other than 0 or 1 in the table); nothing was filed
   - `target_protected_elsewhere`: a DM, or a server with no target of its own for the report, fell back to `github_issues`, whose repository another server marks public or gives a private repository, and `github_issues` has no private repository of its own; nothing was filed

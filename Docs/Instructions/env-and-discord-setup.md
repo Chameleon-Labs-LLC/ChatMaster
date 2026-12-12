@@ -63,7 +63,7 @@ Direct messages, and servers that have no report project of their own for a repo
 
 A `private_repo` that is set but unusable (not in owner/name form, or the same repository as `repo`, ignoring case) never means "no private repository": reports to that target are saved and not posted to GitHub (reason `private_repo_invalid`) until it is fixed. The same holds for a YAML value of the wrong type: `private_repo` must be a string (`false`, `0`, `[]` or `{}` block the target, `private_repo_invalid`), and `public` must be `true` or `false` (a quoted string such as `"false"`, or a number such as `1`, blocks it, `public_flag_invalid`). Leaving a setting out, or `null`, means not set.
 
-The `github_issues` fallback for `/report project` needs no token for `repo` when `private_repo` is set: full reports go to the private repository with its own token. Only a fallback with no private repository and `public` off still needs the token for `repo`.
+The `github_issues` fallback for `/report project` needs no token for `repo` to file full reports when `private_repo` is set: they go to the private repository with its own token. With `public: true`, posting the redacted public issue to `repo` still needs the token for `repo`; without it nothing is posted publicly (reason `repo_token_missing`) and the report stays saved. A fallback with no private repository and `public` off still needs the token for `repo`, as before.
 
 ### Before rolling back
 
