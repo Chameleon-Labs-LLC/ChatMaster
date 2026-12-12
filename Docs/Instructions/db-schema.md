@@ -36,7 +36,8 @@ The SQLite database (`bbs_app.sqlite3`) contains:
   - `target_disabled`: the project is flagged public and is disabled; nothing was filed on GitHub
   - `private_repo_unsafe`: the private repository is public, unreachable or has no token; nothing was filed
   - `public_without_private_repo`: a public target with no usable private repository; nothing was filed
-- `report_repos`: Per-guild report targets; `public` (0/1) marks a public repo whose issues are redacted, `private_repo` (owner/repo) receives the full report (`guild_id` scopes it)
+  - `target_changed`: the report's target was removed (or stopped filing its category) between the decision and filing; nothing was filed
+- `report_repos`: Per-guild report targets; `public` (0/1) marks a public repo whose issues are redacted, `private_repo` (owner/repo), when set, receives every full report whatever `public` says (`guild_id` scopes it)
 - `report_drafts`: Interview drafts; `from_thread` (0/1) marks a draft built from a Discord thread (`guild_id` scopes it)
 - `fortune_cache`: Daily fortune per user per guild
 - `polls`: Poll definitions (title, type, dates, settings)

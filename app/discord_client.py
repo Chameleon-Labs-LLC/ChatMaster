@@ -7094,7 +7094,7 @@ class BBSBot(commands.Bot):
             categories="New comma-separated categories (optional)",
             enabled="Enable or disable (optional)",
             investigate="Allow automatic investigation of filed issues (optional; off adds [skip-agent])",
-            public="Reports may be posted publicly in redacted form (optional; off keeps the private repo)",
+            public="Post reports publicly in redacted form (optional; off sends all reports to the private repo)",
             private_repo="Private owner/repo for full reports (optional; 'none' clears it while public is off)",
         )
         async def report_admin_edit_repo(
@@ -7210,8 +7210,9 @@ class BBSBot(commands.Bot):
                 "investigation ignores them (default on). Every project name pointing at the same repo is affected. "
                 "`public:True` lets reports be posted publicly in redacted form after the reporter agrees; it needs a "
                 "`private_repo`, given now or already stored, and both repositories are checked against GitHub first. "
-                "`public:False` turns that off and keeps the private repo. `private_repo:none` clears the private repo, "
-                "which is refused while the repo is public."
+                "`public:False` turns that off and keeps the private repo, so every report then goes to the private repo. "
+                "`private_repo:none` clears the private repo, which is refused while the repo is public; full reports then "
+                "go to the main repo, so clear it only if the main repo is private."
             ),
             usages=[
                 "/report_admin edit_repo name:ImageAI enabled:False",

@@ -462,4 +462,7 @@ command-help places.
 - The interview on a public target files the stored draft.
 - Decision model failures log the HTTP status only, not the provider's error text, because an error body can echo the report.
 - Extra fixed rules were added beyond section 3: Slack tokens (`xox`, `xapp-`), Stripe webhook secrets (`whsec_`), `Bearer` tokens, key=value forms with prefixed or quoted names (such as `DB_PASSWORD=`), Discord message and channel links, bare Discord snowflakes (17 to 20 digits), JSON Web Tokens, credentials in a URL, and "key is <value>" phrasing.
-- Reason codes added beyond section 3's list: `bad_threshold`, `consented`, `consent_declined`, `target_disabled`, `private_repo_unsafe`, `public_without_private_repo`.
+- Reason codes added beyond section 3's list: `bad_threshold`, `consented`, `consent_declined`, `target_disabled`, `private_repo_unsafe`, `public_without_private_repo`, `target_changed`.
+- A configured private repository is binding for full reports whatever the public flag says: with `public` off, every report goes in full to the private repository (after GitHub confirms it is private); only a target with no private repository files full reports into its main repository.
+- The config fallback applies a guild row's policy when both name the same repository (compared ignoring case), and more generally every target naming a repository is bound by a private repository configured for that repository by any of them.
+- Targets are resolved from one current database read at decision time and again at filing time; a decision made for a different target is re-decided without asking (private only), and a target removed before filing files nothing (`target_changed`).

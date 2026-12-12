@@ -113,7 +113,7 @@ ChatMaster/
 │   ├── repo_search.py                 # 429 lines
 │   ├── repo_security.py               # 389 lines
 │   ├── report_consent.py              # 121 lines
-│   ├── report_filing.py               # 149 lines
+│   ├── report_filing.py               # 163 lines
 │   ├── report_interview.py            # 539 lines
 │   ├── report_visibility.py           # 248 lines
 │   ├── retrieval_service.py           # 486 lines
@@ -382,17 +382,20 @@ Methods that decide and file a `/report` issue publicly (redacted) or privately;
 
 | Method | Line | Async | Description |
 |--------|------|-------|-------------|
-| `_report_target` | 19172 | Yes | Resolves a project's `ReportTarget` (guild row, else `github_issues` config); fails closed when the visibility row vanishes |
-| `_report_target_refusal` | 19202 | Yes | Reason text when a target cannot be filed to (public flag without a usable private repository) |
-| `_with_own_report_issues` | 19295 | Yes | `/reports list by:me`: adds the user's public redacted issues from the main repository |
-| `_log_report_target_config` | 19347 | No | Startup log lines for misconfigured public targets and thresholds |
-| `_verify_config_private_repo` | 19379 | Yes | Startup check that the fallback target's private repository is private |
-| `_config_report_target` | 19417 | No | The `github_issues` config as a `ReportTarget` |
-| `_ask_report_consent` | 19432 | Yes | Asks the reporter (ephemeral, `ReportConsentView`) to post publicly, file privately or cancel |
-| `_decide_report` | 19474 | Yes | Fixed rules, decision model and consent: returns visibility, reason, probabilities |
-| `_file_decided_report` | 19529 | Yes | Files the decided report through `file_report_issue` and builds the reporter's reply |
-| `_decide_and_file_report` | 19586 | Yes | `_decide_report` then `_file_decided_report`; consent declined files nothing |
-| `_file_chat_report_issue` | 19657 | Yes | AI chat report tool filing (always private, `no_consent`) |
+| `_report_target` | 19187 | Yes | Interview, thread and chat paths: `_resolve_report_target` without a category; a removed row gives a target that files nothing |
+| `_resolve_report_target` | 19209 | Yes | The effective `ReportTarget` from one current read (`get_report_target_row`); with a category, the row or else the `github_issues` fallback (`/report project`) |
+| `_binding_report_target` | 19271 | Yes | Applies the policy binding a repository: a private repository configured for it by any row or the config wins |
+| `_report_target_resolver` | 19313 | No | An async callable that resolves the same target again at filing time |
+| `_report_target_refusal` | 19333 | Yes | Reason text when a target cannot be filed to (public flag without a usable private repository) |
+| `_with_own_report_issues` | 19426 | Yes | `/reports list by:me`: adds the user's public redacted issues from the main repository |
+| `_log_report_target_config` | 19478 | No | Startup log lines for misconfigured public targets and thresholds |
+| `_verify_config_private_repo` | 19510 | Yes | Startup check that the fallback target's private repository is private |
+| `_config_report_target` | 19548 | No | The `github_issues` config as a `ReportTarget` |
+| `_ask_report_consent` | 19563 | Yes | Asks the reporter (ephemeral, `ReportConsentView`) to post publicly, file privately or cancel |
+| `_decide_report` | 19605 | Yes | Fixed rules, decision model and consent: returns visibility, reason, probabilities |
+| `_file_decided_report` | 19660 | Yes | Re-resolves the target, then files the decided report through `file_report_issue` and builds the reporter's reply; a changed target never files publicly |
+| `_decide_and_file_report` | 19752 | Yes | `_decide_report` then `_file_decided_report`; consent declined files nothing |
+| `_file_chat_report_issue` | 19826 | Yes | AI chat report tool filing (always private, `no_consent`) |
 | `_submit_interview_with_consent` | 20017 | Yes | Interview Submit: files the stored draft after the visibility decision |
 
 Module constant `_NOT_POSTED_NOTE` (159): shared "saved here and not posted to GitHub" wording.
@@ -639,7 +642,8 @@ Async SQLite persistence layer (aiosqlite) — a single `Storage` class exposing
 | `search_reports` / `list_reports` | 1773 / 1826 | Filtered search and listing |
 | `add_report_repo` / `remove_report_repo` / `list_report_repos` / `get_report_repo` / `update_report_repo` | 1868 / 1892 / 1902 / 1916 / 1929 | Per-guild GitHub repo configuration for report filing |
 | `set_report_visibility` | 2002 | Records a report's visibility decision and reason code |
-| `get_report_repo_visibility_or_none` / `get_report_repo_visibility` | 2275 / 2289 | `(public, private_repo)` for a target; the first returns None when there is no row |
+| `get_report_repo_visibility_or_none` / `get_report_repo_visibility` | 2275 / 2325 | `(public, private_repo)` for a target; the first returns None when there is no row |
+| `get_report_target_row` / `list_report_repo_policies` | 2289 / 2310 | One target's `(repo, enabled, categories, public, private_repo)` in one query; every target naming a repository |
 | `add_report_attachment` / `get_report_attachments` | 1967 / 1990 | Screenshot attachments with AI descriptions |
 | `create_user_report` / `get_user_report` / `list_user_reports` / `update_user_report_status` / `count_user_reports` | 2014 / 2034 / 2059 / 2096 / 2121 | Reporting other users (moderation) |
 | `get_report_notification_prefs` / `set_report_notification_pref` / `reset_report_notification_pref` | 2139 / 2161 / 2204 | Per-user report-notification opt-outs |
@@ -1806,7 +1810,7 @@ Module data: `CATEGORY_TEMPLATES` (line 20, per-category required/optional field
 | build_public_body / build_public_body_for_draft | 214 / 223 | No | Redacted issue body (no reporter, server or attachments) |
 
 #### report_filing
-**Path**: `app/report_filing.py` - 149 lines
+**Path**: `app/report_filing.py` - 163 lines
 **Purpose**: Files the issue in the public or the private repository (private repository verified private first) and records the decision.
 **Language**: Python
 

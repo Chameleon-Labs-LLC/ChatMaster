@@ -376,8 +376,11 @@ Admins configure which GitHub repositories are available for reporting in their 
 | `/report_admin list_repos` | List all configured repositories |
 | `/report_admin edit_repo name:ImageAI enabled:False` | Disable/enable a repository |
 | `/report_admin add_repo name:MyBot repo:your-org/your-bot public:True private_repo:your-org/your-bot-private` | Add a public project that posts redacted reports and keeps the full ones in a private repository |
-| `/report_admin edit_repo name:MyBot public:False` | Stop posting publicly (the private repository setting is kept) |
+| `/report_admin edit_repo name:MyBot public:False` | Stop redacted public posting; every report then goes, in full, to the private repository (which is kept) |
+| `/report_admin edit_repo name:MyBot public:False private_repo:none` | Also remove the private repository: full reports go to the main repository again. Do this only if the main repository is private |
 | `/report_admin edit_repo name:MyBot private_repo:none` | Clear the private repository (refused while the project is public) |
+
+**Where full reports go.** The bot never sends a full report to a repository that has a private repository configured for it. A target with no private repository files full reports into its main repository, so its main repository must be private. When several projects (or the `github_issues` fallback) name the same repository, a private repository configured for any of them applies to all of them.
 
 **Public projects.** `public:True` needs a `private_repo` (given in the same command or already stored) that is in `owner/name` form and differs from the repository, ignoring case. Before anything is saved the bot asks GitHub: the repository must be public and the private repository must be private. Each refusal names the repository and the failed check, and nothing is stored. A missing GitHub token for either repository is refused too. Setting `private_repo` without `public:True` is allowed, and the private repository is still checked. Every time a report is routed to the private repository the bot checks again; if it is public or cannot be checked, nothing is filed on GitHub and the report stays saved in the bot.
 
