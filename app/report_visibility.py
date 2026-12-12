@@ -73,7 +73,20 @@ _SECRET_PATTERNS = [
     re.compile(r"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{23,28}\.[A-Za-z0-9_-]{6,7}\.[A-Za-z0-9_-]{27,40}(?![A-Za-z0-9_-])"),
 ]
 
+_SECRET_PATTERNS.extend([
+    re.compile(
+        _NB + r"eyJ[A-Za-z0-9_-]{7,1997}\.[A-Za-z0-9_-]{10,2000}\.[A-Za-z0-9_-]{10,2000}(?![A-Za-z0-9_-])"
+    ),
+    re.compile(r"(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]{0,20}://[^\s/:@]{1,100}:[^\s/@]{1,200}@"),
+    re.compile(
+        r"(?i)(?<![A-Za-z0-9])(?:password|passwd|pwd|api[ _-]?key|secret|token)"
+        r"(?:[ \t]+\w{1,20}){0,3}[ \t]+is[ \t]+(?=[A-Za-z0-9_.-]*\d)[A-Za-z0-9_.-]{16,200}"
+    ),
+])
+
 _PERSONAL_PATTERNS = [
+    re.compile(r"(?i)(?<![A-Za-z0-9])discord(?:app)?\.com/channels/\d"),
+    re.compile(r"(?<!\d)\d{17,20}(?!\d)"),
     re.compile(r"(?<![\w.+-])[\w.+-]{1,64}@[\w-]+(?:\.[\w-]+)+"),
     re.compile(r"(?i)\bdiscord\.gg/\S+"),
     re.compile(r"(?i)\bdiscord(?:app)?\.com/invite/\S+"),
@@ -189,9 +202,17 @@ def _header(report_id: int | None) -> str:
     return _NO_ID_HEADER if report_id is None else f"## Report #{report_id}"
 
 
-def build_public_body(*, report_id: int | None, category: str, details: str | None) -> str:
+_PUBLIC_CATEGORIES = ("error", "suggestion", "other")
+
+
+def public_category_key(category: Any) -> str:
+    """The category as a whitelisted key; anything unknown becomes "other"."""
     key = str(category).strip().lower()
-    label = key.capitalize() if key in ("error", "suggestion", "other") else "Other"
+    return key if key in _PUBLIC_CATEGORIES else "other"
+
+
+def build_public_body(*, report_id: int | None, category: str, details: str | None) -> str:
+    label = public_category_key(category).capitalize()
     lines = [_header(report_id), "", f"**Category**: {label}", ""]
     if details:
         lines += ["### Details", "", details[:MAX_PUBLIC_DETAILS], ""]

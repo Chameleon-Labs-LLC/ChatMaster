@@ -220,7 +220,7 @@ def _direct_bot(monkeypatch, *, configured: bool, issue_url):
     bot.storage.create_report = AsyncMock(return_value=7)
     bot.storage.update_report_target_repo = AsyncMock()
     bot.storage.update_report_github_url = AsyncMock()
-    bot.storage.get_report_repo_visibility = AsyncMock(return_value=(False, None))
+    bot.storage.get_report_repo_visibility_or_none = AsyncMock(return_value=(False, None))
     bot.storage.set_report_visibility = AsyncMock()
     bot.decision_model = None
     bot._notify_admins_mods_report = AsyncMock()

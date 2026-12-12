@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from app.github_issues import GitHubIssueClient
 from app.report_caps import CAPPED_DETAILS_PREFIX, create_capped_issue
+from app.report_visibility import public_category_key
 
 if TYPE_CHECKING:  # pragma: no cover
     from app.report_visibility import ReportTarget
@@ -82,7 +83,7 @@ async def file_report_issue(
                 storage, client,
                 guild_id=guild_id, user_id=user_id, report_id=None,
                 force_skip_agent=True,
-                title=public_title, body=public_body, category=category,
+                title=public_title, body=public_body, category=public_category_key(category),
                 reporter="", reporter_display_name="", reporter_user_id=0, server="",
                 extra_labels=extra_labels, redacted=True,
             )

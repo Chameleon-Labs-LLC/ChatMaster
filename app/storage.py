@@ -2272,8 +2272,10 @@ class Storage:
             await db.commit()
             return cur.rowcount > 0
 
-    async def get_report_repo_visibility(self, guild_id: int, name: str) -> tuple[bool, str | None]:
-        """Return (public, private_repo) for a report target; (False, None) when it has no row."""
+    async def get_report_repo_visibility_or_none(
+        self, guild_id: int, name: str
+    ) -> tuple[bool, str | None] | None:
+        """Return (public, private_repo) for a report target; None when it has no row."""
         async with self.get_connection() as db:
             async with db.execute(
                 "SELECT COALESCE(public, 0), private_repo FROM report_repos WHERE guild_id = ? AND name = ?",
@@ -2281,8 +2283,13 @@ class Storage:
             ) as cur:
                 r = await cur.fetchone()
         if not r:
-            return (False, None)
+            return None
         return (bool(r[0]), str(r[1]) if r[1] else None)
+
+    async def get_report_repo_visibility(self, guild_id: int, name: str) -> tuple[bool, str | None]:
+        """Return (public, private_repo) for a report target; (False, None) when it has no row."""
+        found = await self.get_report_repo_visibility_or_none(guild_id, name)
+        return found if found is not None else (False, None)
 
     async def is_report_repo_investigable(self, guild_id: int | None, repo: str) -> bool:
         """Whether bot-filed issues for ``repo`` in this guild may be auto-investigated.

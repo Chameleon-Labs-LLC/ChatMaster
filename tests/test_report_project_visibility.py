@@ -810,3 +810,30 @@ async def test_reporter_dm_unchanged_on_private_target(env):
     ]
     assert embed.footer.text == f"Server: {SERVER}"
     assert private_url in dm_text(admin.send)
+
+
+# --- final review ------------------------------------------------------------
+
+
+async def test_report_target_row_vanishing_files_nothing(env, caplog):
+    row = (1, PROJECT, PUBLIC_REPO, ["error"], True)
+    await env.store.add_report_repo(
+        guild_id=GUILD, name=PROJECT, repo=PUBLIC_REPO, categories=["error"],
+        public=True, private_repo=PRIVATE_REPO,
+    )
+    # The row is passed in, but is gone when its visibility is read.
+    await env.store.remove_report_repo(GUILD, PROJECT)
+    with caplog.at_level(logging.WARNING):
+        target = await env.bot._report_target(GUILD, PROJECT, row=row)
+    assert (target.repo, target.public, target.private_repo) == (PUBLIC_REPO, True, None)
+    assert target.is_public is False
+    assert any(str(GUILD) in r.getMessage() and PROJECT in r.getMessage() for r in caplog.records)
+
+
+async def test_report_target_normal_case_unchanged(env):
+    await env.store.add_report_repo(
+        guild_id=GUILD, name=PROJECT, repo=PUBLIC_REPO, categories=["error"],
+        public=True, private_repo=PRIVATE_REPO,
+    )
+    target = await env.bot._report_target(GUILD, PROJECT)
+    assert (target.public, target.private_repo) == (True, PRIVATE_REPO)

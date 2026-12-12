@@ -158,6 +158,9 @@ def _public_target_note(private_repo: str | None) -> str:
     )
 
 
+_NOT_POSTED_NOTE = "was saved here and not posted to GitHub."
+
+
 def _normalised_report_target(repo: str, public: bool, private_repo: str | None) -> ReportTarget:
     """A report target whose private repository is None when it is blank or
     names the main repository."""
@@ -5293,7 +5296,7 @@ class BBSBot(commands.Bot):
                 privacy_note: str | None = None
                 if target_disabled:
                     await self._set_report_visibility_safely(rid, "private", "target_disabled")
-                    privacy_note = f"Report #{rid} was saved here and not posted to GitHub."
+                    privacy_note = f"Report #{rid} {_NOT_POSTED_NOTE}"
                 elif target is not None and GitHubIssueClient(repo=target.repo).is_configured:
                     filing, privacy_note, show_link = await self._decide_and_file_report(
                         interaction,
@@ -19211,7 +19214,17 @@ class BBSBot(commands.Bot):
         if row is None and guild_id and project:
             row = await self.storage.get_report_repo(guild_id, project)
         if row:
-            public, private_repo = await self.storage.get_report_repo_visibility(guild_id, row[1])
+            visibility = await self.storage.get_report_repo_visibility_or_none(guild_id, row[1])
+            if visibility is None:
+                # The row vanished between the two reads (renamed or deleted).
+                # Fail closed: a public target with no private repository
+                # files nothing on GitHub.
+                log.warning(
+                    "Report target %r in guild %s has no visibility row; filing nothing",
+                    row[1], guild_id,
+                )
+                return ReportTarget(repo=row[2], public=True, private_repo=None)
+            public, private_repo = visibility
             target = _normalised_report_target(row[2], public, private_repo)
             if target.is_public:
                 self._warn_public_target_without_model(guild_id, row[1])
@@ -19657,7 +19670,7 @@ class BBSBot(commands.Bot):
                 report_id, probabilities,
             )
             await self._set_report_visibility_safely(report_id, "private", "consent_declined")
-            return None, f"Report #{report_id} was saved here and not posted to GitHub.", False
+            return None, f"Report #{report_id} {_NOT_POSTED_NOTE}", False
         return await self._file_decided_report(
             target=target,
             visibility=visibility,

@@ -341,3 +341,27 @@ async def test_unconfigured_private_repo_logs_distinct_error(store, monkeypatch,
     assert recorded.calls == [(7, "private", "private_repo_unsafe")]
     assert "No GitHub token" in caplog.text and PRIVATE in caplog.text
     assert "not verified private" not in caplog.text
+
+
+async def test_public_title_prefix_uses_whitelisted_category(store, monkeypatch, recorded):
+    S = make_session()
+    monkeypatch.setattr(github_issues.aiohttp, "ClientSession", S)
+    await _file(store, PUB_TARGET, "public", category="@everyone")
+    (_, payload), = S.posts
+    assert payload["title"] == "[Other] Public title"
+
+
+async def test_public_title_prefix_keeps_known_category(store, monkeypatch, recorded):
+    S = make_session()
+    monkeypatch.setattr(github_issues.aiohttp, "ClientSession", S)
+    await _file(store, PUB_TARGET, "public", category="error")
+    (_, payload), = S.posts
+    assert payload["title"] == "[Error] Public title"
+
+
+async def test_private_title_prefix_unchanged(store, monkeypatch, recorded):
+    S = make_session()
+    monkeypatch.setattr(github_issues.aiohttp, "ClientSession", S)
+    await _file(store, PRIV_TARGET, "private")
+    (_, payload), = S.posts
+    assert payload["title"] == "[Error] Private title"

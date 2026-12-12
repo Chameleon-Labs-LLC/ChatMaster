@@ -318,7 +318,7 @@ def test_non_dict_fields_are_empty(fields):
     assert "Report #1" in build_public_body_for_draft(report_id=1, draft=d)
 
 
-@pytest.mark.parametrize("unit", ["token_", "pwd_", "password-", "a", "a.b+c-", "Bearer ", "sk-", "<@"])
+@pytest.mark.parametrize("unit", ["token_", "pwd_", "password-", "a", "a.b+c-", "Bearer ", "sk-", "<@", "eyJ", "a.", "://a:", "1", "token is "])
 def test_rules_run_in_linear_time_on_long_runs(unit):
     import time
 
@@ -343,3 +343,38 @@ def test_every_reason_is_classified():
     assert isinstance(CONTENT_PRIVATE_REASONS, frozenset)
     assert not (CONTENT_PRIVATE_REASONS & other)
     assert reasons == CONTENT_PRIVATE_REASONS | other
+
+
+# --- final review: more fixed rules ------------------------------------------
+
+
+@pytest.mark.parametrize("text, reason", [
+    ("see https://discord" + ".com/channels/" + "1" * 18 + "/" + "2" * 18, "personal_pattern"),
+    ("see https://discordapp" + ".com/channels/" + "1" * 18, "personal_pattern"),
+    ("the id is " + "1" * 18 + " for me", "personal_pattern"),
+    ("a jwt: eyJ" + "a" * 20 + "." + "b" * 20 + "." + "c" * 20, "secret_pattern"),
+    ("clone https://bob" + ":hunter22" + "@example.com/x.git", "secret_pattern"),
+    ("ftp://user" + ":pw12" + "@host/", "secret_pattern"),
+    ("the api" + " key is " + "abcd1234" * 3, "secret_pattern"),
+    ("my pass" + "word is " + "Abc-" + "9" * 14, "secret_pattern"),
+    ("the tok" + "en for prod is " + "x" * 8 + "7" * 8, "secret_pattern"),
+])
+async def test_added_fixed_rules_fire_before_the_model(text, reason, spy_model):
+    d = await decide(text=text, decision_model=spy_model)
+    assert (d.visibility, d.reason) == ("private", reason)
+    assert spy_model.calls == 0
+
+
+@pytest.mark.parametrize("text", [
+    "the token is expired",
+    "my password is wrong",
+    "the secret is out that it crashes",
+    "the id " + "1" * 16 + " is short",
+    "number " + "1" * 21 + " is long",
+    "open discord.com/channels/@me please",
+    "the api key is abcdefghijklmnopqrstuvwxyz",
+])
+async def test_plain_sentences_still_reach_the_model(text, spy_model):
+    d = await decide(text=text, decision_model=spy_model)
+    assert d.reason == "eligible", text
+    assert spy_model.calls == 1
