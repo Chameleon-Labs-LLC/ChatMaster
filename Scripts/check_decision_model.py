@@ -13,10 +13,8 @@ project_root = Path(__file__).parent.parent
 sys.path.insert(0, str(project_root))
 
 from app.config import AppConfig
-from app.decision_model import DecisionModelError, Question, build_decision_model
-
-# Placeholder until the report questions exist; a later task switches to them.
-QUESTIONS = {"about_software": Question("Is this text about a problem with software?")}
+from app.decision_model import DecisionModelError, build_decision_model
+from app.report_visibility import REPORT_QUESTIONS
 
 
 async def main() -> int:
@@ -26,7 +24,7 @@ async def main() -> int:
         print("decision_model is not enabled in the config (or its provider is unknown)")
         return 1
     try:
-        result = await model.decide("The bot stopped answering after I used /be.", QUESTIONS)
+        result = await model.decide("The bot stopped answering after I used /be.", REPORT_QUESTIONS)
     except DecisionModelError as e:
         print(f"decision model error: {e}")
         return 1
