@@ -1,7 +1,7 @@
 # Public-safe `/report` issues and a decision model — design
 
 Date: 2026-12-12 04:20
-Status: draft, waiting for Leland's approval
+Status: approved by Leland, 2026-12-12 04:32
 
 ## Intent
 
