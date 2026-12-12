@@ -1452,3 +1452,40 @@ async def test_confirmed_non_creation_still_hands_the_draft_back(env, outcome):
     with pytest.raises(RuntimeError):
         await press_submit(view, interaction)
     assert (await env.store.get_report_draft(draft["id"]))["status"] == "active"
+
+
+# --- CodeRabbit round 1 follow-up: a known URL that could not be stored --------
+
+
+@pytest.mark.parametrize("public", [True, False])
+async def test_known_issue_url_that_could_not_be_stored_is_reported_as_created(env, public):
+    await add_target(env.store, public=public)
+    env.bot.decision_model = FakeModel()
+    draft = await make_draft(env.store)
+    view = await show_preview(env, draft)
+    interaction = make_interaction(consent="public")
+    env.monkeypatch.setattr(
+        env.store, "update_report_github_url", AsyncMock(side_effect=RuntimeError("db locked")),
+    )
+    await press_submit(view, interaction)
+
+    text = reply(interaction)
+    assert "may or may not" not in text
+    assert "was created on GitHub" in text
+    assert (PUBLIC_URL if public else PRIVATE_URL) in text
+    assert (await env.store.get_report_draft(draft["id"]))["status"] == "submitted"
+
+
+async def test_known_private_link_of_a_public_target_stays_hidden(env):
+    await add_target(env.store, public=True)
+    env.bot.decision_model = FakeModel()
+    draft = await make_draft(env.store)
+    view = await show_preview(env, draft)
+    interaction = make_interaction(consent="private")
+    env.monkeypatch.setattr(
+        env.store, "update_report_github_url", AsyncMock(side_effect=RuntimeError("db locked")),
+    )
+    await press_submit(view, interaction)
+
+    text = reply(interaction)
+    assert "was created on GitHub" in text and "https://github.com" not in text

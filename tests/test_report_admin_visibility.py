@@ -1176,7 +1176,7 @@ async def test_remove_with_a_same_server_alias_on_a_public_repo_is_refused(env):
 async def test_remove_with_the_fallback_on_the_same_repo_is_refused(env):
     await _protected_row(env)
     env.bot.cfg = SimpleNamespace(github_issues=SimpleNamespace(
-        repo=PUBLIC_REPO, public=False, private_repo="", create_for_categories=["error"],
+        enabled=True, repo=PUBLIC_REPO, public=False, private_repo="", create_for_categories=["error"],
     ))
     interaction = await _remove(env)
     reply = text_of(interaction)
@@ -1240,3 +1240,87 @@ async def test_moving_a_protected_row_with_no_other_route_is_unchanged(env):
     interaction = await env.edit(repo="your-org/elsewhere")
     assert "Updated repo" in text_of(interaction)
     assert (await env.store.get_report_repo(GUILD, NAME))[2] == "your-org/elsewhere"
+
+
+# --- CodeRabbit round 1 follow-up: only routes left unprotected count ----------
+
+
+async def test_remove_with_a_fallback_that_has_its_own_private_repo_asks_nothing(env):
+    # (a) The canonical setup: github_issues names the public repository and
+    # has its own private repository, so nothing is exposed.
+    await _protected_row(env)
+    env.bot.cfg = SimpleNamespace(github_issues=SimpleNamespace(
+        enabled=True, repo=PUBLIC_REPO, public=True, private_repo="your-org/fallback-private",
+        create_for_categories=["error"],
+    ))
+    interaction = await _remove(env)
+    assert "Removed repo" in text_of(interaction)
+    assert env.gh.visibility_gets() == []
+
+
+async def test_remove_with_another_servers_public_project_asks_nothing(env):
+    # (b) Another server still protects the repository.
+    await _protected_row(env)
+    await env.store.add_report_repo(
+        guild_id=OTHER_GUILD, name="Theirs", repo=PUBLIC_REPO, categories=["error"],
+        public=True, private_repo="their-org/their-private",
+    )
+    interaction = await _remove(env)
+    assert "Removed repo" in text_of(interaction)
+    assert env.gh.visibility_gets() == []
+
+
+async def test_remove_with_a_sibling_that_has_its_own_private_repo_asks_nothing(env):
+    # (c) A sibling project here on the same repository keeps it protected.
+    await _protected_row(env)
+    await env.store.add_report_repo(
+        guild_id=GUILD, name="Sibling", repo=PUBLIC_REPO, categories=["error"],
+        private_repo="your-org/sibling-private",
+    )
+    await env.store.add_report_repo(guild_id=GUILD, name="Alias", repo=PUBLIC_REPO, categories=["error"])
+    interaction = await _remove(env)
+    assert "Removed repo" in text_of(interaction)
+    assert env.gh.visibility_gets() == []
+
+
+async def test_moving_away_with_a_protected_sibling_asks_nothing_about_the_old_repo(env):
+    await _protected_row(env)
+    await env.store.add_report_repo(
+        guild_id=GUILD, name="Sibling", repo=PUBLIC_REPO, categories=["error"],
+        private_repo="your-org/sibling-private",
+    )
+    env.gh.private["your-org/elsewhere"] = False
+    interaction = await env.edit(repo="your-org/elsewhere")
+    assert "Updated repo" in text_of(interaction)
+    assert f"https://api.github.com/repos/{PUBLIC_REPO}" not in env.gh.visibility_gets()
+
+
+async def test_remove_with_a_blocked_sibling_asks_nothing(env):
+    # A blocked route files nothing, and it keeps the repository protected.
+    await _protected_row(env)
+    await env.store.add_report_repo(
+        guild_id=GUILD, name="Broken", repo=PUBLIC_REPO, categories=["error"],
+        private_repo="not a repo",
+    )
+    interaction = await _remove(env)
+    assert "Removed repo" in text_of(interaction)
+    assert env.gh.visibility_gets() == []
+
+
+async def test_refusal_names_only_the_routes_left_exposed(env):
+    await _protected_row(env)
+    await env.store.add_report_repo(guild_id=GUILD, name="Alias", repo=PUBLIC_REPO, categories=["error"])
+    env.bot.cfg = SimpleNamespace(github_issues=SimpleNamespace(
+        enabled=False, repo=PUBLIC_REPO, public=False, private_repo="", create_for_categories=["error"],
+    ))
+    reply = text_of(await _remove(env))
+    assert "**Alias**" in reply and "default report target" not in reply
+
+
+async def test_remove_with_a_disabled_plain_alias_is_still_refused(env):
+    # A disabled plain project still files /report project reports, as before.
+    await _protected_row(env)
+    await env.store.add_report_repo(guild_id=GUILD, name="Alias", repo=PUBLIC_REPO, categories=["error"])
+    await env.store.update_report_repo(GUILD, "Alias", enabled=False)
+    reply = text_of(await _remove(env))
+    assert "Not saved" in reply and "**Alias**" in reply

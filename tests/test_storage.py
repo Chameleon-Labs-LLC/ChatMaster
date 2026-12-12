@@ -436,3 +436,28 @@ async def test_draft_claim_is_conditional_on_updated_at(tmp_path):
         assert not await storage.claim_draft_if_unchanged(draft_id, after_title)
     finally:
         await storage.close_all_connections()
+
+
+@pytest.mark.asyncio
+async def test_report_repo_named_elsewhere_can_count_only_unprotected_targets(tmp_path):
+    storage = Storage(str(tmp_path / "named.sqlite3"))
+    await storage.init()
+    try:
+        await storage.add_report_repo(guild_id=1, name="Mine", repo="o/r", categories=["error"])
+        await storage.add_report_repo(
+            guild_id=2, name="Theirs", repo=" O/R ", categories=["error"], private_repo="o/p",
+        )
+        assert await storage.report_repo_named_elsewhere("o/r", exclude_guild_id=1)
+        assert not await storage.report_repo_named_elsewhere(
+            "o/r", exclude_guild_id=1, unprotected_only=True,
+        )
+        await storage.add_report_repo(guild_id=3, name="Plain", repo="o/r", categories=["error"])
+        assert await storage.report_repo_named_elsewhere(
+            "o/r", exclude_guild_id=1, unprotected_only=True,
+        )
+        # Guild 1's own plain row counts from guild 3's view.
+        assert await storage.report_repo_named_elsewhere(
+            "o/r", exclude_guild_id=3, unprotected_only=True,
+        )
+    finally:
+        await storage.close_all_connections()

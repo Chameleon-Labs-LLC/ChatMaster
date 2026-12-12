@@ -1167,10 +1167,10 @@ def build_help_entries() -> tuple[dict, set]:
         description="[Admin] Remove a GitHub repo from reports.",
         long=(
             "Remove a previously configured repository from the reports system. "
-            "A project that is public or has a private repository protects every other "
-            "route to its repository; while another route still names that repository "
-            "(another project here, the default report target, or a project in another "
-            "server), removing it is saved only when GitHub says the repository is private."
+            "A project that is public or has a private repository protects other routes to "
+            "its repository; when removing it would leave one of them filing full reports "
+            "there unprotected (another project here, the default report target, or a project "
+            "in another server), it is saved only when GitHub says the repository is private."
         ),
         usages=["/report_admin remove_repo name:ImageAI"],
         category="Reports",

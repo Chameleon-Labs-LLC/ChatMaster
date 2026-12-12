@@ -214,11 +214,15 @@ _REPORT_TARGET_CHANGED_WHILE_CHECKING = (
 # (github_issues.GITHUB_REQUEST_TIMEOUT_S, two at most), so this is a backstop
 # that only a stuck database step reaches.
 _REPORT_FILING_LOCK_TIMEOUT = 60.0
-# GitHub Enterprise internal repositories report "private": true, but every
-# member of the enterprise can read them.
 _FILING_UNCERTAIN_NOTE = (
     "was saved here, but posting it to GitHub failed part-way: it may or may not have "
     "reached GitHub, so please do not submit it again."
+)
+
+
+_ISSUE_LINK_NOT_SAVED_NOTE = (
+    "The issue was created on GitHub, but its link could not be saved here; please do "
+    "not submit it again."
 )
 
 
@@ -228,6 +232,8 @@ def _filing_may_have_posted(progress: dict) -> bool:
     return bool(progress.get("sending")) and progress.get("outcome") not in ("not_sent", "rejected")
 
 
+# GitHub Enterprise internal repositories report "private": true, but every
+# member of the enterprise can read them.
 _INTERNAL_REPO_NOTE = (
     "is an internal repository on GitHub: every member of the enterprise can read it, "
     "so it is not accepted as a private repository"
@@ -7264,10 +7270,10 @@ class BBSBot(commands.Bot):
             description="Remove a repo from /report options",
             long=(
                 "Remove a GitHub repository from the list of available repos for filing reports. "
-                "A project that is public or has a private repository protects every other "
-                "route to its repository; while another route still names that repository "
-                "(another project here, the default report target, or a project in another "
-                "server), removing it is saved only when GitHub says the repository is private."
+                "A project that is public or has a private repository protects other routes to "
+                "its repository; when removing it would leave one of them filing full reports "
+                "there unprotected (another project here, the default report target, or a project "
+                "in another server), it is saved only when GitHub says the repository is private."
             ),
             usages=["/report_admin remove_repo name:ImageAI"],
             category="Reports",
@@ -19906,44 +19912,67 @@ class BBSBot(commands.Bot):
         return None
 
     async def _other_report_routes(self, guild_id: int, name: str, repo: str) -> tuple[list[str], bool, bool]:
-        """The other routes that name ``repo``, for an admin taking project
-        ``name``'s protection away from it: ``(projects, default, elsewhere)``
-        — this server's other project names, whether the github_issues
-        default target names it, and whether any other server has a target
-        naming it (yes or no only)."""
+        """The routes that would file full reports into ``repo`` unprotected
+        once project ``name`` no longer names it (removed, or moved to
+        another repository): ``(projects, default, elsewhere)``.
+
+        Nothing is exposed while anything else still protects ``repo``: a
+        remaining project of this server naming it that is public, has a
+        private repository or is blocked (``_binding_report_target`` binds
+        this server's routes to it, and ``_unless_protected_elsewhere``
+        blocks every other plain route); a github_issues target naming it
+        with its own protection (it binds every project naming it); or
+        another server protecting it (``report_repo_protected_anywhere``).
+        Otherwise the exposed routes are this server's remaining projects
+        naming ``repo`` (a disabled plain project still files /report project
+        reports, so it counts), the github_issues target when it is enabled
+        and names ``repo``, and whether another server has an unprotected
+        target naming it (yes or no only)."""
         key = (repo or "").strip().lower()
         if not key:
             return [], False, False
         rows = await self.storage.list_report_target_rows(guild_id)
-        projects = sorted(r[0] for r in rows if r[0] != name and (r[1] or "").strip().lower() == key)
+        remaining = [r for r in rows if r[0] != name and (r[1] or "").strip().lower() == key]
+        if any(_target_protected(_normalised_report_target(r[1], r[4], r[5])) for r in remaining):
+            return [], False, False
         gi = getattr(self.cfg, "github_issues", None)
-        default = bool(gi) and (getattr(gi, "repo", "") or "").strip().lower() == key
-        elsewhere = await self.storage.report_repo_named_elsewhere(repo, exclude_guild_id=guild_id)
+        names_config = bool(gi) and (getattr(gi, "repo", "") or "").strip().lower() == key
+        if names_config and _target_protected(_config_target_from_settings(gi)):
+            return [], False, False
+        if await self.storage.report_repo_protected_anywhere(repo, exclude_guild_id=guild_id):
+            return [], False, False
+        projects = sorted(r[0] for r in remaining)
+        default = names_config and bool(getattr(gi, "enabled", False))
+        elsewhere = await self.storage.report_repo_named_elsewhere(
+            repo, exclude_guild_id=guild_id, unprotected_only=True,
+        )
         return projects, default, elsewhere
 
     async def _surviving_routes_refusal(
         self, *, guild_id: int, name: str, repo: str,
     ) -> tuple[str | None, bool]:
         """Project ``name`` is about to stop protecting ``repo`` (removed, or
-        moved to another repository). Every other route naming ``repo`` would
-        then file full reports into it, so when there is one, GitHub must say
-        ``repo`` is private (unknown or internal refuses).
+        moved to another repository). When a route would then file full
+        reports into ``repo`` unprotected (``_other_report_routes``), GitHub
+        must say ``repo`` is private (unknown or internal refuses).
 
-        Returns ``(refusal, routes)``: ``routes`` says whether another route
-        named ``repo`` (and so whether GitHub was asked). A refusal names
-        this server's own projects or the default report target, otherwise
-        "another route"; it never names another server."""
+        Returns ``(refusal, routes)``: ``routes`` says whether a route would
+        be exposed (and so whether GitHub was asked). A refusal names only
+        what becomes exposed: this server's projects, the default report
+        target, otherwise "another route"; it never names another server."""
         projects, default, elsewhere = await self._other_report_routes(guild_id, name, repo)
         if not (projects or default or elsewhere):
             return None, False
+        parts = []
         if projects:
-            who = "this server's project" + ("s " if len(projects) > 1 else " ") + ", ".join(
+            parts.append("this server's project" + ("s " if len(projects) > 1 else " ") + ", ".join(
                 f"**{p}**" for p in projects
-            )
-        elif default:
-            who = "the default report target"
-        else:
-            who = "another route"
+            ))
+        if default:
+            parts.append("the default report target")
+        if not parts:
+            parts.append("another route")
+        who = " and ".join(parts)
         client = GitHubIssueClient(repo=repo)
         if not client.is_configured:
             return (
@@ -21097,6 +21126,10 @@ class BBSBot(commands.Bot):
         # Filled in by the filing (see _file_decided_report): whether the
         # POST was sent, and GitHub's answer.
         filing_progress: dict = {}
+        # Set by the filing below; read again if anything after it fails.
+        filing = None
+        target = None
+        show_link = False
         try:
             # Create report in database
             report_id = await self.storage.create_report(
@@ -21234,7 +21267,23 @@ class BBSBot(commands.Bot):
                         )
                     else:
                         await asyncio.sleep(0.5 * (attempt + 1))
-            if (uncertain or github_url) and report_id is not None and isinstance(exc, Exception):
+            if github_url and report_id is not None and isinstance(exc, Exception):
+                # GitHub created the issue; only the bookkeeping failed. The
+                # link is shown only where the normal reply would show it
+                # (never a public target's private-repository link).
+                log.error(
+                    "Report #%s from draft %s: GitHub created the issue, but a later step "
+                    "failed (draft kept submitted)",
+                    report_id, draft["id"], exc_info=True,
+                )
+                linkable = (filing is not None and show_link) or (
+                    filing is None and target is not None and not target.public and not target.blocked
+                )
+                result = f"✅ Created report **#{report_id}** for **{repo_name}**\n"
+                if linkable:
+                    result += f"🔗 {github_url}\n"
+                return result + _ISSUE_LINK_NOT_SAVED_NOTE
+            if uncertain and report_id is not None and isinstance(exc, Exception):
                 # The report is saved and GitHub may hold it: say so rather
                 # than invite a second submit.
                 log.error(

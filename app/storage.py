@@ -2449,21 +2449,25 @@ class Storage:
             async with db.execute(sql + " LIMIT 1", params) as cur:
                 return await cur.fetchone() is not None
 
-    async def report_repo_named_elsewhere(self, repo: str, *, exclude_guild_id: int) -> bool:
+    async def report_repo_named_elsewhere(
+        self, repo: str, *, exclude_guild_id: int, unprotected_only: bool = False,
+    ) -> bool:
         """Whether any other server's report target names ``repo`` (ignoring
-        case and surrounding spaces), whatever its settings.
+        case and surrounding spaces). With ``unprotected_only``, only a target
+        with ``public`` off and no private repository counts.
 
         A deliberate cross-guild read (see Docs/Instructions/db-schema.md),
         for an admin removing a target's protection: it answers only yes or
         no, never which server, which project or which settings."""
         if not (repo or "").strip():
             return False
+        sql = "SELECT 1 FROM report_repos WHERE lower(trim(repo)) = lower(trim(?)) AND guild_id <> ?"
+        if unprotected_only:
+            sql += (
+                " AND COALESCE(public, 0) = 0 AND trim(COALESCE(private_repo, '')) = ''"
+            )
         async with self.get_connection() as db:
-            async with db.execute(
-                "SELECT 1 FROM report_repos WHERE lower(trim(repo)) = lower(trim(?)) "
-                "AND guild_id <> ? LIMIT 1",
-                (repo, str(exclude_guild_id)),
-            ) as cur:
+            async with db.execute(sql + " LIMIT 1", (repo, str(exclude_guild_id))) as cur:
                 return await cur.fetchone() is not None
 
     async def get_report_repo_visibility(self, guild_id: int, name: str) -> tuple[bool, str | None]:
