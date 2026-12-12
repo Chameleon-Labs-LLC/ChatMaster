@@ -151,4 +151,3 @@ A: Use `/report` without a project, or describe it conversationally to the bot. 
 
 **Q: Can I attach screenshots to AI-powered reports?**
 A: Screenshots are supported with the `/report project` slash command. For AI conversation-based reports, describe the visual issue in text -- the slash command is better for screenshot-heavy reports.
-
