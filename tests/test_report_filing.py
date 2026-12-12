@@ -521,3 +521,34 @@ async def test_a_stalled_body_keeps_a_known_rejection(store, monkeypatch, status
     )
     assert url is None and outcome["outcome"] == expected
     assert await store.count_report_issues(GUILD) == (0 if expected == "rejected" else 1)
+
+
+# --- CodeRabbit pass 3 (F2): the receiving repository's opt-out counts --------
+
+
+async def test_private_filing_honours_the_receiving_repos_opt_out(store, monkeypatch, recorded):
+    # The main repository investigates; a same-server row naming the private
+    # repository has investigate off: as on origin/main, that opt-out wins.
+    S = make_session()
+    monkeypatch.setattr(github_issues.aiohttp, "ClientSession", S)
+    await store.add_report_repo(guild_id=GUILD, name="Main", repo=PUBLIC, categories=["error"])
+    await store.add_report_repo(guild_id=GUILD, name="Priv", repo=PRIVATE, categories=["error"])
+    await store.update_report_repo(GUILD, "Priv", investigate=False)
+    await _file(store, PUB_TARGET, "private")
+    assert S.posts[0][0].endswith(f"/repos/{PRIVATE}/issues")
+    assert SKIP_AGENT_MARKER in S.posts[0][1]["body"]
+
+
+async def test_private_filing_without_opt_out_has_no_marker(store, monkeypatch, recorded):
+    S = make_session()
+    monkeypatch.setattr(github_issues.aiohttp, "ClientSession", S)
+    seen = []
+
+    async def lookup(guild_id, repo):
+        seen.append(repo)
+        return True
+
+    monkeypatch.setattr(store, "is_report_repo_investigable", lookup)
+    await _file(store, PUB_TARGET, "private")
+    assert SKIP_AGENT_MARKER not in S.posts[0][1]["body"]
+    assert sorted(seen) == sorted([PRIVATE, PUBLIC])

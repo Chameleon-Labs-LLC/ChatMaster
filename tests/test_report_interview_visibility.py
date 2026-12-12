@@ -1449,8 +1449,8 @@ async def test_confirmed_non_creation_still_hands_the_draft_back(env, outcome):
         raise RuntimeError("refused")
 
     env.monkeypatch.setattr(github_issues.GitHubIssueClient, "create_issue", refused)
-    with pytest.raises(RuntimeError):
-        await press_submit(view, interaction)
+    await press_submit(view, interaction)
+    assert reply(interaction) == dc.INTERVIEW_FILING_FAILED_NOTE  # pass 3 (F1)
     assert (await env.store.get_report_draft(draft["id"]))["status"] == "active"
 
 
@@ -1521,9 +1521,10 @@ async def test_capped_save_failure_after_the_deadline_reopens_the_draft(env):
         raise RuntimeError("disk full")
 
     env.monkeypatch.setattr(env.store, "update_report_details", slow_failing_save)
-    with pytest.raises(RuntimeError, match="disk full"):
-        await press_submit(view, make_interaction())
+    interaction = make_interaction()
+    await press_submit(view, interaction)
 
+    assert reply(interaction) == dc.INTERVIEW_FILING_FAILED_NOTE
     assert lock_held == [False]
     assert env.session.posts == []
     assert (await env.store.get_report_draft(draft["id"]))["status"] == "active"
@@ -1544,9 +1545,12 @@ async def test_stall_before_any_post_reopens_the_draft(env):
         await never.wait()
 
     env.monkeypatch.setattr(report_filing, "create_capped_issue", stuck)
-    with pytest.raises(RuntimeError, match="before anything was posted"):
-        await press_submit(view, make_interaction())
+    interaction = make_interaction()
+    await press_submit(view, interaction)
+    # Pass 3 (F1): a reply, the draft open and its Submit button still live.
+    assert reply(interaction) == dc.INTERVIEW_FILING_FAILED_NOTE
     assert (await env.store.get_report_draft(draft["id"]))["status"] == "active"
+    assert not view.is_finished()
 
 
 async def test_lost_answer_on_a_consented_public_report_is_uncertain(env):
@@ -1566,4 +1570,63 @@ async def test_lost_answer_on_a_consented_public_report_is_uncertain(env):
 
     text = reply(interaction)
     assert "may or may not have reached GitHub" in text and "could not be posted" not in text
+    assert (await env.store.get_report_draft(draft["id"]))["status"] == "submitted"
+
+
+# --- CodeRabbit pass 3 (F1) ----------------------------------------------------
+
+
+def test_filing_failed_note_does_not_claim_nothing_was_saved():
+    note = dc.INTERVIEW_FILING_FAILED_NOTE
+    assert "Nothing was posted to GitHub" in note and "Nothing was saved" not in note
+
+
+async def test_cancel_during_submit_still_propagates(env):
+    import asyncio
+
+    await add_target(env.store, public=False)
+    draft = await make_draft(env.store)
+    view = await show_preview(env, draft)
+
+    async def cancelled(*args, **kwargs):
+        raise asyncio.CancelledError()
+
+    env.monkeypatch.setattr(env.bot, "_submit_interview_draft", cancelled)
+    with pytest.raises(asyncio.CancelledError):
+        await press_submit(view, make_interaction())
+
+
+async def test_failed_submit_with_the_draft_not_reopened_says_so(env):
+    # The owner started another draft meanwhile: the failed one is not handed
+    # back, so the reply does not say it is still open.
+    await add_target(env.store, public=False)
+    draft = await make_draft(env.store)
+    view = await show_preview(env, draft)
+
+    async def failing(d, *args, **kwargs):
+        await env.store.update_draft_status(d["id"], "abandoned")
+        raise RuntimeError("boom")
+
+    env.monkeypatch.setattr(env.bot, "_submit_interview_draft", failing)
+    interaction = make_interaction()
+    await press_submit(view, interaction)
+    assert reply(interaction) == dc.INTERVIEW_FILING_STOPPED_NOTE
+    assert view.is_finished()
+
+
+async def test_failure_after_filing_does_not_say_nothing_was_posted(env):
+    # The issue is filed, then the channel note fails: the draft is submitted
+    # and the reply makes no claim about GitHub.
+    await add_target(env.store, public=False)
+    draft = await make_draft(env.store)
+    view = await show_preview(env, draft)
+    env.monkeypatch.setattr(
+        env.bot, "_post_public_report_note", AsyncMock(side_effect=RuntimeError("note")),
+    )
+    interaction = make_interaction()
+    await press_submit(view, interaction)
+
+    text = reply(interaction)
+    assert text == dc.INTERVIEW_FILING_STOPPED_NOTE and "Nothing was posted" not in text
+    assert len(env.session.posts) == 1
     assert (await env.store.get_report_draft(draft["id"]))["status"] == "submitted"

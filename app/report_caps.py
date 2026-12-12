@@ -123,9 +123,10 @@ async def create_capped_issue(
     (structured fields, S3 attachment paths) replaces the report's details,
     so the saved report carries everything the issue would have.
 
-    ``investigate_repo`` names the repo whose ``investigate`` flag decides the
-    skip-agent marker (default: the client's repo); the cap slot is always
-    recorded against ``client.repo``. ``force_skip_agent`` adds the marker
+    The skip-agent marker is added when ``investigate`` is off for the
+    client's repo (the one receiving the issue) or, when given, for
+    ``investigate_repo`` too; the cap slot is always recorded against
+    ``client.repo``. ``force_skip_agent`` adds the marker
     whatever that lookup says. ``outcome``, when given, receives the GitHub
     call's outcome under "outcome" (see ``GitHubIssueClient.last_create_outcome``)
     and the URL under "url", as soon as GitHub has answered; an
@@ -178,9 +179,11 @@ async def create_capped_issue(
     url: str | None = None
     sent = False
     try:
-        investigable = await storage.is_report_repo_investigable(
-            guild_id, investigate_repo or client.repo,
-        )
+        # The receiving repository's opt-out always counts (as before);
+        # ``investigate_repo``'s counts too.
+        investigable = await storage.is_report_repo_investigable(guild_id, client.repo)
+        if investigable and investigate_repo and investigate_repo.lower() != client.repo.lower():
+            investigable = await storage.is_report_repo_investigable(guild_id, investigate_repo)
         sent = True
         if outcome is not None:
             outcome["sending"] = True  # from here GitHub may create the issue

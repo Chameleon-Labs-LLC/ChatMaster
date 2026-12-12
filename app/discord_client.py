@@ -347,6 +347,18 @@ INTERVIEW_NOT_SUBMITTED_NOTE = (
     "is still open: please try again shortly. " + _RESUBMIT_HINT
 )
 INTERVIEW_SUBMIT_PENDING_NOTE = "ℹ️ This draft is already being submitted."
+# A submit that raised after the claim. The report may be saved here
+# already, so neither says nothing was saved. The draft is handed back
+# (active) only when nothing reached GitHub; otherwise it may have been
+# filed, so the second note claims nothing about GitHub.
+INTERVIEW_FILING_FAILED_NOTE = (
+    "⚠️ Your report could not be submitted right now. Nothing was posted to GitHub "
+    "and your draft is still open: please press Submit again shortly. " + _RESUBMIT_HINT
+)
+INTERVIEW_FILING_STOPPED_NOTE = (
+    "⚠️ Something went wrong while submitting your report, and this draft is now closed. "
+    "Use `/report resume` to see where your report conversation is."
+)
 
 
 # ``_submit_interview_draft(expected_updated_at=...)``: claim whatever the
@@ -21077,10 +21089,29 @@ class BBSBot(commands.Bot):
                     draft["id"], exc_info=True,
                 )
                 return InterviewSubmitResult(INTERVIEW_NOT_SUBMITTED_NOTE, True)
-            message = await self._submit_interview_draft(
-                draft, interaction.user, channel=interaction.channel, decision=decision,
-                expected_updated_at=expected_updated_at,
-            )
+            try:
+                message = await self._submit_interview_draft(
+                    draft, interaction.user, channel=interaction.channel, decision=decision,
+                    expected_updated_at=expected_updated_at,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                # Reply rather than leave the press unanswered. A draft handed
+                # back (active) means nothing reached GitHub; any other state
+                # (a later step failed after filing, or the owner has another
+                # draft) gets a reply that claims nothing about GitHub.
+                log.error(
+                    "Interview draft %s: submit failed", draft["id"], exc_info=True,
+                )
+                try:
+                    current = await self.storage.get_report_draft(draft["id"])
+                except Exception:
+                    log.exception("Could not re-read interview draft %s", draft["id"])
+                    current = None
+                if current is not None and current.get("status") == "active":
+                    return InterviewSubmitResult(INTERVIEW_FILING_FAILED_NOTE, True)
+                return InterviewSubmitResult(INTERVIEW_FILING_STOPPED_NOTE, False)
             # A draft changed before the claim stays open: keep the view.
             return InterviewSubmitResult(message, message == INTERVIEW_DRAFT_CHANGED_NOTE)
         finally:
