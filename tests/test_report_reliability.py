@@ -220,11 +220,11 @@ def _direct_bot(monkeypatch, *, configured: bool, issue_url):
     bot.storage.create_report = AsyncMock(return_value=7)
     bot.storage.update_report_target_repo = AsyncMock()
     bot.storage.update_report_github_url = AsyncMock()
-    # The target is read in one query (repo, enabled, categories, public, private_repo).
-    bot.storage.get_report_target_row = AsyncMock(
-        return_value=("owner/repo", True, ["error"], False, None)
+    # Every target of the guild is read in one query
+    # (name, repo, enabled, categories, public, private_repo).
+    bot.storage.list_report_target_rows = AsyncMock(
+        return_value=[("ChatMaster", "owner/repo", True, ["error"], False, None)]
     )
-    bot.storage.list_report_repo_policies = AsyncMock(return_value=[])
     bot.storage.set_report_visibility = AsyncMock()
     bot.decision_model = None
     bot._notify_admins_mods_report = AsyncMock()

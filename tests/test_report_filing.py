@@ -430,3 +430,37 @@ async def test_private_title_prefix_unchanged(store, monkeypatch, recorded):
     await _file(store, PRIV_TARGET, "private")
     (_, payload), = S.posts
     assert payload["title"] == "[Error] Private title"
+
+
+# --- second council pass ------------------------------------------------------
+
+
+@pytest.mark.parametrize("reason", ["private_repo_invalid", "target_protected_elsewhere"])
+@pytest.mark.parametrize("vis", ["private", "public"])
+async def test_blocked_target_files_nothing_whatever_it_says(store, monkeypatch, recorded, caplog, reason, vis):
+    S = make_session()
+    monkeypatch.setattr(github_issues.aiohttp, "ClientSession", S)
+    blocked = ReportTarget(repo=PUBLIC, public=False, private_repo=None, blocked=reason)
+    assert blocked.is_public is False
+    with caplog.at_level(logging.ERROR):
+        res = await _file(store, blocked, vis)
+    assert res == FilingResult(url=None, cap_notice=None, filed_in="none", client=None)
+    assert S.posts == [] and S.gets == []
+    assert recorded.calls == [(7, "private", reason)]
+    errors = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(errors) == 1 and PUBLIC in errors[0].getMessage()
+    assert "Full private details" not in caplog.text and "Private title" not in caplog.text
+
+
+async def test_public_filing_without_main_repo_token_files_nothing(store, monkeypatch, recorded, caplog):
+    S = make_session()
+    monkeypatch.setattr(github_issues.aiohttp, "ClientSession", S)
+    monkeypatch.setattr(
+        github_issues, "resolve_github_token", lambda repo: "t" if repo == PRIVATE else None,
+    )
+    with caplog.at_level(logging.ERROR):
+        res = await _file(store, PUB_TARGET, "public")
+    assert res == FilingResult(url=None, cap_notice=None, filed_in="none", client=None)
+    assert S.posts == [] and S.gets == []
+    assert recorded.calls == [(7, "private", "repo_token_missing")]
+    assert PUBLIC in caplog.text

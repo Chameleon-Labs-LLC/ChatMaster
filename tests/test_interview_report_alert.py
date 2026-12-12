@@ -6,6 +6,7 @@ kept off GitHub (issue #88 follow-up).
 from unittest.mock import AsyncMock, MagicMock
 
 from app.discord_client import BBSBot
+from app.report_visibility import ReportTarget
 
 
 def _reporter():
@@ -30,6 +31,10 @@ def _bot(guild):
     bot._notify_admins_mods_report = AsyncMock()
     bot.storage.transition_draft_status = AsyncMock(return_value=True)
     bot.storage.release_submitting_draft = AsyncMock(return_value=True)
+    # The target is read before the token check: this row's legacy target.
+    bot._report_target = AsyncMock(
+        return_value=ReportTarget(repo="acme/widgets", public=False, private_repo=None)
+    )
     return bot
 
 

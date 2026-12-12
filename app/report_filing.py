@@ -4,8 +4,10 @@ A public filing carries only the redacted body. A target's private repository,
 once set, is binding: every private (full-identity) filing for that target goes
 there, whatever the target's public flag says, and only after GitHub confirms
 that repository is private. Anything short of that confirmation files nothing.
-Only a target with no private repository and not marked public files the full
-report into its main repository, as before.
+Only the legacy target (no private repository, not marked public, not
+blocked) files the full report into its main repository, as before. A blocked
+target (an unusable private repository, or a repository another server
+protects) files nothing.
 Log lines in this module never contain report text.
 """
 from __future__ import annotations
@@ -67,8 +69,19 @@ async def file_report_issue(
     is private (else nothing is filed, ``private_repo_unsafe``); to
     ``target.repo`` only when the target has no private repository and is not
     marked public. A target marked public with no private repository files
-    nothing (``public_without_private_repo``).
+    nothing (``public_without_private_repo``). A blocked target files
+    nothing (its ``blocked`` reason), checked before anything else. A public
+    filing whose repository has no GitHub token files nothing
+    (``repo_token_missing``).
     """
+    if target.blocked:
+        logger.error(
+            "Report target %s cannot be filed to (%s); filing nothing for report %s",
+            target.repo, target.blocked, report_id,
+        )
+        await _record_visibility(storage, report_id, "private", target.blocked)
+        return FilingResult(url=None, cap_notice=None, filed_in="none", client=None)
+
     if target.public and not target.private_repo:
         # An admin declared the repository public but gave no private one to
         # hold the full text: the full-identity report has nowhere safe to go.
@@ -85,6 +98,13 @@ async def file_report_issue(
 
     if visibility == "public":
         client = GitHubIssueClient(repo=target.repo)
+        if not client.is_configured:
+            logger.error(
+                "No GitHub token is configured for repository %s; filing nothing for report %s",
+                target.repo, report_id,
+            )
+            await _record_visibility(storage, report_id, "private", "repo_token_missing")
+            return FilingResult(url=None, cap_notice=None, filed_in="none", client=None)
         url: str | None = None
         notice: str | None = None
         try:
@@ -143,7 +163,8 @@ async def file_report_issue(
             return FilingResult(url=None, cap_notice=None, filed_in="none", client=None)
         investigate_repo: str | None = target.repo
     else:
-        # No private repository and not public (checked above): as before.
+        # The legacy target (no private repository, not public, not
+        # blocked; all checked above): as before.
         client = GitHubIssueClient(repo=target.repo)
         investigate_repo = None
 

@@ -1087,3 +1087,103 @@ async def test_interview_target_deleted_before_filing_files_nothing(env, caplog)
     assert env.issue_calls == [] and env.session.posts == []
     assert await report_rows(env.store) == [(1, None, "private", "target_changed")]
     assert "https://github.com" not in reply(interaction)
+
+
+# --- second council pass -----------------------------------------------------
+
+
+def tokens_for(env, *repos):
+    env.monkeypatch.setattr(
+        github_issues, "resolve_github_token", lambda repo: "t" if repo in repos else None,
+    )
+
+
+async def private_only_target(store):
+    await add_target(store, public=True)
+    await store.update_report_repo(GUILD, PROJECT, public=False)
+
+
+async def test_interview_private_only_target_without_main_token_files_to_private_repo(env):
+    await private_only_target(env.store)
+    tokens_for(env, PRIVATE_REPO)
+    draft = await make_draft(env.store)
+    interaction = make_interaction()
+    await press_preview_submit(env, draft, interaction)
+
+    assert env.issue_calls == [(PRIVATE_REPO, private_issue_kwargs(draft))]
+    assert reply(interaction) == f"✅ Created report **#1** for **{PROJECT}**\n🔗 {PRIVATE_URL}"
+
+
+async def test_interview_private_only_target_without_any_token_is_saved_not_posted(env):
+    await private_only_target(env.store)
+    tokens_for(env)
+    draft = await make_draft(env.store)
+    interaction = make_interaction()
+    await press_preview_submit(env, draft, interaction)
+
+    assert env.issue_calls == [] and env.session.posts == []
+    assert "#1" in reply(interaction) and "could not be posted to GitHub" in reply(interaction)
+    assert await report_rows(env.store) == [(1, None, "private", "private_repo_unsafe")]
+
+
+async def test_chat_direct_private_only_target_without_main_token_files_to_private_repo(env):
+    await private_only_target(env.store)
+    tokens_for(env, PRIVATE_REPO)
+    await chat_direct(env)
+    assert posted_repos(env) == [PRIVATE_REPO]
+
+
+async def test_chat_confirmed_private_only_target_without_main_token_files_to_private_repo(env):
+    await private_only_target(env.store)
+    tokens_for(env, PRIVATE_REPO)
+    interaction = await chat_confirmed(env)
+    assert posted_repos(env) == [PRIVATE_REPO]
+    assert PRIVATE_URL in reply(interaction)
+
+
+async def test_chat_confirm_checks_the_target_read_at_confirm_time(env):
+    # At preview time the project's repository has no token; while the
+    # confirmation waits an admin gives it a private repository that has one.
+    await env.store.add_report_repo(
+        guild_id=GUILD, name=PROJECT, repo=LEGACY_REPO, categories=["error", "suggestion"],
+    )
+    tokens_for(env, PRIVATE_REPO)
+
+    async def add_private_repo():
+        await env.store.update_report_repo(GUILD, PROJECT, private_repo=PRIVATE_REPO)
+
+    interaction = await chat_confirmed_after(env, add_private_repo)
+    assert posted_repos(env) == [PRIVATE_REPO]
+    assert "not set up" not in reply(interaction)
+
+
+LONG_TITLE = "A" * 100 + "\n" + "B" * 139  # 240 characters with a line break
+PUBLIC_LONG_TITLE = ("A" * 100 + " " + "B" * 139)[:200]
+
+
+async def test_interview_public_title_is_the_same_capped_line_in_consent_and_issue(env):
+    await add_target(env.store, public=True)
+    model = FakeModel()
+    env.bot.decision_model = model
+    draft = await make_draft(env.store, title=LONG_TITLE)
+    interaction = make_interaction(consent="public")
+    await press_preview_submit(env, draft, interaction)
+
+    assert len(LONG_TITLE) == 240 and len(PUBLIC_LONG_TITLE) == 200
+    assert model.calls == [screening_text_for_draft(draft)]  # the full title is screened
+    (consent,) = consent_messages(interaction)
+    assert f"Title: {PUBLIC_LONG_TITLE}\n" in consent.content
+    (url, payload), = env.session.posts
+    assert url == f"https://api.github.com/repos/{PUBLIC_REPO}/issues"
+    assert payload["title"] == f"[Error] {PUBLIC_LONG_TITLE}"
+
+
+async def test_interview_private_filing_keeps_the_full_title(env):
+    await add_target(env.store, public=True)
+    env.bot.decision_model = FakeModel()
+    draft = await make_draft(env.store, title=LONG_TITLE)
+    interaction = make_interaction(consent="private")
+    await press_preview_submit(env, draft, interaction)
+
+    assert env.issue_calls == [(PRIVATE_REPO, private_issue_kwargs(draft))]
+    assert env.issue_calls[0][1]["title"] == LONG_TITLE

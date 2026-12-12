@@ -2286,41 +2286,47 @@ class Storage:
             return None
         return (bool(r[0]), str(r[1]) if r[1] else None)
 
-    async def get_report_target_row(
-        self, guild_id: int, name: str
-    ) -> tuple[str, bool, list[str], bool, str | None] | None:
-        """Return (repo, enabled, categories, public, private_repo) for one report
-        target, read in a single query so the repository and its visibility
-        always belong together; None when it has no row."""
+    async def list_report_target_rows(
+        self, guild_id: int
+    ) -> list[tuple[str, str, bool, list[str], bool, str | None]]:
+        """Every report target of this guild, read in a single query so a
+        target and the policies of the targets sharing its repository come
+        from one snapshot, ordered by name:
+        [(name, repo, enabled, categories, public, private_repo)]."""
         import json
         async with self.get_connection() as db:
             async with db.execute(
-                "SELECT repo, enabled, categories, COALESCE(public, 0), private_repo "
-                "FROM report_repos WHERE guild_id = ? AND name = ?",
-                (str(guild_id), name),
-            ) as cur:
-                r = await cur.fetchone()
-        if not r:
-            return None
-        return (
-            str(r[0]), bool(r[1]), json.loads(r[2]) if r[2] else [],
-            bool(r[3]), str(r[4]) if r[4] else None,
-        )
-
-    async def list_report_repo_policies(
-        self, guild_id: int, repo: str
-    ) -> list[tuple[str, str, bool, str | None]]:
-        """Every report target in this guild naming ``repo`` (compared ignoring
-        case and surrounding spaces), ordered by name:
-        [(name, repo, public, private_repo)]."""
-        async with self.get_connection() as db:
-            async with db.execute(
-                "SELECT name, repo, COALESCE(public, 0), private_repo FROM report_repos "
-                "WHERE guild_id = ? AND lower(trim(repo)) = lower(trim(?)) ORDER BY name",
-                (str(guild_id), repo),
+                "SELECT name, repo, enabled, categories, COALESCE(public, 0), private_repo "
+                "FROM report_repos WHERE guild_id = ? ORDER BY name",
+                (str(guild_id),),
             ) as cur:
                 rows = await cur.fetchall()
-        return [(str(r[0]), str(r[1]), bool(r[2]), str(r[3]) if r[3] else None) for r in rows]
+        return [
+            (
+                str(r[0]), str(r[1]), bool(r[2]), json.loads(r[3]) if r[3] else [],
+                bool(r[4]), str(r[5]) if r[5] else None,
+            )
+            for r in rows
+        ]
+
+    async def report_repo_protected_anywhere(self, repo: str) -> bool:
+        """Whether any server's report target names ``repo`` (ignoring case and
+        surrounding spaces) with ``public`` set or a non-blank private
+        repository.
+
+        A deliberate cross-guild read (see Docs/Instructions/db-schema.md): it
+        answers only yes or no, never which server or which settings, so a DM
+        or a server without its own target never sends a full report into a
+        repository another server protects."""
+        if not (repo or "").strip():
+            return False
+        async with self.get_connection() as db:
+            async with db.execute(
+                "SELECT 1 FROM report_repos WHERE lower(trim(repo)) = lower(trim(?)) "
+                "AND (COALESCE(public, 0) = 1 OR trim(COALESCE(private_repo, '')) <> '') LIMIT 1",
+                (repo,),
+            ) as cur:
+                return await cur.fetchone() is not None
 
     async def get_report_repo_visibility(self, guild_id: int, name: str) -> tuple[bool, str | None]:
         """Return (public, private_repo) for a report target; (False, None) when it has no row."""

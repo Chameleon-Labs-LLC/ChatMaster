@@ -29,16 +29,29 @@ class ReportTarget:
     there (after GitHub confirms it is private), whatever ``public`` says.
     ``public`` only says whether a redacted version may be offered for public
     posting in ``repo``. With neither, the full report goes to ``repo``.
+
+    ``blocked``, when set, is the reason code of a target that files nothing
+    on GitHub whatever else it says: its private repository is set but
+    unusable (``private_repo_invalid``), or its repository is protected by a
+    server this report may not use (``target_protected_elsewhere``). It is
+    kept apart from an absent private repository, which is the legacy target.
     """
 
     repo: str
     public: bool
     private_repo: str | None
+    blocked: str | None = None
 
     @property
     def is_public(self) -> bool:
         """Whether a redacted version may be posted publicly in ``repo``."""
-        return self.public and bool(self.private_repo)
+        return self.blocked is None and self.public and bool(self.private_repo)
+
+    @property
+    def is_legacy(self) -> bool:
+        """A target with no private repository, not public and not blocked:
+        its full reports go to ``repo``, as before public targets existed."""
+        return self.blocked is None and not self.public and not self.private_repo
 
 
 def valid_max_probability(value: Any) -> bool:

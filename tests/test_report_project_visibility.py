@@ -1074,3 +1074,216 @@ async def test_plain_rows_sharing_a_repo_file_as_before(env):
     (url, payload), = env.session.posts
     assert url == f"https://api.github.com/repos/{PRIVATE_REPO}/issues"
     assert payload["body"] == private_body()
+
+
+# --- second council pass -----------------------------------------------------
+
+NOT_POSTED = "Report #1 was saved here but could not be posted to GitHub."
+OTHER_GUILD = 5151
+
+
+@pytest.mark.parametrize("private_repo, blocked, kept", [
+    (None, None, None),
+    ("", None, None),
+    ("   ", None, None),
+    (PRIVATE_REPO, None, PRIVATE_REPO),
+    (f"  {PRIVATE_REPO} ", None, PRIVATE_REPO),
+    (LEGACY_REPO.upper(), "private_repo_invalid", None),
+    ("not a repository", "private_repo_invalid", None),
+    ("owner/name/extra", "private_repo_invalid", None),
+])
+def test_normalised_target_keeps_absent_and_invalid_apart(private_repo, blocked, kept):
+    target = dc._normalised_report_target(LEGACY_REPO, False, private_repo)
+    assert (target.repo, target.public, target.private_repo, target.blocked) == (
+        LEGACY_REPO, False, kept, blocked,
+    )
+    assert target.is_public is False
+
+
+@pytest.mark.parametrize("bad", [LEGACY_REPO.lower(), "not-a-repo"])
+async def test_config_with_invalid_private_repo_files_nothing(env, caplog, bad):
+    use_config(env, legacy_config(public=False, private_repo=bad))
+    interaction = make_interaction()
+    with caplog.at_level(logging.ERROR):
+        await env.run(interaction)
+
+    assert env.session.posts == [] and env.session.gets == []
+    assert reply(interaction) == f"✅ Created report #1\n{NOT_POSTED}"
+    assert await report_row(env.store) == (None, "private", "private_repo_invalid")
+    errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+    assert any(LEGACY_REPO in m for m in errors)
+    assert TITLE not in caplog.text and DETAILS not in caplog.text
+
+
+@pytest.mark.parametrize("bad", [PRIVATE_REPO.upper(), "nonsense"])
+async def test_row_with_invalid_private_repo_files_nothing(env, bad):
+    # Written straight to storage: /report_admin would refuse it.
+    await env.store.add_report_repo(
+        guild_id=GUILD, name=PROJECT, repo=PRIVATE_REPO, categories=["error"], private_repo=bad,
+    )
+    interaction = make_interaction()
+    await env.run(interaction)
+
+    assert env.session.posts == [] and env.session.gets == []
+    assert reply(interaction) == f"✅ Created report #1 for **{PROJECT}**\n{NOT_POSTED}"
+    assert await report_row(env.store) == (None, "private", "private_repo_invalid")
+
+
+async def test_target_resolution_reads_one_snapshot(env):
+    await add_public_target(env.store)
+    calls: list = []
+    real = env.store.list_report_target_rows
+
+    async def snapshot(guild_id):
+        calls.append(guild_id)
+        return await real(guild_id)
+
+    env.monkeypatch.setattr(env.store, "list_report_target_rows", snapshot)
+    target, enabled = await env.bot._resolve_report_target(GUILD, PROJECT, category="error")
+    assert calls == [GUILD]
+    assert (target.repo, target.public, target.private_repo, enabled) == (
+        PUBLIC_REPO, True, PRIVATE_REPO, True,
+    )
+
+
+async def test_public_off_before_the_filing_time_read_stops_a_consented_public_filing(env):
+    await add_public_target(env.store)
+    env.bot.decision_model = FakeModel()
+    interaction = make_interaction(consent="public")
+    calls: list = []
+    real = env.store.list_report_target_rows
+
+    async def snapshot(guild_id):
+        calls.append(guild_id)
+        if len(calls) == 2:  # the filing-time read, after the reporter agreed
+            await env.store.update_report_repo(GUILD, PROJECT, public=False)
+        return await real(guild_id)
+
+    env.monkeypatch.setattr(env.store, "list_report_target_rows", snapshot)
+    await env.run(interaction)
+
+    assert len(consent_messages(interaction)) == 1 and len(calls) == 2
+    assert posts_to(env, PUBLIC_REPO) == []
+    (url, payload), = env.session.posts
+    assert url == f"https://api.github.com/repos/{PRIVATE_REPO}/issues"
+    assert payload["body"] == private_body()
+
+
+def tokens_for(env, *repos):
+    env.monkeypatch.setattr(
+        github_issues, "resolve_github_token", lambda repo: "t" if repo in repos else None,
+    )
+
+
+async def private_only_target(store):
+    await add_public_target(store)
+    await store.update_report_repo(GUILD, PROJECT, public=False)
+
+
+async def test_private_only_target_without_main_repo_token_files_to_private_repo(env):
+    await private_only_target(env.store)
+    tokens_for(env, PRIVATE_REPO)
+    interaction = make_interaction()
+    await env.run(interaction)
+
+    (url, payload), = env.session.posts
+    assert url == f"https://api.github.com/repos/{PRIVATE_REPO}/issues"
+    assert payload["body"] == private_body()
+    assert reply(interaction) == (
+        f"✅ Created report #1 for **{PROJECT}**\n"
+        f"🔗 GitHub issue: https://github.com/{PRIVATE_REPO}/issues/9"
+    )
+
+
+async def test_private_only_target_without_any_token_is_saved_not_posted(env):
+    await private_only_target(env.store)
+    tokens_for(env)
+    interaction = make_interaction()
+    await env.run(interaction)
+
+    assert env.session.posts == [] and env.session.gets == []
+    assert reply(interaction) == f"✅ Created report #1 for **{PROJECT}**\n{NOT_POSTED}"
+    assert await report_row(env.store) == (None, "private", "private_repo_unsafe")
+
+
+async def test_legacy_target_without_token_behaves_as_before(env):
+    await env.store.add_report_repo(
+        guild_id=GUILD, name=PROJECT, repo=PRIVATE_REPO, categories=["error"],
+    )
+    tokens_for(env)
+    interaction = make_interaction()
+    await env.run(interaction)
+
+    assert env.session.posts == [] and env.session.gets == []
+    assert reply(interaction) == f"✅ Created report #1 for **{PROJECT}**"
+    assert await report_row(env.store) == (None, None, None)
+
+
+def in_dm(interaction):
+    interaction.guild = None
+    return interaction
+
+
+def dm_body() -> str:
+    return private_body().replace(f"**Server**: {SERVER}", "**Server**: DM")
+
+
+async def protect_elsewhere(store, repo=LEGACY_REPO.lower()):
+    """Another server marks the config's repository public with a private repository."""
+    await store.add_report_repo(
+        guild_id=OTHER_GUILD, name="Theirs", repo=repo, categories=["error"],
+        public=True, private_repo=PRIVATE_REPO,
+    )
+
+
+async def test_dm_report_to_a_repo_protected_elsewhere_files_nothing(env, caplog):
+    await protect_elsewhere(env.store)
+    use_config(env, legacy_config())
+    interaction = in_dm(make_interaction())
+    with caplog.at_level(logging.WARNING):
+        await env.run(interaction)
+
+    assert env.session.posts == [] and env.session.gets == []
+    assert reply(interaction) == f"✅ Created report #1\n{NOT_POSTED}"
+    assert await report_row(env.store) == (None, "private", "target_protected_elsewhere")
+    assert PRIVATE_REPO not in caplog.text  # another server's settings are not echoed
+    assert TITLE not in caplog.text and DETAILS not in caplog.text
+
+
+async def test_dm_report_with_config_private_repo_files_there(env):
+    await protect_elsewhere(env.store)
+    use_config(env, legacy_config(private_repo="Org/ConfigPrivate"))
+    interaction = in_dm(make_interaction())
+    await env.run(interaction)
+
+    (url, payload), = env.session.posts
+    assert url == "https://api.github.com/repos/Org/ConfigPrivate/issues"
+    assert payload["body"] == dm_body()
+    assert posts_to(env, LEGACY_REPO) == []
+
+
+async def test_dm_report_with_nothing_protected_files_as_before(env):
+    await env.store.add_report_repo(
+        guild_id=OTHER_GUILD, name="Theirs", repo=LEGACY_REPO, categories=["error"],
+    )
+    use_config(env, legacy_config())
+    interaction = in_dm(make_interaction())
+    await env.run(interaction)
+
+    (url, payload), = env.session.posts
+    assert url == f"https://api.github.com/repos/{LEGACY_REPO}/issues"
+    assert payload["body"] == dm_body()
+    assert reply(interaction) == (
+        f"✅ Created report #1\n🔗 GitHub issue: https://github.com/{LEGACY_REPO}/issues/9"
+    )
+
+
+async def test_server_falling_back_to_a_repo_another_server_protected_files_nothing(env):
+    await protect_elsewhere(env.store)
+    use_config(env, legacy_config())
+    interaction = make_interaction()
+    await env.run(interaction)
+
+    assert env.session.posts == [] and env.session.gets == []
+    assert reply(interaction) == f"✅ Created report #1\n{NOT_POSTED}"
+    assert await report_row(env.store) == (None, "private", "target_protected_elsewhere")

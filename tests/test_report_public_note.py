@@ -152,6 +152,11 @@ class TestInterviewDraftNoteChannel:
         bot.storage.update_draft_status = AsyncMock()
         bot._post_public_report_note = AsyncMock()
         bot.storage.transition_draft_status = AsyncMock(return_value=True)
+        # The target is read before the token check: this row's legacy target.
+        from app.report_visibility import ReportTarget
+        bot._report_target = AsyncMock(
+            return_value=ReportTarget(repo="acme/widgets", public=False, private_repo=None)
+        )
         return bot
 
     def _draft(self):

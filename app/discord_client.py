@@ -70,7 +70,7 @@ from app.github_issues import GitHubIssueClient
 from app.report_caps import format_cap, get_report_caps, set_report_caps
 from app.report_assets import upload_report_asset
 from app.decision_model import DecisionModel, build_decision_model, log_startup_state
-from app.report_consent import ReportConsentView, build_consent_message
+from app.report_consent import ReportConsentView, build_consent_message, public_report_title
 from app.report_filing import FilingResult, file_report_issue
 from app.report_visibility import (
     CONTENT_PRIVATE_REASONS,
@@ -163,12 +163,38 @@ _NOT_POSTED_NOTE = "was saved here and not posted to GitHub."
 
 
 def _normalised_report_target(repo: str, public: bool, private_repo: str | None) -> ReportTarget:
-    """A report target whose private repository is None when it is blank or
-    names the main repository."""
-    private_repo = (private_repo or "").strip()
-    if not private_repo or private_repo.lower() == (repo or "").strip().lower():
-        private_repo = None
-    return ReportTarget(repo=repo, public=bool(public), private_repo=private_repo)
+    """A report target from stored or configured values.
+
+    A blank private repository is absent (None): with ``public`` off that is
+    the legacy target. A non-blank one that is not owner/name shaped, or that
+    names the main repository (ignoring case), is unusable: the target is
+    blocked (``private_repo_invalid``) and files nothing on GitHub, never the
+    legacy target."""
+    given = (private_repo or "").strip()
+    if not given:
+        return ReportTarget(repo=repo, public=bool(public), private_repo=None)
+    if not _OWNER_NAME_RE.match(given) or given.lower() == (repo or "").strip().lower():
+        return ReportTarget(
+            repo=repo, public=bool(public), private_repo=None, blocked="private_repo_invalid",
+        )
+    return ReportTarget(repo=repo, public=bool(public), private_repo=given)
+
+
+def _report_target_fileable(target: ReportTarget | None) -> bool:
+    """Whether to hand a report to ``file_report_issue``.
+
+    The legacy target (no private repository, not public, not blocked) needs
+    its repository's GitHub token, exactly as before. Any other target is
+    always handed over: ``file_report_issue`` checks the token of the
+    repository it would actually use, and records why nothing was filed when
+    it files nothing."""
+    from app import github_issues
+
+    if target is None:
+        return False
+    if not target.is_legacy:
+        return True
+    return github_issues.GitHubIssueClient(repo=target.repo).is_configured
 
 
 # Replies to an interview Submit press that left the draft open. The Submit
@@ -3381,7 +3407,6 @@ class BBSBot(commands.Bot):
             Formatted string with creation result (empty if handled via reply)
         """
         from app.tools import ReportCreationRequest
-        from app.github_issues import GitHubIssueClient
 
         project = report_request.project
         category = report_request.category
@@ -3579,7 +3604,7 @@ class BBSBot(commands.Bot):
                         # Create GitHub issue if category is enabled
                         github_url = None
                         cap_notice = None
-                        repo_client: GitHubIssueClient | None = None
+                        fileable = False
                         target_public = False
                         filing: FilingResult | None = None
                         chat_note: str | None = None
@@ -3603,9 +3628,16 @@ class BBSBot(commands.Bot):
                                         log.warning(f"Error uploading {att.filename}: {upload_ex}")
                                     issue_details += _format_attachment_line(att.filename, att.url, s3_uri)
 
-                            repo_client = GitHubIssueClient(repo=_repo_url)
-                            if repo_client.is_configured:
+                            # The target is read fresh at Confirm (the row
+                            # may have changed during the wait), before any
+                            # token check or note depends on it.
+                            confirm_target = await _self._report_target(
+                                _guild.id, _repo_name, row=_repo_config,
+                            )
+                            fileable = _report_target_fileable(confirm_target)
+                            if fileable:
                                 filing, target_public, chat_note, show_link = await _self._file_chat_report_issue(
+                                    target=confirm_target,
                                     guild=_guild,
                                     user=_user,
                                     report_id=report_id,
@@ -3641,7 +3673,7 @@ class BBSBot(commands.Bot):
                             result += f"\n{cap_notice}"
                         filing_note = None if chat_note else github_filing_note(
                             wanted=_category in _categories,
-                            configured=bool(repo_client and repo_client.is_configured),
+                            configured=fileable,
                             github_url=github_url,
                             cap_notice=cap_notice,
                             report_id=report_id,
@@ -3786,7 +3818,7 @@ class BBSBot(commands.Bot):
 
         # Create GitHub issue if category is enabled
         github_url = None
-        repo_client: GitHubIssueClient | None = None
+        fileable = False
         cap_notice = None
         filing: FilingResult | None = None
         chat_note: str | None = None
@@ -3810,9 +3842,11 @@ class BBSBot(commands.Bot):
                         log.warning(f"Error uploading {att.filename}: {upload_ex}")
                     issue_details += _format_attachment_line(att.filename, att.url, s3_uri)
 
-            repo_client = GitHubIssueClient(repo=repo_url)
-            if repo_client.is_configured:
+            direct_target = await self._report_target(guild.id, repo_name, row=repo_config)
+            fileable = _report_target_fileable(direct_target)
+            if fileable:
                 filing, _target_public, chat_note, show_link = await self._file_chat_report_issue(
+                    target=direct_target,
                     guild=guild,
                     user=user,
                     report_id=report_id,
@@ -3879,7 +3913,7 @@ class BBSBot(commands.Bot):
             result += f"\n{cap_notice}"
         filing_note = None if chat_note else github_filing_note(
             wanted=category in categories,
-            configured=bool(repo_client and repo_client.is_configured),
+            configured=fileable,
             github_url=github_url,
             cap_notice=cap_notice,
             report_id=report_id,
@@ -5308,7 +5342,10 @@ class BBSBot(commands.Bot):
                     # command started: nothing is filed on GitHub.
                     await self._set_report_visibility_safely(rid, "private", "target_changed")
                     privacy_note = f"Report #{rid} {_NOT_POSTED_NOTE}"
-                elif target is not None and GitHubIssueClient(repo=target.repo).is_configured:
+                elif _report_target_fileable(target):
+                    # The legacy target still needs its repository's token;
+                    # any other is checked by file_report_issue against the
+                    # repository it would actually use.
                     filing, privacy_note, show_link = await self._decide_and_file_report(
                         interaction,
                         target=target,
@@ -7094,7 +7131,7 @@ class BBSBot(commands.Bot):
             categories="New comma-separated categories (optional)",
             enabled="Enable or disable (optional)",
             investigate="Allow automatic investigation of filed issues (optional; off adds [skip-agent])",
-            public="Post reports publicly in redacted form (optional; off sends all reports to the private repo)",
+            public="Allow redacted public posts (optional); off: full reports go to the private repo if one is set",
             private_repo="Private owner/repo for full reports (optional; 'none' clears it while public is off)",
         )
         async def report_admin_edit_repo(
@@ -19229,13 +19266,14 @@ class BBSBot(commands.Bot):
         ``row`` is the row the caller fetched earlier; only its repository is
         used, to notice that the row is gone. The target itself is always
         read fresh (``_resolve_report_target``). When the row is gone the
-        target is a public one with no private repository, which files
-        nothing on GitHub."""
+        target is blocked (``target_changed``) and files nothing on GitHub."""
         target, _enabled = await self._resolve_report_target(
             guild_id, project, started_repo=row[2] if row else None,
         )
         if target is None:
-            return ReportTarget(repo=row[2] if row else "", public=True, private_repo=None)
+            return ReportTarget(
+                repo=row[2] if row else "", public=True, private_repo=None, blocked="target_changed",
+            )
         return target
 
     async def _resolve_report_target(
@@ -19246,9 +19284,9 @@ class BBSBot(commands.Bot):
         category: str | None = None,
         started_repo: str | None = None,
     ) -> tuple[ReportTarget | None, bool]:
-        """The effective target for a report, from one current read of the
-        project's row: ``(target, enabled)``. A None target files nothing on
-        GitHub. ``enabled`` is the project row's flag (True for the config).
+        """The effective target for a report, from one current read of every
+        report target of the guild: ``(target, enabled)``. A None target
+        files nothing on GitHub. ``enabled`` is the project row's flag (True for the config).
 
         With ``category`` (the /report project path) the project's row files
         the report when it lists the category, otherwise the github_issues
@@ -19262,12 +19300,19 @@ class BBSBot(commands.Bot):
         row is used, never the stale repository.
 
         Whichever repository is chosen, ``_binding_report_target`` applies the
-        policy of every target naming that same repository: a configured
-        private repository is binding for full reports.
+        policy of every target of this guild (and the config) naming that
+        same repository, all from the same snapshot: a configured private
+        repository is binding for full reports.
+
+        A report that falls back to the config (a DM, or a server with no
+        target of its own for it) never inherits another server's private
+        repository. When the config's own target is the legacy one and any
+        server protects its repository (public, or with a private
+        repository), the target is blocked (``target_protected_elsewhere``):
+        the full report is saved and not posted.
         """
-        row = None
-        if guild_id and project:
-            row = await self.storage.get_report_target_row(guild_id, project)
+        rows = await self.storage.list_report_target_rows(guild_id) if guild_id else []
+        row = next((r for r in rows if r[0] == project), None) if project else None
         if row is None and started_repo is not None:
             log.warning(
                 "Report target %r in guild %s is gone; filing nothing on GitHub",
@@ -19275,7 +19320,7 @@ class BBSBot(commands.Bot):
             )
             return None, False
         if row is not None:
-            repo, enabled, categories, public, private_repo = row
+            _name, repo, enabled, categories, public, private_repo = row
             if started_repo is not None and repo.strip().lower() != started_repo.strip().lower():
                 log.warning(
                     "Report target %r in guild %s now names another repository; "
@@ -19283,9 +19328,9 @@ class BBSBot(commands.Bot):
                     project, guild_id,
                 )
             if category is None or category in categories:
-                target = await self._binding_report_target(
-                    guild_id, _normalised_report_target(repo, public, private_repo),
-                    from_row=True, prefer=project,
+                target = self._binding_report_target(
+                    _normalised_report_target(repo, public, private_repo),
+                    rows=rows, from_row=True, prefer=project,
                 )
                 if target.is_public:
                     self._warn_public_target_without_model(guild_id, project)
@@ -19295,42 +19340,50 @@ class BBSBot(commands.Bot):
             client = getattr(self, "github_issues", None)
             if not (client and client.is_configured and gi and category in gi.create_for_categories):
                 return None, True
-        target = await self._binding_report_target(
-            guild_id, self._config_report_target(), from_row=False, prefer=project,
+        target = self._binding_report_target(
+            self._config_report_target(), rows=rows, from_row=False, prefer=project,
         )
+        if target.is_legacy and await self.storage.report_repo_protected_anywhere(target.repo):
+            target = ReportTarget(
+                repo=target.repo, public=False, private_repo=None,
+                blocked="target_protected_elsewhere",
+            )
         return target, True
 
-    async def _binding_report_target(
+    def _binding_report_target(
         self,
-        guild_id: int | None,
         target: ReportTarget,
         *,
+        rows: list[tuple],
         from_row: bool,
         prefer: str | None,
     ) -> ReportTarget:
         """``target`` under the policy that binds its repository.
 
-        Every policy naming the same repository (ignoring case and spaces)
-        counts: ``target`` itself when it came from the project's row, this
-        guild's other report targets (the ``prefer`` row first, then by
-        name), then the github_issues config. The first with a usable private
-        repository wins, so a full report never reaches a repository that has
-        a private repository configured for it. Otherwise the first marked
-        public wins (it files nothing without a private repository).
+        ``rows`` is this guild's snapshot from ``list_report_target_rows``.
+        A blocked ``target`` stays blocked. Otherwise every policy naming the
+        same repository (ignoring case and spaces) counts: ``target`` itself
+        when it came from the project's row, this guild's report targets
+        (the ``prefer`` row first, then by name), then the github_issues
+        config. The first with a usable private repository wins, so a full
+        report never reaches a repository that has a private repository
+        configured for it in this server or the config. Otherwise the first
+        blocked one wins, then the first marked public (both file nothing).
         Otherwise ``target`` stands. A deployment that sets no ``public`` and
         no ``private_repo`` anywhere gets ``target`` unchanged.
         """
+        if target.blocked:
+            return target
         key = (target.repo or "").strip().lower()
         if not key:
             return target
         candidates: list[ReportTarget] = [target] if from_row else []
-        if guild_id:
-            rows = await self.storage.list_report_repo_policies(guild_id, target.repo)
-            rows.sort(key=lambda r: r[0] != prefer)  # stable: by name otherwise
-            candidates += [
-                _normalised_report_target(repo, public, private_repo)
-                for _name, repo, public, private_repo in rows
-            ]
+        same = [r for r in rows if (r[1] or "").strip().lower() == key]
+        same.sort(key=lambda r: r[0] != prefer)  # stable: by name otherwise
+        candidates += [
+            _normalised_report_target(repo, public, private_repo)
+            for _name, repo, _enabled, _categories, public, private_repo in same
+        ]
         gi = getattr(self.cfg, "github_issues", None)
         if gi and (gi.repo or "").strip().lower() == key:
             candidates.append(_normalised_report_target(gi.repo, gi.public, gi.private_repo))
@@ -19338,9 +19391,13 @@ class BBSBot(commands.Bot):
             if candidate.private_repo:
                 return candidate
         for candidate in candidates:
+            if candidate.blocked:
+                return candidate
+        for candidate in candidates:
             if candidate.public:
                 return candidate
         return target
+
 
     def _report_target_resolver(
         self,
@@ -19523,9 +19580,19 @@ class BBSBot(commands.Bot):
                 "reports to a public target are filed privately until it is fixed",
                 threshold,
             )
+        target = _normalised_report_target(gi.repo, gi.public, gi.private_repo)
+        if target.blocked == "private_repo_invalid":
+            # Checked whatever github_issues.public says: a private repository
+            # that is set is binding, and an unusable one files nothing.
+            log.error(
+                "github_issues.private_repo for %s is not a usable private repository (it must "
+                "be owner/name and differ from the repository); reports to it will be saved "
+                "and not posted to GitHub until this is fixed",
+                gi.repo,
+            )
+            return
         if not gi.public:
             return
-        target = _normalised_report_target(gi.repo, gi.public, gi.private_repo)
         if not target.private_repo:
             log.error(
                 "github_issues.public is set for %s but private_repo is empty or the same "
@@ -19544,11 +19611,13 @@ class BBSBot(commands.Bot):
         repository is private on GitHub, and log the result."""
         try:
             gi = getattr(self.cfg, "github_issues", None)
-            if not gi or not gi.public:
+            if not gi:
                 return
+            # Whatever github_issues.public says: a usable private repository,
+            # once set, is binding for full reports.
             target = _normalised_report_target(gi.repo, gi.public, gi.private_repo)
             if not target.private_repo:
-                return  # already logged as an error at startup
+                return  # none set, or unusable (logged as an error at startup)
             client = GitHubIssueClient(repo=target.private_repo)
             if not client.is_configured:
                 log.error(
@@ -19868,6 +19937,7 @@ class BBSBot(commands.Bot):
         extra_labels: list[str] | None,
         has_attachment: bool,
         private_issue_kwargs: dict,
+        target: ReportTarget | None = None,
     ) -> tuple[FilingResult | None, bool, str | None, bool]:
         """File the GitHub issue for a report from the AI chat tool.
 
@@ -19878,8 +19948,10 @@ class BBSBot(commands.Bot):
         and the reporter's DM may show the issue link.
         """
         # ``repo_config`` can be minutes old (the confirmation wait): the
-        # target is read fresh now and again just before filing.
-        target = await self._report_target(guild.id, repo_config[1], row=repo_config)
+        # target is read fresh now (``target``, when the caller has just read
+        # it) and again just before filing.
+        if target is None:
+            target = await self._report_target(guild.id, repo_config[1], row=repo_config)
         filing, note, show_link = await self._decide_and_file_report(
             None,
             target=target,
@@ -20239,7 +20311,6 @@ class BBSBot(commands.Bot):
         since (for example after an earlier Cancel). Otherwise the view's
         copy is filed, as before.
         """
-        from app.github_issues import GitHubIssueClient
 
         if str(draft.get("user_id")) != str(interaction.user.id):
             return InterviewSubmitResult(
@@ -20256,14 +20327,16 @@ class BBSBot(commands.Bot):
                 repo_config = (
                     await self.storage.get_report_repo(draft["guild_id"], project) if project else None
                 )
-                if (repo_config and repo_config[4]
-                        and GitHubIssueClient(repo=repo_config[2]).is_configured):
+                target = (
+                    await self._report_target(draft["guild_id"], project, row=repo_config)
+                    if repo_config and repo_config[4] else None
+                )
+                if _report_target_fileable(target):
                     before = await self.storage.get_report_draft(draft["id"])
                     if before is None or before.get("status") != "active":
                         return InterviewSubmitResult(
                             "ℹ️ This report draft was already submitted or closed.", False,
                         )
-                    target = await self._report_target(draft["guild_id"], project, row=repo_config)
                     from_thread, has_attachment = self._interview_draft_flags(draft, before)
                     if target.public:
                         draft = dict(before, from_thread=from_thread)
@@ -20272,7 +20345,8 @@ class BBSBot(commands.Bot):
                         interaction,
                         target=target,
                         text=screening_text_for_draft(draft),
-                        title=draft.get("title") or "Untitled Report",
+                        # The one line a public issue would carry, shown as is.
+                        title=public_report_title(draft.get("title") or "Untitled Report"),
                         category=draft.get("category") or "other",
                         public_body=build_public_body_for_draft(report_id=None, draft=draft),
                         extra_labels=None,
@@ -20336,7 +20410,6 @@ class BBSBot(commands.Bot):
         here with no one to ask, so nothing is filed publicly.
         """
         from app.report_interview import format_draft_for_github
-        from app.github_issues import GitHubIssueClient
 
         # The Submit button can sit in a shared channel: only the draft's
         # owner may submit it.
@@ -20381,7 +20454,6 @@ class BBSBot(commands.Bot):
             reporter_full = user.name
 
             # Store attachments in S3 before creating issue (Discord CDN URLs expire)
-            client = GitHubIssueClient(repo=repo_url)
             attachments = draft.get("attachments", [])
             if attachments:
                 import aiohttp
@@ -20414,12 +20486,14 @@ class BBSBot(commands.Bot):
             filing: FilingResult | None = None
             privacy_note: str | None = None
             show_link = True  # False: the reporter must not see the issue link
-            if client.is_configured:
-                # Read fresh (the S3 uploads above take time); the decision
-                # made before the save stands only for the same full target
-                # (repository, public flag and private repository).
-                target = await self._report_target(guild_id, project, row=repo_config)
-                title = draft.get("title") or "Untitled Report"
+            # Read fresh (the S3 uploads above take time); the decision made
+            # before the save stands only for the same full target
+            # (repository, public flag, private repository and block).
+            target = await self._report_target(guild_id, project, row=repo_config)
+            if _report_target_fileable(target):
+                # The title a public issue carries (a private one keeps the
+                # draft's own title, in private_issue_kwargs).
+                title = public_report_title(draft.get("title") or "Untitled Report")
                 category = draft.get("category") or "other"
                 if decision is not None and decision[0] == target:
                     _, visibility, reason, probabilities = decision

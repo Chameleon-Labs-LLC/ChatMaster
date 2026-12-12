@@ -600,10 +600,60 @@ async def test_config_private_repo_check_without_token_is_an_error(env, caplog):
     assert env.gh.gets == []
 
 
-async def test_config_private_repo_check_skipped_when_not_public(env, caplog):
-    bot = _bot_with_config(public=False)
+@pytest.mark.parametrize("private_repo", ["", "   "])
+async def test_config_private_repo_check_skipped_only_without_a_private_repo(env, caplog, private_repo):
+    bot = _bot_with_config(public=False, private_repo=private_repo)
     await bot._verify_config_private_repo()
     assert env.gh.gets == []
+
+
+@pytest.mark.parametrize("state, level", [
+    (True, None), (False, logging.ERROR), (None, logging.WARNING),
+])
+async def test_config_private_repo_checked_when_not_public(env, caplog, state, level):
+    bot = _bot_with_config(public=False)
+    env.gh.private[PRIVATE_REPO] = state
+    with caplog.at_level(logging.INFO, logger="discord"):
+        await bot._verify_config_private_repo()
+    assert env.gh.gets != []
+    problems = [r for r in caplog.records if r.name == "discord" and r.levelno >= logging.WARNING]
+    if level is None:
+        assert problems == []
+    else:
+        assert [r.levelno for r in problems] == [level]
+        assert PRIVATE_REPO in problems[0].getMessage()
+
+
+async def test_config_private_repo_without_token_is_an_error_when_not_public(env, caplog):
+    bot = _bot_with_config(public=False)
+    env.gh.no_token.add(PRIVATE_REPO)
+    with caplog.at_level(logging.INFO, logger="discord"):
+        await bot._verify_config_private_repo()
+    assert [r.levelno for r in caplog.records
+            if r.name == "discord" and r.levelno >= logging.WARNING] == [logging.ERROR]
+
+
+@pytest.mark.parametrize("public", [False, True])
+@pytest.mark.parametrize("private_repo", [PUBLIC_REPO.upper(), "not-a-repo", "a/b/c"])
+async def test_startup_error_for_invalid_config_private_repo(env, caplog, public, private_repo):
+    bot = _bot_with_config(public=public, private_repo=private_repo,
+                           model=SimpleNamespace(is_configured=True))
+    with caplog.at_level(logging.INFO, logger="discord"):
+        bot._log_report_target_config()
+        await bot._verify_config_private_repo()
+    errors = _records(caplog, logging.ERROR)
+    assert len(errors) == 1
+    message = errors[0].getMessage()
+    assert PUBLIC_REPO in message and "saved and not posted" in message
+    assert bot._config_report_target().blocked == "private_repo_invalid"
+    assert env.gh.gets == []
+
+
+async def test_startup_quiet_for_usable_private_repo_when_not_public(caplog):
+    bot = _bot_with_config(public=False)
+    with caplog.at_level(logging.INFO, logger="discord"):
+        bot._log_report_target_config()
+    assert _records(caplog, logging.WARNING) == [] and _records(caplog, logging.ERROR) == []
 
 
 # --- the lazy warning for guild targets ---------------------------------------
