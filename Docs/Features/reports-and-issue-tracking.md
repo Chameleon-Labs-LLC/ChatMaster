@@ -27,6 +27,8 @@ The fastest way to file a report is with the `/report project` command. Fill in 
 | `title` | Yes | A short summary of the issue |
 | `details` | Yes | A full description of what happened |
 | `screenshot` | No | Attach a screenshot (PNG, JPEG, GIF, or WebP, up to 10MB) |
+| `label` | No | A priority or label for the issue. **Security** always files the report privately |
+| `visibility` | No | Public or Private. Only matters for a project that can post publicly (see below); Private skips the question |
 
 **What happens when you submit:**
 
@@ -37,6 +39,33 @@ The fastest way to file a report is with the `/report project` command. Fill in 
 5. You receive a confirmation message.
 
 **Screenshots:** When you attach a screenshot, the AI automatically generates a description of what it shows. This description is included in the GitHub issue so developers get the full picture even without opening the image.
+
+#### Public projects: what is posted and what stays private
+
+Some projects have a public GitHub repository and post reports there in redacted form, so anyone can follow them. For those projects, and only those, `/report project` asks you before anything goes up.
+
+**What you see.** Before the report is posted, a message that only you can see shows exactly what would be public, with three buttons:
+
+- **Post publicly** creates the public issue and gives you its link.
+- **File privately** files the full report in the project's private repository instead. Setting `visibility:Private` up front does the same without asking.
+- **Cancel** (or no answer within 5 minutes) posts nothing. The report stays saved in the bot and you are told so.
+
+**What is posted publicly:** the title, the category, and the description and fields you wrote, plus a report number. **Not posted:** your name or username, your user ID, the server's name, attachments, links to screenshots, and the AI's description of a screenshot. The channel note for a public report shows the title and link without mentioning you.
+
+**What is always private.** These reports are filed in the private repository without asking you to post them, and the reply says only that the report was filed privately:
+
+- anything with an attachment or screenshot
+- reports sent in a DM
+- a report converted from a thread, and a report the AI chat creates for you
+- the **Security** label
+- a report you chose to file privately
+- a report that contains something that looks like a token, key or password, an email address, a Discord invite link, or a Discord user, role or channel mention
+- a report the decision model flags as possibly holding personal data, a secret, someone else's messages or a security problem
+- any failure along the way: the decision model cannot be reached or is not set up, or the private repository cannot be confirmed private. In the last case nothing is filed on GitHub and the report stays saved in the bot.
+
+The reply never says which rule applied. In an interview (`/report start`), pressing Submit asks the same question in a second message only you can see; Cancel there leaves your draft open. See the [Report Interview Guide](../Report_Interview_Guide.md).
+
+When a decision model is turned on, a report's title and details are sent to TypeSafe, the service that makes the call, so it can judge whether the report is safe to post publicly. The reporter's Discord identity and the server name are not sent. Nothing is sent for a report that a fixed rule has already made private.
 
 ---
 
@@ -210,7 +239,7 @@ Everyone in the server can browse and search existing project reports.
 | `state` | Open, Closed, All | Filter by issue state (default: Open) |
 | `label` | Bug, Enhancement, Question, From Discord | Filter by label |
 | `limit` | Number | How many issues to show |
-| `by` | `me` or a user mention | Show only issues reported by a specific user |
+| `by` | `me` or a user mention | Show only issues reported by a specific user. `me` also includes your public redacted issues (which carry no user ID) in the project's main repository; issues filed privately for a public project live in its private repository and are not listed |
 
 **Examples:**
 ```
@@ -346,6 +375,13 @@ Admins configure which GitHub repositories are available for reporting in their 
 | `/report_admin remove_repo name:ImageAI` | Remove a repository |
 | `/report_admin list_repos` | List all configured repositories |
 | `/report_admin edit_repo name:ImageAI enabled:False` | Disable/enable a repository |
+| `/report_admin add_repo name:MyBot repo:your-org/your-bot public:True private_repo:your-org/your-bot-private` | Add a public project that posts redacted reports and keeps the full ones in a private repository |
+| `/report_admin edit_repo name:MyBot public:False` | Stop posting publicly (the private repository setting is kept) |
+| `/report_admin edit_repo name:MyBot private_repo:none` | Clear the private repository (refused while the project is public) |
+
+**Public projects.** `public:True` needs a `private_repo` (given in the same command or already stored) that is in `owner/name` form and differs from the repository, ignoring case. Before anything is saved the bot asks GitHub: the repository must be public and the private repository must be private. Each refusal names the repository and the failed check, and nothing is stored. A missing GitHub token for either repository is refused too. Setting `private_repo` without `public:True` is allowed, and the private repository is still checked. Every time a report is routed to the private repository the bot checks again; if it is public or cannot be checked, nothing is filed on GitHub and the report stays saved in the bot.
+
+A public project posts publicly only when a decision model is set up. Without one, every report to it files privately, and the bot logs a warning. Setup (the `decision_model:` block, the `TYPESAFE_API_KEY` environment variable, `python Scripts/check_decision_model.py`, and the `github_issues.public`, `private_repo` and `public_max_probability` settings) is in [env-and-discord-setup](../Instructions/env-and-discord-setup.md).
 
 #### Managing User Reports
 
@@ -392,7 +428,7 @@ A: Yes. Use `/reports list by:me` to see all issues you have submitted.
 A: Use `/report user user:@theirname reason:Harassment`. Add details if helpful. The report is private -- only admins and moderators can see it. They are notified immediately via DM.
 
 **Q: Who can see the reports I submit?**
-A: Project reports (bugs and suggestions) are created as GitHub issues and are visible to anyone with access to the repository. User behavior reports are private and only visible to server admins and moderators.
+A: Project reports (bugs and suggestions) are created as GitHub issues and are visible to anyone with access to the repository. For a project that posts publicly, only a redacted version (title, category, description and fields, with no name, user ID, server or attachments) is posted, and only after you agree; everything else goes to the project's private repository. User behavior reports are private and only visible to server admins and moderators.
 
 ---
 

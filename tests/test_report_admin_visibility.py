@@ -1,0 +1,678 @@
+"""Admin controls for public report targets, startup checks and `by:me`.
+
+The real /report_admin add_repo, /report_admin edit_repo and /reports list
+callbacks are driven: the command groups are harvested once by running
+BBSBot.setup_hook on a bare bot with a recording command tree (as in
+tests/test_report_project_visibility.py). GitHub is faked at the aiohttp layer
+and storage is a real Storage.
+"""
+from __future__ import annotations
+
+import logging
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+from discord import app_commands
+
+from app import github_issues
+from app.config import GitHubIssuesSettings
+from app.storage import Storage
+
+GUILD = 4242
+OTHER_GUILD = 5151
+ADMIN_ID = 7
+USER_ID = 1001
+OTHER_USER_ID = 1002
+PUBLIC_REPO = "your-org/your-bot"
+PRIVATE_REPO = "your-org/your-bot-private"
+NAME = "Proj"
+
+
+# --- harvesting the real commands -------------------------------------------
+
+_HARVEST: dict = {}
+
+
+async def _commands():
+    if _HARVEST:
+        return _HARVEST["bot"], _HARVEST["admin"], _HARVEST["list"]
+    import app.llm_models as llm_models
+    import app.model_registry as model_registry
+    from app.discord_client import BBSBot
+
+    class _Stop(Exception):
+        pass
+
+    class _Tree:
+        def __init__(self):
+            self.added = []
+
+        def add_command(self, command, guild=None):
+            self.added.append(command)
+
+        async def sync(self, *args, **kwargs):
+            raise _Stop()
+
+        def command(self, *args, **kwargs):
+            keep = {k: v for k, v in kwargs.items() if k in ("name", "description")}
+            return app_commands.command(**keep)
+
+        def __getattr__(self, name):
+            return MagicMock()
+
+    saved = (llm_models.ensure_loaded, model_registry.get_registry)
+    llm_models.ensure_loaded = lambda: None
+    model_registry.get_registry = lambda: None
+    try:
+        bot = object.__new__(BBSBot)
+        tree = _Tree()
+        bot._BotBase__tree = tree
+        bot.cfg = MagicMock()
+        bot.cfg.discord.command_scope = "global"
+        bot.cfg.discord.guild_id = None
+        bot.cfg.llm.admin_user_ids = []
+        bot.llm_client = None
+        try:
+            await bot.setup_hook()
+        except _Stop:
+            pass
+    finally:
+        llm_models.ensure_loaded, model_registry.get_registry = saved
+    admin = next(c for c in tree.added if getattr(c, "name", None) == "report_admin")
+    reports = next(c for c in tree.added if getattr(c, "name", None) == "reports")
+    _HARVEST.update(
+        bot=bot,
+        admin={c.name: c for c in admin.commands},
+        list=next(c for c in reports.commands if c.name == "list"),
+    )
+    return bot, _HARVEST["admin"], _HARVEST["list"]
+
+
+# --- a fake GitHub ------------------------------------------------------------
+
+
+class _Resp:
+    def __init__(self, status, data):
+        self.status = status
+        self._data = data
+
+    async def json(self):
+        return self._data
+
+    async def text(self):
+        return ""
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *a):
+        return False
+
+
+class FakeGitHub:
+    """``private`` maps owner/repo to True (private), False (public) or None
+    (GitHub does not answer). ``issues`` maps owner/repo to the list endpoint's
+    items; ``search`` is what the search endpoint returns."""
+
+    def __init__(self):
+        self.private: dict[str, bool | None] = {PUBLIC_REPO: False, PRIVATE_REPO: True}
+        self.issues: dict[str, list[dict]] = {}
+        self.search: list[dict] = []
+        self.gets: list[str] = []
+        self.no_token: set[str] = set()
+
+    def session_class(self):
+        outer = self
+
+        class Session:
+            def __init__(self, *a, **k):
+                pass
+
+            def get(self, url, params=None, headers=None):
+                outer.gets.append(url)
+                if url.endswith("/search/issues"):
+                    return _Resp(200, {"items": outer.search})
+                path = url.split("https://api.github.com/repos/")[1]
+                if path.endswith("/issues"):
+                    return _Resp(200, outer.issues.get(path[: -len("/issues")], []))
+                state = outer.private.get(path)
+                if state is None:
+                    return _Resp(500, {})
+                return _Resp(200, {"private": state})
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *a):
+                return False
+
+        return Session
+
+    def visibility_gets(self) -> list[str]:
+        return [u for u in self.gets if "/issues" not in u and "/search" not in u]
+
+
+def gh_issue(number, repo=PUBLIC_REPO, title="t", body_user="bot"):
+    return {
+        "number": number, "title": title, "state": "open", "state_reason": None,
+        "html_url": f"https://github.com/{repo}/issues/{number}",
+        "user": {"login": body_user}, "created_at": "2026-12-01T00:00:00Z",
+        "updated_at": "2026-12-02T00:00:00Z", "labels": [{"name": "bug"}],
+    }
+
+
+# --- interaction helpers ------------------------------------------------------
+
+
+def make_interaction(user_id=ADMIN_ID, guild_id=GUILD):
+    sent: list[str] = []
+
+    async def send_message(content=None, **kwargs):
+        sent.append(content)
+
+    async def followup_send(content=None, **kwargs):
+        sent.append(content)
+
+    interaction = SimpleNamespace(
+        user=SimpleNamespace(id=user_id),
+        guild=SimpleNamespace(id=guild_id),
+        response=SimpleNamespace(
+            defer=AsyncMock(), send_message=AsyncMock(side_effect=send_message),
+        ),
+        followup=SimpleNamespace(send=AsyncMock(side_effect=followup_send)),
+        sent=sent,
+    )
+    return interaction
+
+
+def text_of(interaction) -> str:
+    assert len(interaction.sent) == 1, interaction.sent
+    return interaction.sent[0]
+
+
+@pytest.fixture
+async def env(tmp_path, monkeypatch):
+    store = Storage(str(tmp_path / "t.sqlite3"))
+    await store.init()
+    bot, admin, list_cmd = await _commands()
+    gh = FakeGitHub()
+    monkeypatch.setattr(
+        github_issues, "resolve_github_token",
+        lambda repo: None if repo in gh.no_token else "t",
+    )
+    monkeypatch.setattr(github_issues.aiohttp, "ClientSession", gh.session_class())
+    monkeypatch.setattr(bot, "get_effective_permissions", lambda uid, i: (uid == ADMIN_ID, False), raising=False)
+    bot.storage = store
+    bot.decision_model = None
+    bot.cfg = SimpleNamespace(github_issues=None)
+    bot.github_issues = None
+    bot._public_target_without_model_warned = set()
+
+    async def add(**kwargs):
+        interaction = make_interaction(kwargs.pop("user_id", ADMIN_ID))
+        kwargs.setdefault("name", NAME)
+        kwargs.setdefault("repo", PUBLIC_REPO)
+        await admin["add_repo"].callback(interaction, **kwargs)
+        return interaction
+
+    async def edit(**kwargs):
+        interaction = make_interaction(kwargs.pop("user_id", ADMIN_ID))
+        kwargs.setdefault("name", NAME)
+        await admin["edit_repo"].callback(interaction, **kwargs)
+        return interaction
+
+    yield SimpleNamespace(
+        bot=bot, store=store, gh=gh, add=add, edit=edit, list_cmd=list_cmd,
+        monkeypatch=monkeypatch,
+    )
+    await store.close_all_connections()
+
+
+async def stored(store, name=NAME):
+    return await store.get_report_repo_visibility(GUILD, name)
+
+
+# --- /report_admin add_repo ---------------------------------------------------
+
+
+async def test_add_repo_public_requires_private_repo(env):
+    interaction = await env.add(public=True)
+    text = text_of(interaction)
+    assert PUBLIC_REPO in text and "private repository" in text
+    assert await env.store.get_report_repo(GUILD, NAME) is None
+    assert env.gh.gets == []
+
+
+async def test_add_repo_public_refused_when_github_says_private(env):
+    env.gh.private[PUBLIC_REPO] = True
+    interaction = await env.add(public=True, private_repo=PRIVATE_REPO)
+    text = text_of(interaction)
+    assert PUBLIC_REPO in text and "not public on GitHub" in text
+    assert await env.store.get_report_repo(GUILD, NAME) is None
+
+
+async def test_add_repo_private_repo_refused_when_github_says_public(env):
+    env.gh.private[PRIVATE_REPO] = False
+    interaction = await env.add(public=True, private_repo=PRIVATE_REPO)
+    text = text_of(interaction)
+    assert PRIVATE_REPO in text and "is public on GitHub" in text
+    assert await env.store.get_report_repo(GUILD, NAME) is None
+
+
+@pytest.mark.parametrize("unknown_repo", [PUBLIC_REPO, PRIVATE_REPO])
+async def test_add_repo_refused_when_visibility_unknown(env, unknown_repo):
+    env.gh.private[unknown_repo] = None
+    interaction = await env.add(public=True, private_repo=PRIVATE_REPO)
+    text = text_of(interaction)
+    assert unknown_repo in text and "try again" in text
+    assert await env.store.get_report_repo(GUILD, NAME) is None
+
+
+async def test_add_repo_public_ok(env):
+    interaction = await env.add(public=True, private_repo=f"  {PRIVATE_REPO}  ")
+    assert await stored(env.store) == (True, PRIVATE_REPO)
+    text = text_of(interaction)
+    assert "posted publicly in redacted form" in text
+    assert "after the reporter agrees" in text
+    assert PRIVATE_REPO in text
+    # Ephemeral, as these commands always are.
+    for call in (*interaction.response.send_message.await_args_list,
+                 *interaction.followup.send.await_args_list):
+        assert call.kwargs.get("ephemeral") is True
+
+
+async def test_add_repo_without_new_options_is_unchanged(env):
+    interaction = await env.add()
+    assert "Added repo" in text_of(interaction)
+    assert await stored(env.store) == (False, None)
+    assert env.gh.gets == []
+
+
+async def test_add_repo_private_repo_same_as_repo_refused_ignoring_case(env):
+    interaction = await env.add(public=True, private_repo=PUBLIC_REPO.upper())
+    text = text_of(interaction)
+    assert PUBLIC_REPO in text and "differ" in text
+    assert await env.store.get_report_repo(GUILD, NAME) is None
+
+
+@pytest.mark.parametrize("public", [True, None])
+async def test_add_repo_whitespace_private_repo_refused(env, public):
+    interaction = await env.add(public=public, private_repo="   ")
+    assert PUBLIC_REPO in text_of(interaction)
+    assert await env.store.get_report_repo(GUILD, NAME) is None
+
+
+@pytest.mark.parametrize("bad", ["justaname", "a/b/c", "o/ x", "/x", "o/"])
+async def test_add_repo_private_repo_shape_refused(env, bad):
+    interaction = await env.add(public=True, private_repo=bad)
+    assert "owner/name" in text_of(interaction)
+    assert await env.store.get_report_repo(GUILD, NAME) is None
+
+
+@pytest.mark.parametrize("missing", [PUBLIC_REPO, PRIVATE_REPO])
+async def test_add_repo_missing_token_names_the_repository(env, missing):
+    env.gh.no_token.add(missing)
+    interaction = await env.add(public=True, private_repo=PRIVATE_REPO)
+    text = text_of(interaction)
+    assert missing in text and "token is not configured" in text
+    assert "GITHUB_TOKEN" in text
+    assert await env.store.get_report_repo(GUILD, NAME) is None
+
+
+async def test_add_repo_private_repo_without_public_is_stored_and_checked(env):
+    interaction = await env.add(private_repo=PRIVATE_REPO)
+    assert await stored(env.store) == (False, PRIVATE_REPO)
+    assert "Added repo" in text_of(interaction)
+    assert env.gh.visibility_gets() == [f"https://api.github.com/repos/{PRIVATE_REPO}"]
+
+
+async def test_add_repo_private_repo_without_public_refused_when_public_on_github(env):
+    env.gh.private[PRIVATE_REPO] = False
+    interaction = await env.add(private_repo=PRIVATE_REPO)
+    assert "is public on GitHub" in text_of(interaction)
+    assert await env.store.get_report_repo(GUILD, NAME) is None
+
+
+async def test_add_repo_readd_keeps_stored_public_and_rechecks_it(env):
+    await env.add(public=True, private_repo=PRIVATE_REPO)
+    # Re-adding with the repository the private one points at is refused.
+    interaction = await env.add(repo=PRIVATE_REPO)
+    assert "differ" in text_of(interaction)
+    assert await stored(env.store) == (True, PRIVATE_REPO)
+
+
+async def test_non_admin_cannot_add_or_edit(env):
+    await env.store.add_report_repo(guild_id=GUILD, name=NAME, repo=PUBLIC_REPO)
+    add = await env.add(user_id=USER_ID, public=True, private_repo=PRIVATE_REPO, name="Other")
+    edit = await env.edit(user_id=USER_ID, public=True, private_repo=PRIVATE_REPO)
+    assert text_of(add).endswith("Admin only.")
+    assert text_of(edit).endswith("Admin only.")
+    assert await env.store.get_report_repo(GUILD, "Other") is None
+    assert await stored(env.store) == (False, None)
+    assert env.gh.gets == []
+
+
+# --- /report_admin edit_repo --------------------------------------------------
+
+
+async def test_edit_repo_can_turn_public_off_and_keeps_private_repo(env):
+    await env.add(public=True, private_repo=PRIVATE_REPO)
+    interaction = await env.edit(public=False)
+    assert "Updated repo" in text_of(interaction)
+    assert await stored(env.store) == (False, PRIVATE_REPO)
+
+
+async def test_edit_repo_can_turn_public_on_with_stored_private_repo(env):
+    await env.add(private_repo=PRIVATE_REPO)
+    interaction = await env.edit(public=True)
+    assert await stored(env.store) == (True, PRIVATE_REPO)
+    text = text_of(interaction)
+    assert "posted publicly in redacted form" in text and PRIVATE_REPO in text
+
+
+async def test_edit_repo_public_on_with_no_stored_private_repo_refused(env):
+    await env.add()
+    interaction = await env.edit(public=True)
+    assert "private repository" in text_of(interaction)
+    assert await stored(env.store) == (False, None)
+
+
+async def test_edit_repo_public_on_with_unusable_stored_private_repo_refused(env):
+    # A row written before the rules (or by hand) whose private repo is the
+    # main repository itself.
+    await env.store.add_report_repo(
+        guild_id=GUILD, name=NAME, repo=PUBLIC_REPO, private_repo=PUBLIC_REPO.upper(),
+    )
+    interaction = await env.edit(public=True)
+    assert "differ" in text_of(interaction)
+    assert await stored(env.store) == (False, PUBLIC_REPO.upper())
+
+
+async def test_edit_repo_private_repo_same_as_repo_refused(env):
+    await env.add()
+    interaction = await env.edit(private_repo=PUBLIC_REPO.title())
+    assert "differ" in text_of(interaction)
+    assert await stored(env.store) == (False, None)
+
+
+async def test_edit_repo_new_repo_equal_to_stored_private_repo_refused(env):
+    await env.add(public=True, private_repo=PRIVATE_REPO)
+    env.gh.private[PRIVATE_REPO] = False  # would pass the "is public" check
+    interaction = await env.edit(repo=PRIVATE_REPO)
+    assert "differ" in text_of(interaction)
+    row = await env.store.get_report_repo(GUILD, NAME)
+    assert row[2] == PUBLIC_REPO
+
+
+async def test_edit_repo_public_on_refused_when_github_says_private(env):
+    await env.add(private_repo=PRIVATE_REPO)
+    env.gh.private[PUBLIC_REPO] = True
+    interaction = await env.edit(public=True)
+    assert "not public on GitHub" in text_of(interaction)
+    assert await stored(env.store) == (False, PRIVATE_REPO)
+
+
+async def test_edit_repo_clearing_private_repo_while_public_is_refused(env):
+    await env.add(public=True, private_repo=PRIVATE_REPO)
+    interaction = await env.edit(private_repo="none")
+    text = text_of(interaction)
+    assert PUBLIC_REPO in text and "public" in text
+    assert await stored(env.store) == (True, PRIVATE_REPO)
+
+
+async def test_edit_repo_can_clear_private_repo_when_not_public(env):
+    await env.add(private_repo=PRIVATE_REPO)
+    interaction = await env.edit(private_repo="none")
+    assert "Updated repo" in text_of(interaction)
+    assert await stored(env.store) == (False, None)
+
+
+async def test_edit_repo_can_turn_public_off_and_clear_together(env):
+    await env.add(public=True, private_repo=PRIVATE_REPO)
+    interaction = await env.edit(public=False, private_repo="none")
+    assert "Updated repo" in text_of(interaction)
+    assert await stored(env.store) == (False, None)
+
+
+async def test_edit_repo_other_fields_do_not_touch_github(env):
+    await env.add(public=True, private_repo=PRIVATE_REPO)
+    env.gh.gets.clear()
+    interaction = await env.edit(categories="error,other")
+    assert "Updated repo" in text_of(interaction)
+    assert env.gh.gets == []
+    assert await stored(env.store) == (True, PRIVATE_REPO)
+
+
+# --- startup checks -----------------------------------------------------------
+
+
+def _bot_with_config(*, public=True, private_repo=PRIVATE_REPO, max_probability=0.2, model=None):
+    from app.discord_client import BBSBot
+
+    bot = object.__new__(BBSBot)
+    bot.cfg = SimpleNamespace(github_issues=GitHubIssuesSettings(
+        enabled=True, repo=PUBLIC_REPO, create_for_categories=["error"],
+        public=public, private_repo=private_repo, public_max_probability=max_probability,
+    ))
+    bot.decision_model = model
+    return bot
+
+
+def _records(caplog, level):
+    return [r for r in caplog.records if r.levelno == level]
+
+
+async def test_startup_warns_public_target_without_decision_model(caplog):
+    bot = _bot_with_config(model=None)
+    with caplog.at_level(logging.INFO, logger="discord"):
+        bot._log_report_target_config()
+    warnings = _records(caplog, logging.WARNING)
+    assert len(warnings) == 1
+    message = warnings[0].getMessage()
+    assert "public report target configured without a decision model" in message
+    assert "privately" in message
+    assert _records(caplog, logging.ERROR) == []
+
+
+async def test_startup_warns_when_decision_model_has_no_key(caplog):
+    bot = _bot_with_config(model=SimpleNamespace(is_configured=False))
+    with caplog.at_level(logging.INFO, logger="discord"):
+        bot._log_report_target_config()
+    assert any("without a decision model" in r.getMessage() for r in _records(caplog, logging.WARNING))
+
+
+async def test_startup_quiet_when_public_target_has_a_usable_model(caplog):
+    bot = _bot_with_config(model=SimpleNamespace(is_configured=True))
+    with caplog.at_level(logging.INFO, logger="discord"):
+        bot._log_report_target_config()
+    assert _records(caplog, logging.WARNING) == []
+    assert _records(caplog, logging.ERROR) == []
+
+
+async def test_startup_quiet_when_nothing_is_public(caplog):
+    bot = _bot_with_config(public=False, private_repo="")
+    with caplog.at_level(logging.INFO, logger="discord"):
+        bot._log_report_target_config()
+    assert _records(caplog, logging.WARNING) == []
+    assert _records(caplog, logging.ERROR) == []
+
+
+@pytest.mark.parametrize("private_repo", ["", "   ", PUBLIC_REPO.upper()])
+async def test_startup_error_config_public_without_private_repo(caplog, private_repo):
+    bot = _bot_with_config(private_repo=private_repo, model=SimpleNamespace(is_configured=True))
+    with caplog.at_level(logging.INFO, logger="discord"):
+        bot._log_report_target_config()
+    errors = _records(caplog, logging.ERROR)
+    assert len(errors) == 1
+    message = errors[0].getMessage()
+    assert PUBLIC_REPO in message and "saved and not posted" in message
+    target = bot._config_report_target()
+    assert target.is_public is False and target.public is True
+
+
+@pytest.mark.parametrize("value", [0.0, -0.1, 1.5, float("nan"), float("inf")])
+async def test_startup_error_for_bad_threshold(caplog, value):
+    bot = _bot_with_config(max_probability=value, model=SimpleNamespace(is_configured=True))
+    with caplog.at_level(logging.INFO, logger="discord"):
+        bot._log_report_target_config()
+    errors = _records(caplog, logging.ERROR)
+    assert len(errors) == 1 and "public_max_probability" in errors[0].getMessage()
+    assert "privately" in errors[0].getMessage()
+
+
+async def test_startup_accepts_threshold_of_one(caplog):
+    bot = _bot_with_config(max_probability=1.0, model=SimpleNamespace(is_configured=True))
+    with caplog.at_level(logging.INFO, logger="discord"):
+        bot._log_report_target_config()
+    assert _records(caplog, logging.ERROR) == []
+
+
+@pytest.mark.parametrize("state, level", [
+    (True, None), (False, logging.ERROR), (None, logging.WARNING),
+])
+async def test_config_private_repo_check_logs_the_outcome(env, caplog, state, level):
+    bot = _bot_with_config(model=SimpleNamespace(is_configured=True))
+    env.gh.private[PRIVATE_REPO] = state
+    with caplog.at_level(logging.INFO, logger="discord"):
+        await bot._verify_config_private_repo()
+    problems = [r for r in caplog.records if r.name == "discord" and r.levelno >= logging.WARNING]
+    if level is None:
+        assert problems == []
+    else:
+        assert [r.levelno for r in problems] == [level]
+        assert PRIVATE_REPO in problems[0].getMessage()
+
+
+async def test_config_private_repo_check_without_token_is_an_error(env, caplog):
+    bot = _bot_with_config(model=SimpleNamespace(is_configured=True))
+    env.gh.no_token.add(PRIVATE_REPO)
+    with caplog.at_level(logging.INFO, logger="discord"):
+        await bot._verify_config_private_repo()
+    assert [r.levelno for r in caplog.records
+            if r.name == "discord" and r.levelno >= logging.WARNING] == [logging.ERROR]
+    assert env.gh.gets == []
+
+
+async def test_config_private_repo_check_skipped_when_not_public(env, caplog):
+    bot = _bot_with_config(public=False)
+    await bot._verify_config_private_repo()
+    assert env.gh.gets == []
+
+
+# --- the lazy warning for guild targets ---------------------------------------
+
+
+async def test_lazy_warning_once_per_guild_project_not_per_report(env, caplog):
+    await env.store.add_report_repo(
+        guild_id=GUILD, name=NAME, repo=PUBLIC_REPO, public=True, private_repo=PRIVATE_REPO,
+    )
+    await env.store.add_report_repo(
+        guild_id=GUILD, name="Second", repo=PUBLIC_REPO, public=True, private_repo=PRIVATE_REPO,
+    )
+    await env.store.add_report_repo(
+        guild_id=OTHER_GUILD, name=NAME, repo=PUBLIC_REPO, public=True, private_repo=PRIVATE_REPO,
+    )
+    with caplog.at_level(logging.INFO, logger="discord"):
+        await env.bot._report_target(GUILD, NAME)
+        await env.bot._report_target(GUILD, NAME)
+        warnings = [r for r in _records(caplog, logging.WARNING)
+                    if "without a decision model" in r.getMessage()]
+        assert len(warnings) == 1
+        assert str(GUILD) in warnings[0].getMessage() and NAME in warnings[0].getMessage()
+        await env.bot._report_target(GUILD, "Second")
+        await env.bot._report_target(OTHER_GUILD, NAME)
+        warnings = [r for r in _records(caplog, logging.WARNING)
+                    if "without a decision model" in r.getMessage()]
+        assert len(warnings) == 3
+
+
+async def test_lazy_warning_not_logged_for_private_target_or_usable_model(env, caplog):
+    await env.store.add_report_repo(guild_id=GUILD, name=NAME, repo=PUBLIC_REPO)
+    await env.store.add_report_repo(
+        guild_id=GUILD, name="Second", repo=PUBLIC_REPO, public=True, private_repo=PRIVATE_REPO,
+    )
+    with caplog.at_level(logging.INFO, logger="discord"):
+        await env.bot._report_target(GUILD, NAME)
+        env.bot.decision_model = SimpleNamespace(is_configured=True)
+        await env.bot._report_target(GUILD, "Second")
+    assert _records(caplog, logging.WARNING) == []
+
+
+# --- by:me --------------------------------------------------------------------
+
+
+async def run_list(env, *, user_id=USER_ID, guild_id=GUILD, by="me"):
+    interaction = make_interaction(user_id, guild_id)
+    await env.list_cmd.callback(interaction, project=None, state=None, label=None, limit=25, by=by)
+    return interaction
+
+
+def listed_numbers(interaction) -> list[int]:
+    embeds = [c.kwargs["embed"] for c in interaction.followup.send.await_args_list if "embed" in c.kwargs]
+    numbers: list[int] = []
+    for embed in embeds:
+        for field in embed.fields:
+            numbers.append(int(field.name.split("#")[1].split()[0]))
+    return sorted(numbers)
+
+
+async def report_with_url(env, *, user_id, guild_id, url):
+    rid = await env.store.create_report(
+        guild_id=guild_id, user_id=user_id, category="error", title="t", details=None,
+    )
+    await env.store.update_report_github_url(rid, url)
+    return rid
+
+
+async def test_by_me_includes_issues_from_reports_table(env):
+    await env.store.add_report_repo(guild_id=GUILD, name=NAME, repo=PUBLIC_REPO)
+    # Issue 1 has the user ID in its body (found by search); issue 2 is a
+    # redacted public issue whose URL is recorded for this user only.
+    env.gh.search = [gh_issue(1)]
+    env.gh.issues[PUBLIC_REPO] = [gh_issue(1), gh_issue(2), gh_issue(3)]
+    await report_with_url(env, user_id=USER_ID, guild_id=GUILD,
+                          url=f"https://github.com/{PUBLIC_REPO}/issues/2/")
+    interaction = await run_list(env)
+    assert listed_numbers(interaction) == [1, 2]
+
+
+async def test_by_me_never_lists_another_users_or_guilds_issues(env):
+    await env.store.add_report_repo(guild_id=GUILD, name=NAME, repo=PUBLIC_REPO)
+    env.gh.issues[PUBLIC_REPO] = [gh_issue(2), gh_issue(3), gh_issue(4)]
+    await report_with_url(env, user_id=USER_ID, guild_id=GUILD,
+                          url=f"https://github.com/{PUBLIC_REPO}/issues/2")
+    await report_with_url(env, user_id=OTHER_USER_ID, guild_id=GUILD,
+                          url=f"https://github.com/{PUBLIC_REPO}/issues/3")
+    await report_with_url(env, user_id=USER_ID, guild_id=OTHER_GUILD,
+                          url=f"https://github.com/{PUBLIC_REPO}/issues/4")
+    interaction = await run_list(env)
+    assert listed_numbers(interaction) == [2]
+
+
+async def test_by_me_matches_urls_exactly(env):
+    await env.store.add_report_repo(guild_id=GUILD, name=NAME, repo=PUBLIC_REPO)
+    env.gh.issues[PUBLIC_REPO] = [gh_issue(2), gh_issue(20)]
+    await report_with_url(env, user_id=USER_ID, guild_id=GUILD,
+                          url=f"https://github.com/{PUBLIC_REPO}/issues/2")
+    interaction = await run_list(env)
+    assert listed_numbers(interaction) == [2]
+
+
+async def test_by_me_without_recorded_reports_does_not_list_the_repository(env):
+    await env.store.add_report_repo(guild_id=GUILD, name=NAME, repo=PUBLIC_REPO)
+    env.gh.issues[PUBLIC_REPO] = [gh_issue(2)]
+    interaction = await run_list(env)
+    assert listed_numbers(interaction) == []
+    assert "No open issues found by you" in text_of(interaction)
+    assert not any("/repos/" in u and u.endswith("/issues") for u in env.gh.gets)
+
+
+async def test_by_other_user_still_uses_the_body_search_only(env):
+    await env.store.add_report_repo(guild_id=GUILD, name=NAME, repo=PUBLIC_REPO)
+    env.gh.search = [gh_issue(5)]
+    env.gh.issues[PUBLIC_REPO] = [gh_issue(2)]
+    await report_with_url(env, user_id=OTHER_USER_ID, guild_id=GUILD,
+                          url=f"https://github.com/{PUBLIC_REPO}/issues/2")
+    interaction = await run_list(env, by=str(OTHER_USER_ID))
+    assert listed_numbers(interaction) == [5]

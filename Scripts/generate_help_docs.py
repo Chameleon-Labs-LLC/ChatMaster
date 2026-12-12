@@ -956,11 +956,12 @@ def build_help_entries() -> tuple[dict, set]:
     _add_help(
         name="report project",
         description="Report an error or suggest a feature for a project.",
-        long="Submit a bug report or feature suggestion for a specific project. Includes optional screenshot attachment and label/priority. The channel gets a short public note that you filed it. For a public repo the note also shows the title and GitHub link; for a private repo it shows neither. Your own confirmation is private.",
+        long="Submit a bug report or feature suggestion for a specific project. Includes optional screenshot attachment and label/priority. The channel gets a short public note that you filed it. For a public repo the note also shows the title and GitHub link; for a private repo it shows neither. Your own confirmation is private. The Security label always files the report privately. Some projects post reports publicly in redacted form: only the title, category, description and fields are posted, with no name, user ID, server, attachments or screenshot links. You are shown exactly what would be posted and choose Post publicly, File privately or Cancel (Cancel keeps the report saved here and posts nothing). Set visibility:Private to skip the question. Reports with attachments, from DMs, or that may contain personal or sensitive details are always filed privately.",
         usages=[
             "/report project",
             "/report project category:Error title:Login broken details:Can't log in",
             "/report project project:ImageAI category:Error title:'Crash' details:'…' label:P1",
+            "/report project project:ImageAI category:Error title:'Crash' details:'…' visibility:Private",
         ],
         category="Reports",
     )
@@ -1144,10 +1145,17 @@ def build_help_entries() -> tuple[dict, set]:
     _add_help(
         name="report_admin add_repo",
         description="[Admin] Add a GitHub repo for reports.",
-        long="Configure a GitHub repository to receive reports. Specify display name, owner/repo, and optional categories.",
+        long=(
+            "Configure a GitHub repository to receive reports. Specify display name, owner/repo, and optional categories. "
+            "public:true with private_repo:owner/name marks the repo as public: with the reporter's agreement a report may be "
+            "posted there in redacted form (no name, user ID, server, attachments or screenshot links), and everything else goes to "
+            "the private repository. Both repositories are checked against GitHub before anything is saved: the repo must be public, "
+            "the private repo must be private and different from it. Without a working decision model every report files privately."
+        ),
         usages=[
             "/report_admin add_repo name:ImageAI repo:lelandg/ImageAI",
             "/report_admin add_repo name:QuickStock repo:Chameleon-Labs-LLC/QuickStock categories:error,suggestion",
+            "/report_admin add_repo name:MyBot repo:your-org/your-bot public:true private_repo:your-org/your-bot-private",
         ],
         category="Reports",
         requires_administrator=True,
@@ -1180,12 +1188,18 @@ def build_help_entries() -> tuple[dict, set]:
         long=(
             "Modify the settings of a configured report repository (name, repo path, categories, enabled state). "
             "investigate:false marks new GitHub issues for that repo with [skip-agent] so automatic "
-            "investigation ignores them (default on). Every project name pointing at the same repo is affected."
+            "investigation ignores them (default on). Every project name pointing at the same repo is affected. "
+            "public:true lets reports be posted publicly in redacted form after the reporter agrees; it needs a "
+            "private_repo, given now or already stored, and both repositories are checked against GitHub first. "
+            "public:false turns that off and keeps the private repo. private_repo:none clears the private repo, "
+            "which is refused while the repo is public."
         ),
         usages=[
             "/report_admin edit_repo name:ImageAI new_name:ImageAI-v2",
             "/report_admin edit_repo name:ImageAI enabled:false",
             "/report_admin edit_repo name:ImageAI investigate:false",
+            "/report_admin edit_repo name:MyBot public:true private_repo:your-org/your-bot-private",
+            "/report_admin edit_repo name:MyBot public:false",
         ],
         category="Reports",
         requires_administrator=True,

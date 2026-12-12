@@ -85,10 +85,22 @@ Bot: Here's your report preview:
 ```
 
 ### Step 5: Submit or Save
-- **Submit** - Creates the GitHub issue
+- **Submit** - Creates the GitHub issue (for a project that posts publicly, see below)
 - **Edit** - Continue adding information
 - **Save Draft** - Save for later (see Pausing below)
 - **Cancel** - Discard the draft
+
+### Projects that Post Publicly
+
+Some projects post reports in a public GitHub repository, in redacted form. For those, pressing **Submit** is followed by a second message that only you can see. It shows exactly what would be posted publicly, the title, category, description and fields you wrote, with no name, user ID, server, attachments or links to screenshots, and three buttons:
+
+- **Post publicly** - submits the draft to the public repository.
+- **File privately** - submits the draft to the project's private repository.
+- **Cancel** (or no answer in 5 minutes) - nothing is submitted and your draft stays open, so you can edit it or press Submit again. If the Submit button has expired, use `/report resume` and say `done` for a new one.
+
+Your draft is filed privately without being asked when it has an attachment, when it was started in a DM, when it contains something that looks like a token, password, email address or Discord invite or mention, or when it may contain personal or sensitive details. Reports converted from a thread are always private. The reply says only that the report was filed privately, not why.
+
+When a decision model is turned on, a report's title and details are sent to TypeSafe, the service that makes the call, so it can judge whether the report is safe to post publicly. The reporter's Discord identity and the server name are not sent. Nothing is sent for a report that a fixed rule has already made private.
 
 ## Pausing and Resuming
 
@@ -218,7 +230,7 @@ The bot:
 1. Reads the thread history
 2. Synthesizes key points
 3. Credits all contributors
-4. Creates a structured GitHub issue
+4. Creates a structured GitHub issue, always in the private repository for a project that posts publicly
 
 ## Auto-Save Behavior
 
