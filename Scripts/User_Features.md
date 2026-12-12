@@ -496,6 +496,13 @@
 
 **Note:** *Show the duplicate matching interface if it appears*
 
+```
+/report project project:ImageAI category:Error title:'Crash' details:'...' visibility:Private
+```
+- Some projects post reports publicly in redacted form. Before anything is posted you see exactly what would go up (title, category, description and fields only: no name, user ID, server, attachments or screenshot links) and choose **Post publicly**, **File privately** or **Cancel**. Cancel keeps the report saved and posts nothing.
+- `visibility:Private` skips the question. The **Security** label, attachments, DMs and anything that may contain personal or sensitive details are always filed privately.
+- `/reports list by:me` also lists your public redacted issues, which carry no user ID.
+
 ### 11.2 Quick Feedback & Suggestions
 **[Screen: General channel]**
 

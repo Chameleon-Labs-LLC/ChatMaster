@@ -1,3 +1,5 @@
+import pytest
+
 from app.config import AppConfig
 
 
@@ -288,8 +290,171 @@ def test_feedback_absent_or_disabled_is_none(tmp_path):
     assert AppConfig.load(str(cfg_path)).feedback is None
 
 
+def test_decision_model_absent_is_none(tmp_path):
+    cfg_path = tmp_path / "cfg.yaml"
+    cfg_path.write_text(_MINIMAL, encoding="utf-8")
+    assert AppConfig.load(str(cfg_path)).decision_model is None
+
+
+def test_decision_model_defaults(tmp_path):
+    cfg_path = tmp_path / "cfg.yaml"
+    cfg_path.write_text(_MINIMAL + "\ndecision_model:\n  enabled: true\n", encoding="utf-8")
+    dm = AppConfig.load(str(cfg_path)).decision_model
+    assert dm is not None
+    assert dm.enabled is True
+    assert dm.provider == "jev"
+    assert dm.model == "jev-latest"
+    assert dm.timeout_s == 8
+
+
 def test_feedback_model_defaults_to_registry(tmp_path):
     cfg_path = tmp_path / "cfg.yaml"
     cfg_path.write_text(_MINIMAL, encoding="utf-8")
     cfg = AppConfig.load(str(cfg_path))
     assert isinstance(cfg.llm.feedback_model, str) and cfg.llm.feedback_model
+
+
+def test_github_issues_visibility_defaults(tmp_path):
+    cfg_path = tmp_path / "cfg.yaml"
+    cfg_path.write_text(
+        _MINIMAL + "\ngithub_issues:\n  enabled: true\n  repo: o/r\n", encoding="utf-8"
+    )
+    gi = AppConfig.load(str(cfg_path)).github_issues
+    assert gi is not None
+    assert gi.public is False
+    assert gi.private_repo == ""
+    assert gi.public_max_probability == 0.2
+
+
+def test_github_issues_public_without_private_repo_parsed_as_given(tmp_path):
+    cfg_path = tmp_path / "cfg.yaml"
+    cfg_path.write_text(
+        _MINIMAL + "\ngithub_issues:\n  enabled: true\n  repo: o/r\n  public: true\n"
+        "  public_max_probability: 0.5\n",
+        encoding="utf-8",
+    )
+    gi = AppConfig.load(str(cfg_path)).github_issues
+    assert gi.public is True
+    assert gi.private_repo == ""
+    assert gi.public_max_probability == 0.5
+
+
+@pytest.mark.parametrize("raw", ["true", "false", '"low"', "null", "[]", "low"])
+def test_github_issues_bad_threshold_parses_to_nan(tmp_path, raw):
+    import math
+
+    cfg_path = tmp_path / "cfg.yaml"
+    cfg_path.write_text(
+        _MINIMAL + "\ngithub_issues:\n  enabled: true\n  repo: o/r\n"
+        f"  public_max_probability: {raw}\n",
+        encoding="utf-8",
+    )
+    gi = AppConfig.load(str(cfg_path)).github_issues
+    assert math.isnan(gi.public_max_probability)
+
+
+@pytest.mark.parametrize("raw, expected", [("0.2", 0.2), ("1", 1.0), ("0.35", 0.35)])
+def test_github_issues_numeric_threshold_parsed(tmp_path, raw, expected):
+    cfg_path = tmp_path / "cfg.yaml"
+    cfg_path.write_text(
+        _MINIMAL + "\ngithub_issues:\n  enabled: true\n  repo: o/r\n"
+        f"  public_max_probability: {raw}\n",
+        encoding="utf-8",
+    )
+    assert AppConfig.load(str(cfg_path)).github_issues.public_max_probability == expected
+
+
+def test_github_issues_private_repo_parsed(tmp_path):
+    cfg_path = tmp_path / "cfg.yaml"
+    cfg_path.write_text(
+        _MINIMAL + "\ngithub_issues:\n  enabled: true\n  repo: o/pub\n  public: true\n"
+        "  private_repo: o/priv\n",
+        encoding="utf-8",
+    )
+    gi = AppConfig.load(str(cfg_path)).github_issues
+    assert gi.private_repo == "o/priv"
+
+
+# --- third council pass: raw types of private_repo and public ----------------
+
+
+def _gi_with(tmp_path, extra: str):
+    cfg_path = tmp_path / "cfg.yaml"
+    cfg_path.write_text(
+        _MINIMAL + "\ngithub_issues:\n  enabled: true\n  repo: o/r\n" + extra, encoding="utf-8",
+    )
+    return AppConfig.load(str(cfg_path)).github_issues
+
+
+@pytest.mark.parametrize("raw", ["false", "true", "0", "1", "[]", "{}", "[o/p]", "{a: b}", "1.5"])
+def test_github_issues_non_string_private_repo_is_invalid(tmp_path, raw):
+    gi = _gi_with(tmp_path, f"  private_repo: {raw}\n")
+    assert gi.private_repo_invalid is True
+    assert gi.private_repo == ""
+
+
+@pytest.mark.parametrize("extra, value", [
+    ("", ""),
+    ("  private_repo: null\n", ""),
+    ("  private_repo: ''\n", ""),
+    ("  private_repo: '   '\n", "   "),
+    ("  private_repo: o/p\n", "o/p"),
+    ("  private_repo: 'not a repo'\n", "not a repo"),  # a string: validated later
+])
+def test_github_issues_string_or_absent_private_repo_is_kept(tmp_path, extra, value):
+    gi = _gi_with(tmp_path, extra)
+    assert gi.private_repo_invalid is False
+    assert gi.private_repo == value
+
+
+@pytest.mark.parametrize("raw", ['"false"', '"true"', "1", "0", '"yes"', "[]", "{}"])
+def test_github_issues_non_bool_public_is_invalid(tmp_path, raw):
+    gi = _gi_with(tmp_path, f"  public: {raw}\n")
+    assert gi.public_invalid is True
+    assert gi.public is False
+
+
+@pytest.mark.parametrize("extra, value", [
+    ("", False), ("  public: null\n", False), ("  public: false\n", False), ("  public: true\n", True),
+])
+def test_github_issues_bool_or_absent_public_is_kept(tmp_path, extra, value):
+    gi = _gi_with(tmp_path, extra)
+    assert gi.public_invalid is False
+    assert gi.public is value
+
+
+# --- adversarial pass (T): decision_model settings are parsed strictly ----------
+
+
+@pytest.mark.parametrize("value", ['"yes"', "1", '"true"', "[true]"])
+def test_decision_model_enabled_must_be_a_bool(tmp_path, caplog, value):
+    import logging
+
+    cfg_path = tmp_path / "cfg.yaml"
+    cfg_path.write_text(_MINIMAL + f"\ndecision_model:\n  enabled: {value}\n", encoding="utf-8")
+    with caplog.at_level(logging.ERROR):
+        assert AppConfig.load(str(cfg_path)).decision_model is None
+    assert any("decision_model.enabled" in r.getMessage() for r in caplog.records if r.levelno == logging.ERROR)
+
+
+@pytest.mark.parametrize("value", ["0", "-3", ".inf", ".nan", '"fast"', "true", "[1]"])
+def test_decision_model_bad_timeout_uses_the_default(tmp_path, caplog, value):
+    import logging
+
+    cfg_path = tmp_path / "cfg.yaml"
+    cfg_path.write_text(
+        _MINIMAL + f"\ndecision_model:\n  enabled: true\n  timeout_s: {value}\n", encoding="utf-8",
+    )
+    with caplog.at_level(logging.ERROR):
+        dm = AppConfig.load(str(cfg_path)).decision_model
+    assert dm is not None and dm.timeout_s == 8.0
+    assert any("timeout_s" in r.getMessage() for r in caplog.records if r.levelno == logging.ERROR)
+
+
+@pytest.mark.parametrize("value, expected", [("2", 2.0), ("2.5", 2.5)])
+def test_decision_model_valid_timeout_is_kept(tmp_path, value, expected):
+    cfg_path = tmp_path / "cfg.yaml"
+    cfg_path.write_text(
+        _MINIMAL + f"\ndecision_model:\n  enabled: true\n  timeout_s: {value}\n", encoding="utf-8",
+    )
+    assert AppConfig.load(str(cfg_path)).decision_model.timeout_s == expected

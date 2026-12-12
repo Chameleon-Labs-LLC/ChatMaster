@@ -68,16 +68,20 @@ def format_public_report_note(
     report_id: int | None = None,
     github_url: str | None = None,
     repo_is_public: bool = False,
+    name_reporter: bool = True,
 ) -> str:
     """Build the public note announcing a filed report.
+
+    ``name_reporter=False`` leaves the reporter's mention out.
 
     The title and GitHub link appear only for an issue on a public repo.
     """
     cat = (category or "other").lower()
     emoji = _CATEGORY_EMOJI.get(cat, "📋")
     ref = f" #{report_id}" if report_id is not None else ""
+    who = f"{reporter_mention} filed" if name_reporter else "Filed"
     note = (
-        f"{emoji} {reporter_mention} filed {_CATEGORY_PHRASE.get(cat, 'a report')}{ref} for "
+        f"{emoji} {who} {_CATEGORY_PHRASE.get(cat, 'a report')}{ref} for "
         f"**{repo_name}**"
     )
     # Title and link only when the issue is on a public repo: they are public

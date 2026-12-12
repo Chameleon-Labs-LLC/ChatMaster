@@ -220,16 +220,29 @@ def _direct_bot(monkeypatch, *, configured: bool, issue_url):
     bot.storage.create_report = AsyncMock(return_value=7)
     bot.storage.update_report_target_repo = AsyncMock()
     bot.storage.update_report_github_url = AsyncMock()
+    # Every target of the guild is read in one query
+    # (name, repo, enabled, categories, public, private_repo).
+    bot.storage.list_report_target_rows = AsyncMock(
+        return_value=[("ChatMaster", "owner/repo", True, ["error"], False, None)]
+    )
+    # No other server protects owner/repo, so the plain target files as before.
+    bot.storage.report_repo_protected_anywhere = AsyncMock(return_value=False)
+    bot.storage.set_report_visibility = AsyncMock()
+    bot.decision_model = None
     bot._notify_admins_mods_report = AsyncMock()
     bot._log_chat_report_notification = AsyncMock(side_effect=RuntimeError("relay down"))
 
     class _Client:
         def __init__(self, repo):
+            self.repo = repo
             self.is_configured = configured
 
     import app.github_issues as gh
+    import app.report_filing as report_filing
     monkeypatch.setattr(gh, "GitHubIssueClient", _Client)
-    monkeypatch.setattr(discord_client_module, "create_capped_issue", AsyncMock(return_value=(issue_url, None)))
+    # The chat tool files through app.report_filing.file_report_issue.
+    monkeypatch.setattr(report_filing, "GitHubIssueClient", _Client)
+    monkeypatch.setattr(report_filing, "create_capped_issue", AsyncMock(return_value=(issue_url, None)))
     monkeypatch.setattr(discord_client_module, "repo_is_public", AsyncMock(return_value=False))
     return bot
 
@@ -245,9 +258,13 @@ async def _file_directly(bot):
 
 
 async def test_relay_failure_does_not_fail_a_filed_report(monkeypatch):
-    result = await _file_directly(_direct_bot(monkeypatch, configured=True, issue_url="https://x/1"))
+    bot = _direct_bot(monkeypatch, configured=True, issue_url="https://x/1")
+    result = await _file_directly(bot)
     assert result.startswith("✅ Created report **#7**")
     assert "failed" not in result
+    # CodeRabbit round 1 (A5): the URL was stored, and the relay was tried once.
+    bot.storage.update_report_github_url.assert_awaited_once_with(7, "https://x/1")
+    bot._log_chat_report_notification.assert_awaited_once()
 
 
 async def test_github_failure_is_reported(monkeypatch):
