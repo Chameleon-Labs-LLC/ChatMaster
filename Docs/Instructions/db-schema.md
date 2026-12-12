@@ -17,6 +17,9 @@ The SQLite database (`bbs_app.sqlite3`) contains:
 - `bot_interactions`: Command usage logs
 - `rate_limits`: Per-user per-guild rate limiting
 - `report_issue_log`: GitHub issues filed from reports, for the per-user and per-guild daily caps (`guild_id` is `'0'` for DMs)
+- `reports`: User reports; `visibility` (`public`/`private`) and `visibility_reason` record where the GitHub issue was filed and why (`guild_id` scopes it)
+- `report_repos`: Per-guild report targets; `public` (0/1) marks a public repo whose issues are redacted, `private_repo` (owner/repo) receives the full report (`guild_id` scopes it)
+- `report_drafts`: Interview drafts; `from_thread` (0/1) marks a draft built from a Discord thread (`guild_id` scopes it)
 - `fortune_cache`: Daily fortune per user per guild
 - `polls`: Poll definitions (title, type, dates, settings)
 - `poll_options`: Poll options with optional images

@@ -310,3 +310,39 @@ def test_feedback_model_defaults_to_registry(tmp_path):
     cfg_path.write_text(_MINIMAL, encoding="utf-8")
     cfg = AppConfig.load(str(cfg_path))
     assert isinstance(cfg.llm.feedback_model, str) and cfg.llm.feedback_model
+
+
+def test_github_issues_visibility_defaults(tmp_path):
+    cfg_path = tmp_path / "cfg.yaml"
+    cfg_path.write_text(
+        _MINIMAL + "\ngithub_issues:\n  enabled: true\n  repo: o/r\n", encoding="utf-8"
+    )
+    gi = AppConfig.load(str(cfg_path)).github_issues
+    assert gi is not None
+    assert gi.public is False
+    assert gi.private_repo == ""
+    assert gi.public_max_probability == 0.2
+
+
+def test_github_issues_public_without_private_repo_parsed_as_given(tmp_path):
+    cfg_path = tmp_path / "cfg.yaml"
+    cfg_path.write_text(
+        _MINIMAL + "\ngithub_issues:\n  enabled: true\n  repo: o/r\n  public: true\n"
+        "  public_max_probability: 0.5\n",
+        encoding="utf-8",
+    )
+    gi = AppConfig.load(str(cfg_path)).github_issues
+    assert gi.public is True
+    assert gi.private_repo == ""
+    assert gi.public_max_probability == 0.5
+
+
+def test_github_issues_private_repo_parsed(tmp_path):
+    cfg_path = tmp_path / "cfg.yaml"
+    cfg_path.write_text(
+        _MINIMAL + "\ngithub_issues:\n  enabled: true\n  repo: o/pub\n  public: true\n"
+        "  private_repo: o/priv\n",
+        encoding="utf-8",
+    )
+    gi = AppConfig.load(str(cfg_path)).github_issues
+    assert gi.private_repo == "o/priv"

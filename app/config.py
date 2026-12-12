@@ -217,6 +217,9 @@ class GitHubIssuesSettings:
     enabled: bool
     repo: str  # owner/repo format
     create_for_categories: list[str]  # e.g. ["error", "suggestion"]
+    public: bool = False  # the configured repo is public: file redacted issues
+    private_repo: str = ""  # owner/repo that receives the full report
+    public_max_probability: float = 0.2  # decision model: highest "sensitive" odds allowed in public
 
 @dataclass
 class DecisionModelSettings:
@@ -398,6 +401,9 @@ class AppConfig:
                 enabled=True,
                 repo=str(gi.get("repo", "")),
                 create_for_categories=gi.get("create_for_categories", ["error"]),
+                public=bool(gi.get("public", False)),
+                private_repo=str(gi.get("private_repo", "") or ""),
+                public_max_probability=float(gi.get("public_max_probability", 0.2)),
             )
 
         # Parse decision model settings if present (API key comes from env only)

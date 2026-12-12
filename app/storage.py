@@ -351,7 +351,9 @@ CREATE TABLE IF NOT EXISTS asset_versions (
         duplicate_of INTEGER,
         github_issue_url TEXT, -- GitHub issue URL if auto-created
         created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
+        updated_at TEXT NOT NULL,
+        visibility TEXT, -- 'public' or 'private': where the GitHub issue was filed
+        visibility_reason TEXT -- why a report was routed private
     );
     -- Whisper messages queue
     CREATE TABLE IF NOT EXISTS whispers (
@@ -397,6 +399,8 @@ CREATE TABLE IF NOT EXISTS asset_versions (
         enabled INTEGER DEFAULT 1,
         created_at TEXT NOT NULL,
         investigate INTEGER DEFAULT 1, -- 0 = add [skip-agent] so auto-investigation ignores issues
+        public INTEGER DEFAULT 0, -- 1 = the repo is public, so issues are filed in redacted form
+        private_repo TEXT, -- owner/repo that receives the full report for a public target
         UNIQUE(guild_id, name)
     );
     CREATE INDEX IF NOT EXISTS idx_report_repos_guild ON report_repos(guild_id);
@@ -475,7 +479,8 @@ CREATE TABLE IF NOT EXISTS asset_versions (
         last_extraction JSON,
         missing_fields JSON,
         created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
+        updated_at TEXT NOT NULL,
+        from_thread INTEGER DEFAULT 0 -- 1 = the draft was built from a Discord thread
     );
     CREATE INDEX IF NOT EXISTS idx_report_drafts_user ON report_drafts(guild_id, user_id);
     CREATE INDEX IF NOT EXISTS idx_report_drafts_status ON report_drafts(status);
@@ -1180,6 +1185,11 @@ class Storage:
             # Migrate report_repos for the per-repo investigation toggle
             await self._migrate_report_repos_investigate(db)
 
+            # Migrate report visibility (public/private targets and outcomes)
+            await self._migrate_report_repos_visibility(db)
+            await self._migrate_reports_visibility(db)
+            await self._migrate_report_drafts_from_thread(db)
+
             # Migrate llm_messages for report context isolation
             await self._migrate_llm_messages_report_context(db)
 
@@ -1331,6 +1341,47 @@ class Storage:
                 await db.commit()
         except Exception:
             log.exception("report_repos investigate migration failed")
+
+    async def _migrate_report_repos_visibility(self, db: aiosqlite.Connection):
+        """Add public and private_repo columns to report_repos if missing."""
+        try:
+            async with db.execute("PRAGMA table_info(report_repos)") as cur:
+                cols = [r[1] for r in await cur.fetchall()]
+            if not cols:
+                return
+            if "public" not in cols:
+                await db.execute("ALTER TABLE report_repos ADD COLUMN public INTEGER DEFAULT 0")
+            if "private_repo" not in cols:
+                await db.execute("ALTER TABLE report_repos ADD COLUMN private_repo TEXT")
+            await db.commit()
+        except Exception:
+            log.exception("report_repos visibility migration failed")
+
+    async def _migrate_reports_visibility(self, db: aiosqlite.Connection):
+        """Add visibility and visibility_reason columns to reports if missing."""
+        try:
+            async with db.execute("PRAGMA table_info(reports)") as cur:
+                cols = [r[1] for r in await cur.fetchall()]
+            if not cols:
+                return
+            if "visibility" not in cols:
+                await db.execute("ALTER TABLE reports ADD COLUMN visibility TEXT")
+            if "visibility_reason" not in cols:
+                await db.execute("ALTER TABLE reports ADD COLUMN visibility_reason TEXT")
+            await db.commit()
+        except Exception:
+            log.exception("reports visibility migration failed")
+
+    async def _migrate_report_drafts_from_thread(self, db: aiosqlite.Connection):
+        """Add the from_thread column to report_drafts if missing."""
+        try:
+            async with db.execute("PRAGMA table_info(report_drafts)") as cur:
+                cols = [r[1] for r in await cur.fetchall()]
+            if cols and "from_thread" not in cols:
+                await db.execute("ALTER TABLE report_drafts ADD COLUMN from_thread INTEGER DEFAULT 0")
+                await db.commit()
+        except Exception:
+            log.exception("report_drafts from_thread migration failed")
 
     async def _migrate_reports_github_issue(self, db: aiosqlite.Connection):
         """Add github_issue_url and target_repo columns to reports table if missing."""
@@ -1948,6 +1999,26 @@ class Storage:
             )
             await db.commit()
 
+    async def set_report_visibility(self, report_id: int, visibility: str, reason: str) -> None:
+        """Record where a report's issue was filed ('public' or 'private') and why."""
+        async with self.get_connection() as db:
+            await db.execute(
+                "UPDATE reports SET visibility = ?, visibility_reason = ? WHERE id = ?",
+                (visibility, reason, int(report_id)),
+            )
+            await db.commit()
+
+    async def list_user_report_issue_urls(self, guild_id: int, user_id: int) -> list[str]:
+        """GitHub issue URLs of this user's reports in this guild, oldest first."""
+        async with self.get_connection() as db:
+            async with db.execute(
+                "SELECT github_issue_url FROM reports WHERE guild_id = ? AND user_id = ? "
+                "AND github_issue_url IS NOT NULL AND github_issue_url != '' ORDER BY id",
+                (str(guild_id), str(user_id)),
+            ) as cur:
+                rows = await cur.fetchall()
+        return [str(r[0]) for r in rows]
+
     async def get_report(self, report_id: int) -> tuple[int, int | None, int, str, str, str | None, str, str | None, str]:
         async with self.get_connection() as db:
             async with db.execute(
@@ -2082,6 +2153,8 @@ class Storage:
         name: str,
         repo: str,
         categories: list[str] | None = None,
+        public: bool = False,
+        private_repo: str | None = None,
     ) -> int:
         """Add a GitHub repo for /report command in this guild. Returns row id."""
         import json
@@ -2090,11 +2163,13 @@ class Storage:
             now = now_iso()
             cur = await db.execute(
                 """
-                INSERT INTO report_repos(guild_id, name, repo, categories, enabled, created_at)
-                VALUES (?, ?, ?, ?, 1, ?)
-                ON CONFLICT(guild_id, name) DO UPDATE SET repo=excluded.repo, categories=excluded.categories
+                INSERT INTO report_repos(guild_id, name, repo, categories, enabled, created_at,
+                                         public, private_repo)
+                VALUES (?, ?, ?, ?, 1, ?, ?, ?)
+                ON CONFLICT(guild_id, name) DO UPDATE SET repo=excluded.repo, categories=excluded.categories,
+                    public=excluded.public, private_repo=excluded.private_repo
                 """,
-                (str(guild_id), name, repo, cats, now),
+                (str(guild_id), name, repo, cats, now, 1 if public else 0, private_repo),
             )
             await db.commit()
             return int(cur.lastrowid)
@@ -2146,6 +2221,9 @@ class Storage:
         categories: list[str] | None = None,
         enabled: bool | None = None,
         investigate: bool | None = None,
+        public: bool | None = None,
+        private_repo: str | None = None,
+        clear_private_repo: bool = False,
     ) -> bool:
         """Update repo config fields. Returns True if updated."""
         import json
@@ -2166,6 +2244,14 @@ class Storage:
         if investigate is not None:
             sets.append("investigate = ?")
             params.append(1 if investigate else 0)
+        if public is not None:
+            sets.append("public = ?")
+            params.append(1 if public else 0)
+        if clear_private_repo:
+            sets.append("private_repo = NULL")
+        elif private_repo is not None:
+            sets.append("private_repo = ?")
+            params.append(private_repo)
         if not sets:
             return False
         params.extend([str(guild_id), name])
@@ -2176,6 +2262,18 @@ class Storage:
             )
             await db.commit()
             return cur.rowcount > 0
+
+    async def get_report_repo_visibility(self, guild_id: int, name: str) -> tuple[bool, str | None]:
+        """Return (public, private_repo) for a report target; (False, None) when it has no row."""
+        async with self.get_connection() as db:
+            async with db.execute(
+                "SELECT COALESCE(public, 0), private_repo FROM report_repos WHERE guild_id = ? AND name = ?",
+                (str(guild_id), name),
+            ) as cur:
+                r = await cur.fetchone()
+        if not r:
+            return (False, None)
+        return (bool(r[0]), str(r[1]) if r[1] else None)
 
     async def is_report_repo_investigable(self, guild_id: int | None, repo: str) -> bool:
         """Whether bot-filed issues for ``repo`` in this guild may be auto-investigated.
@@ -2748,7 +2846,7 @@ class Storage:
                 """SELECT id, guild_id, user_id, channel_id, thread_id, project,
                           category, title, description, fields, attachments,
                           contributors, status, messages_count, last_extraction,
-                          missing_fields, created_at, updated_at
+                          missing_fields, created_at, updated_at, from_thread
                    FROM report_drafts WHERE id = ?""",
                 (draft_id,),
             )
@@ -2774,13 +2872,14 @@ class Storage:
                 "missing_fields": json.loads(row[15]) if row[15] else None,
                 "created_at": row[16],
                 "updated_at": row[17],
+                "from_thread": bool(row[18]),
             }
 
     async def update_report_draft(self, draft_id: int, **kwargs) -> bool:
         """Update a report draft with provided fields.
 
         Supported fields: project, category, title, description, fields,
-                         messages_count, last_extraction, missing_fields, thread_id
+                         messages_count, last_extraction, missing_fields, thread_id, from_thread
 
         The 'fields' parameter is MERGED with existing fields, not replaced.
         A falsy 'fields' value (None or {}) is a no-op: it is dropped so it can
@@ -2818,7 +2917,7 @@ class Storage:
             # Build update query dynamically
             allowed_fields = {
                 "project", "category", "title", "description", "fields",
-                "messages_count", "last_extraction", "missing_fields", "thread_id"
+                "messages_count", "last_extraction", "missing_fields", "thread_id", "from_thread"
             }
             updates = []
             values = []
@@ -2863,7 +2962,7 @@ class Storage:
                     """SELECT id, guild_id, user_id, channel_id, thread_id, project,
                               category, title, description, fields, attachments,
                               contributors, status, messages_count, last_extraction,
-                              missing_fields, created_at, updated_at
+                              missing_fields, created_at, updated_at, from_thread
                        FROM report_drafts
                        WHERE guild_id = ? AND user_id = ? AND status = 'active' AND project = ?
                        ORDER BY updated_at DESC LIMIT 1""",
@@ -2874,7 +2973,7 @@ class Storage:
                     """SELECT id, guild_id, user_id, channel_id, thread_id, project,
                               category, title, description, fields, attachments,
                               contributors, status, messages_count, last_extraction,
-                              missing_fields, created_at, updated_at
+                              missing_fields, created_at, updated_at, from_thread
                        FROM report_drafts
                        WHERE guild_id = ? AND user_id = ? AND status = 'active'
                        ORDER BY updated_at DESC LIMIT 1""",
@@ -2902,6 +3001,7 @@ class Storage:
                 "missing_fields": json.loads(row[15]) if row[15] else None,
                 "created_at": row[16],
                 "updated_at": row[17],
+                "from_thread": bool(row[18]),
             }
 
     async def add_draft_attachment(
@@ -2955,7 +3055,7 @@ class Storage:
                     """SELECT id, guild_id, user_id, channel_id, thread_id, project,
                               category, title, description, fields, attachments,
                               contributors, status, messages_count, last_extraction,
-                              missing_fields, created_at, updated_at
+                              missing_fields, created_at, updated_at, from_thread
                        FROM report_drafts
                        WHERE guild_id = ? AND user_id = ? AND status = ?
                        ORDER BY updated_at DESC LIMIT ?""",
@@ -2966,7 +3066,7 @@ class Storage:
                     """SELECT id, guild_id, user_id, channel_id, thread_id, project,
                               category, title, description, fields, attachments,
                               contributors, status, messages_count, last_extraction,
-                              missing_fields, created_at, updated_at
+                              missing_fields, created_at, updated_at, from_thread
                        FROM report_drafts
                        WHERE guild_id = ? AND user_id = ?
                        ORDER BY updated_at DESC LIMIT ?""",
@@ -2993,6 +3093,7 @@ class Storage:
                     "missing_fields": json.loads(r[15]) if r[15] else None,
                     "created_at": r[16],
                     "updated_at": r[17],
+                    "from_thread": bool(r[18]),
                 }
                 for r in rows
             ]

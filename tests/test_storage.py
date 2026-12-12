@@ -72,3 +72,140 @@ async def test_list_personalities_with_models(tmp_path):
     rows = await store.list_personalities_with_models(guild_id=None)
     assert {r[1] for r in rows} == {"Globalbot"}
 
+
+
+# ---------------------------------------------------------------------------
+# report visibility (public targets, report outcome, draft origin)
+# ---------------------------------------------------------------------------
+
+class TestReportVisibility:
+
+    @pytest.fixture
+    async def storage(self, tmp_path):
+        s = Storage(str(tmp_path / "vis.sqlite3"))
+        await s.init()
+        return s
+
+    @pytest.mark.asyncio
+    async def test_migration_adds_visibility_columns(self, tmp_path):
+        import aiosqlite
+
+        path = str(tmp_path / "old.sqlite3")
+        async with aiosqlite.connect(path) as db:
+            await db.executescript(
+                """
+                CREATE TABLE reports (id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id TEXT,
+                    user_id TEXT NOT NULL, category TEXT NOT NULL, title TEXT NOT NULL,
+                    details TEXT, status TEXT NOT NULL DEFAULT 'open', duplicate_of INTEGER,
+                    github_issue_url TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+                CREATE TABLE report_repos (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    guild_id TEXT NOT NULL, name TEXT NOT NULL, repo TEXT NOT NULL,
+                    categories TEXT NOT NULL, enabled INTEGER DEFAULT 1, created_at TEXT NOT NULL,
+                    investigate INTEGER DEFAULT 1, UNIQUE(guild_id, name));
+                CREATE TABLE report_drafts (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    guild_id TEXT NOT NULL, user_id TEXT NOT NULL, channel_id TEXT, thread_id TEXT,
+                    project TEXT, category TEXT, title TEXT, description TEXT, fields JSON,
+                    attachments JSON DEFAULT '[]', contributors JSON DEFAULT '[]',
+                    status TEXT DEFAULT 'active', messages_count INTEGER DEFAULT 0,
+                    last_extraction JSON, missing_fields JSON,
+                    created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+                INSERT INTO reports(guild_id, user_id, category, title, created_at, updated_at)
+                    VALUES ('1', '2', 'error', 't', 'x', 'x');
+                INSERT INTO report_repos(guild_id, name, repo, categories, created_at)
+                    VALUES ('1', 'CM', 'o/r', '[]', 'x');
+                INSERT INTO report_drafts(guild_id, user_id, created_at, updated_at)
+                    VALUES ('1', '2', 'x', 'x');
+                """
+            )
+            await db.commit()
+        s = Storage(path)
+        await s.init()
+        async with aiosqlite.connect(path) as db:
+            async def cols(table):
+                async with db.execute(f"PRAGMA table_info({table})") as cur:
+                    return {r[1]: r for r in await cur.fetchall()}
+            rr, rp, rd = await cols("report_repos"), await cols("reports"), await cols("report_drafts")
+            assert "public" in rr and "private_repo" in rr
+            assert "visibility" in rp and "visibility_reason" in rp
+            assert "from_thread" in rd
+            async with db.execute("SELECT public, private_repo FROM report_repos") as cur:
+                assert await cur.fetchone() == (0, None)
+            async with db.execute("SELECT visibility, visibility_reason FROM reports") as cur:
+                assert await cur.fetchone() == (None, None)
+            async with db.execute("SELECT from_thread FROM report_drafts") as cur:
+                assert await cur.fetchone() == (0,)
+
+    @pytest.mark.asyncio
+    async def test_migrations_are_idempotent(self, tmp_path):
+        path = str(tmp_path / "twice.sqlite3")
+        await Storage(path).init()
+        await Storage(path).init()
+
+    @pytest.mark.asyncio
+    async def test_repo_visibility_roundtrip(self, storage):
+        await storage.add_report_repo(guild_id=1, name="CM", repo="o/pub", public=True, private_repo="o/priv")
+        assert await storage.get_report_repo_visibility(1, "CM") == (True, "o/priv")
+
+    @pytest.mark.asyncio
+    async def test_repo_visibility_default(self, storage):
+        await storage.add_report_repo(guild_id=1, name="CM", repo="o/r")
+        assert await storage.get_report_repo_visibility(1, "CM") == (False, None)
+        assert await storage.get_report_repo_visibility(1, "missing") == (False, None)
+
+    @pytest.mark.asyncio
+    async def test_repo_visibility_is_guild_scoped(self, storage):
+        await storage.add_report_repo(guild_id=1, name="CM", repo="o/pub", public=True, private_repo="o/priv")
+        assert await storage.get_report_repo_visibility(2, "CM") == (False, None)
+
+    @pytest.mark.asyncio
+    async def test_tuples_stay_five_items(self, storage):
+        await storage.add_report_repo(guild_id=1, name="CM", repo="o/r", public=True)
+        assert len(await storage.get_report_repo(1, "CM")) == 5
+        assert all(len(r) == 5 for r in await storage.list_report_repos(1))
+
+    @pytest.mark.asyncio
+    async def test_update_report_repo_sets_and_clears_private_repo(self, storage):
+        await storage.add_report_repo(guild_id=1, name="CM", repo="o/pub")
+        assert await storage.update_report_repo(1, "CM", public=True, private_repo="o/priv")
+        assert await storage.get_report_repo_visibility(1, "CM") == (True, "o/priv")
+        assert await storage.update_report_repo(1, "CM", clear_private_repo=True)
+        assert await storage.get_report_repo_visibility(1, "CM") == (True, None)
+        assert await storage.update_report_repo(1, "CM", public=False)
+        assert await storage.get_report_repo_visibility(1, "CM") == (False, None)
+
+    @pytest.mark.asyncio
+    async def test_set_report_visibility(self, storage):
+        rid = await storage.create_report(
+            guild_id=1, user_id=2, category="error", title="t", details="d"
+        )
+        await storage.set_report_visibility(rid, "private", "model_flagged")
+        async with storage.get_connection() as db:
+            async with db.execute(
+                "SELECT visibility, visibility_reason FROM reports WHERE id = ?", (rid,)
+            ) as cur:
+                assert await cur.fetchone() == ("private", "model_flagged")
+
+    @pytest.mark.asyncio
+    async def test_list_user_report_issue_urls(self, storage):
+        a = await storage.create_report(guild_id=1, user_id=2, category="error", title="a", details=None)
+        b = await storage.create_report(guild_id=1, user_id=2, category="error", title="b", details=None)
+        await storage.create_report(guild_id=1, user_id=2, category="error", title="no url", details=None)
+        c = await storage.create_report(guild_id=2, user_id=2, category="error", title="other guild", details=None)
+        d = await storage.create_report(guild_id=1, user_id=3, category="error", title="other user", details=None)
+        await storage.update_report_github_url(a, "https://github.com/o/r/issues/1")
+        await storage.update_report_github_url(b, "https://github.com/o/r/issues/2")
+        await storage.update_report_github_url(c, "https://github.com/o/r/issues/3")
+        await storage.update_report_github_url(d, "https://github.com/o/r/issues/4")
+        assert await storage.list_user_report_issue_urls(1, 2) == [
+            "https://github.com/o/r/issues/1",
+            "https://github.com/o/r/issues/2",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_draft_from_thread_flag(self, storage):
+        did = await storage.create_report_draft(guild_id=1, user_id=2)
+        assert (await storage.get_report_draft(did))["from_thread"] is False
+        assert await storage.update_report_draft(did, from_thread=True)
+        assert (await storage.get_report_draft(did))["from_thread"] is True
+        assert (await storage.get_active_draft_for_user(1, 2))["from_thread"] is True
+        assert (await storage.list_user_drafts(1, 2))[0]["from_thread"] is True

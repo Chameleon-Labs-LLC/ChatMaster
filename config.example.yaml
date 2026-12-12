@@ -300,6 +300,18 @@ report_automation:
   # When true, only notify Hermes after the first user message is verified as software-related
   notify_only_verified_software_reports: true
 
+# GitHub issues for /report.
+# public: true means the repo is public, so issues are filed in redacted form;
+# private_repo then receives the full report (owner/repo). public_max_probability
+# is the highest decision-model "sensitive" probability still filed publicly.
+# github_issues:
+#   enabled: false
+#   repo: "your-org/your-repo"
+#   create_for_categories: ["error", "suggestion"]
+#   public: false
+#   private_repo: "your-org/your-private-repo"
+#   public_max_probability: 0.2
+
 # Decision model: asks yes/no questions about a text and returns probabilities.
 # The API key is read only from the environment variable TYPESAFE_API_KEY,
 # never from this file. When enabled, report text is sent to TypeSafe.
