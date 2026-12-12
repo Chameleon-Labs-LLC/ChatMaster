@@ -219,6 +219,14 @@ class GitHubIssuesSettings:
     create_for_categories: list[str]  # e.g. ["error", "suggestion"]
 
 @dataclass
+class DecisionModelSettings:
+    """Settings for the decision model service (yes/no questions about a text)."""
+    enabled: bool
+    provider: str      # "jev"
+    model: str         # default "jev-latest"
+    timeout_s: float   # default 8
+
+@dataclass
 class ReportAutomationSettings:
     """Settings for relaying software report starts to Hermes."""
     enabled: bool
@@ -286,6 +294,7 @@ class AppConfig:
     compliance: ComplianceSettings | None
     chameleon_labs: ChameleonLabsSettings | None
     github_issues: GitHubIssuesSettings | None
+    decision_model: DecisionModelSettings | None
     report_automation: ReportAutomationSettings | None
     feedback: FeedbackSettings | None
     semantic_search: SemanticSearchSettings | None
@@ -389,6 +398,17 @@ class AppConfig:
                 enabled=True,
                 repo=str(gi.get("repo", "")),
                 create_for_categories=gi.get("create_for_categories", ["error"]),
+            )
+
+        # Parse decision model settings if present (API key comes from env only)
+        dm = data.get("decision_model", {})
+        decision_model = None
+        if dm and dm.get("enabled", False):
+            decision_model = DecisionModelSettings(
+                enabled=True,
+                provider=str(dm.get("provider", "jev")),
+                model=str(dm.get("model", "jev-latest")),
+                timeout_s=float(dm.get("timeout_s", 8)),
             )
 
         # Parse report automation settings if present
@@ -566,6 +586,7 @@ class AppConfig:
             compliance=compliance,
             chameleon_labs=chameleon_labs,
             github_issues=github_issues,
+            decision_model=decision_model,
             report_automation=report_automation,
             feedback=feedback,
             semantic_search=semantic_search,

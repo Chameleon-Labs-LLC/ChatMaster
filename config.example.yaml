@@ -300,6 +300,15 @@ report_automation:
   # When true, only notify Hermes after the first user message is verified as software-related
   notify_only_verified_software_reports: true
 
+# Decision model: asks yes/no questions about a text and returns probabilities.
+# The API key is read only from the environment variable TYPESAFE_API_KEY,
+# never from this file. When enabled, report text is sent to TypeSafe.
+# decision_model:
+#   enabled: false
+#   provider: "jev"
+#   model: "jev-latest"
+#   timeout_s: 8
+
 # /feedback → ChameleonLabs VOC pipeline (secret comes from env VOC_INGEST_SECRET)
 feedback:
   enabled: false

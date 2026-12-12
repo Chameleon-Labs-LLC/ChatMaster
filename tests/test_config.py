@@ -288,6 +288,23 @@ def test_feedback_absent_or_disabled_is_none(tmp_path):
     assert AppConfig.load(str(cfg_path)).feedback is None
 
 
+def test_decision_model_absent_is_none(tmp_path):
+    cfg_path = tmp_path / "cfg.yaml"
+    cfg_path.write_text(_MINIMAL, encoding="utf-8")
+    assert AppConfig.load(str(cfg_path)).decision_model is None
+
+
+def test_decision_model_defaults(tmp_path):
+    cfg_path = tmp_path / "cfg.yaml"
+    cfg_path.write_text(_MINIMAL + "\ndecision_model:\n  enabled: true\n", encoding="utf-8")
+    dm = AppConfig.load(str(cfg_path)).decision_model
+    assert dm is not None
+    assert dm.enabled is True
+    assert dm.provider == "jev"
+    assert dm.model == "jev-latest"
+    assert dm.timeout_s == 8
+
+
 def test_feedback_model_defaults_to_registry(tmp_path):
     cfg_path = tmp_path / "cfg.yaml"
     cfg_path.write_text(_MINIMAL, encoding="utf-8")
