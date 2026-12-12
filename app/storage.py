@@ -2153,10 +2153,15 @@ class Storage:
         name: str,
         repo: str,
         categories: list[str] | None = None,
-        public: bool = False,
+        public: bool | None = None,
         private_repo: str | None = None,
     ) -> int:
-        """Add a GitHub repo for /report command in this guild. Returns row id."""
+        """Add a GitHub repo for /report command in this guild. Returns row id.
+
+        On a fresh insert an omitted ``public``/``private_repo`` means not
+        public / no private repo. On conflict an omitted value keeps the stored
+        one, so re-adding a target never silently makes it non-public.
+        """
         import json
         cats = json.dumps(categories or ["error", "suggestion"])
         async with self.get_connection() as db:
@@ -2167,9 +2172,13 @@ class Storage:
                                          public, private_repo)
                 VALUES (?, ?, ?, ?, 1, ?, ?, ?)
                 ON CONFLICT(guild_id, name) DO UPDATE SET repo=excluded.repo, categories=excluded.categories,
-                    public=excluded.public, private_repo=excluded.private_repo
+                    public=COALESCE(?, public), private_repo=COALESCE(?, private_repo)
                 """,
-                (str(guild_id), name, repo, cats, now, 1 if public else 0, private_repo),
+                (
+                    str(guild_id), name, repo, cats, now,
+                    1 if public else 0, private_repo,
+                    None if public is None else (1 if public else 0), private_repo,
+                ),
             )
             await db.commit()
             return int(cur.lastrowid)

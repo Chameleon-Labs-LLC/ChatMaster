@@ -153,6 +153,14 @@ class TestReportVisibility:
         assert await storage.get_report_repo_visibility(1, "missing") == (False, None)
 
     @pytest.mark.asyncio
+    async def test_re_adding_repo_keeps_visibility(self, storage):
+        await storage.add_report_repo(guild_id=1, name="CM", repo="o/pub", public=True, private_repo="o/priv")
+        await storage.add_report_repo(guild_id=1, name="CM", repo="o/pub", categories=["error"])
+        assert await storage.get_report_repo_visibility(1, "CM") == (True, "o/priv")
+        await storage.add_report_repo(guild_id=1, name="CM", repo="o/pub", public=False)
+        assert await storage.get_report_repo_visibility(1, "CM") == (False, "o/priv")
+
+    @pytest.mark.asyncio
     async def test_repo_visibility_is_guild_scoped(self, storage):
         await storage.add_report_repo(guild_id=1, name="CM", repo="o/pub", public=True, private_repo="o/priv")
         assert await storage.get_report_repo_visibility(2, "CM") == (False, None)
