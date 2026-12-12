@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.24.1] - 2026-12-12
+
+- Personality models are limited to OpenAI, Anthropic and Google providers. A model naming any other provider, or containing a URL, is refused.
+- Repository config files (`.chatmaster.yaml`, `.aiignore`) over 64 KiB, or symlinked, are refused.
+
 ## [0.24.0] - 2026-12-11
 
 - Removed the Alert API: the `/alert_api` and `/alert_api_admin` commands and the REST alert server are gone, and the `alert_api` config block is no longer read.
