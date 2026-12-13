@@ -153,6 +153,18 @@ _OWNER_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 CLEAR_PRIVATE_REPO_VALUE = "none"
 
 
+def _bridge_bot_reports_as_itself(interaction: Any) -> bool:
+    """Whether a bot-bridge interaction's reporter is the bot that sent the
+    bridge message (no ``requester_id`` named a person)."""
+    user = getattr(interaction, "user", None)
+    author = getattr(getattr(interaction, "message", None), "author", None)
+    return (
+        user is not None and author is not None
+        and getattr(user, "bot", False) is True
+        and getattr(user, "id", None) == getattr(author, "id", None)
+    )
+
+
 def _public_target_note(private_repo: str | None) -> str:
     """What an admin is told when a report target is public (admins may see the
     private repository's name; reporters never do)."""
@@ -5646,6 +5658,7 @@ class BBSBot(commands.Bot):
             ],
             category="Reports",
             requires_guild=False,
+            bot_bridge_safe=True,
         )
 
         async def _do_report_start(
@@ -20266,6 +20279,13 @@ class BBSBot(commands.Bot):
         when the reporter cancelled or did not answer (``consent_declined``).
         """
         gi = getattr(self.cfg, "github_issues", None)
+        # Through the bot command bridge no button can be pressed, so the
+        # consent message would wait out its timeout. There, an explicit
+        # ``visibility:public`` is the consent, and only from an allowlisted
+        # bot reporting as itself: a bridged report made on behalf of a
+        # person (requester_id) has no one to ask and is filed privately.
+        bridged = bool(getattr(interaction, "_bridge_invocation", False))
+        bridge_consent = bridged and reporter_choice == "public" and _bridge_bot_reports_as_itself(interaction)
         decision = await decide_report_visibility(
             target=target,
             text=text,
@@ -20274,13 +20294,15 @@ class BBSBot(commands.Bot):
             has_attachment=has_attachment,
             from_dm=from_dm,
             from_thread=from_thread,
-            can_ask_consent=interaction is not None,
+            can_ask_consent=interaction is not None and (not bridged or bridge_consent),
             decision_model=self.decision_model,
             max_probability=gi.public_max_probability if gi else 0.2,
         )
         visibility: str | None = decision.visibility
         reason = decision.reason
-        if visibility == "public":
+        if visibility == "public" and bridge_consent:
+            reason = "consented"
+        elif visibility == "public":
             assert interaction is not None  # decide_report_visibility: no_consent
             choice = await self._ask_report_consent(
                 interaction, ref=ref, title=title, category=category, public_body=public_body,

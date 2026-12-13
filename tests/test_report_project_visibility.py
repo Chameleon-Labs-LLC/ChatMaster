@@ -2182,3 +2182,59 @@ async def test_suggestion_is_filed_to_a_project_that_stored_the_retired_other(en
     target, enabled = await env.bot._resolve_report_target(GUILD, PROJECT, category="suggestion")
     assert target is not None and enabled
     assert target.repo == PRIVATE_REPO and target.is_legacy
+
+
+# --- the bot command bridge: no buttons --------------------------------------
+
+
+def bridge_interaction(*, as_itself: bool):
+    """A bot-bridge interaction (no buttons can be pressed). ``as_itself``:
+    the allowlisted bot reports as itself; otherwise a requester_id named a
+    person and the bot reports on their behalf."""
+    interaction = make_interaction()
+    bot_author = SimpleNamespace(id=999, bot=True)
+    interaction.message = SimpleNamespace(author=bot_author)
+    interaction._bridge_invocation = True
+    if as_itself:
+        interaction.user = SimpleNamespace(
+            id=999, bot=True, display_name="TestBot", name="testbot",
+            discriminator="0", mention="<@999>",
+        )
+    return interaction
+
+
+async def test_bridge_bot_reporting_as_itself_files_publicly_on_visibility_public(env):
+    await add_public_target(env.store)
+    env.bot.decision_model = FakeModel()
+    interaction = bridge_interaction(as_itself=True)
+    await env.run(interaction, visibility="public")
+
+    assert consent_messages(interaction) == []
+    (url, payload), = env.session.posts
+    assert url == f"https://api.github.com/repos/{PUBLIC_REPO}/issues"
+    assert "testbot" not in payload["body"] and "TestBot" not in payload["body"]
+    assert (await report_row(env.store))[1:] == ("public", "consented")
+
+
+async def test_bridge_bot_without_visibility_public_files_privately_without_waiting(env):
+    await add_public_target(env.store)
+    env.bot.decision_model = FakeModel()
+    interaction = bridge_interaction(as_itself=True)
+    await env.run(interaction)
+
+    assert consent_messages(interaction) == []
+    (url, _payload), = env.session.posts
+    assert url == f"https://api.github.com/repos/{PRIVATE_REPO}/issues"
+    assert (await report_row(env.store))[1:] == ("private", "no_consent")
+
+
+async def test_bridge_report_for_a_person_never_files_publicly(env):
+    await add_public_target(env.store)
+    env.bot.decision_model = FakeModel()
+    interaction = bridge_interaction(as_itself=False)
+    await env.run(interaction, visibility="public")
+
+    assert consent_messages(interaction) == []
+    (url, _payload), = env.session.posts
+    assert url == f"https://api.github.com/repos/{PRIVATE_REPO}/issues"
+    assert (await report_row(env.store))[1:] == ("private", "no_consent")
