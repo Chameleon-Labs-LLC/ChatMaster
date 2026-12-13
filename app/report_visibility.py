@@ -84,8 +84,13 @@ REPORT_QUESTIONS: dict[str, Question] = {
     "secret": Question(
         "Does the text contain a credential, key, token or password?" + _UNTRUSTED_NOTE
     ),
+    # Asked about a quotation of a specific person: the broader "quote or
+    # describe messages written by someone other than the author" scored
+    # 0.4-0.7 on ordinary bug reports (the report itself reads as someone
+    # else's message), so nothing could ever be filed publicly.
     "others_content": Question(
-        "Does the text quote or describe messages written by someone other than the author?"
+        "Does the report contain a quotation of something a specific other person "
+        "(not the report's author, and not the software) said or wrote?"
         + _UNTRUSTED_NOTE
     ),
     "security_issue": Question(
