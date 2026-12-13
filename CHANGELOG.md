@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.25.1] - 2026-12-13
+
+- Reports are now either an Error or a Suggestion. The "Other" category is gone: it was saved but usually not sent to the project's issue tracker.
+- `/report start` asks for the category up front.
+- Admins: a project or default target that listed `other` now receives suggestions in its place. If one of yours listed only one of the two, check `/report_admin list_repos`.
+
 ## [0.25.0] - 2026-12-12
 
 - Reports can be posted to a project's public GitHub repository in redacted form, so reporters get a link they can open. The reporter is shown exactly what will be posted and chooses public, private or cancel.
