@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.25.2] - 2026-12-13
+
+- Reports to a project that allows public filing can now actually be offered for public posting. Before this fix every one was filed privately.
+- `/report project` can be run through the bot command bridge when the deployment allows it.
+
 ## [0.25.1] - 2026-12-13
 
 - Reports are now either an Error or a Suggestion. The "Other" category is gone: it was saved but usually not sent to the project's issue tracker.
