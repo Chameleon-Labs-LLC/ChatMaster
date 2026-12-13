@@ -484,6 +484,23 @@ async def test_edit_repo_other_fields_do_not_touch_github(env):
     assert await stored(env.store) == (True, PRIVATE_REPO)
 
 
+async def test_other_is_refused_as_a_project_category(env):
+    await env.add(public=True, private_repo=PRIVATE_REPO)
+    interaction = await env.edit(categories="error,other")
+    assert "Invalid categories: other" in text_of(interaction)
+
+
+async def test_a_stored_other_category_is_read_as_suggestion(env):
+    await env.add(public=True, private_repo=PRIVATE_REPO)
+    async with env.store.get_connection() as db:
+        await db.execute("UPDATE report_repos SET categories = ?", ('["error", "other"]',))
+        await db.commit()
+    rows = await env.store.list_report_repos(GUILD)
+    assert rows[0][3] == ["error", "suggestion"]
+    row = await env.store.get_report_repo(GUILD, rows[0][1])
+    assert row[3] == ["error", "suggestion"]
+
+
 # --- startup checks -----------------------------------------------------------
 
 

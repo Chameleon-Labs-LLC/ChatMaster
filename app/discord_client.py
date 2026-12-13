@@ -5629,7 +5629,7 @@ class BBSBot(commands.Bot):
         _add_help(
             name="report",
             description="Report an error or suggest a feature.",
-            long="Submit bug reports, suggestions, or other feedback to admins.",
+            long="Submit bug reports and suggestions to admins.",
             usages=["/report project", "/report start", "/report user"],
             category="Reports",
         )
@@ -21051,7 +21051,7 @@ class BBSBot(commands.Bot):
                         text=screening_text_for_draft(draft),
                         # The one line a public issue would carry, shown as is.
                         title=public_report_title(draft.get("title") or "Untitled Report"),
-                        category=draft.get("category") or "other",
+                        category=report_category(draft.get("category")),
                         public_body=build_public_body_for_draft(report_id=None, draft=draft),
                         extra_labels=None,
                         reporter_choice=None,
@@ -21194,7 +21194,7 @@ class BBSBot(commands.Bot):
             report_id = await self.storage.create_report(
                 guild_id=guild_id,
                 user_id=user.id,
-                category=draft.get("category", "other"),
+                category=report_category(draft.get("category")),
                 title=draft.get("title", "Untitled Report"),
                 details=draft.get("description"),
             )
@@ -21250,7 +21250,7 @@ class BBSBot(commands.Bot):
                 # The title a public issue carries (a private one keeps the
                 # draft's own title, in private_issue_kwargs).
                 title = public_report_title(draft.get("title") or "Untitled Report")
-                category = draft.get("category") or "other"
+                category = report_category(draft.get("category"))
                 if decision is not None and decision[0] == target:
                     _, visibility, reason, probabilities = decision
                 else:
@@ -21290,7 +21290,7 @@ class BBSBot(commands.Bot):
                     private_issue_kwargs=dict(
                         title=draft.get("title", "Untitled Report"),
                         body=body,
-                        category=draft.get("category", "other"),
+                        category=report_category(draft.get("category")),
                         reporter=reporter_full,
                         reporter_display_name=reporter_name,
                         reporter_user_id=user.id,
@@ -21388,7 +21388,7 @@ class BBSBot(commands.Bot):
                     reporter=user,
                     report_id=report_id,
                     # A draft can hold NULL here; the alert needs strings
-                    category=draft.get("category") or "other",
+                    category=report_category(draft.get("category")),
                     title=(draft.get("title") or "Untitled Report")[:200],
                     details=(draft.get("description") or "")[:500],
                     github_url=github_url,
@@ -21426,7 +21426,7 @@ class BBSBot(commands.Bot):
                 channel,
                 user,
                 repo_name=repo_name,
-                category=draft.get("category", "other"),
+                category=report_category(draft.get("category")),
                 title=draft.get("title", "Untitled Report"),
                 report_id=report_id,
                 github_url=github_url,

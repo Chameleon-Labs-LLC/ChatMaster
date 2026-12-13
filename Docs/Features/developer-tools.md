@@ -92,8 +92,7 @@ Create GitHub issues directly from Discord using slash commands or natural conve
 
 **Available categories:**
 - **Error** -- Bugs, crashes, unexpected behavior
-- **Suggestion** -- Feature requests, improvements
-- **Other** -- General feedback
+- **Suggestion** -- Feature requests, improvements, general feedback
 
 #### AI-Powered Reports
 
@@ -120,7 +119,7 @@ for a username that exists, the search returns "No results found" in all channel
 
 For complex issues, start a multi-step guided report:
 ```
-/report start project:ChatMaster category:Error
+/report start category:Error project:ChatMaster
 ```
 The bot asks follow-up questions, lets you attach files at any point, and saves your draft automatically.
 

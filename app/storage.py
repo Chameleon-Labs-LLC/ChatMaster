@@ -45,6 +45,25 @@ _HAS_CONTRIBUTORS_SQL = (
 )
 
 
+def _stored_categories(raw: object) -> list[str]:
+    """A project's stored report categories. The retired "other" is read as
+    "suggestion" (general feedback is filed as one now), so a project that
+    listed it keeps receiving that feedback."""
+    import json
+    try:
+        values = json.loads(raw) if raw else []
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(values, list):
+        return []
+    out: list[str] = []
+    for value in values:
+        key = "suggestion" if value == "other" else value
+        if isinstance(key, str) and key not in out:
+            out.append(key)
+    return out
+
+
 def _stored_public(value: object) -> object:
     """A stored ``public`` flag: 0 or 1 as a bool; any other value unchanged,
     so the caller blocks the target instead of guessing."""
@@ -2308,7 +2327,7 @@ class Storage:
             ) as cur:
                 rows = await cur.fetchall()
         return [
-            (int(r[0]), str(r[1]), str(r[2]), json.loads(r[3]) if r[3] else [], bool(r[4]))
+            (int(r[0]), str(r[1]), str(r[2]), _stored_categories(r[3]), bool(r[4]))
             for r in rows
         ]
 
@@ -2323,7 +2342,7 @@ class Storage:
                 r = await cur.fetchone()
         if not r:
             return None
-        return (int(r[0]), str(r[1]), str(r[2]), json.loads(r[3]) if r[3] else [], bool(r[4]))
+        return (int(r[0]), str(r[1]), str(r[2]), _stored_categories(r[3]), bool(r[4]))
 
     async def update_report_repo(
         self,

@@ -76,8 +76,8 @@ def interview_should_capture(
 
 
 # Category-specific templates defining required and optional fields
-# The categories a report can be given. "other" was one until v0.25.1; its
-# template below stays for reports and drafts saved before then.
+# The categories a report can be given. "other" used to be one; its template
+# below stays for an interview that has no category yet and for saved drafts.
 REPORT_CATEGORIES: tuple[str, ...] = ("error", "suggestion")
 
 
@@ -211,7 +211,7 @@ def get_missing_fields(draft: dict) -> list[str]:
         List of field names that are missing or empty
     """
     missing = []
-    category = draft.get("category", "other")
+    category = draft.get("category") or "other"
     template = CATEGORY_TEMPLATES.get(category, CATEGORY_TEMPLATES["other"])
 
     # Check core fields
@@ -242,7 +242,7 @@ def get_next_prompt(draft: dict) -> str | None:
     Returns:
         Prompt string or None if all required fields are filled
     """
-    category = draft.get("category", "other")
+    category = draft.get("category") or "other"
     template = CATEGORY_TEMPLATES.get(category, CATEGORY_TEMPLATES["other"])
     fields = draft.get("fields", {})
 
@@ -273,7 +273,7 @@ def format_draft_preview(draft: dict, project_name: str | None = None) -> str:
     Returns:
         Formatted preview string
     """
-    category = draft.get("category", "other")
+    category = draft.get("category") or "other"
     template = CATEGORY_TEMPLATES.get(category, CATEGORY_TEMPLATES["other"])
     emoji = template.get("emoji", "📋")
     cat_name = template.get("display_name", category.title())
@@ -327,7 +327,7 @@ def format_draft_for_github(draft: dict, reporter_name: str, reporter_full: str)
     Returns:
         GitHub issue body markdown
     """
-    category = draft.get("category", "other")
+    category = draft.get("category") or "other"
     template = CATEGORY_TEMPLATES.get(category, CATEGORY_TEMPLATES["other"])
 
     description = draft.get("description", "")
@@ -442,7 +442,7 @@ async def extract_from_message(
     Returns:
         Dictionary of extracted fields
     """
-    category = draft.get("category", "other")
+    category = draft.get("category") or "other"
     template = CATEGORY_TEMPLATES.get(category, CATEGORY_TEMPLATES["other"])
 
     # Build list of fields to look for
@@ -500,7 +500,7 @@ async def generate_follow_up(
     Returns:
         Follow-up message string
     """
-    category = draft.get("category", "other")
+    category = draft.get("category") or "other"
     missing = get_missing_fields(draft)
 
     if not missing:

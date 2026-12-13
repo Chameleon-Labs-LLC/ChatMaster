@@ -969,7 +969,7 @@ def build_help_entries() -> tuple[dict, set]:
     _add_help(
         name="report start",
         description="Start an AI-guided report interview.",
-        long="Begin an interactive interview that walks you through creating a detailed report. Optionally specify project and category up front.",
+        long="Begin an interactive interview that walks you through creating a detailed report. Choose the category up front; the project is optional.",
         usages=["/report start category:Error", "/report start category:Suggestion project:ChatMaster"],
         category="Reports",
     )
