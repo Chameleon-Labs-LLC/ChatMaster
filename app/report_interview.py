@@ -88,6 +88,11 @@ def report_category(value: Any) -> str:
     return key if key in REPORT_CATEGORIES else "suggestion"
 
 
+def category_display_name(value: Any) -> str:
+    """The name shown for the category a report is filed under."""
+    return CATEGORY_TEMPLATES[report_category(value)]["display_name"]
+
+
 CATEGORY_TEMPLATES: dict[str, dict[str, Any]] = {
     "error": {
         "display_name": "Bug Report",
@@ -276,7 +281,9 @@ def format_draft_preview(draft: dict, project_name: str | None = None) -> str:
     category = draft.get("category") or "other"
     template = CATEGORY_TEMPLATES.get(category, CATEGORY_TEMPLATES["other"])
     emoji = template.get("emoji", "📋")
-    cat_name = template.get("display_name", category.title())
+    # The label is the category the report is filed under: a draft with no
+    # category, or the retired "other", is filed as a suggestion.
+    cat_name = category_display_name(category)
 
     project = project_name or draft.get("project", "Unknown")
     title = draft.get("title", "(no title)")

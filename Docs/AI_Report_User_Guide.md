@@ -76,8 +76,7 @@ Use `/reports list` to see which projects are configured for your server.
 | Category | When to Use | Keywords That Trigger |
 |----------|-------------|----------------------|
 | **Error** | Bugs, crashes, unexpected behavior | error, bug, crash, fails, broken |
-| **Suggestion** | New features, improvements | suggest, feature, would be nice, add |
-| **Other** | Questions, feedback, misc | (default if unclear) |
+| **Suggestion** | New features, improvements, general feedback | suggest, feature, would be nice, add (default if unclear) |
 
 ## Tips for Better Reports
 

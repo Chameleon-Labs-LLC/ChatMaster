@@ -307,7 +307,7 @@ def test_draft_category_is_whitelisted():
     d = _draft()
     d["category"] = "@everyone evil"
     body = build_public_body_for_draft(report_id=1, draft=d)
-    assert "**Category**: Other" in body and "evil" not in body
+    assert "**Category**: Feature Request" in body and "evil" not in body
     assert "**Category**: Bug Report" in build_public_body_for_draft(report_id=1, draft=_draft())
 
 

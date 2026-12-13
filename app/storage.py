@@ -2436,7 +2436,7 @@ class Storage:
                 rows = await cur.fetchall()
         return [
             (
-                str(r[0]), str(r[1]), bool(r[2]), json.loads(r[3]) if r[3] else [],
+                str(r[0]), str(r[1]), bool(r[2]), _stored_categories(r[3]),
                 _stored_public(r[4]), _stored_private_repo(r[5]),
             )
             for r in rows

@@ -499,6 +499,28 @@ async def test_a_stored_other_category_is_read_as_suggestion(env):
     assert rows[0][3] == ["error", "suggestion"]
     row = await env.store.get_report_repo(GUILD, rows[0][1])
     assert row[3] == ["error", "suggestion"]
+    # The filing path reads its categories from this snapshot.
+    targets = await env.store.list_report_target_rows(GUILD)
+    assert targets[0][3] == ["error", "suggestion"]
+    assert "suggestion" in targets[0][3]
+
+
+def test_config_reads_a_retired_other_category_as_suggestion():
+    from app.config import _report_categories
+
+    assert _report_categories(["error", "other"]) == ["error", "suggestion"]
+    assert _report_categories(["other", "suggestion"]) == ["suggestion"]
+    assert _report_categories("other") == []
+
+
+def test_draft_without_a_category_is_labelled_as_filed():
+    from app.report_interview import format_draft_preview
+    from app.report_visibility import build_public_body_for_draft
+
+    for category in (None, "", "other"):
+        draft = {"title": "T", "description": "D", "category": category, "fields": {}}
+        assert "**Category**: Feature Request" in build_public_body_for_draft(report_id=1, draft=draft)
+        assert "**Category:** Feature Request" in format_draft_preview(draft)
 
 
 # --- startup checks -----------------------------------------------------------
