@@ -16,10 +16,10 @@ For quick, simple reports, see the [AI Report User Guide](AI_Report_User_Guide.m
 
 ### Method 1: Slash Command
 ```
-/report start project:ChatMaster category:Error
+/report start category:Error project:ChatMaster
 ```
 
-Both parameters are optional - the bot will ask if you don't provide them.
+`category` is required (Error or Suggestion). `project` is optional - the bot will ask if you don't provide it.
 
 ### Method 2: Natural Conversation
 If the bot detects you're uncertain or need help, it may offer interview mode:
@@ -177,7 +177,7 @@ The AI automatically describes images for the GitHub issue.
 
 | Command | Description |
 |---------|-------------|
-| `/report start [project] [category]` | Begin a new interview |
+| `/report start <category> [project]` | Begin a new interview |
 | `/report resume` | Continue your active draft |
 | `/report preview` | Show current draft state |
 | `/report pause` | Save draft and pause |
@@ -201,7 +201,7 @@ Don't combine multiple bugs. If you discover a second issue:
 You: Actually that's a separate issue. Let me finish this one first.
      [complete current report]
 
-/report start
+/report start category:Error
 You: Now for the other issue...
 ```
 
@@ -258,7 +258,7 @@ Your draft is preserved. Use `/report resume` to continue.
 
 **Interview Example:**
 ```
-/report start project:ChatMaster category:Error
+/report start category:Error project:ChatMaster
 [multi-message conversation]
 ```
 
@@ -267,7 +267,7 @@ Your draft is preserved. Use `/report resume` to continue.
 ### "No active draft found"
 You don't have an interview in progress. Start one:
 ```
-/report start
+/report start category:Error
 ```
 
 ### Bot doesn't respond to my messages
@@ -290,7 +290,7 @@ You: title: Search fails for special characters
 ### Want to start over
 ```
 /report abandon
-/report start
+/report start category:Error
 ```
 
 ---

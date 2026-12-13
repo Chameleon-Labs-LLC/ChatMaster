@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from typing import Any, Literal, Sequence
 
 from app.decision_model import DecisionModel, Question
-from app.report_interview import CATEGORY_TEMPLATES
+from app.report_interview import CATEGORY_TEMPLATES, category_display_name
 
 logger = logging.getLogger(__name__)
 
@@ -313,10 +313,11 @@ def build_public_body_for_draft(*, report_id: int | None, draft: dict) -> str:
     category = draft.get("category")
     if isinstance(category, str) and category in CATEGORY_TEMPLATES:
         template = CATEGORY_TEMPLATES[category]
-        label = template.get("display_name") or category.capitalize()
     else:
         template = CATEGORY_TEMPLATES["other"]
-        label = "Other"
+    # Filed as a suggestion when the draft has no category or the retired
+    # "other"; the template above still keeps such a draft's own fields.
+    label = category_display_name(category)
     fields = _fields(draft)
     lines = [_header(report_id), "", f"**Category**: {label}", ""]
     description = draft.get("description")

@@ -103,6 +103,8 @@ def _format_attachment_line(filename: str, discord_url: str, s3_uri: str | None)
 
 from app.report_interview import (
     CATEGORY_TEMPLATES,
+    REPORT_CATEGORIES,
+    report_category,
     extract_from_message,
     get_missing_fields,
     get_next_prompt,
@@ -5191,7 +5193,6 @@ class BBSBot(commands.Bot):
             category=[
                 app_commands.Choice(name="Error", value="error"),
                 app_commands.Choice(name="Suggestion", value="suggestion"),
-                app_commands.Choice(name="Other", value="other"),
             ],
             visibility=[
                 app_commands.Choice(name="Public", value="public"),
@@ -5628,7 +5629,7 @@ class BBSBot(commands.Bot):
         _add_help(
             name="report",
             description="Report an error or suggest a feature.",
-            long="Submit bug reports, suggestions, or other feedback to admins.",
+            long="Submit bug reports and suggestions to admins.",
             usages=["/report project", "/report start", "/report user"],
             category="Reports",
         )
@@ -5749,32 +5750,31 @@ class BBSBot(commands.Bot):
         # /report start: begin an AI-guided report interview
         @report_group.command(name="start", description="Start an AI-guided report interview")
         @app_commands.describe(
+            category="Choose a category",
             project="Select which project this report is for (optional)",
-            category="Choose a category (optional)",
         )
         @app_commands.choices(
             category=[
                 app_commands.Choice(name="Error/Bug", value="error"),
                 app_commands.Choice(name="Suggestion/Feature", value="suggestion"),
-                app_commands.Choice(name="Other", value="other"),
             ],
         )
         @app_commands.autocomplete(project=_project_autocomplete)
         async def report_start_cmd(
             interaction: discord.Interaction,
+            category: app_commands.Choice[str],
             project: str | None = None,
-            category: app_commands.Choice[str] | None = None,
         ):
             """Start a multi-message report interview."""
-            await _do_report_start(interaction, project, category.value if category else None)
+            await _do_report_start(interaction, project, category.value)
 
         _add_help(
             name="report start",
             description="Start an AI-guided multi-message report interview.",
             long="Begin an interactive report creation session. The AI will ask you follow-up questions to gather all necessary details for a complete bug report or feature request. You can provide information across multiple messages.",
             usages=[
-                "/report start",
-                "/report start project:ImageAI category:Error/Bug",
+                "/report start category:Error/Bug",
+                "/report start category:Suggestion/Feature project:ImageAI",
             ],
             category="Reports",
             requires_guild=False,
@@ -6185,7 +6185,7 @@ class BBSBot(commands.Bot):
                 channel_id=interaction.channel_id,
                 thread_id=target_thread.id,
                 project=project,
-                category=synthesis.get("category", "other"),
+                category=report_category(synthesis.get("category")),
             )
             # The synthesis summarises other people's messages, so this draft
             # is never filed publicly. Mark it before any thread text is
@@ -7105,7 +7105,7 @@ class BBSBot(commands.Bot):
         @app_commands.describe(
             name="Display name (e.g., 'ImageAI')",
             repo="GitHub owner/repo (e.g., 'lelandg/ImageAI')",
-            categories="Comma-separated categories: error,suggestion,other (default: error,suggestion)",
+            categories="Comma-separated categories: error,suggestion (default: both)",
             public="The repo is public: reports may be posted there in redacted form (needs private_repo)",
             private_repo="Private owner/repo that receives full reports (must be private on GitHub)",
         )
@@ -7129,11 +7129,11 @@ class BBSBot(commands.Bot):
             # Parse categories
             if categories:
                 cat_list = [c.strip().lower() for c in categories.split(",") if c.strip()]
-                valid_cats = {"error", "suggestion", "other"}
+                valid_cats = set(REPORT_CATEGORIES)
                 invalid = [c for c in cat_list if c not in valid_cats]
                 if invalid:
                     await interaction.response.send_message(
-                        _ephemeral_msg(f"Invalid categories: {', '.join(invalid)}. Valid: error, suggestion, other"),
+                        _ephemeral_msg(f"Invalid categories: {', '.join(invalid)}. Valid: error, suggestion"),
                         ephemeral=True
                     )
                     return
@@ -7407,11 +7407,11 @@ class BBSBot(commands.Bot):
             cat_list = None
             if categories:
                 cat_list = [c.strip().lower() for c in categories.split(",") if c.strip()]
-                valid_cats = {"error", "suggestion", "other"}
+                valid_cats = set(REPORT_CATEGORIES)
                 invalid = [c for c in cat_list if c not in valid_cats]
                 if invalid:
                     await interaction.response.send_message(
-                        _ephemeral_msg(f"Invalid categories: {', '.join(invalid)}. Valid: error, suggestion, other"),
+                        _ephemeral_msg(f"Invalid categories: {', '.join(invalid)}. Valid: error, suggestion"),
                         ephemeral=True
                     )
                     return
@@ -7543,7 +7543,7 @@ class BBSBot(commands.Bot):
             usages=[
                 "/report_admin edit_repo name:ImageAI enabled:False",
                 "/report_admin edit_repo name:ImageAI new_name:ImageAI-Pro",
-                "/report_admin edit_repo name:ImageAI categories:error,suggestion,other",
+                "/report_admin edit_repo name:ImageAI categories:error",
                 "/report_admin edit_repo name:ImageAI investigate:False",
                 "/report_admin edit_repo name:MyBot public:True private_repo:your-org/your-bot-private",
                 "/report_admin edit_repo name:MyBot public:False",
@@ -21051,7 +21051,7 @@ class BBSBot(commands.Bot):
                         text=screening_text_for_draft(draft),
                         # The one line a public issue would carry, shown as is.
                         title=public_report_title(draft.get("title") or "Untitled Report"),
-                        category=draft.get("category") or "other",
+                        category=report_category(draft.get("category")),
                         public_body=build_public_body_for_draft(report_id=None, draft=draft),
                         extra_labels=None,
                         reporter_choice=None,
@@ -21194,7 +21194,7 @@ class BBSBot(commands.Bot):
             report_id = await self.storage.create_report(
                 guild_id=guild_id,
                 user_id=user.id,
-                category=draft.get("category", "other"),
+                category=report_category(draft.get("category")),
                 title=draft.get("title", "Untitled Report"),
                 details=draft.get("description"),
             )
@@ -21250,7 +21250,7 @@ class BBSBot(commands.Bot):
                 # The title a public issue carries (a private one keeps the
                 # draft's own title, in private_issue_kwargs).
                 title = public_report_title(draft.get("title") or "Untitled Report")
-                category = draft.get("category") or "other"
+                category = report_category(draft.get("category"))
                 if decision is not None and decision[0] == target:
                     _, visibility, reason, probabilities = decision
                 else:
@@ -21290,7 +21290,7 @@ class BBSBot(commands.Bot):
                     private_issue_kwargs=dict(
                         title=draft.get("title", "Untitled Report"),
                         body=body,
-                        category=draft.get("category", "other"),
+                        category=report_category(draft.get("category")),
                         reporter=reporter_full,
                         reporter_display_name=reporter_name,
                         reporter_user_id=user.id,
@@ -21388,7 +21388,7 @@ class BBSBot(commands.Bot):
                     reporter=user,
                     report_id=report_id,
                     # A draft can hold NULL here; the alert needs strings
-                    category=draft.get("category") or "other",
+                    category=report_category(draft.get("category")),
                     title=(draft.get("title") or "Untitled Report")[:200],
                     details=(draft.get("description") or "")[:500],
                     github_url=github_url,
@@ -21426,7 +21426,7 @@ class BBSBot(commands.Bot):
                 channel,
                 user,
                 repo_name=repo_name,
-                category=draft.get("category", "other"),
+                category=report_category(draft.get("category")),
                 title=draft.get("title", "Untitled Report"),
                 report_id=report_id,
                 github_url=github_url,
@@ -24330,7 +24330,7 @@ class BBSBot(commands.Bot):
                                     try:
                                         report_req = ReportCreationRequest(
                                             project=tool_data.get("project", ""),
-                                            category=tool_data.get("category", "other"),
+                                            category=tool_data.get("category", ""),
                                             title=tool_data.get("title", ""),
                                             details=tool_data.get("details", "")
                                         )

@@ -58,7 +58,7 @@ description: When I search for a username that exists, the search returns
 Keywords recognized:
 - `title:` - Everything after becomes the title
 - `description:` or `desc:` - Everything after becomes the details
-- `category:` - Specify error, suggestion, or other
+- `category:` - Specify error or suggestion
 
 ## Available Projects
 
@@ -76,8 +76,7 @@ Use `/reports list` to see which projects are configured for your server.
 | Category | When to Use | Keywords That Trigger |
 |----------|-------------|----------------------|
 | **Error** | Bugs, crashes, unexpected behavior | error, bug, crash, fails, broken |
-| **Suggestion** | New features, improvements | suggest, feature, would be nice, add |
-| **Other** | Questions, feedback, misc | (default if unclear) |
+| **Suggestion** | New features, improvements, general feedback | suggest, feature, would be nice, add (default if unclear) |
 
 ## Tips for Better Reports
 
@@ -181,7 +180,7 @@ Try being more explicit:
 For complex issues or when you're not sure how to describe a problem, use the **Report Interview** feature:
 
 ```
-/report start project:ChatMaster category:Error
+/report start category:Error project:ChatMaster
 ```
 
 This starts a multi-message conversation where the bot:

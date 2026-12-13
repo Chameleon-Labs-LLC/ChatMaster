@@ -478,10 +478,49 @@ async def test_rollback_command_points_target_at_its_private_repo_in_one_step(en
 async def test_edit_repo_other_fields_do_not_touch_github(env):
     await env.add(public=True, private_repo=PRIVATE_REPO)
     env.gh.gets.clear()
-    interaction = await env.edit(categories="error,other")
+    interaction = await env.edit(categories="error")
     assert "Updated repo" in text_of(interaction)
     assert env.gh.gets == []
     assert await stored(env.store) == (True, PRIVATE_REPO)
+
+
+async def test_other_is_refused_as_a_project_category(env):
+    await env.add(public=True, private_repo=PRIVATE_REPO)
+    interaction = await env.edit(categories="error,other")
+    assert "Invalid categories: other" in text_of(interaction)
+
+
+async def test_a_stored_other_category_is_read_as_suggestion(env):
+    await env.add(public=True, private_repo=PRIVATE_REPO)
+    async with env.store.get_connection() as db:
+        await db.execute("UPDATE report_repos SET categories = ?", ('["error", "other"]',))
+        await db.commit()
+    rows = await env.store.list_report_repos(GUILD)
+    assert rows[0][3] == ["error", "suggestion"]
+    row = await env.store.get_report_repo(GUILD, rows[0][1])
+    assert row[3] == ["error", "suggestion"]
+    # The filing path reads its categories from this snapshot.
+    targets = await env.store.list_report_target_rows(GUILD)
+    assert targets[0][3] == ["error", "suggestion"]
+    assert "suggestion" in targets[0][3]
+
+
+def test_config_reads_a_retired_other_category_as_suggestion():
+    from app.config import _report_categories
+
+    assert _report_categories(["error", "other"]) == ["error", "suggestion"]
+    assert _report_categories(["other", "suggestion"]) == ["suggestion"]
+    assert _report_categories("other") == []
+
+
+def test_draft_without_a_category_is_labelled_as_filed():
+    from app.report_interview import format_draft_preview
+    from app.report_visibility import build_public_body_for_draft
+
+    for category in (None, "", "other"):
+        draft = {"title": "T", "description": "D", "category": category, "fields": {}}
+        assert "**Category**: Feature Request" in build_public_body_for_draft(report_id=1, draft=draft)
+        assert "**Category:** Feature Request" in format_draft_preview(draft)
 
 
 # --- startup checks -----------------------------------------------------------
@@ -916,7 +955,7 @@ async def test_new_plain_row_is_not_checked_on_github(env):
 async def test_plain_row_editing_categories_is_not_checked(env):
     await env.add()
     env.gh.gets.clear()
-    interaction = await env.edit(categories="error,other")
+    interaction = await env.edit(categories="error")
     assert "Updated repo" in text_of(interaction)
     assert env.gh.gets == []
 
@@ -985,7 +1024,7 @@ async def test_edit_warns_when_stored_public_flag_is_invalid(env, caplog):
     await env.add(private_repo=PRIVATE_REPO)
     await _set_raw_public(env.store, "yes")
     with caplog.at_level(logging.WARNING):
-        interaction = await env.edit(categories="error,other")
+        interaction = await env.edit(categories="error")
     text = text_of(interaction)
     assert "Updated repo" in text and "not valid" in text
     assert "full reports go" not in text  # never the public-target note

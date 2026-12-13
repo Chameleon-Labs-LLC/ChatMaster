@@ -318,7 +318,7 @@ def report_context(repo_names: str, create_report: bool) -> str:
         + PROJECT_ALIASES_TEXT.replace("use the full project name.", "use the full project name in the tool call.")
         + "If the user says something like 'create a report', 'report a bug', 'I found an issue', "
         "'suggest a feature', etc., gather the required info (project, category, title, details) "
-        "through conversation, then use the create_report tool. Categories are: error, suggestion, other. "
+        "through conversation, then use the create_report tool. Categories are: error, suggestion (general feedback is a suggestion). "
         "QUICK REPORTS: For faster reporting, users can include 'quick' in their message with all info "
         "(e.g., 'quick error for CM. Title here. Details here.') to skip confirmation. "
         "Users can use keywords 'title:' and 'desc:' (or 'description:') for exact wording "

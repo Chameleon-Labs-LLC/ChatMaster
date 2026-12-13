@@ -699,7 +699,7 @@ class TestCreateReportTool:
         assert isinstance(result.deferred_action, ReportCreationRequest)
 
     @pytest.mark.asyncio
-    async def test_create_report_invalid_category_defaults_to_other(self):
+    async def test_create_report_invalid_category_defaults_to_suggestion(self):
         from app.tools import ReportCreationRequest, get_pipeline_registry
 
         reg = get_pipeline_registry()
@@ -716,7 +716,7 @@ class TestCreateReportTool:
         )
         assert result.status == "success"
         assert isinstance(result.deferred_action, ReportCreationRequest)
-        assert result.deferred_action.category == "other"
+        assert result.deferred_action.category == "suggestion"
 
     @pytest.mark.asyncio
     async def test_create_report_truncates_title_and_details(self):

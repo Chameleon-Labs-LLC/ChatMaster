@@ -76,6 +76,23 @@ def interview_should_capture(
 
 
 # Category-specific templates defining required and optional fields
+# The categories a report can be given. "other" used to be one; its template
+# below stays for an interview that has no category yet and for saved drafts.
+REPORT_CATEGORIES: tuple[str, ...] = ("error", "suggestion")
+
+
+def report_category(value: Any) -> str:
+    """``value`` as a report category. Anything that is not one, including the
+    retired "other", becomes "suggestion": general feedback is filed as one."""
+    key = str(value or "").strip().lower()
+    return key if key in REPORT_CATEGORIES else "suggestion"
+
+
+def category_display_name(value: Any) -> str:
+    """The name shown for the category a report is filed under."""
+    return CATEGORY_TEMPLATES[report_category(value)]["display_name"]
+
+
 CATEGORY_TEMPLATES: dict[str, dict[str, Any]] = {
     "error": {
         "display_name": "Bug Report",
@@ -199,7 +216,7 @@ def get_missing_fields(draft: dict) -> list[str]:
         List of field names that are missing or empty
     """
     missing = []
-    category = draft.get("category", "other")
+    category = draft.get("category") or "other"
     template = CATEGORY_TEMPLATES.get(category, CATEGORY_TEMPLATES["other"])
 
     # Check core fields
@@ -230,7 +247,7 @@ def get_next_prompt(draft: dict) -> str | None:
     Returns:
         Prompt string or None if all required fields are filled
     """
-    category = draft.get("category", "other")
+    category = draft.get("category") or "other"
     template = CATEGORY_TEMPLATES.get(category, CATEGORY_TEMPLATES["other"])
     fields = draft.get("fields", {})
 
@@ -261,10 +278,12 @@ def format_draft_preview(draft: dict, project_name: str | None = None) -> str:
     Returns:
         Formatted preview string
     """
-    category = draft.get("category", "other")
+    category = draft.get("category") or "other"
     template = CATEGORY_TEMPLATES.get(category, CATEGORY_TEMPLATES["other"])
     emoji = template.get("emoji", "📋")
-    cat_name = template.get("display_name", category.title())
+    # The label is the category the report is filed under: a draft with no
+    # category, or the retired "other", is filed as a suggestion.
+    cat_name = category_display_name(category)
 
     project = project_name or draft.get("project", "Unknown")
     title = draft.get("title", "(no title)")
@@ -315,7 +334,7 @@ def format_draft_for_github(draft: dict, reporter_name: str, reporter_full: str)
     Returns:
         GitHub issue body markdown
     """
-    category = draft.get("category", "other")
+    category = draft.get("category") or "other"
     template = CATEGORY_TEMPLATES.get(category, CATEGORY_TEMPLATES["other"])
 
     description = draft.get("description", "")
@@ -430,7 +449,7 @@ async def extract_from_message(
     Returns:
         Dictionary of extracted fields
     """
-    category = draft.get("category", "other")
+    category = draft.get("category") or "other"
     template = CATEGORY_TEMPLATES.get(category, CATEGORY_TEMPLATES["other"])
 
     # Build list of fields to look for
@@ -488,7 +507,7 @@ async def generate_follow_up(
     Returns:
         Follow-up message string
     """
-    category = draft.get("category", "other")
+    category = draft.get("category") or "other"
     missing = get_missing_fields(draft)
 
     if not missing:
@@ -534,7 +553,7 @@ Return a JSON object with:
 {{
   "title": "Short title summarizing the issue/request",
   "description": "Synthesized description of what's being discussed",
-  "category": "error" or "suggestion" or "other",
+  "category": "error" or "suggestion",
   "fields": {{
     // Relevant structured fields based on category
   }},
@@ -593,7 +612,7 @@ async def synthesize_thread(
         return {
             "title": "Thread Discussion",
             "description": "Failed to synthesize thread",
-            "category": "other",
+            "category": "suggestion",
             "fields": {},
             "contributors": [],
         }

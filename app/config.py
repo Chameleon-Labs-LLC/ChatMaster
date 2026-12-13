@@ -2,10 +2,24 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
 import logging
+from typing import Any
 import math
 import os, yaml
 
 from app.model_registry import resolve
+
+
+def _report_categories(value: Any) -> list[str]:
+    """``create_for_categories`` as a list. The retired "other" is read as
+    "suggestion" (general feedback is filed as one now), as project rows are."""
+    if not isinstance(value, (list, tuple)):
+        return []
+    out: list[str] = []
+    for item in value:
+        key = "suggestion" if item == "other" else item
+        if isinstance(key, str) and key not in out:
+            out.append(key)
+    return out
 
 
 def _probability_or_nan(value: object) -> float:
@@ -469,7 +483,7 @@ class AppConfig:
             github_issues = GitHubIssuesSettings(
                 enabled=True,
                 repo=str(gi.get("repo", "")),
-                create_for_categories=gi.get("create_for_categories", ["error"]),
+                create_for_categories=_report_categories(gi.get("create_for_categories", ["error"])),
                 public=public,
                 private_repo=private_repo,
                 public_max_probability=_probability_or_nan(gi.get("public_max_probability", 0.2)),

@@ -89,7 +89,7 @@ async def test_null_title_and_category_still_alert(monkeypatch):
     draft = _draft() | {"title": None, "category": None}
     await BBSBot._submit_interview_draft(bot, draft, _reporter())
     kw = bot._notify_admins_mods_report.await_args.kwargs
-    assert kw["title"] == "Untitled Report" and kw["category"] == "other"
+    assert kw["title"] == "Untitled Report" and kw["category"] == "suggestion"
 
 
 async def test_only_owner_can_submit(monkeypatch):
