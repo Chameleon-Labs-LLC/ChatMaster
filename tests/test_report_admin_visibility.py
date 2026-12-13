@@ -478,7 +478,7 @@ async def test_rollback_command_points_target_at_its_private_repo_in_one_step(en
 async def test_edit_repo_other_fields_do_not_touch_github(env):
     await env.add(public=True, private_repo=PRIVATE_REPO)
     env.gh.gets.clear()
-    interaction = await env.edit(categories="error,other")
+    interaction = await env.edit(categories="error")
     assert "Updated repo" in text_of(interaction)
     assert env.gh.gets == []
     assert await stored(env.store) == (True, PRIVATE_REPO)
@@ -916,7 +916,7 @@ async def test_new_plain_row_is_not_checked_on_github(env):
 async def test_plain_row_editing_categories_is_not_checked(env):
     await env.add()
     env.gh.gets.clear()
-    interaction = await env.edit(categories="error,other")
+    interaction = await env.edit(categories="error")
     assert "Updated repo" in text_of(interaction)
     assert env.gh.gets == []
 
@@ -985,7 +985,7 @@ async def test_edit_warns_when_stored_public_flag_is_invalid(env, caplog):
     await env.add(private_repo=PRIVATE_REPO)
     await _set_raw_public(env.store, "yes")
     with caplog.at_level(logging.WARNING):
-        interaction = await env.edit(categories="error,other")
+        interaction = await env.edit(categories="error")
     text = text_of(interaction)
     assert "Updated repo" in text and "not valid" in text
     assert "full reports go" not in text  # never the public-target note

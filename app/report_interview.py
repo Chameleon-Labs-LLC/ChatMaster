@@ -76,6 +76,18 @@ def interview_should_capture(
 
 
 # Category-specific templates defining required and optional fields
+# The categories a report can be given. "other" was one until v0.25.1; its
+# template below stays for reports and drafts saved before then.
+REPORT_CATEGORIES: tuple[str, ...] = ("error", "suggestion")
+
+
+def report_category(value: Any) -> str:
+    """``value`` as a report category. Anything that is not one, including the
+    retired "other", becomes "suggestion": general feedback is filed as one."""
+    key = str(value or "").strip().lower()
+    return key if key in REPORT_CATEGORIES else "suggestion"
+
+
 CATEGORY_TEMPLATES: dict[str, dict[str, Any]] = {
     "error": {
         "display_name": "Bug Report",
@@ -534,7 +546,7 @@ Return a JSON object with:
 {{
   "title": "Short title summarizing the issue/request",
   "description": "Synthesized description of what's being discussed",
-  "category": "error" or "suggestion" or "other",
+  "category": "error" or "suggestion",
   "fields": {{
     // Relevant structured fields based on category
   }},
@@ -593,7 +605,7 @@ async def synthesize_thread(
         return {
             "title": "Thread Discussion",
             "description": "Failed to synthesize thread",
-            "category": "other",
+            "category": "suggestion",
             "fields": {},
             "contributors": [],
         }

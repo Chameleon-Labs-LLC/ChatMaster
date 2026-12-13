@@ -23,7 +23,7 @@ The fastest way to file a report is with the `/report project` command. Fill in 
 | Parameter | Required | Description |
 |-----------|----------|-------------|
 | `project` | Yes | The project this report is about (autocomplete shows available options) |
-| `category` | Yes | Error, Suggestion, or Other |
+| `category` | Yes | Error or Suggestion |
 | `title` | Yes | A short summary of the issue |
 | `details` | Yes | A full description of what happened |
 | `screenshot` | No | Attach a screenshot (PNG, JPEG, GIF, or WebP, up to 10MB) |
@@ -76,13 +76,13 @@ For complex issues or when you are not sure how to describe a problem, the **Rep
 #### Starting an Interview
 
 ```
-/report start
+/report start category:Error
 ```
 
-Both parameters below are optional. If you leave them out, the bot asks you:
+`category` is required (Error or Suggestion). `project` is optional; if you leave it out, the bot asks you:
 
 ```
-/report start project:ChatMaster category:Error
+/report start category:Error project:ChatMaster
 ```
 
 #### How It Works
@@ -96,7 +96,7 @@ Both parameters below are optional. If you leave them out, the bot asks you:
 **Example conversation:**
 
 ```
-You:  /report start project:ChatMaster category:Error
+You:  /report start category:Error project:ChatMaster
 
 Bot:  Starting Report Interview
       Project: ChatMaster

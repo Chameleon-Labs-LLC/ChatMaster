@@ -262,8 +262,6 @@ def detect_complete_report(content: str) -> dict | None:
         category = "error"
     elif any(kw in text_lower for kw in ["suggest", "suggestion", "feature", "enhancement", "would be nice", "could you add"]):
         category = "suggestion"
-    elif "other" in text_lower or "report" in text_lower:
-        category = "other"
 
     if not category:
         return None

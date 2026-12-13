@@ -18,6 +18,8 @@ from app.retrieval_service import RetrievalService, RetrievalContext, SearchResu
 from app.time_utils import parse_stored_timestamp, utcnow
 from app.tool_pipeline import ToolContext, ToolRegistry, ToolResult
 
+from app.report_interview import report_category
+
 log = logging.getLogger("llm.tools")
 
 # SQLite path used by tool handlers; set from the app config at bot startup so
@@ -174,14 +176,11 @@ class ReportCreationRequest:
     def __init__(self, project: str, category: str, title: str, details: str,
                  extra_labels: list[str] | None = None):
         self.project = project  # Project/repo display name (e.g., "ImageAI", "ChatMaster")
-        self.category = category.lower()  # "error", "suggestion", or "other"
+        # "error" or "suggestion"; anything else becomes "suggestion".
+        self.category = report_category(category)
         self.title = title[:200]  # Truncate to 200 chars
         self.details = details[:3000]  # Truncate to 3000 chars
         self.extra_labels = extra_labels  # Optional user-selected labels (e.g., priority)
-
-        # Validate category
-        if self.category not in ("error", "suggestion", "other"):
-            self.category = "other"
 
 
 async def web_search(query: str, max_results: int = 3) -> List[str]:
@@ -1938,10 +1937,10 @@ def get_pipeline_registry() -> ToolRegistry:
                 },
                 "category": {
                     "type": "string",
-                    "enum": ["error", "suggestion", "other"],
+                    "enum": ["error", "suggestion"],
                     "description": (
                         "Type of report: 'error' for bugs/issues, "
-                        "'suggestion' for feature requests, 'other' for general feedback."
+                        "'suggestion' for feature requests and general feedback."
                     ),
                 },
                 "title": {
@@ -2597,7 +2596,7 @@ async def execute_tool(
     elif tool_name == "create_report":
         # Create a report/issue for a project
         project = tool_args.get("project", "").strip()
-        category = tool_args.get("category", "other").lower().strip()
+        category = report_category(tool_args.get("category"))
         title = tool_args.get("title", "").strip()
         details = tool_args.get("details", "").strip()
 

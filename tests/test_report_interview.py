@@ -125,3 +125,20 @@ def test_format_draft_for_github_includes_reporter():
     assert "Alice" in body
     assert "alice#1234" in body
     assert "Step 1" in body
+
+
+def test_other_is_no_longer_a_report_category():
+    from app.report_interview import REPORT_CATEGORIES, report_category
+    from app.tools import ReportCreationRequest
+
+    assert REPORT_CATEGORIES == ("error", "suggestion")
+    assert report_category("Error ") == "error"
+    for retired in ("other", "", None, "question"):
+        assert report_category(retired) == "suggestion"
+    assert ReportCreationRequest("P", "other", "t", "d").category == "suggestion"
+
+
+def test_report_text_with_no_error_or_suggestion_word_has_no_category():
+    from app.message_intent import detect_complete_report
+
+    assert detect_complete_report("quick report for ChatMaster: other thoughts on the menu") is None

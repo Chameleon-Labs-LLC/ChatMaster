@@ -1876,7 +1876,7 @@ async def test_filing_that_got_its_url_keeps_it_past_the_time_limit(env):
     try:
         await milestone(bookkeeping, filing, what="the bookkeeping after the POST")
         # The lock is free: an admin write lands while the bookkeeping waits.
-        admin_reply = await asyncio.wait_for(edit(categories="error,other"), DEADLINE)
+        admin_reply = await asyncio.wait_for(edit(categories="error"), DEADLINE)
         assert "Updated repo" in admin_reply.sent[0]
         # The time limit runs out now, after GitHub answered: nothing changes.
         env.monkeypatch.setattr(dc, "_REPORT_FILING_LOCK_TIMEOUT", 0)
