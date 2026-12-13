@@ -1682,11 +1682,22 @@ class BBSBot(commands.Bot):
             bot=False,
             name=str(requester_id),
             display_name=str(requester_id),
+            discriminator="0",
             mention=f"<@{requester_id}>",
             guild_permissions=SimpleNamespace(administrator=False, manage_roles=False, manage_channels=False),
         )
 
     def _coerce_bridge_parameter_value(self, param: app_commands.Parameter, raw_value: str):
+        # A parameter with choices takes an app_commands.Choice (discord.py
+        # converts only real interactions), matched by value or name.
+        choices = list(getattr(param, "choices", None) or [])
+        if choices:
+            wanted = str(raw_value).strip().lower()
+            for choice in choices:
+                if wanted in (str(choice.value).strip().lower(), str(choice.name).strip().lower()):
+                    return choice
+            options = ", ".join(str(c.value) for c in choices)
+            raise ValueError(f"Invalid value for '{param.name}': {raw_value}. Use one of: {options}")
         option_type = getattr(param, "type", None)
         if option_type == discord.AppCommandOptionType.string:
             return str(raw_value)
@@ -5401,7 +5412,11 @@ class BBSBot(commands.Bot):
                     self.result = (comment_val, rid)
                     self.stop()
 
-            # Skip the similar reports UI if no matches - go straight to creating
+            # Skip the similar reports UI if no matches - go straight to creating.
+            # Through the bot command bridge nothing can be picked, so a
+            # bridged report is always filed as a new one.
+            if getattr(interaction, "_bridge_invocation", False):
+                matches = []
             view: _PickView | None = None
             if matches:
                 emb = discord.Embed(title="Similar reports", color=discord.Color.blurple())
