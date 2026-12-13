@@ -2168,3 +2168,17 @@ async def test_public_filing_answered_5xx_is_uncertain(env):
     text = reply(interaction)
     assert "may or may not have reached GitHub" in text
     assert f"<@{USER_ID}>" not in note(interaction)
+
+
+async def test_suggestion_is_filed_to_a_project_that_stored_the_retired_other(env):
+    """A project saved with ["error", "other"] takes a suggestion itself.
+    There is no config fallback here (``github_issues`` is None), so a
+    project that refused the category would give no target at all."""
+    await env.store.add_report_repo(guild_id=GUILD, name=PROJECT, repo=PRIVATE_REPO)
+    async with env.store.get_connection() as db:
+        await db.execute("UPDATE report_repos SET categories = ?", ('["error", "other"]',))
+        await db.commit()
+    assert env.bot.cfg.github_issues is None
+    target, enabled = await env.bot._resolve_report_target(GUILD, PROJECT, category="suggestion")
+    assert target is not None and enabled
+    assert target.repo == PRIVATE_REPO and target.is_legacy
