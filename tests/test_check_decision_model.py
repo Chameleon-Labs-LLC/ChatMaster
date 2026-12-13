@@ -41,3 +41,17 @@ def test_check_passes_when_only_quotes_are_flagged(monkeypatch):
     mod = _load()
     model = _Model(lambda state: 0.95 if "Alice wrote" in state else 0.05)
     assert _run(mod, monkeypatch, model) == 0
+
+
+def test_check_fails_when_quotes_are_not_flagged(monkeypatch):
+    mod = _load()
+    assert _run(mod, monkeypatch, _Model(lambda state: 0.05)) == 1
+
+
+def test_check_fails_when_the_model_errors(monkeypatch):
+    class _Broken:
+        async def decide(self, state, questions):
+            raise RuntimeError("down")
+
+    mod = _load()
+    assert _run(mod, monkeypatch, _Broken()) == 1
