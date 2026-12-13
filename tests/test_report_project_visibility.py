@@ -253,7 +253,7 @@ async def env(tmp_path, monkeypatch):
             kwargs["visibility"] = app_commands.Choice(name=visibility.capitalize(), value=visibility)
         await cmd.callback(interaction, **kwargs)
 
-    yield SimpleNamespace(bot=bot, store=store, session=session, run=run, monkeypatch=monkeypatch)
+    yield SimpleNamespace(bot=bot, store=store, session=session, run=run, monkeypatch=monkeypatch, cmd=cmd)
     for name in ("_notify_admins_mods_report", "fetch_user"):
         bot.__dict__.pop(name, None)
     await store.close_all_connections()
@@ -2182,3 +2182,86 @@ async def test_suggestion_is_filed_to_a_project_that_stored_the_retired_other(en
     target, enabled = await env.bot._resolve_report_target(GUILD, PROJECT, category="suggestion")
     assert target is not None and enabled
     assert target.repo == PRIVATE_REPO and target.is_legacy
+
+
+# --- the bot command bridge: no buttons --------------------------------------
+
+
+def bridge_interaction(*, as_itself: bool):
+    """A bot-bridge interaction (no buttons can be pressed). ``as_itself``:
+    the allowlisted bot reports as itself; otherwise a requester_id named a
+    person and the bot reports on their behalf."""
+    interaction = make_interaction()
+    bot_author = SimpleNamespace(id=999, bot=True)
+    interaction.message = SimpleNamespace(author=bot_author)
+    interaction._bridge_invocation = True
+    if as_itself:
+        interaction.user = SimpleNamespace(
+            id=999, bot=True, display_name="TestBot", name="testbot",
+            discriminator="0", mention="<@999>",
+        )
+    return interaction
+
+
+async def test_bridge_bot_reporting_as_itself_files_publicly_on_visibility_public(env):
+    await add_public_target(env.store)
+    env.bot.decision_model = FakeModel()
+    interaction = bridge_interaction(as_itself=True)
+    await env.run(interaction, visibility="public")
+
+    assert consent_messages(interaction) == []
+    (url, payload), = env.session.posts
+    assert url == f"https://api.github.com/repos/{PUBLIC_REPO}/issues"
+    assert "testbot" not in payload["body"] and "TestBot" not in payload["body"]
+    assert (await report_row(env.store))[1:] == ("public", "consented")
+
+
+async def test_bridge_bot_without_visibility_public_files_privately_without_waiting(env):
+    await add_public_target(env.store)
+    env.bot.decision_model = FakeModel()
+    interaction = bridge_interaction(as_itself=True)
+    await env.run(interaction)
+
+    assert consent_messages(interaction) == []
+    (url, _payload), = env.session.posts
+    assert url == f"https://api.github.com/repos/{PRIVATE_REPO}/issues"
+    assert (await report_row(env.store))[1:] == ("private", "no_consent")
+
+
+async def test_bridge_report_for_a_person_never_files_publicly(env):
+    await add_public_target(env.store)
+    env.bot.decision_model = FakeModel()
+    interaction = bridge_interaction(as_itself=False)
+    await env.run(interaction, visibility="public")
+
+    assert consent_messages(interaction) == []
+    (url, _payload), = env.session.posts
+    assert url == f"https://api.github.com/repos/{PRIVATE_REPO}/issues"
+    assert (await report_row(env.store))[1:] == ("private", "no_consent")
+
+
+async def test_bridge_arguments_become_choices_and_a_similar_report_does_not_block(env):
+    """The bridge passes text; the command's Choice parameters get Choices.
+    A similar existing report would open a picker nobody can press, so a
+    bridged report is filed as a new one."""
+    await add_public_target(env.store, categories=("error", "suggestion"))
+    await env.store.create_report(guild_id=GUILD, user_id=1, category="suggestion", title=TITLE, details=DETAILS)
+    env.bot.decision_model = FakeModel()
+    cmd = env.cmd
+    kwargs = env.bot._build_bridge_command_kwargs(
+        cmd,
+        named_args={"project": PROJECT, "category": "Suggestion", "title": TITLE,
+                    "details": DETAILS, "visibility": "public"},
+        positional_args=[],
+    )
+    assert kwargs["category"].value == "suggestion" and kwargs["visibility"].value == "public"
+    with pytest.raises(ValueError, match="Use one of"):
+        env.bot._build_bridge_command_kwargs(
+            cmd, named_args={"project": PROJECT, "category": "other", "title": "t"}, positional_args=[],
+        )
+    interaction = bridge_interaction(as_itself=True)
+    await cmd.callback(interaction, **kwargs)
+
+    (url, _payload), = env.session.posts
+    assert url == f"https://api.github.com/repos/{PUBLIC_REPO}/issues"
+    assert (await report_row(env.store, report_id=2))[1:] == ("public", "consented")
