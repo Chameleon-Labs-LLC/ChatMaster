@@ -6236,7 +6236,8 @@ class BBSBot(commands.Bot):
                 description=synthesis.get("description"),
                 fields=synthesis.get("fields", {}),
             ):
-                await self.storage.delete_report_draft(draft_id)
+                # The draft is not deleted here: a write is refused only when
+                # something else (a Submit) holds the draft, and it is empty.
                 await interaction.followup.send(
                     "The draft could not be prepared from that thread. Please try again.",
                     ephemeral=True,
@@ -21448,6 +21449,16 @@ class BBSBot(commands.Bot):
                         )
                     else:
                         await asyncio.sleep(0.5 * (attempt + 1))
+            if released:
+                # Handed back only if it is active again: a draft abandoned
+                # because its owner opened another one cannot be retried, so
+                # its report row is kept. Unknown counts as not handed back.
+                try:
+                    current = await self.storage.get_report_draft(draft["id"])
+                    released = isinstance(current, dict) and current.get("status") == "active"
+                except Exception:
+                    released = False
+                    log.exception("Could not re-read draft %s after releasing it", draft["id"])
             if released and report_id is not None and not github_url and not uncertain:
                 # Nothing reached GitHub and the draft went back to its owner:
                 # the row made for this attempt would otherwise stay beside

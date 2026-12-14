@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.26.5] - 2026-12-14
 
 - When GitHub confirms a report's issue was created but its reply with the link cannot be read, the user is now told the issue exists and not to submit again. It used to be reported as uncertain (#15).
-- An interview report whose submit stops before anything is sent to GitHub no longer leaves a report row behind, so a retry leaves one row, not two (#17). The row is kept when someone else has already supported or commented on it.
+- An interview report whose submit stops before anything is sent to GitHub no longer leaves a report row behind, so a retry leaves one row, not two (#17). The row is kept when it has a comment or someone else's support.
 - A message or attachment that reaches a report draft after Submit was pressed, or after the draft was filed or abandoned, is no longer saved silently and left out of the filed report. The bot now replies that it was not added (#14).
 - Supporting a report that no longer exists now says so instead of confirming a support that was not stored.
 

@@ -2131,9 +2131,10 @@ class Storage:
         """Remove the report row of a submit that filed nothing, so a retry
         of the same draft does not leave two rows (issue 17).
 
-        Only a row with no GitHub issue link is removed, and only while
-        nobody else has supported or commented on it: another user's
-        contribution is never deleted with it. Its attachments go with it.
+        Only a row with no GitHub issue link is removed, and only while it
+        has no comment (anyone's, the owner's included: a comment is typed
+        text a retry would not bring back) and no support from another user.
+        Its attachments go with it.
         Returns True if a row was deleted.
         """
         async with self.get_connection() as db:
@@ -2143,7 +2144,7 @@ class Storage:
                      AND NOT EXISTS (SELECT 1 FROM report_supports s
                                      WHERE s.report_id = reports.id AND s.user_id != reports.user_id)
                      AND NOT EXISTS (SELECT 1 FROM report_comments c
-                                     WHERE c.report_id = reports.id AND c.user_id != reports.user_id)""",
+                                     WHERE c.report_id = reports.id)""",
                 (report_id,),
             )
             await db.commit()

@@ -1722,3 +1722,36 @@ async def test_support_of_a_missing_report_is_not_confirmed(env):
     assert await env.store.add_report_support(rid, 2) is True
     assert await env.store.add_report_support(rid, 2) is True  # already stored
     assert await env.store.add_report_support(rid + 999, 2) is False
+
+
+async def test_delete_unfiled_report_keeps_the_owners_own_comment(env):
+    # A comment is typed text a retry would not bring back, whoever wrote it.
+    rid = await env.store.create_report(guild_id=GUILD, user_id=1, category="error", title="T", details="d")
+    await env.store.add_report_comment(rid, 1, "one more detail")
+    assert await env.store.delete_unfiled_report(rid) is False
+
+
+async def test_failed_submit_keeps_the_row_when_the_draft_cannot_be_retried(env):
+    # The owner opened another draft while Submit ran: the original is
+    # abandoned, not handed back, so there is no retry to recreate its row.
+    import asyncio
+
+    from app import report_filing
+
+    await add_target(env.store, public=False)
+    draft = await make_draft(env.store)
+    view = await show_preview(env, draft)
+    env.monkeypatch.setattr(dc, "_REPORT_FILING_LOCK_TIMEOUT", 0.01)
+    never = asyncio.Event()
+
+    async def stuck(*args, **kwargs):
+        await env.store.create_report_draft(
+            guild_id=draft["guild_id"], user_id=draft["user_id"],
+            channel_id=draft["channel_id"], project=draft["project"], category="error",
+        )
+        await never.wait()
+
+    env.monkeypatch.setattr(report_filing, "create_capped_issue", stuck)
+    await press_submit(view, make_interaction())
+    assert (await env.store.get_report_draft(draft["id"]))["status"] == "abandoned"
+    assert len(await report_rows(env.store)) == 1
