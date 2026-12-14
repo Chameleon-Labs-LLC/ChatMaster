@@ -439,6 +439,46 @@ async def test_draft_claim_is_conditional_on_updated_at(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["submitting", "submitted", "abandoned"])
+async def test_draft_writers_refuse_a_draft_that_is_not_active(tmp_path, status):
+    # Issue #14: an edit that lands after Submit claimed the draft would be
+    # saved but never filed, so the writers refuse it and say so.
+    storage = Storage(str(tmp_path / "late.sqlite3"))
+    await storage.init()
+    try:
+        draft_id = await storage.create_report_draft(
+            guild_id=1, user_id=2, channel_id=3, project="p", category="error",
+        )
+        assert await storage.update_report_draft(draft_id, title="T", fields={"a": 1})
+        assert await storage.add_draft_attachment(draft_id, filename="a.png", url="u", discord_url="u")
+        await storage.update_draft_status(draft_id, status)
+        before = await storage.get_report_draft(draft_id)
+
+        assert not await storage.update_report_draft(
+            draft_id, title="late", fields={"b": 2}, increment_messages=True,
+        )
+        assert not await storage.add_draft_attachment(
+            draft_id, filename="late.png", url="u2", discord_url="u2",
+        )
+        after = await storage.get_report_draft(draft_id)
+        assert after == before
+        assert after["title"] == "T" and after["fields"] == {"a": 1}
+        assert [a["filename"] for a in after["attachments"]] == ["a.png"]
+    finally:
+        await storage.close_all_connections()
+
+
+@pytest.mark.asyncio
+async def test_add_draft_attachment_reports_a_missing_draft(tmp_path):
+    storage = Storage(str(tmp_path / "gone.sqlite3"))
+    await storage.init()
+    try:
+        assert not await storage.add_draft_attachment(999, filename="a.png", url="u", discord_url="u")
+    finally:
+        await storage.close_all_connections()
+
+
+@pytest.mark.asyncio
 async def test_report_repo_named_elsewhere_can_count_only_unprotected_targets(tmp_path):
     storage = Storage(str(tmp_path / "named.sqlite3"))
     await storage.init()

@@ -20828,6 +20828,25 @@ class BBSBot(commands.Bot):
         except Exception:
             log.exception("Could not store interview thread %s on draft %s", thread_id, draft.get("id"))
 
+    async def _reply_draft_edit_not_saved(self, message: discord.Message, draft: dict) -> None:
+        """Tell the user a message did not reach their draft (issue #14).
+
+        The draft left "active" while the message was being read: Submit
+        claimed it, or it was filed or abandoned. The write was refused, so
+        say so instead of acting as if the detail was added.
+        """
+        try:
+            await message.reply(
+                _sanitize(
+                    f"⚠️ Draft #{draft.get('id')} was already submitted or closed, "
+                    "so this message was **not** added to it. If the detail matters, "
+                    "add it as a comment on the filed report or start a new one with `/report start`."
+                ),
+                mention_author=False,
+            )
+        except Exception:
+            log.exception("Could not tell the user draft %s refused an edit", draft.get("id"))
+
     async def _handle_interview_message(
         self,
         message: discord.Message,
@@ -20905,13 +20924,15 @@ class BBSBot(commands.Bot):
                     except Exception as e:
                         log.warning(f"Failed to describe attachment: {e}")
 
-                await self.storage.add_draft_attachment(
+                if not await self.storage.add_draft_attachment(
                     draft["id"],
                     filename=att.filename,
                     url=att.url,
                     discord_url=att.url,
                     ai_description=ai_desc,
-                )
+                ):
+                    await self._reply_draft_edit_not_saved(message, draft)
+                    return
 
             # React to acknowledge attachment
             try:
@@ -20937,12 +20958,14 @@ class BBSBot(commands.Bot):
                 else:
                     structured_fields[key] = value
 
-            await self.storage.update_report_draft(
+            if not await self.storage.update_report_draft(
                 draft["id"],
                 **core_fields,
                 fields=structured_fields if structured_fields else None,
                 increment_messages=True,
-            )
+            ):
+                await self._reply_draft_edit_not_saved(message, draft)
+                return
 
             # Refresh draft
             draft = await self.storage.get_report_draft(draft["id"])

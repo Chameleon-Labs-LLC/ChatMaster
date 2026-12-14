@@ -492,10 +492,10 @@ async def test_public_filing_without_main_repo_token_files_nothing(store, monkey
 # --- CodeRabbit round 1 ---------------------------------------------------------
 
 
-@pytest.mark.parametrize("status, expected", [(422, "rejected"), (502, "timeout"), (201, "timeout")])
+@pytest.mark.parametrize("status, expected", [(422, "rejected"), (502, "timeout"), (201, "created_no_link")])
 async def test_a_stalled_body_keeps_a_known_rejection(store, monkeypatch, status, expected):
     # A 4xx is a known rejection even when its error body then times out:
-    # the cap slot is released. Otherwise a stalled body is a timeout.
+    # the cap slot is released. A 201 whose body stalls did create the issue (#15); any other stalled body is a timeout.
     import asyncio
 
     from app.report_caps import create_capped_issue

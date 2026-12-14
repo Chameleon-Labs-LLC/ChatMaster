@@ -3117,6 +3117,7 @@ class Storage:
                          messages_count, last_extraction, missing_fields, thread_id, from_thread
 
         The 'fields' parameter is MERGED with existing fields, not replaced.
+        Only an active draft is written; returns False when nothing was saved.
         A falsy 'fields' value (None or {}) is a no-op: it is dropped so it can
         neither raise on the merge nor wipe the stored fields.
         """
@@ -3178,10 +3179,16 @@ class Storage:
             values.append(now)
             values.append(draft_id)
 
-            query = f"UPDATE report_drafts SET {', '.join(updates)} WHERE id = ?"
-            await db.execute(query, tuple(values))
+            # Only an active draft takes a write. Once Submit has claimed the
+            # draft (or it was filed or abandoned) a late edit would be saved
+            # but never filed, so it is refused and the caller tells the user.
+            query = (
+                f"UPDATE report_drafts SET {', '.join(updates)} "
+                "WHERE id = ? AND status = 'active'"
+            )
+            cur = await db.execute(query, tuple(values))
             await db.commit()
-            return True
+            return cur.rowcount > 0
 
     async def get_active_draft_for_user(
         self, guild_id: int, user_id: int, project: str | None = None
@@ -3246,8 +3253,12 @@ class Storage:
         url: str,
         discord_url: str,
         ai_description: str | None = None,
-    ) -> None:
-        """Add an attachment to a report draft."""
+    ) -> bool:
+        """Add an attachment to an active report draft.
+
+        Returns False when nothing was saved: the draft is gone or is no
+        longer active (it is being submitted, was filed, or was abandoned).
+        """
         import json
         async with self.get_connection() as db:
             now = _draft_stamp()
@@ -3258,7 +3269,7 @@ class Storage:
             )
             row = await cur.fetchone()
             if not row:
-                return
+                return False
 
             attachments = json.loads(row[0]) if row[0] else []
             attachments.append({
@@ -3269,11 +3280,13 @@ class Storage:
                 "added_at": now,
             })
 
-            await db.execute(
-                "UPDATE report_drafts SET attachments = ?, updated_at = ? WHERE id = ?",
+            cur = await db.execute(
+                "UPDATE report_drafts SET attachments = ?, updated_at = ? "
+                "WHERE id = ? AND status = 'active'",
                 (json.dumps(attachments), now, draft_id),
             )
             await db.commit()
+            return cur.rowcount > 0
 
     async def list_user_drafts(
         self,
