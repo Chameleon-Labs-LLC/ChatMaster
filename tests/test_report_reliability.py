@@ -385,7 +385,7 @@ async def test_fallback_runs_even_after_the_budget_is_spent(monkeypatch):
 
     llm = MagicMock()
     llm.acompletion = AsyncMock(side_effect=slow_then_ok)
-    loop = AgentLoop(registry=ToolRegistry(), litellm_client=llm, timeout_seconds=60)
+    loop = AgentLoop(registry=ToolRegistry(), litellm_client=llm)
     result = await loop.run(messages=[{"role": "user", "content": "hi"}], model="report-model",
                             fallback_llm_kwargs={"model": "main-model"})
     assert result.text == "fallback ok"
@@ -401,7 +401,9 @@ def test_interview_handler_control_words_are_whole_words():
     assert not has_control_word("it was undone", "done")
 
 
-async def test_fallback_past_the_budget_gets_no_tools(monkeypatch):
+async def test_fallback_after_a_slow_failure_still_gets_tools(monkeypatch):
+    """The loop has no time budget, so however long the failed call took,
+    the fallback model runs with the same tools."""
     import app.tool_pipeline as tp
 
     clock = {"t": 0.0}
@@ -409,17 +411,18 @@ async def test_fallback_past_the_budget_gets_no_tools(monkeypatch):
 
     async def slow_then_ok(**kw):
         if kw["model"] == "report-model":
-            clock["t"] += 120
+            clock["t"] += 3600
             raise _Timeout("slow")
         return _resp(content="answer only")
 
     llm = MagicMock()
     llm.acompletion = AsyncMock(side_effect=slow_then_ok)
-    loop = AgentLoop(registry=_report_registry([]), litellm_client=llm, timeout_seconds=60)
+    loop = AgentLoop(registry=_report_registry([]), litellm_client=llm)
     result = await loop.run(messages=[{"role": "user", "content": "hi"}], model="report-model",
                             fallback_llm_kwargs={"model": "main-model"})
     assert result.text == "answer only"
-    assert "tools" not in llm.acompletion.await_args_list[1].kwargs
+    assert result.hit_limit is False
+    assert llm.acompletion.await_args_list[1].kwargs["tools"]
 
 
 def test_is_policy_block_matches_names_and_subclasses():

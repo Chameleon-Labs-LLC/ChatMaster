@@ -123,7 +123,9 @@ llm:
   gemini_api_key: ""
   serper_api_key: ""
 
-  # Request timeout in seconds
+  # Time limit in seconds for the short helper calls (message classification).
+  # Chat replies have no time limit: a reply takes as long as the model and
+  # its tools need.
   timeout_s: 30
 
   # System prompt to steer behavior
@@ -176,8 +178,9 @@ llm:
   # Enable web search tools for LLM chatbots
   enable_tools: true
 
-  # Maximum tool call iterations to prevent infinite loops (default 5)
-  # Only applies to Claude's tool-calling search method
+  # Maximum tool call rounds per reply (default 5). When the cap is reached
+  # the model answers from what the tools found so far. Admins can change it
+  # per server with /toolconfig.
   max_tool_iterations: 5
 
   # ─────────────────────────────────────────────────────────────────────

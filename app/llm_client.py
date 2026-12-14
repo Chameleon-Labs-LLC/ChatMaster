@@ -26,6 +26,10 @@ from app.model_config import (
 from app.model_registry import resolve
 
 log = logging.getLogger("llm")
+
+# How long a chat model call may stay silent before it is treated as a dead
+# connection. Not a response-time budget: no real answer takes this long.
+LLM_HANG_GUARD_SECONDS = 600
 log_interactions = logging.getLogger("llm.interactions")
 
 
@@ -91,7 +95,10 @@ class LLMClient:
 
         self._api_base = settings.api_base or None
         self._model = resolve_model_name(settings.model)
-        self._timeout = settings.timeout_s or 30
+        # Chat calls have no time limit of their own (llm.timeout_s does not
+        # apply to them). This is only a guard against a connection that
+        # never answers.
+        self._timeout = LLM_HANG_GUARD_SECONDS
 
         # Use model-specific max tokens from model_config, with settings override
         model_config = get_model_config(self._model)

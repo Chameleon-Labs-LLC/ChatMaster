@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.26.0] - 2026-12-14
+
+- Chat replies no longer run out of time. The 60-second budget for a reply that uses tools is gone, and so are the 30-second limit on each tool call and the `timeout_s` limit on the chat model call. A reply takes as long as the model and its tools need (#13).
+- When the tool round limit stops a reply, or the model asks for the same tool round twice, ChatMaster now answers from what its tools already found instead of sending "I reached the maximum number of tool iterations."
+- Admins: `/toolconfig` no longer has the `timeout` and `call_timeout` options; `max_iterations` is unchanged. Values saved for the removed options are ignored.
+- Config: `llm.tool_timeout_seconds` and `llm.tool_call_timeout` are no longer read. `llm.timeout_s` now applies only to the short message-classification calls.
+- A chat model call that gets no answer at all for 10 minutes is still dropped as a dead connection. Network and git calls keep their own guards.
+- The log line for a stopped tool loop now names the brake, the elapsed time and each tool's status and duration.
+
 ## [0.25.2] - 2026-12-13
 
 - Reports to a project that allows public filing can now actually be offered for public posting. Before this fix every one was filed privately.

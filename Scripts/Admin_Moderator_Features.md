@@ -436,6 +436,15 @@ model fails this rule chats on the bot's default model instead.
 ```
 - Show full inline help overview in Discord
 
+### 10.2 Tool Round Limit (Admin)
+**Commands to demonstrate:**
+```
+/toolconfig
+/toolconfig max_iterations:10
+```
+- Show the current limit on tool rounds per reply, then raise it
+- Mention that replies and tool calls have no time limit; when the round limit is reached, ChatMaster answers from what its tools found so far
+
 ---
 
 ## CONCLUSION (30 seconds)

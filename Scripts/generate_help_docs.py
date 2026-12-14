@@ -1624,17 +1624,17 @@ def build_help_entries() -> tuple[dict, set]:
 
     _add_help(
         name="toolconfig",
-        description="Configure tool pipeline iteration limits and timeouts (admin only).",
+        description="Configure the tool pipeline iteration limit (admin only).",
         long=(
-            "Adjust the tool-call pipeline settings for this server.\n\n"
-            "**Parameters (all optional):**\n"
-            "* `max_iterations` - Maximum tool-call loop iterations (1-20)\n"
-            "* `timeout` - Overall pipeline timeout in seconds (10-300)\n"
-            "* `call_timeout` - Per-tool-call timeout in seconds (5-60)\n\n"
-            "When called with no parameters, displays the current values.\n"
-            "Settings are stored per-guild and override config.yaml defaults."
+            "Adjust the tool-call pipeline setting for this server.\n\n"
+            "**Parameter (optional):**\n"
+            "* `max_iterations` - Maximum tool-call rounds per reply (1-20)\n\n"
+            "Replies and tool calls have no time limit. When the round limit is "
+            "reached, the assistant answers from what its tools found so far.\n\n"
+            "When called with no parameters, displays the current value.\n"
+            "The setting is stored per-guild and overrides the config.yaml default."
         ),
-        usages=["/toolconfig", "/toolconfig max_iterations:10 timeout:120 call_timeout:30"],
+        usages=["/toolconfig", "/toolconfig max_iterations:10"],
         category="Administration",
     )
 
