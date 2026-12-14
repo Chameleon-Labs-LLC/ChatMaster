@@ -117,6 +117,9 @@ from app.prompt_tools import (
     bound_tool_names,
     has_personality,
     indexed_repos_context,
+    REPO_LIST_UNAVAILABLE_CONTEXT,
+    REPO_READ_FAILED_FOOTER,
+    repo_read_failed,
     personality_roster_context,
     tool_switch_targets,
     report_context as build_report_context,
@@ -2899,7 +2902,9 @@ class BBSBot(commands.Bot):
 
         except Exception as e:
             log.warning("Failed to get indexed repos context: %s", e)
-            return "", []
+            # Tell the model the list is missing, so a question about an
+            # indexed repository is not answered from memory.
+            return REPO_LIST_UNAVAILABLE_CONTEXT, []
 
     def _detect_repo_reference(self, content: str, repos: list[dict]) -> tuple[str, str] | None:
         """Detect if user's message references an indexed repository by name.
@@ -23920,6 +23925,18 @@ class BBSBot(commands.Bot):
     
                         # Unpack result into existing variable names
                         reply = loop_result.text
+                        if reply and repo_read_failed(loop_result.tool_calls_made):
+                            # Every repository read this turn failed: say so
+                            # whatever the model wrote.
+                            reply = f"{reply}\n\n{REPO_READ_FAILED_FOOTER}"
+                            log.warning(
+                                "Repository tools all failed for user %s this turn: %s",
+                                message.author.id,
+                                ", ".join(
+                                    f"{r.name}={r.result_status}"
+                                    for r in loop_result.tool_calls_made
+                                ),
+                            )
                         file_requests = [
                             a for a in loop_result.deferred_actions
                             if isinstance(a, FileGenerationRequest)

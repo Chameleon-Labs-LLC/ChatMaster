@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.26.1] - 2026-12-14
+
+- When ChatMaster cannot read an indexed repository (an error, an access denial or nothing found), it is now told to say so and to pass on the reason, instead of answering about the code from memory.
+- If every repository read in a reply failed, the reply ends with a short note that nothing in it comes from the repository's code.
+- A failed tool result is marked as failed when it is handed back to the model.
+- If the list of indexed repositories cannot be loaded, the model is told, so it does not answer about that code from memory.
+
 ## [0.26.0] - 2026-12-14
 
 - Chat replies no longer run out of time. The 60-second budget for a reply that uses tools is gone, and so are the 30-second limit on each tool call and the `timeout_s` limit on the chat model call. A reply takes as long as the model and its tools need (#13).
