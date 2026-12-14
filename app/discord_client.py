@@ -253,6 +253,19 @@ def contest_choice_label(contest_id: int, title: str) -> str:
     return f"{shown}{suffix}"
 
 
+# GitHub answered 201 (the issue exists) but the answer's body, which holds
+# the link, could not be read.
+_ISSUE_CREATED_LINK_UNKNOWN_NOTE = (
+    "was saved here and the issue was created on GitHub, but GitHub's reply with its "
+    "link could not be read; please do not submit it again."
+)
+
+
+def _filing_created_without_link(progress: dict) -> bool:
+    """Whether GitHub confirmed the issue of a filing that ended without a URL."""
+    return bool(progress.get("sending")) and progress.get("outcome") == "created_no_link"
+
+
 def _filing_may_have_posted(progress: dict) -> bool:
     """Whether GitHub may hold the issue of a filing that ended without a
     URL: its POST was sent and GitHub did not say it created nothing."""
@@ -20465,6 +20478,10 @@ class BBSBot(commands.Bot):
         filing, target, reason = filed
         if filing.timed_out:
             return filing, timed_out_note, False
+        if filing.created_without_link:
+            # Confirmed by GitHub, on any kind of target: never "not posted",
+            # and never "may or may not" either.
+            return filing, f"Report #{report_id} {_ISSUE_CREATED_LINK_UNKNOWN_NOTE}", False
         if filing.filed_in == "none" and filing.client is None:
             # The private repository is missing or not verified private.
             return filing, not_posted, False
@@ -21390,14 +21407,19 @@ class BBSBot(commands.Bot):
             if uncertain and report_id is not None and isinstance(exc, Exception):
                 # The report is saved and GitHub may hold it: say so rather
                 # than invite a second submit.
+                created = _filing_created_without_link(filing_progress)
                 log.error(
                     "Report #%s from draft %s: the filing failed after GitHub was asked; "
-                    "it may or may not have reached GitHub (draft kept submitted)",
-                    report_id, draft["id"], exc_info=True,
+                    "%s (draft kept submitted)",
+                    report_id, draft["id"],
+                    "GitHub created the issue, its link is unknown" if created
+                    else "it may or may not have reached GitHub",
+                    exc_info=True,
                 )
+                note = _ISSUE_CREATED_LINK_UNKNOWN_NOTE if created else _FILING_UNCERTAIN_NOTE
                 return (
                     f"✅ Created report **#{report_id}** for **{repo_name}**\n"
-                    f"Report #{report_id} {_FILING_UNCERTAIN_NOTE}"
+                    f"Report #{report_id} {note}"
                 )
             raise
 

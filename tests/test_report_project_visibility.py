@@ -2265,3 +2265,50 @@ async def test_bridge_arguments_become_choices_and_a_similar_report_does_not_blo
     (url, _payload), = env.session.posts
     assert url == f"https://api.github.com/repos/{PUBLIC_REPO}/issues"
     assert (await report_row(env.store, report_id=2))[1:] == ("public", "consented")
+
+
+# --- issue 15: GitHub answered 201 but the body with the link was unreadable --
+
+
+def _created_but_body_unreadable(env, exc_factory):
+    def post(self, url, json=None, headers=None):
+        env.session.posts.append((url, json))
+
+        class R(_Resp):
+            async def json(self):
+                raise exc_factory()
+
+        return R(201, {})
+
+    env.monkeypatch.setattr(env.session, "post", post)
+
+
+@pytest.mark.parametrize("exc_factory", [asyncio.TimeoutError, lambda: ValueError("truncated")])
+async def test_public_report_created_without_a_readable_link_says_created(env, exc_factory):
+    await add_public_target(env.store)
+    env.bot.decision_model = FakeModel()
+    _created_but_body_unreadable(env, exc_factory)
+    interaction = make_interaction(consent="public")
+    await env.run(interaction)
+
+    assert posts_to(env, PUBLIC_REPO) != []
+    text = reply(interaction)
+    assert "the issue was created on GitHub" in text and "do not submit it again" in text
+    assert "may or may not" not in text and "could not be posted" not in text
+    # A public issue exists: the channel note stays anonymous.
+    assert f"<@{USER_ID}>" not in note(interaction)
+
+
+@pytest.mark.parametrize("exc_factory", [asyncio.TimeoutError, lambda: ValueError("truncated")])
+async def test_private_report_created_without_a_readable_link_says_created(env, exc_factory):
+    await env.store.add_report_repo(
+        guild_id=GUILD, name=PROJECT, repo=PRIVATE_REPO, categories=["error"],
+    )
+    _created_but_body_unreadable(env, exc_factory)
+    interaction = make_interaction()
+    await env.run(interaction)
+
+    text = reply(interaction)
+    assert "the issue was created on GitHub" in text and "do not submit it again" in text
+    assert "may or may not" not in text and "could not be posted" not in text
+    assert "failed" not in text.lower()

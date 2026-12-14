@@ -40,6 +40,9 @@ class FilingResult:
     # created (it was, or the answer was lost or late): notes shown next to
     # it must not name the reporter.
     may_be_public: bool = False
+    # GitHub confirmed the issue (201) but its link could not be read: the
+    # issue exists and ``url`` is None.
+    created_without_link: bool = False
 
 
 async def _record_visibility(
@@ -150,6 +153,7 @@ async def file_report_issue(
             url=url, cap_notice=notice, filed_in="public" if url else "none", client=client,
             timed_out=_timed_out(url, outcome),
             may_be_public=bool(url) or outcome.get("outcome") in _UNCERTAIN_OUTCOMES,
+            created_without_link=_created_without_link(url, outcome),
         )
 
     # visibility == "private": a configured private repository is binding,
@@ -200,11 +204,16 @@ async def file_report_issue(
     return FilingResult(
         url=url, cap_notice=notice, filed_in="private" if url else "none", client=client,
         timed_out=_timed_out(url, outcome),
+        created_without_link=_created_without_link(url, outcome),
     )
 
 
-# create_issue outcomes after which the issue may exist.
-_UNCERTAIN_OUTCOMES = ("created", "uncertain", "timeout")
+# create_issue outcomes after which the issue exists or may exist.
+_UNCERTAIN_OUTCOMES = ("created", "created_no_link", "uncertain", "timeout")
+
+
+def _created_without_link(url: str | None, outcome: dict) -> bool:
+    return url is None and outcome.get("outcome") == "created_no_link"
 
 
 def _timed_out(url: str | None, outcome: dict) -> bool:

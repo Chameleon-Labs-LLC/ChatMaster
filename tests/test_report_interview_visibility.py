@@ -1630,3 +1630,25 @@ async def test_failure_after_filing_does_not_say_nothing_was_posted(env):
     assert text == dc.INTERVIEW_FILING_STOPPED_NOTE and "Nothing was posted" not in text
     assert len(env.session.posts) == 1
     assert (await env.store.get_report_draft(draft["id"]))["status"] == "submitted"
+
+
+async def test_interview_report_created_without_a_link_says_created(env):
+    # Issue 15: GitHub answered 201; only the body with the link was lost.
+    await add_target(env.store, public=True)
+    env.bot.decision_model = FakeModel()
+    draft = await make_draft(env.store)
+    view = await show_preview(env, draft)
+    interaction = make_interaction(consent="public")
+
+    async def created_no_link(self, **kwargs):
+        self.last_create_outcome = "created_no_link"
+        return None
+
+    env.monkeypatch.setattr(github_issues.GitHubIssueClient, "create_issue", created_no_link)
+    await press_submit(view, interaction)
+
+    text = reply(interaction)
+    assert "the issue was created on GitHub" in text and "do not submit it again" in text
+    assert "may or may not" not in text and "could not be posted" not in text
+    # Never offered for a second submit.
+    assert (await env.store.get_report_draft(draft["id"]))["status"] == "submitted"

@@ -400,10 +400,37 @@ class _SessionBadBody(_Session):
         return R()
 
 
+class _SessionBodyTimeout(_Session):
+    def post(self, url, json=None, headers=None):
+        class R(_Resp):
+            async def json(self):
+                raise asyncio.TimeoutError()
+        return R()
+
+
+class _SessionNoLink(_Session):
+    def post(self, url, json=None, headers=None):
+        class R(_Resp):
+            async def json(self):
+                return {"number": 7}
+        return R()
+
+
+class _Session5xx(_Session):
+    def post(self, url, json=None, headers=None):
+        class R(_Resp):
+            status = 502
+        return R()
+
+
 @pytest.mark.parametrize("session,outcome,url", [
     (_Session, "created", "https://github.com/o/r/issues/7"),
     (_Session4xx, "rejected", None),
-    (_SessionBadBody, "uncertain", None),
+    # A 201 means the issue exists, whatever happens to the body (issue 15).
+    (_SessionBadBody, "created_no_link", None),
+    (_SessionBodyTimeout, "created_no_link", None),
+    (_SessionNoLink, "created_no_link", None),
+    (_Session5xx, "uncertain", None),
 ])
 async def test_client_records_create_outcome(monkeypatch, session, outcome, url):
     monkeypatch.setattr(github_issues.aiohttp, "ClientSession", session)
