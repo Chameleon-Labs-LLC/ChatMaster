@@ -60,3 +60,47 @@ async def test_never_returns_another_guilds_contest(db):
 @pytest.mark.parametrize("ref", ["", "   ", "no such contest", "#", "(#)", "12abc"])
 async def test_unknown_input_returns_none(db, ref):
     assert await db.resolve_contest(1, ref) is None
+
+
+async def _add(db, guild_id, title):
+    async with db.get_connection() as conn:
+        cur = await conn.execute(
+            "INSERT INTO contest_events (guild_id, title, description, start_date, is_active, created_by, created_at) "
+            "VALUES (?, ?, 'd', '2026-12-01', 1, '9', '2026-12-02T00:00:00')",
+            (str(guild_id), title),
+        )
+        await conn.commit()
+        return cur.lastrowid
+
+
+async def test_label_binds_to_its_id_even_if_another_contest_has_the_label_as_title(db):
+    cid = db.test_ids[LABEL_TITLE]
+    label = f"{LABEL_TITLE} (#{cid})"
+    impostor = await _add(db, 1, label)
+    assert (await db.resolve_contest(1, label))[0] == cid
+    # The impostor is still reachable by its ID and by its own label.
+    assert (await db.resolve_contest(1, str(impostor)))[0] == impostor
+    assert (await db.resolve_contest(1, f"{label} (#{impostor})"))[0] == impostor
+
+
+async def test_literal_title_that_looks_like_a_label_for_a_different_contest(db):
+    # "Finals (#N)" is a real title and contest N is something else: the title wins.
+    other = db.test_ids["Warm up"]
+    literal = await _add(db, 1, f"Finals (#{other})")
+    assert (await db.resolve_contest(1, f"Finals (#{other})"))[0] == literal
+
+
+async def test_exact_title_with_outer_spaces_wins_over_the_trimmed_one(db):
+    padded = await _add(db, 1, " Warm up ")
+    assert (await db.resolve_contest(1, " Warm up "))[0] == padded
+    assert (await db.resolve_contest(1, "Warm up"))[0] == db.test_ids["Warm up"]
+
+
+async def test_bare_number_is_a_title_first_unless_the_caller_prefers_ids(db):
+    cid = db.test_ids["Warm up"]
+    numeric = await _add(db, 1, str(cid))
+    assert (await db.resolve_contest(1, str(cid)))[0] == numeric
+    assert (await db.resolve_contest(1, str(cid), prefer_id=True))[0] == cid
+    # prefer_id never crosses guilds either.
+    other = db.test_ids["Other guild"]
+    assert await db.resolve_contest(1, str(other), prefer_id=True) is None

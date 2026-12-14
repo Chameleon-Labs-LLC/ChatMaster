@@ -8501,8 +8501,9 @@ class BBSBot(commands.Bot):
         async def contest_view(interaction: discord.Interaction, id: str):
             guild_id = interaction.guild.id if interaction.guild else None
 
-            # By title, ID or autocomplete label; only this guild's contests
-            c = await self.storage.resolve_contest(guild_id, id) if guild_id else None
+            # By ID first (the contest list names IDs), then title or autocomplete
+            # label; only this guild's contests
+            c = await self.storage.resolve_contest(guild_id, id, prefer_id=True) if guild_id else None
 
             if not c:
                 await interaction.response.send_message(f"Contest '{id}' not found. Use ID or title.", ephemeral=True)
