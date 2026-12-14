@@ -71,12 +71,22 @@ def extract_python_symbols(content: str, file_path: str) -> List[Dict[str, Any]]
         log.warning(f"Syntax error in {file_path}: {e}")
         return []
 
+    # One pass over the tree. ast.walk visits a class before its body, so a
+    # method's id is always recorded before the method itself is reached.
+    # (Looking each function up with its own walk was quadratic: a large file
+    # took minutes, see ChatMaster-ops issue 139.)
+    method_ids: set[int] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.ClassDef):
+            method_ids.update(
+                id(item)
+                for item in node.body
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
+            )
             symbols.append(_extract_python_class(node))
-        elif isinstance(node, ast.FunctionDef) or isinstance(node, ast.AsyncFunctionDef):
-            # Only top-level functions (not methods inside classes)
-            if not _is_method(node, tree):
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            # Methods are listed under their class, not as functions
+            if id(node) not in method_ids:
                 symbols.append(_extract_python_function(node))
 
     return symbols
@@ -134,15 +144,6 @@ def _extract_python_function(
         "signature": signature,
         "docstring": docstring
     }
-
-
-def _is_method(node: ast.FunctionDef | ast.AsyncFunctionDef, tree: ast.Module) -> bool:
-    """Check if function node is a method inside a class."""
-    for parent in ast.walk(tree):
-        if isinstance(parent, ast.ClassDef):
-            if node in parent.body:
-                return True
-    return False
 
 
 # =============================================================================
