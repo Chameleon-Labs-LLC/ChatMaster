@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.26.4] - 2026-12-14
+
+- `/bbs_admin contest_edit` no longer answers "not found" when the contest arrives as its autocomplete label, such as `First to use all / commands (#2)`. The contest commands (`contest_edit`, `contest_end`, `contest_view` and the two progress commands) now accept a title, an ID, `#ID` or that label (#24).
+- A contest looked up by ID is found only in the server it belongs to.
+
 ## [0.26.3] - 2026-12-14
 
 - In a direct message, `/repo list` and the repository list given to the model now show only repositories indexed globally. They used to include every server's indexed repositories.
