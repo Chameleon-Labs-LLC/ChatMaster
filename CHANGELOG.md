@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `/bbs_admin contest_edit` no longer answers "not found" when the contest arrives as its autocomplete label, such as `First to use all / commands (#2)`. The contest commands (`contest_edit`, `contest_end`, `contest_view`, `contest_progress` and `contest_standing`) now accept a title, an ID, `#ID` or that label (#24).
 - A contest looked up by ID is found only in the server it belongs to.
+- Picking a contest from the autocomplete list now sends its ID, so the pick always lands on that contest, even when two contests share a title.
+- `/bbs contest_list` outside a server now says it needs one; it used to list every server's active contests.
 
 ## [0.26.3] - 2026-12-14
 
