@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A contest looked up by ID is found only in the server it belongs to.
 - Picking a contest from the autocomplete list now sends its ID, so the pick always lands on that contest, even when two contests share a title.
 - `/bbs contest_list` outside a server now says it needs one; it used to list every server's active contests.
+- `/bbs_admin contest_create` and `contest_create_goal` outside a server now say they need one, instead of saving a contest that belongs to no server.
 
 ## [0.26.3] - 2026-12-14
 

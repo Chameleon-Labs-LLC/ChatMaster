@@ -6728,8 +6728,10 @@ class Storage:
             return None
 
         async def by_id(number: str):
-            # SQLite holds signed 64-bit integers; a longer number is no ID.
-            if not number.isascii() or not number.isdigit() or len(number) > 18:
+            # SQLite holds signed 64-bit integers; anything larger is no ID.
+            if not number.isascii() or not number.isdigit() or len(number) > 19:
+                return None
+            if int(number) > 2**63 - 1:
                 return None
             row = await self.get_contest(int(number))
             # get_contest is not guild-scoped: never hand back another guild's.

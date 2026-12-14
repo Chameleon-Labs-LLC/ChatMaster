@@ -244,6 +244,15 @@ _ISSUE_LINK_NOT_SAVED_NOTE = (
 )
 
 
+def contest_choice_label(contest_id: int, title: str) -> str:
+    """The autocomplete label "Title (#ID)", within Discord's 100 characters.
+    Only the title is shortened: the ID is what tells two contests apart."""
+    suffix = f" (#{contest_id})"
+    room = 100 - len(suffix)
+    shown = title if len(title) <= room else title[: room - 1].rstrip() + "…"
+    return f"{shown}{suffix}"
+
+
 def _filing_may_have_posted(progress: dict) -> bool:
     """Whether GitHub may hold the issue of a filing that ended without a
     URL: its POST was sent and GitHub did not say it created nothing."""
@@ -8875,8 +8884,12 @@ class BBSBot(commands.Bot):
                 )
                 return
 
+            if not interaction.guild:
+                # A contest with no server could never be listed or opened.
+                await interaction.response.send_message("This command requires a guild.", ephemeral=True)
+                return
             cid = await self.storage.create_contest(
-                guild_id=interaction.guild.id if interaction.guild else 0,
+                guild_id=interaction.guild.id,
                 title=title,
                 description=description,
                 start_date=now_iso(),
@@ -8957,8 +8970,12 @@ class BBSBot(commands.Bot):
                     )
                     return
 
+            if not interaction.guild:
+                # A contest with no server could never be listed or opened.
+                await interaction.response.send_message("This command requires a guild.", ephemeral=True)
+                return
             cid = await self.storage.create_contest(
-                guild_id=interaction.guild.id if interaction.guild else 0,
+                guild_id=interaction.guild.id,
                 title=title,
                 description=description,
                 start_date=now_iso(),
@@ -9000,7 +9017,10 @@ class BBSBot(commands.Bot):
                 matches = [(cid, title) for cid, title, _ in contests if cur in title.lower()]
                 # The value is the ID ("#2"), never the title: two contests can
                 # share a title, and a title can look like another's label.
-                return [app_commands.Choice(name=f"{title} (#{cid})"[:100], value=f"#{cid}") for cid, title in matches[:25]]
+                return [
+                    app_commands.Choice(name=contest_choice_label(cid, title), value=f"#{cid}")
+                    for cid, title in matches[:25]
+                ]
             except Exception:
                 return []
 

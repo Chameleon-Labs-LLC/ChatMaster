@@ -120,3 +120,30 @@ async def test_bare_number_is_a_title_first_unless_the_caller_prefers_ids(db):
     # prefer_id never crosses guilds either.
     other = db.test_ids["Other guild"]
     assert await db.resolve_contest(1, str(other), prefer_id=True) is None
+
+
+async def test_the_largest_sqlite_id_is_still_an_id(db):
+    biggest = 2**63 - 1
+    async with db.get_connection() as conn:
+        await conn.execute(
+            "INSERT INTO contest_events (id, guild_id, title, description, start_date, is_active, created_by, created_at) "
+            "VALUES (?, '1', 'Huge', 'd', '2026-12-01', 1, '9', '2026-12-03T00:00:00')",
+            (biggest,),
+        )
+        await conn.commit()
+    assert (await db.resolve_contest(1, f"#{biggest}"))[0] == biggest
+    assert (await db.resolve_contest(1, str(biggest), prefer_id=True))[0] == biggest
+
+
+def test_choice_label_keeps_the_id_when_the_title_is_long():
+    from app.discord_client import contest_choice_label
+
+    assert contest_choice_label(2, "Warm up") == "Warm up (#2)"
+    long_title = "x" * 150
+    first, second = contest_choice_label(7, long_title), contest_choice_label(12345, long_title)
+    assert len(first) <= 100 and len(second) <= 100
+    assert first.endswith(" (#7)") and second.endswith(" (#12345)")
+    assert first != second
+    # Exactly at the limit, nothing is cut.
+    exact = "y" * (100 - len(" (#7)"))
+    assert contest_choice_label(7, exact) == f"{exact} (#7)"
