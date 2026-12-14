@@ -128,3 +128,11 @@ async def test_a_failed_repository_list_lookup_tells_the_model():
     context, repos = await BBSBot._get_indexed_repos_context(bot, "42", user_id="7")
     assert context == REPO_LIST_UNAVAILABLE_CONTEXT
     assert repos == []
+
+
+def test_honesty_rule_keeps_an_empty_search_apart_from_a_failed_read():
+    from app.prompt_tools import REPO_HONESTY_RULE
+
+    failed, _, rest = REPO_HONESTY_RULE.partition("If a search ran")
+    assert "could not read" in failed and "no results" not in failed
+    assert "found no matches" in rest and "not a failed read" in rest

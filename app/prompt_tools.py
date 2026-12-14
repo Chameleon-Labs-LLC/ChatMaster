@@ -41,10 +41,12 @@ _REPO_TOOLS = ("fetch_github_repo", "search_codebase", "get_file_content", "list
 # papered over with an answer from memory. Scoped to repository contents so
 # questions that other context can answer are not refused.
 REPO_HONESTY_RULE = (
-    "If a repository tool returns an error, an access denial or no results, tell the user "
-    "plainly that you could not read that repository, and pass on the reason and any remedy "
-    "the tool gave. Do not describe the repository's code, files, settings or behaviour from "
-    "memory or guesswork: state only what tool output in this conversation supports."
+    "If a repository tool returns an error or an access denial, tell the user plainly that "
+    "you could not read that repository, and pass on the reason and any remedy the tool gave. "
+    "If a search ran and found no matches, or says its coverage was incomplete, say exactly "
+    "that and what was searched; that is not a failed read. In every case, do not describe "
+    "the repository's code, files, settings or behaviour from memory or guesswork: state only "
+    "what tool output in this conversation supports."
 )
 
 REPO_READ_FAILED_FOOTER = (

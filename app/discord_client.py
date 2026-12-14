@@ -23139,6 +23139,8 @@ class BBSBot(commands.Bot):
         # ════════════════════════════════════════════════════════════════════
         # CONVERSATION LOCK: Ensure serialized processing for this track
         # ════════════════════════════════════════════════════════════════════
+        # Set when every repository read in this turn failed (ops #153).
+        repo_read_notice = False
         async with self._conversation_turn(conversation_lock, key, s):
             # Record this turn inside the lock and keep a reference to its exact
             # entry. The session fallback below reads the live s.history minus
@@ -23925,10 +23927,11 @@ class BBSBot(commands.Bot):
     
                         # Unpack result into existing variable names
                         reply = loop_result.text
-                        if reply and repo_read_failed(loop_result.tool_calls_made):
-                            # Every repository read this turn failed: say so
-                            # whatever the model wrote.
-                            reply = f"{reply}\n\n{REPO_READ_FAILED_FOOTER}"
+                        if repo_read_failed(loop_result.tool_calls_made):
+                            # Every repository read this turn failed. The
+                            # notice is added to the text reply further down,
+                            # after the response action has been decided.
+                            repo_read_notice = True
                             log.warning(
                                 "Repository tools all failed for user %s this turn: %s",
                                 message.author.id,
@@ -24585,6 +24588,13 @@ class BBSBot(commands.Bot):
                     conversation_id=conversation_id,
                     is_excluded_channel=is_excluded_channel,
                 )
+
+            # A text reply written after every repository read failed carries
+            # a fixed notice, whatever the model wrote. It caveats text only:
+            # a turn that ends in silence, a reaction or a report preview has
+            # no text to caveat, so it gets no notice.
+            if reply and repo_read_notice:
+                reply = f"{reply}\n\n{REPO_READ_FAILED_FOOTER}"
 
             # Send response and append to history
             if reply or file_requests:
