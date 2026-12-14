@@ -5620,18 +5620,24 @@ class BBSBot(commands.Bot):
                 # from being removed by a failed submit's clean-up, so the
                 # support that follows cannot lose it. Either write is refused
                 # when the picked report is gone, and nothing is confirmed.
-                stored = True
-                if comment_val:
-                    stored = await self.storage.add_report_comment(
-                        rid, interaction.user.id, comment_val[:500],
-                    ) is not None
-                if stored:
-                    stored = await self.storage.add_report_support(rid, interaction.user.id)
-                if not stored:
+                if comment_val and await self.storage.add_report_comment(
+                    rid, interaction.user.id, comment_val[:500],
+                ) is None:
                     await interaction.followup.send(
-                        f"Report #{rid} is no longer available, so your support"
-                        + (" and comment were" if comment_val else " was")
-                        + " not added. Please run `/report project` again.",
+                        f"Report #{rid} is no longer available, so your support and comment "
+                        "were not added. Please run `/report project` again.",
+                        ephemeral=True,
+                    )
+                    return
+                if not await self.storage.add_report_support(rid, interaction.user.id):
+                    await interaction.followup.send(
+                        (
+                            f"Your comment on report #{rid} was saved, but your support could "
+                            "not be recorded. Please try again later, without the comment."
+                            if comment_val else
+                            f"Report #{rid} is no longer available, so your support was not "
+                            "added. Please run `/report project` again."
+                        ),
                         ephemeral=True,
                     )
                     return
