@@ -2114,6 +2114,21 @@ class Storage:
             )
             await db.commit()
 
+    async def delete_unfiled_report(self, report_id: int) -> bool:
+        """Remove the report row of a submit that filed nothing, so a retry
+        of the same draft does not leave two rows (issue 17).
+
+        Only a row with no GitHub issue link is removed; its comments,
+        supports and attachments go with it. Returns True if a row was deleted.
+        """
+        async with self.get_connection() as db:
+            cur = await db.execute(
+                "DELETE FROM reports WHERE id = ? AND github_issue_url IS NULL",
+                (report_id,),
+            )
+            await db.commit()
+            return cur.rowcount > 0
+
     async def update_report_github_url(self, report_id: int, github_url: str) -> None:
         """Update the GitHub issue URL for a report."""
         async with self.get_connection() as db:

@@ -1652,3 +1652,44 @@ async def test_interview_report_created_without_a_link_says_created(env):
     assert "may or may not" not in text and "could not be posted" not in text
     # Never offered for a second submit.
     assert (await env.store.get_report_draft(draft["id"]))["status"] == "submitted"
+
+
+async def test_retry_after_a_pre_post_stall_leaves_one_report_row(env):
+    # Issue 17: the row of the attempt that filed nothing must not stay
+    # beside the row of the retry.
+    import asyncio
+
+    from app import report_filing
+
+    await add_target(env.store, public=False)
+    draft = await make_draft(env.store)
+    view = await show_preview(env, draft)
+    env.monkeypatch.setattr(dc, "_REPORT_FILING_LOCK_TIMEOUT", 0.01)
+    never = asyncio.Event()
+    real_create = report_filing.create_capped_issue
+
+    async def stuck(*args, **kwargs):
+        await never.wait()
+
+    env.monkeypatch.setattr(report_filing, "create_capped_issue", stuck)
+    await press_submit(view, make_interaction())
+    assert (await env.store.get_report_draft(draft["id"]))["status"] == "active"
+    assert await report_rows(env.store) == []
+
+    env.monkeypatch.setattr(report_filing, "create_capped_issue", real_create)
+    env.monkeypatch.setattr(dc, "_REPORT_FILING_LOCK_TIMEOUT", 60.0)
+    await press_submit(view, make_interaction())
+    rows = await report_rows(env.store)
+    assert len(rows) == 1 and rows[0][1]  # one row, with its issue link
+    assert (await env.store.get_report_draft(draft["id"]))["status"] == "submitted"
+
+
+async def test_delete_unfiled_report_keeps_a_filed_one(env):
+    filed = await env.store.create_report(guild_id=GUILD, user_id=1, category="error", title="Filed", details="d")
+    await env.store.update_report_github_url(filed, "https://github.com/o/r/issues/1")
+    unfiled = await env.store.create_report(guild_id=GUILD, user_id=1, category="error", title="Unfiled", details="d")
+
+    assert await env.store.delete_unfiled_report(filed) is False
+    assert await env.store.delete_unfiled_report(unfiled) is True
+    assert await env.store.delete_unfiled_report(unfiled) is False
+    assert [r[0] for r in await report_rows(env.store)] == [filed]

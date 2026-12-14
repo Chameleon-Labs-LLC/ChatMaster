@@ -21388,6 +21388,17 @@ class BBSBot(commands.Bot):
                         )
                     else:
                         await asyncio.sleep(0.5 * (attempt + 1))
+            if report_id is not None and not github_url and not uncertain:
+                # Nothing reached GitHub and the draft went back to its owner:
+                # the row made for this attempt would otherwise stay beside
+                # the one the next Submit creates.
+                try:
+                    await self.storage.delete_unfiled_report(report_id)
+                except Exception:
+                    log.exception(
+                        "Could not remove unfiled report #%s after a failed submit of draft %s",
+                        report_id, draft["id"],
+                    )
             if github_url and report_id is not None and isinstance(exc, Exception):
                 # GitHub created the issue; only the bookkeeping failed. The
                 # link is shown only where the normal reply would show it
