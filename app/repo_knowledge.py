@@ -2671,23 +2671,19 @@ class RepositoryKnowledge:
     async def list_repositories(
         self, guild_id: Optional[str] = None
     ) -> List[RepositoryInfo]:
-        """List all repositories for a guild.
+        """List the repositories of one guild, or the global ones.
 
         Args:
-            guild_id: Guild ID (None for global)
+            guild_id: Guild ID; None lists only the global rows
 
         Returns:
             List of RepositoryInfo
         """
-        if guild_id:
-            cursor = await self.db.execute(
-                "SELECT * FROM repo_index WHERE guild_id = ? ORDER BY indexed_at DESC",
-                (guild_id,)
-            )
-        else:
-            cursor = await self.db.execute(
-                "SELECT * FROM repo_index ORDER BY indexed_at DESC"
-            )
+        # None lists only the global rows, never every guild's.
+        cursor = await self.db.execute(
+            "SELECT * FROM repo_index WHERE guild_id IS ? ORDER BY indexed_at DESC",
+            (str(guild_id) if guild_id else None,)
+        )
         rows = await cursor.fetchall()
         return [self._row_to_repo_info(row) for row in rows]
 

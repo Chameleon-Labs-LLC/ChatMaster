@@ -7863,36 +7863,28 @@ class Storage:
         return self._repo_knowledge
 
     async def list_indexed_repositories(self, guild_id: Optional[str] = None) -> list:
-        """List all indexed repositories for a guild.
+        """List the repositories indexed for one guild, or the global ones.
 
         Args:
-            guild_id: Guild ID (None for global repositories)
+            guild_id: Guild ID; None lists only the global rows (guild_id IS NULL)
 
         Returns:
             List of repository dictionaries with metadata
         """
+        # None lists only the global rows (a DM). It must never mean "every
+        # server": that showed one server's repositories to another's users.
+        scope = str(guild_id) if guild_id else None
         async with self.get_connection() as db:
-            if guild_id:
-                query = """
-                    SELECT id, guild_id, repo_url, repo_owner, repo_name, commit_sha,
-                           indexed_at, last_updated, is_private, access_level, indexing_mode,
-                           file_count, symbol_count, metadata_json
-                    FROM repo_index
-                    WHERE guild_id = ?
-                    ORDER BY indexed_at DESC
-                """
-                async with db.execute(query, (guild_id,)) as cur:
-                    rows = await cur.fetchall()
-            else:
-                query = """
-                    SELECT id, guild_id, repo_url, repo_owner, repo_name, commit_sha,
-                           indexed_at, last_updated, is_private, access_level, indexing_mode,
-                           file_count, symbol_count, metadata_json
-                    FROM repo_index
-                    ORDER BY indexed_at DESC
-                """
-                async with db.execute(query) as cur:
-                    rows = await cur.fetchall()
+            query = """
+                SELECT id, guild_id, repo_url, repo_owner, repo_name, commit_sha,
+                       indexed_at, last_updated, is_private, access_level, indexing_mode,
+                       file_count, symbol_count, metadata_json
+                FROM repo_index
+                WHERE guild_id IS ?
+                ORDER BY indexed_at DESC
+            """
+            async with db.execute(query, (scope,)) as cur:
+                rows = await cur.fetchall()
 
             from app.repo_metadata import parse_metadata_json
             results = []
