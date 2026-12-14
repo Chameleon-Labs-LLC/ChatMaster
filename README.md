@@ -1,6 +1,6 @@
 # ChatMaster
 
-**Version 0.26.2**
+**Version 0.26.3**
 
 A Discord bot that combines retro BBS features, private channel management, and an AI chatbot with multiple personalities.
 

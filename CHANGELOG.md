@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.26.3] - 2026-12-14
+
+- In a direct message, `/repo list` and the repository list given to the model now show only repositories indexed globally. They used to include every server's indexed repositories.
+
 ## [0.26.2] - 2026-12-14
 
 - `/repo index` reads Python files much faster. Finding the functions in a large file took time that grew with the square of its size (minutes for a file with thousands of functions); it now takes one pass. The indexed symbols are the same.
