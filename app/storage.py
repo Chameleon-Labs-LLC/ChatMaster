@@ -2093,17 +2093,30 @@ class Storage:
             await db.commit()
             return int(cur.lastrowid)
 
-    async def add_report_support(self, report_id: int, user_id: int) -> None:
+    async def add_report_support(self, report_id: int, user_id: int) -> bool:
+        """Record ``user_id``'s support of a report.
+
+        Returns True when the support is stored (now or already), False when
+        it is not, as when the report no longer exists. The caller must not
+        tell the user it worked on False.
+        """
         async with self.get_connection() as db:
             now = now_iso()
             try:
                 await db.execute(
-                    "INSERT OR IGNORE INTO report_supports(report_id, user_id, created_at) VALUES (?, ?, ?)",
-                    (int(report_id), str(user_id), now),
+                    "INSERT OR IGNORE INTO report_supports(report_id, user_id, created_at) "
+                    "SELECT ?, ?, ? WHERE EXISTS (SELECT 1 FROM reports WHERE id = ?)",
+                    (int(report_id), str(user_id), now, int(report_id)),
                 )
                 await db.commit()
+                cur = await db.execute(
+                    "SELECT 1 FROM report_supports WHERE report_id = ? AND user_id = ?",
+                    (int(report_id), str(user_id)),
+                )
+                return await cur.fetchone() is not None
             except Exception:
-                pass
+                log.exception("Could not store support for report %s", report_id)
+                return False
 
     async def update_report_status(self, report_id: int, status: str, duplicate_of: int | None = None) -> None:
         async with self.get_connection() as db:
@@ -2118,12 +2131,19 @@ class Storage:
         """Remove the report row of a submit that filed nothing, so a retry
         of the same draft does not leave two rows (issue 17).
 
-        Only a row with no GitHub issue link is removed; its comments,
-        supports and attachments go with it. Returns True if a row was deleted.
+        Only a row with no GitHub issue link is removed, and only while
+        nobody else has supported or commented on it: another user's
+        contribution is never deleted with it. Its attachments go with it.
+        Returns True if a row was deleted.
         """
         async with self.get_connection() as db:
             cur = await db.execute(
-                "DELETE FROM reports WHERE id = ? AND github_issue_url IS NULL",
+                """DELETE FROM reports
+                   WHERE id = ? AND github_issue_url IS NULL
+                     AND NOT EXISTS (SELECT 1 FROM report_supports s
+                                     WHERE s.report_id = reports.id AND s.user_id != reports.user_id)
+                     AND NOT EXISTS (SELECT 1 FROM report_comments c
+                                     WHERE c.report_id = reports.id AND c.user_id != reports.user_id)""",
                 (report_id,),
             )
             await db.commit()

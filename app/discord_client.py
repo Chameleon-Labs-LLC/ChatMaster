@@ -5616,7 +5616,15 @@ class BBSBot(commands.Bot):
                 )
             else:
                 # Support existing and add optional comment
-                await self.storage.add_report_support(rid, interaction.user.id)
+                if not await self.storage.add_report_support(rid, interaction.user.id):
+                    # The picked report is gone (a submit that filed nothing
+                    # removes its row): never confirm a support that was not stored.
+                    await interaction.followup.send(
+                        f"Report #{rid} is no longer available, so your support was not added. "
+                        "Please run `/report project` again.",
+                        ephemeral=True,
+                    )
+                    return
                 if comment_val:
                     await self.storage.add_report_comment(rid, interaction.user.id, comment_val[:500])
 
@@ -6218,15 +6226,22 @@ class BBSBot(commands.Bot):
             # is never filed publicly. Mark it before any thread text is
             # written to it: if this fails, the draft holds nothing from the
             # thread.
-            await self.storage.update_report_draft(draft_id, from_thread=True)
-
-            # Update with synthesized data
-            await self.storage.update_report_draft(
+            # The marker and the thread text go in one write, so the text can
+            # never be stored without the marker. A refused write (the draft
+            # is no longer active) leaves nothing from the thread behind.
+            if not await self.storage.update_report_draft(
                 draft_id,
+                from_thread=True,
                 title=synthesis.get("title"),
                 description=synthesis.get("description"),
                 fields=synthesis.get("fields", {}),
-            )
+            ):
+                await self.storage.delete_report_draft(draft_id)
+                await interaction.followup.send(
+                    "The draft could not be prepared from that thread. Please try again.",
+                    ephemeral=True,
+                )
+                return
 
             # Add contributors
             if synthesis.get("contributors"):
@@ -20456,13 +20471,20 @@ class BBSBot(commands.Bot):
                     report_id, _REPORT_FILING_LOCK_TIMEOUT,
                 )
                 await self._set_report_visibility_safely(report_id, visibility, "filing_timeout")
+                # GitHub may have answered 201 just before the deadline, with
+                # only the body (the link) cut off: the issue then exists, and
+                # the reporter must not be told it "may or may not".
+                created = _filing_created_without_link(progress)
                 return (
                     FilingResult(
                         url=None, cap_notice=None, filed_in="none", client=None, timed_out=True,
                         # Decided public: a public issue may exist.
                         may_be_public=visibility == "public",
+                        created_without_link=created,
                     ),
-                    timed_out_note, False,
+                    f"Report #{report_id} {_ISSUE_CREATED_LINK_UNKNOWN_NOTE}" if created
+                    else timed_out_note,
+                    False,
                 )
             # GitHub has answered (or nothing was posted): the bookkeeping is
             # let finish, so an accepted issue keeps its URL.
@@ -20828,7 +20850,9 @@ class BBSBot(commands.Bot):
         except Exception:
             log.exception("Could not store interview thread %s on draft %s", thread_id, draft.get("id"))
 
-    async def _reply_draft_edit_not_saved(self, message: discord.Message, draft: dict) -> None:
+    async def _reply_draft_edit_not_saved(
+        self, message: discord.Message, draft: dict, *, attachments_saved: int = 0,
+    ) -> None:
         """Tell the user a message did not reach their draft (issue #14).
 
         The draft left "active" while the message was being read: Submit
@@ -20839,7 +20863,13 @@ class BBSBot(commands.Bot):
             await message.reply(
                 _sanitize(
                     f"⚠️ Draft #{draft.get('id')} was already submitted or closed, "
-                    "so this message was **not** added to it. If the detail matters, "
+                    + (
+                        f"so only the first {attachments_saved} attachment(s) of this message "
+                        "reached it; the rest of the message was **not** added. "
+                        if attachments_saved
+                        else "so this message was **not** added to it. "
+                    )
+                    + "If the detail matters, "
                     "add it as a comment on the filed report or start a new one with `/report start`."
                 ),
                 mention_author=False,
@@ -20900,6 +20930,7 @@ class BBSBot(commands.Bot):
             await self._show_interview_submit_preview(message, draft)
             return
 
+        attachments_saved = 0
         # Handle file attachments
         if message.attachments:
             from app.image_utils import is_supported_image, MAX_IMAGE_SIZE
@@ -20931,8 +20962,11 @@ class BBSBot(commands.Bot):
                     discord_url=att.url,
                     ai_description=ai_desc,
                 ):
-                    await self._reply_draft_edit_not_saved(message, draft)
+                    await self._reply_draft_edit_not_saved(
+                        message, draft, attachments_saved=attachments_saved,
+                    )
                     return
+                attachments_saved += 1
 
             # React to acknowledge attachment
             try:
@@ -20964,7 +20998,9 @@ class BBSBot(commands.Bot):
                 fields=structured_fields if structured_fields else None,
                 increment_messages=True,
             ):
-                await self._reply_draft_edit_not_saved(message, draft)
+                await self._reply_draft_edit_not_saved(
+                    message, draft, attachments_saved=attachments_saved,
+                )
                 return
 
             # Refresh draft
@@ -21395,6 +21431,7 @@ class BBSBot(commands.Bot):
             # active drafts would confuse which one their messages go to).
             github_url = github_url or filing_progress.get("url")
             uncertain = not github_url and _filing_may_have_posted(filing_progress)
+            released = False
             for attempt in range(3):
                 try:
                     if github_url or uncertain:
@@ -21402,7 +21439,7 @@ class BBSBot(commands.Bot):
                             draft["id"], "submitting", "submitted",
                         )
                     else:
-                        await self.storage.release_submitting_draft(draft["id"])
+                        released = await self.storage.release_submitting_draft(draft["id"])
                     break
                 except Exception:
                     if attempt == 2:
@@ -21411,7 +21448,7 @@ class BBSBot(commands.Bot):
                         )
                     else:
                         await asyncio.sleep(0.5 * (attempt + 1))
-            if report_id is not None and not github_url and not uncertain:
+            if released and report_id is not None and not github_url and not uncertain:
                 # Nothing reached GitHub and the draft went back to its owner:
                 # the row made for this attempt would otherwise stay beside
                 # the one the next Submit creates.

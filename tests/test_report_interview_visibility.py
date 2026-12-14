@@ -1693,3 +1693,32 @@ async def test_delete_unfiled_report_keeps_a_filed_one(env):
     assert await env.store.delete_unfiled_report(unfiled) is True
     assert await env.store.delete_unfiled_report(unfiled) is False
     assert [r[0] for r in await report_rows(env.store)] == [filed]
+
+
+# --- CodeRabbit round 1 on the 0.26.5 PR ----------------------------------------
+
+
+@pytest.mark.parametrize("kind", ["support", "comment"])
+async def test_delete_unfiled_report_keeps_another_users_contribution(env, kind):
+    # Someone else supported or commented on the row before the submit
+    # failed: their contribution is never deleted with it.
+    rid = await env.store.create_report(guild_id=GUILD, user_id=1, category="error", title="T", details="d")
+    if kind == "support":
+        assert await env.store.add_report_support(rid, 2) is True
+    else:
+        await env.store.add_report_comment(rid, 2, "me too")
+    assert await env.store.delete_unfiled_report(rid) is False
+    assert [r[0] for r in await report_rows(env.store)] == [rid]
+
+
+async def test_delete_unfiled_report_ignores_the_owners_own_support(env):
+    rid = await env.store.create_report(guild_id=GUILD, user_id=1, category="error", title="T", details="d")
+    assert await env.store.add_report_support(rid, 1) is True
+    assert await env.store.delete_unfiled_report(rid) is True
+
+
+async def test_support_of_a_missing_report_is_not_confirmed(env):
+    rid = await env.store.create_report(guild_id=GUILD, user_id=1, category="error", title="T", details="d")
+    assert await env.store.add_report_support(rid, 2) is True
+    assert await env.store.add_report_support(rid, 2) is True  # already stored
+    assert await env.store.add_report_support(rid + 999, 2) is False
