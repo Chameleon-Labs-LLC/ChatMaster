@@ -1755,3 +1755,12 @@ async def test_failed_submit_keeps_the_row_when_the_draft_cannot_be_retried(env)
     await press_submit(view, make_interaction())
     assert (await env.store.get_report_draft(draft["id"]))["status"] == "abandoned"
     assert len(await report_rows(env.store)) == 1
+
+
+async def test_comment_on_a_missing_report_is_refused(env):
+    rid = await env.store.create_report(guild_id=GUILD, user_id=1, category="error", title="T", details="d")
+    assert isinstance(await env.store.add_report_comment(rid, 1, "detail"), int)
+    assert await env.store.add_report_comment(rid + 999, 1, "lost") is None
+    async with env.store.get_connection() as db:
+        cur = await db.execute("SELECT report_id, comment FROM report_comments")
+        assert [tuple(r) for r in await cur.fetchall()] == [(rid, "detail")]

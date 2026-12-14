@@ -5616,17 +5616,25 @@ class BBSBot(commands.Bot):
                 )
             else:
                 # Support existing and add optional comment
-                if not await self.storage.add_report_support(rid, interaction.user.id):
-                    # The picked report is gone (a submit that filed nothing
-                    # removes its row): never confirm a support that was not stored.
+                # The comment goes first: once stored it keeps the report row
+                # from being removed by a failed submit's clean-up, so the
+                # support that follows cannot lose it. Either write is refused
+                # when the picked report is gone, and nothing is confirmed.
+                stored = True
+                if comment_val:
+                    stored = await self.storage.add_report_comment(
+                        rid, interaction.user.id, comment_val[:500],
+                    ) is not None
+                if stored:
+                    stored = await self.storage.add_report_support(rid, interaction.user.id)
+                if not stored:
                     await interaction.followup.send(
-                        f"Report #{rid} is no longer available, so your support was not added. "
-                        "Please run `/report project` again.",
+                        f"Report #{rid} is no longer available, so your support"
+                        + (" and comment were" if comment_val else " was")
+                        + " not added. Please run `/report project` again.",
                         ephemeral=True,
                     )
                     return
-                if comment_val:
-                    await self.storage.add_report_comment(rid, interaction.user.id, comment_val[:500])
 
                 # Edit the view message to show success and remove dropdown, or send followup
                 support_msg = f"✅ Added your support to report #{rid}."
@@ -5851,12 +5859,20 @@ class BBSBot(commands.Bot):
                         structured_fields[key] = value
 
                 extra = {"fields": structured_fields} if structured_fields else {}
-                await self.storage.update_report_draft(
+                if not await self.storage.update_report_draft(
                     draft_id,
                     **core_fields,
                     **extra,
                     increment_messages=True,
-                )
+                ):
+                    # Something else (a Submit) took the draft first: do not
+                    # show a preview that implies the text was saved.
+                    await interaction.followup.send(
+                        f"Draft #{draft_id} was already submitted or closed, so your text was "
+                        "**not** added to it. Please send your suggestion again.",
+                        ephemeral=True,
+                    )
+                    return
             draft = await self.storage.get_report_draft(draft_id)
 
             missing = get_missing_fields(draft)
@@ -8062,10 +8078,18 @@ class BBSBot(commands.Bot):
                         guild_id=guild_id, user_id=user_id, channel_id=inter.channel_id,
                         project=cls.matched_project, category="error",
                     )
-                    await _self.storage.update_report_draft(draft_id, title=cls.title, description=text)
+                    seeded = await _self.storage.update_report_draft(
+                        draft_id, title=cls.title, description=text,
+                    )
                     await bitx.response.edit_message(
-                        content=(f"📋 Started bug-report draft **#{draft_id}** for **{cls.matched_project}** — "
-                                 f"@mention me in a channel to add details, or use `/report resume` / `/report preview`."),
+                        content=(
+                            f"📋 Started bug-report draft **#{draft_id}** for **{cls.matched_project}** — "
+                            f"@mention me in a channel to add details, or use `/report resume` / `/report preview`."
+                            if seeded else
+                            # Something else took the draft before the text was saved.
+                            f"⚠️ Draft **#{draft_id}** was already submitted or closed, so your feedback "
+                            f"text was **not** added to it. Please run `/feedback` again."
+                        ),
                         embed=None, view=None,
                     )
                     view.stop()

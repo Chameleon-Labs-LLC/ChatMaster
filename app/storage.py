@@ -2082,16 +2082,22 @@ class Storage:
             await db.commit()
             return int(cur.lastrowid)
 
-    async def add_report_comment(self, report_id: int, user_id: int, comment: str) -> int:
+    async def add_report_comment(self, report_id: int, user_id: int, comment: str) -> int | None:
+        """Store a comment on a report. Returns its id, or None when the
+        report no longer exists (nothing is stored then)."""
         async with self.get_connection() as db:
             now = now_iso()
             cur = await db.execute(
-                "INSERT INTO report_comments(report_id, user_id, comment, created_at) VALUES (?, ?, ?, ?)",
-                (int(report_id), str(user_id), comment, now),
+                "INSERT INTO report_comments(report_id, user_id, comment, created_at) "
+                "SELECT ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM reports WHERE id = ?)",
+                (int(report_id), str(user_id), comment, now, int(report_id)),
             )
-            await db.execute("UPDATE reports SET updated_at = ? WHERE id = ?", (now, int(report_id)))
+            stored = cur.rowcount > 0
+            comment_id = int(cur.lastrowid) if stored else None
+            if stored:
+                await db.execute("UPDATE reports SET updated_at = ? WHERE id = ?", (now, int(report_id)))
             await db.commit()
-            return int(cur.lastrowid)
+            return comment_id
 
     async def add_report_support(self, report_id: int, user_id: int) -> bool:
         """Record ``user_id``'s support of a report.
