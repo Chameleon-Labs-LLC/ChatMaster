@@ -8848,6 +8848,10 @@ class BBSBot(commands.Bot):
             if not self._is_moderator(interaction):
                 await interaction.response.send_message("Moderators only.", ephemeral=True)
                 return
+            if not interaction.guild:
+                # A contest with no server could never be listed or opened.
+                await interaction.response.send_message("This command requires a guild.", ephemeral=True)
+                return
 
             try:
                 if end_date:
@@ -8884,10 +8888,6 @@ class BBSBot(commands.Bot):
                 )
                 return
 
-            if not interaction.guild:
-                # A contest with no server could never be listed or opened.
-                await interaction.response.send_message("This command requires a guild.", ephemeral=True)
-                return
             cid = await self.storage.create_contest(
                 guild_id=interaction.guild.id,
                 title=title,
