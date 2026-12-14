@@ -417,7 +417,7 @@ Module constant `_NOT_POSTED_NOTE` (159): shared "saved here and not posted to G
 | `time_cmd` | 8934 | Server time display |
 | `emulate_cmd` | 3971 | Admin/mod emulates lower permission level for testing |
 | `relay_cmd` | 3784 | Configures report relay mode/audience |
-| `toolconfig_cmd` | 3843 | Admin tuning of tool-loop iterations/timeouts |
+| `toolconfig_cmd` | 3843 | Admin tuning of the tool-loop iteration limit |
 
 **Assets (ANSI art etc.)**: `asset_upload_cmd` 3318, `asset_send_cmd` 3369, `asset_info_cmd` 3432 (helpers `_has_ansi_key` 3275, `_can_upload_ansi` 3285, `_infer_type_and_filename` 3290).
 

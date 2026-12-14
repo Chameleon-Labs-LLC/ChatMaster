@@ -192,9 +192,6 @@ class LLMSettings:
     enable_response_actions: bool = True
     # Channel history: max Discord messages to fetch for conversation context
     channel_history_fetch_limit: int = 150
-    # Tool pipeline timeout settings (issue #72)
-    tool_timeout_seconds: float = 60.0
-    tool_call_timeout: float = 30.0
 
 @dataclass
 class AntiSpamSettings:
@@ -666,8 +663,6 @@ class AppConfig:
                 session_timeout_minutes=int(l.get("session_timeout_minutes", 30)),
                 enable_tools=bool(l.get("enable_tools", True)),
                 max_tool_iterations=int(l.get("max_tool_iterations", 5)),
-                tool_timeout_seconds=float(l.get("tool_timeout_seconds", 60.0)),
-                tool_call_timeout=float(l.get("tool_call_timeout", 30.0)),
                 enable_context_intelligence=bool(l.get("enable_context_intelligence", False)),
                 context_mini_model=str(l.get("context_mini_model")) if l.get("context_mini_model") else resolve("openai", "gpt-mini"),
                 feedback_model=str(l.get("feedback_model")) if l.get("feedback_model") else resolve("anthropic", "haiku"),

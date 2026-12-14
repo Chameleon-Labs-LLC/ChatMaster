@@ -237,7 +237,8 @@ class TestToolRegistry:
         assert "Unknown tool" in result.content
 
     @pytest.mark.asyncio
-    async def test_registry_execute_with_timeout(self):
+    async def test_registry_execute_has_no_time_limit(self):
+        """A slow tool is waited for, not cut off (#13)."""
         reg = ToolRegistry()
 
         @reg.register(
@@ -246,13 +247,12 @@ class TestToolRegistry:
             parameters={"type": "object", "properties": {}},
         )
         async def slow(*, ctx: ToolContext) -> ToolResult:
-            await asyncio.sleep(10)
+            await asyncio.sleep(0.2)
             return ToolResult(content="done", status="success")
 
-        ctx = ToolContext()
-        result = await reg.execute("slow", {}, ctx, timeout=0.05)
-        assert result.status == "error"
-        assert "timed out" in result.content
+        result = await reg.execute("slow", {}, ToolContext())
+        assert result.status == "success"
+        assert result.content == "done"
 
     @pytest.mark.asyncio
     async def test_registry_execute_catches_exceptions(self):
@@ -432,7 +432,7 @@ class TestAgentLoop:
                     tool_calls=[repeated_call],
                     finish_reason="tool_calls",
                 ),
-                _make_litellm_response(content="This should never be reached"),
+                _make_litellm_response(content="answer from the results"),
             ]
         )
 
@@ -444,54 +444,137 @@ class TestAgentLoop:
         assert result.hit_limit is True
         assert result.iterations == 2
         assert len(result.tool_calls_made) == 2
-        assert result.text == "still thinking"
-        assert mock_llm.acompletion.await_count == 2
+        # The third call is the tool-free final answer.
+        assert result.text == "answer from the results"
+        assert mock_llm.acompletion.await_count == 3
+        assert mock_llm.acompletion.await_args_list[2].kwargs["tool_choice"] == "none"
 
     @pytest.mark.asyncio
-    async def test_agent_loop_timeout(self):
-        """Loop stops when overall timeout is exceeded."""
+    async def test_agent_loop_has_no_time_limit(self):
+        """Slow rounds run to the model's own answer; nothing cuts them off (#13)."""
         reg = ToolRegistry()
 
         @reg.register(
             name="slow_tool",
             description="Slow",
-            parameters={"type": "object", "properties": {}},
+            parameters={"type": "object", "properties": {"n": {"type": "integer"}}},
         )
-        async def slow_tool(*, ctx: ToolContext) -> ToolResult:
-            await asyncio.sleep(0.01)
+        async def slow_tool(*, n: int, ctx: ToolContext) -> ToolResult:
+            await asyncio.sleep(0.05)
             return ToolResult(content="done", status="success")
 
         mock_llm = MagicMock()
-
-        # First call: tool call, second: would be another but timeout triggers first
         call_count = 0
 
         async def fake_completion(**kwargs):
             nonlocal call_count
             call_count += 1
-            if call_count <= 10:
+            if call_count <= 4:
                 return _make_litellm_response(
-                    content="working",
-                    tool_calls=[_make_tool_call("slow_tool", {}, f"call_{call_count}")],
+                    content="",
+                    tool_calls=[_make_tool_call("slow_tool", {"n": call_count}, f"call_{call_count}")],
                     finish_reason="tool_calls",
                 )
             return _make_litellm_response(content="finally done")
 
         mock_llm.acompletion = AsyncMock(side_effect=fake_completion)
 
-        loop = AgentLoop(
-            registry=reg,
-            litellm_client=mock_llm,
-            max_iterations=100,
-            timeout_seconds=0.05,  # very short timeout
-        )
+        loop = AgentLoop(registry=reg, litellm_client=mock_llm, max_iterations=100)
         result = await loop.run(
             messages=[{"role": "user", "content": "go"}], model="gpt-4"
         )
 
+        assert result.hit_limit is False
+        assert result.limit_reason is None
+        assert result.iterations == 4
+        assert [r.result_status for r in result.tool_calls_made] == ["success"] * 4
+        assert result.text == "finally done"
+
+    @pytest.mark.asyncio
+    async def test_agent_loop_takes_no_time_limit_arguments(self):
+        with pytest.raises(TypeError):
+            AgentLoop(registry=ToolRegistry(), litellm_client=MagicMock(), timeout_seconds=60)
+        with pytest.raises(TypeError):
+            AgentLoop(registry=ToolRegistry(), litellm_client=MagicMock(), tool_call_timeout=30)
+
+    @pytest.mark.asyncio
+    async def test_iteration_cap_answers_from_gathered_results(self):
+        """Tool-only rounds up to the cap end in one tool-free call whose text
+        is the reply, not a canned sentence (#13)."""
+        reg = _build_registry_with_echo()
+        mock_llm = MagicMock()
+        seen = []
+
+        async def fake_completion(**kwargs):
+            seen.append(kwargs)
+            if kwargs.get("tool_choice") == "none":
+                return _make_litellm_response(content="Here is what I found.")
+            return _make_litellm_response(
+                content="",
+                tool_calls=[_make_tool_call("echo", {"text": str(len(seen))}, f"c{len(seen)}")],
+                finish_reason="tool_calls",
+            )
+
+        mock_llm.acompletion = AsyncMock(side_effect=fake_completion)
+        loop = AgentLoop(registry=reg, litellm_client=mock_llm, max_iterations=2)
+        messages = [{"role": "user", "content": "go"}]
+        result = await loop.run(messages=messages, model="gpt-4")
+
         assert result.hit_limit is True
-        # Should have stopped well before 100 iterations
-        assert result.iterations < 100
+        assert result.limit_reason == "iterations"
+        assert result.text == "Here is what I found."
+        assert len(seen) == 3
+        final = seen[-1]
+        assert final["tool_choice"] == "none"
+        assert final["tools"]  # schemas stay: the history holds tool messages
+        assert final["messages"][-1]["role"] == "user"
+        assert "no more tool calls" in final["messages"][-1]["content"]
+        # The note is for that one call only; it is not left in the history.
+        assert messages[-1]["role"] == "tool"
+
+    @pytest.mark.asyncio
+    async def test_final_answer_failure_falls_back_to_canned_text(self):
+        reg = _build_registry_with_echo()
+        mock_llm = MagicMock()
+
+        async def fake_completion(**kwargs):
+            if kwargs.get("tool_choice") == "none":
+                raise RuntimeError("provider down")
+            return _make_litellm_response(
+                content="",
+                tool_calls=[_make_tool_call("echo", {"text": "x"}, "c1")],
+                finish_reason="tool_calls",
+            )
+
+        mock_llm.acompletion = AsyncMock(side_effect=fake_completion)
+        loop = AgentLoop(registry=reg, litellm_client=mock_llm, max_iterations=1)
+        result = await loop.run(messages=[{"role": "user", "content": "go"}], model="gpt-4")
+
+        assert result.hit_limit is True
+        assert result.text == "I reached the maximum number of tool iterations."
+
+    @pytest.mark.asyncio
+    async def test_repeat_brake_answers_from_gathered_results(self):
+        reg = _build_registry_with_echo()
+        mock_llm = MagicMock()
+
+        async def fake_completion(**kwargs):
+            if kwargs.get("tool_choice") == "none":
+                return _make_litellm_response(content="Answer from results.")
+            return _make_litellm_response(
+                content="Let me search.",
+                tool_calls=[_make_tool_call("echo", {"text": "same"}, "c1")],
+                finish_reason="tool_calls",
+            )
+
+        mock_llm.acompletion = AsyncMock(side_effect=fake_completion)
+        loop = AgentLoop(registry=reg, litellm_client=mock_llm, max_iterations=10)
+        result = await loop.run(messages=[{"role": "user", "content": "go"}], model="gpt-4")
+
+        assert result.hit_limit is True
+        assert result.limit_reason == "repeat"
+        # The preamble is not sent as the answer.
+        assert result.text == "Answer from results."
 
     @pytest.mark.asyncio
     async def test_agent_loop_callbacks(self):
@@ -882,7 +965,6 @@ class TestEndToEnd:
             registry=reg,
             litellm_client=mock_llm,
             max_iterations=5,
-            timeout_seconds=60.0,
         )
 
         result = await loop.run(
@@ -930,7 +1012,6 @@ class TestEndToEnd:
             registry=reg,
             litellm_client=mock_llm,
             max_iterations=5,
-            timeout_seconds=60.0,
         )
 
         result = await loop.run(
@@ -967,7 +1048,7 @@ class TestEndToEnd:
             ]
         )
 
-        loop = AgentLoop(registry=reg, litellm_client=mock_llm, max_iterations=5, timeout_seconds=60.0)
+        loop = AgentLoop(registry=reg, litellm_client=mock_llm, max_iterations=5)
         result = await loop.run(
             messages=[{"role": "user", "content": "do 2 steps"}],
             model="test-model",

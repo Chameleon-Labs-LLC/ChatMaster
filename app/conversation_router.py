@@ -83,6 +83,11 @@ class ConversationRouter:
             user_id=message.author.id,
         )
 
+    def is_busy(self, key: ConversationKey) -> bool:
+        """True while a turn holds this conversation's lock."""
+        lock = self._locks.get(key)
+        return lock is not None and lock.locked()
+
     def cleanup_locks(self, active_keys: Set[ConversationKey]) -> int:
         """Remove locks for conversations no longer in active sessions.
 
@@ -92,7 +97,12 @@ class ConversationRouter:
         Returns:
             Number of locks removed.
         """
-        stale = [k for k in self._locks if k not in active_keys]
+        # A held lock belongs to a running turn: dropping it would let a
+        # second turn for the same conversation start beside it.
+        stale = [
+            k for k, lock in self._locks.items()
+            if k not in active_keys and not lock.locked()
+        ]
         for k in stale:
             del self._locks[k]
         return len(stale)

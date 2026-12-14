@@ -1,5 +1,6 @@
 from __future__ import annotations
 import asyncio
+import contextlib
 import json
 import logging
 import math
@@ -3250,12 +3251,8 @@ class BBSBot(commands.Bot):
     async def _get_tool_settings(self, guild_id: int) -> dict:
         """Get tool pipeline settings, falling back to config defaults."""
         mi = await self.storage.get_setting(guild_id, "tool_max_iterations")
-        ts = await self.storage.get_setting(guild_id, "tool_timeout_seconds")
-        ct = await self.storage.get_setting(guild_id, "tool_call_timeout")
         return {
             "max_iterations": int(mi) if mi else self.cfg.llm.max_tool_iterations,
-            "timeout_seconds": float(ts) if ts else self.cfg.llm.tool_timeout_seconds,
-            "tool_call_timeout": float(ct) if ct else self.cfg.llm.tool_call_timeout,
         }
 
     async def _execute_channel_search(
@@ -4848,20 +4845,16 @@ class BBSBot(commands.Bot):
         # /toolconfig: Configure tool pipeline settings per-guild (admin only)
         deco_toolconfig = self.tree.command(
             name="toolconfig",
-            description="Configure tool pipeline iteration limits and timeouts (admin only)",
+            description="Configure the tool pipeline iteration limit (admin only)",
         )
 
         @deco_toolconfig
         @discord.app_commands.describe(
             max_iterations="Max tool-call loop iterations (1-20)",
-            timeout="Overall tool pipeline timeout in seconds (10-300)",
-            call_timeout="Per-tool-call timeout in seconds (5-60)",
         )
         async def toolconfig_cmd(
             interaction: discord.Interaction,
             max_iterations: int | None = None,
-            timeout: int | None = None,
-            call_timeout: int | None = None,
         ):
             if not _is_admin_user(interaction.user):
                 await interaction.response.send_message(_ephemeral_msg("Admins only."), ephemeral=True)
@@ -4882,20 +4875,6 @@ class BBSBot(commands.Bot):
                     updates.append(f"**max_iterations** = {max_iterations}")
                 else:
                     errors.append("max_iterations must be between 1 and 20")
-
-            if timeout is not None:
-                if 10 <= timeout <= 300:
-                    await self.storage.set_setting(guild_id, "tool_timeout_seconds", str(timeout))
-                    updates.append(f"**timeout** = {timeout}s")
-                else:
-                    errors.append("timeout must be between 10 and 300")
-
-            if call_timeout is not None:
-                if 5 <= call_timeout <= 60:
-                    await self.storage.set_setting(guild_id, "tool_call_timeout", str(call_timeout))
-                    updates.append(f"**call_timeout** = {call_timeout}s")
-                else:
-                    errors.append("call_timeout must be between 5 and 60")
 
             if errors:
                 await interaction.response.send_message(
@@ -4920,23 +4899,16 @@ class BBSBot(commands.Bot):
 
             # No parameters provided: show current values
             raw_iter = await self.storage.get_setting(guild_id, "tool_max_iterations")
-            raw_timeout = await self.storage.get_setting(guild_id, "tool_timeout_seconds")
-            raw_call = await self.storage.get_setting(guild_id, "tool_call_timeout")
 
             cfg_defaults = self.cfg.llm if self.cfg.llm else None
             def_iter = cfg_defaults.max_tool_iterations if cfg_defaults else 5
-            def_timeout = cfg_defaults.tool_timeout_seconds if cfg_defaults else 60.0
-            def_call = cfg_defaults.tool_call_timeout if cfg_defaults else 30.0
 
             cur_iter = raw_iter if raw_iter is not None else f"{def_iter} (default)"
-            cur_timeout = raw_timeout if raw_timeout is not None else f"{def_timeout} (default)"
-            cur_call = raw_call if raw_call is not None else f"{def_call} (default)"
 
             lines = [
                 "Current tool pipeline settings:",
                 f"  **max_iterations**: {cur_iter}",
-                f"  **timeout**: {cur_timeout}s",
-                f"  **call_timeout**: {cur_call}s",
+                "Chat replies and tool calls have no time limit.",
             ]
             response_text = _ephemeral_msg("\n".join(lines))
             await interaction.response.send_message(
@@ -4951,17 +4923,17 @@ class BBSBot(commands.Bot):
 
         _add_help(
             name="toolconfig",
-            description="Configure tool pipeline iteration limits and timeouts",
+            description="Configure the tool pipeline iteration limit",
             long=(
-                "Adjust the tool-call pipeline settings for this server.\n\n"
-                "**Parameters (all optional):**\n"
-                "* `max_iterations` - Maximum tool-call loop iterations (1-20)\n"
-                "* `timeout` - Overall pipeline timeout in seconds (10-300)\n"
-                "* `call_timeout` - Per-tool-call timeout in seconds (5-60)\n\n"
-                "When called with no parameters, displays the current values.\n"
-                "Settings are stored per-guild and override config.yaml defaults."
+                "Adjust the tool-call pipeline setting for this server.\n\n"
+                "**Parameter (optional):**\n"
+                "* `max_iterations` - Maximum tool-call rounds per reply (1-20)\n\n"
+                "Replies and tool calls have no time limit. When the round limit is "
+                "reached, the assistant answers from what its tools found so far.\n\n"
+                "When called with no parameters, displays the current value.\n"
+                "The setting is stored per-guild and overrides the config.yaml default."
             ),
-            usages=["/toolconfig", "/toolconfig max_iterations:10 timeout:120 call_timeout:30"],
+            usages=["/toolconfig", "/toolconfig max_iterations:10"],
             category="Administration",
             requires_administrator=True,
             mirror_safe=True,
@@ -18868,6 +18840,20 @@ class BBSBot(commands.Bot):
         # Call parent close
         await super().close()
 
+    @contextlib.asynccontextmanager
+    async def _conversation_turn(self, lock: asyncio.Lock, key, session):
+        """Hold a conversation's lock for one turn. When the turn ends, count
+        that as activity, so a long reply does not leave its session looking
+        idle. A session that was reset or replaced meanwhile is left alone."""
+        async with lock:
+            try:
+                yield
+            finally:
+                if session is not None and self._sessions.get(key) is session:
+                    session.last_active = time.monotonic()
+                    # The wall-clock copy is what a restart snapshot keeps.
+                    session.last_active_at = time.time()
+
     def _session_timeout_seconds(self) -> int:
         """Configured chat-session inactivity timeout, in seconds."""
         try:
@@ -18884,13 +18870,27 @@ class BBSBot(commands.Bot):
             timeout_seconds = self._session_timeout_seconds()
 
             # Find inactive sessions
-            inactive_keys = [
-                key for key, session in self._sessions.items()
-                if now - session.last_active > timeout_seconds
+            # A reply has no time limit, so one can outlast the idle cutoff.
+            # A session whose turn is still running is not idle.
+            def _still_idle(key, session) -> bool:
+                # The awaits below let a message arrive: evict only the same
+                # session, still past the cutoff, with no turn running.
+                return (
+                    self._sessions.get(key) is session
+                    and time.monotonic() - session.last_active > timeout_seconds
+                    and not self.conversation_router.is_busy(key)
+                )
+
+            inactive = [
+                (key, session) for key, session in self._sessions.items()
+                if _still_idle(key, session)
             ]
+            inactive_keys = [key for key, _ in inactive]
 
             # Remove chatting roles and evict
-            for key in inactive_keys:
+            for key, session in inactive:
+                if not _still_idle(key, session):
+                    continue
                 # Skip shared thread sessions — no specific user to remove role from
                 if key.user_id == 0 or key.guild_id == 0:
                     del self._sessions[key]
@@ -18902,16 +18902,18 @@ class BBSBot(commands.Bot):
                         try:
                             member = await guild.fetch_member(key.user_id)
                         except (discord.NotFound, discord.HTTPException):
-                            del self._sessions[key]
+                            if _still_idle(key, session):
+                                del self._sessions[key]
                             continue
-                        if member:
+                        if member and _still_idle(key, session):
                             await self._remove_chatting_role(member)
                 except discord.Forbidden:
                     log.debug("Missing permissions to remove chatting role for user %s in guild %s", key.user_id, key.guild_id)
                 except Exception:
                     log.exception("Failed to remove chatting role for user %s in guild %s", key.user_id, key.guild_id)
 
-                del self._sessions[key]
+                if _still_idle(key, session):
+                    del self._sessions[key]
 
             # Clean up stale locks
             if inactive_keys:
@@ -23132,7 +23134,7 @@ class BBSBot(commands.Bot):
         # ════════════════════════════════════════════════════════════════════
         # CONVERSATION LOCK: Ensure serialized processing for this track
         # ════════════════════════════════════════════════════════════════════
-        async with conversation_lock:
+        async with self._conversation_turn(conversation_lock, key, s):
             # Record this turn inside the lock and keep a reference to its exact
             # entry. The session fallback below reads the live s.history minus
             # this entry, so it reflects earlier replies and any clear (e.g. a
@@ -23892,8 +23894,6 @@ class BBSBot(commands.Bot):
                             registry=self._tool_registry,
                             litellm_client=self.llm_client.litellm_compat,
                             max_iterations=tool_settings["max_iterations"],
-                            timeout_seconds=tool_settings["timeout_seconds"],
-                            tool_call_timeout=tool_settings["tool_call_timeout"],
                             on_tool_start=_on_tool_start,
                             on_tool_end=_on_tool_end,
                         )
@@ -23936,9 +23936,16 @@ class BBSBot(commands.Bot):
     
                         if loop_result.hit_limit:
                             log.warning(
-                                "AgentLoop hit safety limit for user %s after %d iterations",
+                                "AgentLoop stopped by its %s brake for user %s after "
+                                "%d iterations in %.1fs; tools: %s",
+                                loop_result.limit_reason,
                                 message.author.id,
                                 loop_result.iterations,
+                                llm_time,
+                                ", ".join(
+                                    f"{r.name}={r.result_status}/{r.duration_ms:.0f}ms"
+                                    for r in loop_result.tool_calls_made
+                                ) or "none",
                             )
     
                         log.info(
@@ -24462,8 +24469,8 @@ class BBSBot(commands.Bot):
                 self._leave_report_mode_after_llm_failure(s, message.author.id)
                 try:
                     await message.channel.send(
-                        "⏳ The AI is taking longer than usual to respond. Please try again in a moment.\n"
-                        "-# If this keeps happening, the AI service may be experiencing high load."
+                        "⏳ The AI service stopped responding. Please try again in a moment.\n"
+                        "-# If this keeps happening, the AI service may be having an outage."
                     )
                 except Exception:
                     pass

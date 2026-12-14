@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 import time
@@ -72,6 +71,9 @@ class AgentLoopResult:
     # returned instead of raising (the caller should still treat the turn as
     # failed, e.g. leave report mode).
     follow_up_failed: bool = False
+    # Which brake stopped the loop when hit_limit is True: "iterations" or
+    # "repeat". The loop has no time limit.
+    limit_reason: Optional[str] = None
 
 
 # ---------------------------------------------------------------------------
@@ -147,7 +149,6 @@ class ToolRegistry:
         tool_name: str,
         arguments: dict,
         ctx: ToolContext,
-        timeout: Optional[float] = None,
     ) -> ToolResult:
         """Execute a registered tool by name with error handling.
 
@@ -159,24 +160,16 @@ class ToolRegistry:
             Keyword arguments forwarded to the handler.
         ctx:
             Runtime context injected as ``ctx=`` keyword argument.
-        timeout:
-            Optional per-call timeout in seconds.
+
+        A tool runs for as long as it needs. Tools that reach the network or
+        run a subprocess carry their own hang guards.
         """
         if tool_name not in self.tools:
             return ToolResult(content=f"Unknown tool: {tool_name}", status="error")
 
         tool_def = self.tools[tool_name]
         try:
-            coro = tool_def.handler(**arguments, ctx=ctx)
-            if timeout:
-                result = await asyncio.wait_for(coro, timeout=timeout)
-            else:
-                result = await coro
-            return result
-        except asyncio.TimeoutError:
-            return ToolResult(
-                content=f"Tool {tool_name} timed out after {timeout}s", status="error"
-            )
+            return await tool_def.handler(**arguments, ctx=ctx)
         except Exception as e:
             logger.error("Tool %s failed: %s", tool_name, e, exc_info=True)
             return ToolResult(content=f"Tool error: {e}", status="error")
@@ -187,12 +180,23 @@ class ToolRegistry:
 # ---------------------------------------------------------------------------
 
 
+_FINAL_ANSWER_NOTE = (
+    "[System note: no more tool calls are available for this turn. Answer the "
+    "user now from the tool results above. Say plainly what you could not "
+    "check or confirm; do not guess.]"
+)
+
+
 class AgentLoop:
     """Multi-round LLM + tool execution loop.
 
     Repeatedly calls the LLM, executes any requested tools, feeds results
-    back, and loops until the LLM produces a final text response or a
-    safety limit (iteration count / wall-clock timeout) is hit.
+    back, and loops until the LLM produces a final text response or a brake
+    (the iteration cap, or the same tool round asked for twice) stops it.
+
+    There is no time limit: a turn takes as long as its model calls and tools
+    take. When a brake stops the loop after tool work, the model gets one
+    last call, without tools, to answer from what was gathered.
     """
 
     def __init__(
@@ -200,16 +204,12 @@ class AgentLoop:
         registry: ToolRegistry,
         litellm_client: Any,
         max_iterations: int = 5,
-        timeout_seconds: float = 60.0,
-        tool_call_timeout: float = 30.0,
         on_tool_start: Optional[Callable] = None,
         on_tool_end: Optional[Callable] = None,
     ) -> None:
         self.registry = registry
         self.litellm = litellm_client
         self.max_iterations = max_iterations
-        self.timeout_seconds = timeout_seconds
-        self.tool_call_timeout = tool_call_timeout
         self._on_tool_start = on_tool_start
         self._on_tool_end = on_tool_end
 
@@ -243,11 +243,10 @@ class AgentLoop:
         -------
         AgentLoopResult
             Contains the final text, deferred actions, tool audit trail, and
-            whether a safety limit was hit.
+            whether a brake stopped the loop.
         """
         ctx = tool_context or ToolContext()
         iteration = 0
-        start_time = time.monotonic()
         deferred_actions: list = []
         tool_calls_made: List[ToolCallRecord] = []
         last_text = ""
@@ -261,32 +260,27 @@ class AgentLoop:
             llm_kwargs["tools"] = schemas
             llm_kwargs["tool_choice"] = "auto"
 
-        fallback_call_pending = False
-        while True:
-            # --- Safety: wall-clock timeout ---
-            elapsed = time.monotonic() - start_time
-            # A model fallback still gets its one call when the failed call
-            # used up the budget; that call is bounded by its own timeout.
-            if elapsed >= self.timeout_seconds and not fallback_call_pending:
-                return AgentLoopResult(
-                    text=last_text or "I ran out of time processing your request.",
-                    deferred_actions=deferred_actions,
-                    iterations=iteration,
-                    tool_calls_made=tool_calls_made,
-                    hit_limit=True,
-                    thinking_content=thinking_content,
-                )
+        async def _stopped(reason: str, canned: str) -> AgentLoopResult:
+            text = ""
+            # Queued work (a report, a file) is handled by the caller from
+            # the text the model already gave; don't talk over it.
+            if iteration > 0 and not deferred_actions:
+                text = await self._final_answer(messages, model, llm_kwargs)
+            return AgentLoopResult(
+                text=text or last_text or canned,
+                deferred_actions=deferred_actions,
+                iterations=iteration,
+                tool_calls_made=tool_calls_made,
+                hit_limit=True,
+                thinking_content=thinking_content,
+                limit_reason=reason,
+            )
 
-            # --- Safety: iteration cap ---
+        while True:
+            # --- Brake: iteration cap ---
             if iteration >= self.max_iterations:
-                return AgentLoopResult(
-                    text=last_text
-                    or "I reached the maximum number of tool iterations.",
-                    deferred_actions=deferred_actions,
-                    iterations=iteration,
-                    tool_calls_made=tool_calls_made,
-                    hit_limit=True,
-                    thinking_content=thinking_content,
+                return await _stopped(
+                    "iterations", "I reached the maximum number of tool iterations."
                 )
 
             # --- Call the LLM ---
@@ -294,9 +288,7 @@ class AgentLoop:
                 resp = await self.litellm.acompletion(
                     model=model, messages=messages, **llm_kwargs
                 )
-                fallback_call_pending = False
             except Exception as exc:
-                fallback_call_pending = False
                 # A safety/policy block is not a model failure: never retry it
                 # on another model.
                 blocked = is_policy_block(exc)
@@ -309,13 +301,10 @@ class AgentLoop:
                         model, type(exc).__name__, str(exc)[:200], fb["model"],
                     )
                     model = fb.pop("model")
-                    # Past the budget, the fallback may only answer: no new
-                    # tool rounds once the time is spent.
-                    if schemas and time.monotonic() - start_time < self.timeout_seconds:
+                    if schemas:
                         fb["tools"] = schemas
                         fb["tool_choice"] = "auto"
                     llm_kwargs = fb
-                    fallback_call_pending = True
                     continue
                 if deferred_actions and not blocked:
                     # A tool already queued work (e.g. create_report). Keep it
@@ -433,9 +422,7 @@ class AgentLoop:
                         status="error",
                     )
                 else:
-                    result = await self.registry.execute(
-                        tool_name, tool_args, ctx, timeout=self.tool_call_timeout
-                    )
+                    result = await self.registry.execute(tool_name, tool_args, ctx)
                 tool_duration = (time.monotonic() - tool_start) * 1000
 
                 tool_calls_made.append(
@@ -472,11 +459,38 @@ class AgentLoop:
                     "AgentLoop detected repeated identical tool round; stopping after %d iterations",
                     iteration,
                 )
-                return AgentLoopResult(
-                    text=last_text or "I got stuck repeating the same tool request.",
-                    deferred_actions=deferred_actions,
-                    iterations=iteration,
-                    tool_calls_made=tool_calls_made,
-                    hit_limit=True,
-                    thinking_content=thinking_content,
+                return await _stopped(
+                    "repeat", "I got stuck repeating the same tool request."
                 )
+
+    async def _final_answer(
+        self, messages: List[Dict[str, Any]], model: str, llm_kwargs: Dict[str, Any]
+    ) -> str:
+        """One last model call, with tools switched off, so the work the tools
+        already did reaches the user. Returns "" when the call fails or says
+        nothing; the caller then falls back to the earlier text."""
+        kwargs = dict(llm_kwargs)
+        if "tools" in kwargs:
+            # Keep the schemas: the history holds tool messages, and some
+            # providers reject those when no tools are declared.
+            kwargs["tool_choice"] = "none"
+        note = {
+            "role": "user",
+            "content": _FINAL_ANSWER_NOTE,
+        }
+        try:
+            resp = await self.litellm.acompletion(
+                model=model, messages=messages + [note], **kwargs
+            )
+            message = resp["choices"][0].get("message", {})
+            if message.get("tool_calls"):
+                return ""
+            return (message.get("content") or "").strip()
+        except Exception as exc:
+            if is_policy_block(exc):
+                raise
+            logger.warning(
+                "AgentLoop final answer call to %s failed (%s: %s)",
+                model, type(exc).__name__, str(exc)[:200],
+            )
+            return ""

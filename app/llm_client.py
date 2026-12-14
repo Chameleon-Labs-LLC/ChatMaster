@@ -26,6 +26,10 @@ from app.model_config import (
 from app.model_registry import resolve
 
 log = logging.getLogger("llm")
+
+# How long a chat model call may stay silent before it is treated as a dead
+# connection. Not a response-time budget: no real answer takes this long.
+LLM_HANG_GUARD_SECONDS = 600
 log_interactions = logging.getLogger("llm.interactions")
 
 
@@ -91,7 +95,10 @@ class LLMClient:
 
         self._api_base = settings.api_base or None
         self._model = resolve_model_name(settings.model)
-        self._timeout = settings.timeout_s or 30
+        # Chat calls have no time limit of their own (llm.timeout_s does not
+        # apply to them). This is only a guard against a connection that
+        # never answers.
+        self._timeout = LLM_HANG_GUARD_SECONDS
 
         # Use model-specific max tokens from model_config, with settings override
         model_config = get_model_config(self._model)
@@ -113,6 +120,25 @@ class LLMClient:
         self._max_tool_iterations = settings.max_tool_iterations
 
     async def _acompletion_compat(self, **kwargs):
+        """:meth:`_acompletion_unguarded` under the dead-connection guard.
+
+        The ``timeout`` kwarg applies to each attempt, and a provider SDK may
+        retry a silent attempt, so the guard is also applied once here, around
+        the whole call with its retries.
+        """
+        try:
+            return await asyncio.wait_for(
+                self._acompletion_unguarded(**kwargs), timeout=LLM_HANG_GUARD_SECONDS
+            )
+        except asyncio.TimeoutError:
+            model = str(kwargs.get("model") or "")
+            raise self._litellm.exceptions.Timeout(
+                message=f"No answer from {model} in {LLM_HANG_GUARD_SECONDS} seconds",
+                model=model,
+                llm_provider="",
+            ) from None
+
+    async def _acompletion_unguarded(self, **kwargs):
         """litellm.acompletion with self-healing for params newer Anthropic
         models reject (sampling removed on 4.7+/Fable; thinking must be
         adaptive) and newer OpenAI models reject (max_tokens, temperature,
