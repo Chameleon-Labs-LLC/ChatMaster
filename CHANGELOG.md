@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.26.5] - 2026-12-14
+
+- When GitHub confirms a report's issue was created but its reply with the link cannot be read, the user is now told the issue exists and not to submit again. It used to be reported as uncertain (#15).
+- An interview report whose submit stops before anything is sent to GitHub no longer leaves a report row behind, so a retry leaves one row, not two (#17).
+- A message or attachment that reaches a report draft after Submit was pressed, or after the draft was filed or abandoned, is no longer saved silently and left out of the filed report. The bot now replies that it was not added (#14).
+
 ## [0.26.4] - 2026-12-14
 
 - `/bbs_admin contest_edit` no longer answers "not found" when the contest arrives as its autocomplete label, such as `First to use all / commands (#2)`. The contest commands (`contest_edit`, `contest_end`, `contest_view`, `contest_progress` and `contest_standing`) now accept a title, an ID, `#ID` or that label (#24).
