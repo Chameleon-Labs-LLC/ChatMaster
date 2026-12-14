@@ -8501,16 +8501,8 @@ class BBSBot(commands.Bot):
         async def contest_view(interaction: discord.Interaction, id: str):
             guild_id = interaction.guild.id if interaction.guild else None
 
-            # Try by ID first, then by title
-            c = None
-            try:
-                contest_id = int(id)
-                c = await self.storage.get_contest(contest_id)
-            except ValueError:
-                pass
-
-            if not c and guild_id:
-                c = await self.storage.get_contest_by_title(guild_id, id)
+            # By title, ID or autocomplete label; only this guild's contests
+            c = await self.storage.resolve_contest(guild_id, id) if guild_id else None
 
             if not c:
                 await interaction.response.send_message(f"Contest '{id}' not found. Use ID or title.", ephemeral=True)
@@ -8589,14 +8581,8 @@ class BBSBot(commands.Bot):
                 await interaction.response.send_message("This command requires a guild.", ephemeral=True)
                 return
 
-            # Find contest by title first, then by ID
-            c = await self.storage.get_contest_by_title(guild_id, contest)
-            if not c:
-                try:
-                    contest_id = int(contest)
-                    c = await self.storage.get_contest(contest_id)
-                except ValueError:
-                    pass
+            # By title, ID, or the autocomplete label ("Title (#2)"); this guild only
+            c = await self.storage.resolve_contest(guild_id, contest)
 
             if not c:
                 await interaction.response.send_message(f"Contest '{contest}' not found. Use title or ID.", ephemeral=True)
@@ -8732,14 +8718,8 @@ class BBSBot(commands.Bot):
                 await interaction.response.send_message("This command requires a guild.", ephemeral=True)
                 return
 
-            # Find contest by title first, then by ID
-            c = await self.storage.get_contest_by_title(guild_id, contest)
-            if not c:
-                try:
-                    contest_id = int(contest)
-                    c = await self.storage.get_contest(contest_id)
-                except ValueError:
-                    pass
+            # By title, ID, or the autocomplete label ("Title (#2)"); this guild only
+            c = await self.storage.resolve_contest(guild_id, contest)
 
             if not c:
                 await interaction.response.send_message(f"Contest '{contest}' not found. Use title or ID.", ephemeral=True)
@@ -9043,15 +9023,8 @@ class BBSBot(commands.Bot):
                 await interaction.response.send_message("This command requires a guild.", ephemeral=True)
                 return
 
-            # Find contest by title first, then by ID
-            c = await self.storage.get_contest_by_title(guild_id, contest)
-            if not c:
-                # Try parsing as ID
-                try:
-                    contest_id = int(contest)
-                    c = await self.storage.get_contest(contest_id)
-                except ValueError:
-                    pass
+            # By title, ID, or the autocomplete label ("Title (#2)"); this guild only
+            c = await self.storage.resolve_contest(guild_id, contest)
 
             if not c:
                 await interaction.response.send_message(f"Contest '{contest}' not found. Use title or ID.", ephemeral=True)
@@ -9109,14 +9082,8 @@ class BBSBot(commands.Bot):
                 await interaction.response.send_message("This command requires a guild.", ephemeral=True)
                 return
 
-            # Find contest by title first, then by ID
-            c = await self.storage.get_contest_by_title(guild_id, contest)
-            if not c:
-                try:
-                    contest_id = int(contest)
-                    c = await self.storage.get_contest(contest_id)
-                except ValueError:
-                    pass
+            # By title, ID, or the autocomplete label ("Title (#2)"); this guild only
+            c = await self.storage.resolve_contest(guild_id, contest)
 
             if not c:
                 await interaction.response.send_message(f"Contest '{contest}' not found. Use title or ID.", ephemeral=True)

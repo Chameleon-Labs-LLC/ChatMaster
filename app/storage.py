@@ -6706,6 +6706,35 @@ class Storage:
                     row[10], row[11], row[12], row[13]
                 )
 
+    async def resolve_contest(self, guild_id: int, ref: str) -> tuple[int, str, str, str, str, str | None, str | None, bool, str, str, str | None, str | None, str | None, str | None] | None:
+        """Find one of this guild's contests from what a user typed or picked.
+
+        Accepts a title, an ID ("2" or "#2"), or the label the autocomplete
+        list shows ("Title (#2)"): Discord sends that label as typed text when
+        the entry is not picked from the list. An ID only matches a contest
+        of this guild. Returns the same tuple as get_contest, or None.
+        """
+        text = (ref or "").strip()
+        if not text:
+            return None
+
+        found = await self.get_contest_by_title(guild_id, text)
+        if found:
+            return found
+
+        async def by_id(raw: str):
+            try:
+                row = await self.get_contest(int(raw))
+            except ValueError:
+                return None
+            # get_contest is not guild-scoped: never hand back another guild's.
+            return row if row and row[1] == str(guild_id) else None
+
+        label = re.fullmatch(r"(.*\S)\s*\(#(\d+)\)", text, flags=re.DOTALL)
+        if label:
+            return await by_id(label.group(2)) or await self.get_contest_by_title(guild_id, label.group(1))
+        return await by_id(text.lstrip("#"))
+
     async def get_all_contests_for_guild(self, guild_id: int, active_only: bool = True) -> list[tuple[int, str, bool]]:
         """Get all contests for autocomplete. Returns [(id, title, is_active)]."""
         async with self.get_connection() as db:
