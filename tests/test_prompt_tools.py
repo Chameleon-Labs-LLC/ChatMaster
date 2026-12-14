@@ -73,3 +73,66 @@ def test_legacy_guidance_includes_channel_and_file_when_bound():
 def test_priority_context_names_repo():
     text = repo_priority_context("ImageAI", "https://github.com/x/ImageAI")
     assert "search_codebase" in text and "ImageAI" in text
+
+
+# --- ops #153: a failed repository read is told to the user ---------------
+
+def test_honesty_rule_is_in_every_block_that_offers_repo_tools():
+    from app.prompt_tools import REPO_HONESTY_RULE
+
+    assert REPO_HONESTY_RULE in indexed_repos_context(["• R (u)"], code_search=True)
+    assert REPO_HONESTY_RULE in repo_priority_context("R", "u")
+    assert REPO_HONESTY_RULE in legacy_tool_guidance({"search_codebase"})
+    # No repository tools bound: no rule about them.
+    assert REPO_HONESTY_RULE not in legacy_tool_guidance({"web_search"})
+    # Tools off already has its own "you cannot look inside" wording.
+    assert REPO_HONESTY_RULE not in indexed_repos_context(["• R (u)"], code_search=False)
+
+
+def test_unavailable_list_note_names_no_tools_or_repositories():
+    from app.prompt_tools import REPO_LIST_UNAVAILABLE_CONTEXT
+
+    assert "could not be loaded" in REPO_LIST_UNAVAILABLE_CONTEXT
+    for word in ("search_codebase", "list_symbols", "github.com"):
+        assert word not in REPO_LIST_UNAVAILABLE_CONTEXT
+
+
+def test_repo_read_failed_truth_table():
+    from types import SimpleNamespace as Call
+    from app.prompt_tools import repo_read_failed
+
+    def calls(*pairs):
+        return [Call(name=n, result_status=s) for n, s in pairs]
+
+    assert repo_read_failed([]) is False
+    assert repo_read_failed(calls(("web_search", "error"))) is False
+    assert repo_read_failed(calls(("search_codebase", "error"))) is True
+    assert repo_read_failed(calls(("search_codebase", "error"), ("list_symbols", "error"))) is True
+    # One good read is enough: the reply can rest on it.
+    assert repo_read_failed(calls(("search_codebase", "error"), ("get_file_content", "success"))) is False
+    # A search that ran and found nothing reports success.
+    assert repo_read_failed(calls(("search_codebase", "success"))) is False
+    assert repo_read_failed(calls(("search_codebase", "error"), ("web_search", "success"))) is True
+
+
+async def test_a_failed_repository_list_lookup_tells_the_model():
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from app.discord_client import BBSBot
+    from app.prompt_tools import REPO_LIST_UNAVAILABLE_CONTEXT
+
+    bot = object.__new__(BBSBot)
+    bot.storage = SimpleNamespace(
+        list_indexed_repositories=AsyncMock(side_effect=RuntimeError("db locked"))
+    )
+    context, repos = await BBSBot._get_indexed_repos_context(bot, "42", user_id="7")
+    assert context == REPO_LIST_UNAVAILABLE_CONTEXT
+    assert repos == []
+
+
+def test_honesty_rule_keeps_an_empty_search_apart_from_a_failed_read():
+    from app.prompt_tools import REPO_HONESTY_RULE
+
+    failed, _, rest = REPO_HONESTY_RULE.partition("If a search ran")
+    assert "could not read" in failed and "no results" not in failed
+    assert "found no matches" in rest and "not a failed read" in rest

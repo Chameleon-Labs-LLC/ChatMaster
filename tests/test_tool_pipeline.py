@@ -577,6 +577,42 @@ class TestAgentLoop:
         assert result.text == "Answer from results."
 
     @pytest.mark.asyncio
+    async def test_failed_tool_result_is_marked_for_the_model(self):
+        """An error result reaches the model with a failure marker; a good
+        result is passed through unchanged (ops #153)."""
+        reg = _build_registry_with_echo()
+
+        @reg.register(
+            name="broken",
+            description="Always fails",
+            parameters={"type": "object", "properties": {}},
+        )
+        async def broken(*, ctx: ToolContext) -> ToolResult:
+            return ToolResult(content="Access denied to repo X", status="error")
+
+        mock_llm = MagicMock()
+        mock_llm.acompletion = AsyncMock(
+            side_effect=[
+                _make_litellm_response(
+                    content="",
+                    tool_calls=[
+                        _make_tool_call("broken", {}, "c1"),
+                        _make_tool_call("echo", {"text": "hi"}, "c2"),
+                    ],
+                    finish_reason="tool_calls",
+                ),
+                _make_litellm_response(content="done"),
+            ]
+        )
+        loop = AgentLoop(registry=reg, litellm_client=mock_llm)
+        messages = [{"role": "user", "content": "go"}]
+        await loop.run(messages=messages, model="gpt-4")
+
+        tool_msgs = {m["name"]: m["content"] for m in messages if m.get("role") == "tool"}
+        assert tool_msgs["broken"] == "[TOOL FAILED: broken] Access denied to repo X"
+        assert tool_msgs["echo"] == "echo: hi"
+
+    @pytest.mark.asyncio
     async def test_agent_loop_callbacks(self):
         """on_tool_start and on_tool_end callbacks are invoked."""
         reg = _build_registry_with_echo()

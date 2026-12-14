@@ -180,6 +180,10 @@ class ToolRegistry:
 # ---------------------------------------------------------------------------
 
 
+# Prefix on a tool message whose tool failed, so the model cannot mistake the
+# error text for a result.
+TOOL_FAILED_MARKER = "[TOOL FAILED: {name}] "
+
 _FINAL_ANSWER_NOTE = (
     "[System note: no more tool calls are available for this turn. Answer the "
     "user now from the tool results above. Say plainly what you could not "
@@ -448,7 +452,11 @@ class AgentLoop:
                         "role": "tool",
                         "tool_call_id": tc.get("id", ""),
                         "name": tool_name,
-                        "content": result.content,
+                        "content": (
+                            TOOL_FAILED_MARKER.format(name=tool_name) + result.content
+                            if result.status == "error"
+                            else result.content
+                        ),
                     }
                 )
 

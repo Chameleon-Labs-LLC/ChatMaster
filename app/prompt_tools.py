@@ -37,6 +37,43 @@ def bound_tool_names(enable_tools: bool, registry: Optional[Any], has_llm: bool)
 _REPO_TOOLS = ("fetch_github_repo", "search_codebase", "get_file_content", "list_symbols")
 
 
+# Issue #153 (ops): a failed repository read must be told to the user, not
+# papered over with an answer from memory. Scoped to repository contents so
+# questions that other context can answer are not refused.
+REPO_HONESTY_RULE = (
+    "If a repository tool returns an error or an access denial, tell the user plainly that "
+    "you could not read that repository, and pass on the reason and any remedy the tool gave. "
+    "If a search ran and found no matches, or says its coverage was incomplete, say exactly "
+    "that and what was searched; that is not a failed read. In every case, do not describe "
+    "the repository's code, files, settings or behaviour from memory or guesswork: state only "
+    "what tool output in this conversation supports."
+)
+
+REPO_READ_FAILED_FOOTER = (
+    "-# ⚠️ I couldn't read the repository this turn, so nothing above is taken from its code."
+)
+
+REPO_LIST_UNAVAILABLE_CONTEXT = (
+    "# Indexed Code Repositories\n"
+    "The list of repositories indexed here could not be loaded this turn. If the user asks "
+    "about an indexed repository's code, say that you cannot check it right now and ask them "
+    "to try again. Do not answer about its code from memory."
+)
+
+
+def repo_read_failed(tool_calls_made: Iterable) -> bool:
+    """True when repository tools were called this turn and none succeeded.
+
+    A search that ran and found nothing is a success, not a failed read.
+    """
+    statuses = [
+        getattr(c, "result_status", None)
+        for c in tool_calls_made
+        if getattr(c, "name", None) in _REPO_TOOLS
+    ]
+    return bool(statuses) and "success" not in statuses
+
+
 def legacy_tool_guidance(bound: Iterable[str], channel_query: bool = False, file_request: bool = False) -> str:
     """Tool guidance for the legacy (non-pipeline) completion path.
 
@@ -75,7 +112,7 @@ def legacy_tool_guidance(bound: Iterable[str], channel_query: bool = False, file
         text += (
             "**FOR GITHUB REPOSITORIES**: use "
             + ", ".join(f"`{n}`" for n in repo_tools)
-            + " to read and search repositories.\n\n"
+            + " to read and search repositories. " + REPO_HONESTY_RULE + "\n\n"
         )
     text += "Use tools proactively! Do not ask for permission."
     if channel_query and "search_channel_messages" in bound:
@@ -271,7 +308,8 @@ def indexed_repos_context(
             + lines + "\n\n"
             "When users mention these project names, use search_codebase to find relevant code "
             "instead of doing web searches. Always prefer searching indexed repos over web search "
-            "for questions about these projects."
+            "for questions about these projects.\n\n"
+            + REPO_HONESTY_RULE
         )
     # Labels arrive from tool_switch_targets already cleaned, quoted and
     # length-capped; only flatten whitespace here. Truncating again could cut
@@ -299,7 +337,8 @@ def repo_priority_context(repo_name: str, repo_url: str) -> str:
     return (
         f"⚡ PRIORITY: The user is asking about '{repo_name}' which is an INDEXED repository. "
         f"You MUST use the search_codebase tool with repo_url='{repo_url}' to search this repository. "
-        f"Do NOT perform web searches for this - search the actual codebase instead."
+        f"Do NOT perform web searches for this - search the actual codebase instead. "
+        + REPO_HONESTY_RULE
     )
 
 
