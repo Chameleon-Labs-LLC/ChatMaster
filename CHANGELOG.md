@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.26.2] - 2026-12-14
+
+- `/repo index` reads Python files much faster. Finding the functions in a large file took time that grew with the square of its size (minutes for a file with thousands of functions); it now takes one pass. The indexed symbols are the same.
+
 ## [0.26.1] - 2026-12-14
 
 - When ChatMaster cannot read an indexed repository (an error, an access denial or nothing found), it is now told to say so and to pass on the reason, instead of answering about the code from memory.
