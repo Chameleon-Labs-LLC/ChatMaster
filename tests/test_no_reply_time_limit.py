@@ -93,7 +93,7 @@ def _cleanup_bot(session):
 
 
 async def test_cleanup_keeps_a_session_whose_reply_is_still_running():
-    session = SimpleNamespace(last_active=time.monotonic() - 10_000)
+    session = SimpleNamespace(last_active=time.monotonic() - 10_000, last_active_at=0.0)
     bot = _cleanup_bot(session)
     lock = await bot.conversation_router.get_lock(KEY)
 
@@ -108,7 +108,7 @@ async def test_cleanup_keeps_a_session_whose_reply_is_still_running():
 
 
 async def test_a_finished_turn_counts_as_activity():
-    session = SimpleNamespace(last_active=time.monotonic() - 10_000)
+    session = SimpleNamespace(last_active=time.monotonic() - 10_000, last_active_at=0.0)
     bot = _cleanup_bot(session)
     lock = await bot.conversation_router.get_lock(KEY)
 
@@ -116,13 +116,51 @@ async def test_a_finished_turn_counts_as_activity():
         assert lock.locked()
     assert not lock.locked()
     assert time.monotonic() - session.last_active < 5
+    # The wall-clock copy, which a restart snapshot keeps, is refreshed too.
+    assert time.time() - session.last_active_at < 5
 
     await BBSBot._cleanup_chatting_roles.coro(bot)
     assert bot._sessions[KEY] is session
 
 
+async def test_cleanup_spares_a_session_that_wakes_while_cleanup_awaits():
+    """A message that arrives while cleanup is fetching the member makes the
+    session active again; cleanup must not delete it or take its role."""
+    session = SimpleNamespace(last_active=time.monotonic() - 10_000, last_active_at=0.0)
+    bot = _cleanup_bot(session)
+    bot._remove_chatting_role = AsyncMock()
+
+    async def fetch_member(user_id):
+        session.last_active = time.monotonic()  # the user spoke meanwhile
+        return SimpleNamespace(id=user_id)
+
+    bot.get_guild = lambda guild_id: SimpleNamespace(fetch_member=fetch_member)
+    await BBSBot._cleanup_chatting_roles.coro(bot)
+
+    assert bot._sessions[KEY] is session
+    bot._remove_chatting_role.assert_not_awaited()
+
+
+async def test_cleanup_does_not_delete_a_session_replaced_while_it_awaits():
+    session = SimpleNamespace(last_active=time.monotonic() - 10_000, last_active_at=0.0)
+    bot = _cleanup_bot(session)
+    replacement = SimpleNamespace(last_active=time.monotonic())
+
+    async def remove_role(member):
+        bot._sessions[KEY] = replacement
+
+    async def fetch_member(user_id):
+        return SimpleNamespace(id=user_id)
+
+    bot._remove_chatting_role = remove_role
+    bot.get_guild = lambda guild_id: SimpleNamespace(fetch_member=fetch_member)
+    await BBSBot._cleanup_chatting_roles.coro(bot)
+
+    assert bot._sessions[KEY] is replacement
+
+
 async def test_a_finished_turn_does_not_revive_a_reset_session():
-    session = SimpleNamespace(last_active=123.0)
+    session = SimpleNamespace(last_active=123.0, last_active_at=1.0)
     bot = _cleanup_bot(session)
     lock = await bot.conversation_router.get_lock(KEY)
 
@@ -131,14 +169,14 @@ async def test_a_finished_turn_does_not_revive_a_reset_session():
     assert session.last_active == 123.0
     assert KEY not in bot._sessions
 
-    replacement = SimpleNamespace(last_active=456.0)
+    replacement = SimpleNamespace(last_active=456.0, last_active_at=2.0)
     async with bot._conversation_turn(lock, KEY, session):
         bot._sessions[KEY] = replacement
     assert replacement.last_active == 456.0
 
 
 async def test_a_failed_turn_releases_the_lock_and_counts_as_activity():
-    session = SimpleNamespace(last_active=0.0)
+    session = SimpleNamespace(last_active=0.0, last_active_at=0.0)
     bot = _cleanup_bot(session)
     lock = await bot.conversation_router.get_lock(KEY)
 

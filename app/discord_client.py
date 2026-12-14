@@ -18851,6 +18851,8 @@ class BBSBot(commands.Bot):
             finally:
                 if session is not None and self._sessions.get(key) is session:
                     session.last_active = time.monotonic()
+                    # The wall-clock copy is what a restart snapshot keeps.
+                    session.last_active_at = time.time()
 
     def _session_timeout_seconds(self) -> int:
         """Configured chat-session inactivity timeout, in seconds."""
@@ -18870,14 +18872,25 @@ class BBSBot(commands.Bot):
             # Find inactive sessions
             # A reply has no time limit, so one can outlast the idle cutoff.
             # A session whose turn is still running is not idle.
-            inactive_keys = [
-                key for key, session in self._sessions.items()
-                if now - session.last_active > timeout_seconds
-                and not self.conversation_router.is_busy(key)
+            def _still_idle(key, session) -> bool:
+                # The awaits below let a message arrive: evict only the same
+                # session, still past the cutoff, with no turn running.
+                return (
+                    self._sessions.get(key) is session
+                    and time.monotonic() - session.last_active > timeout_seconds
+                    and not self.conversation_router.is_busy(key)
+                )
+
+            inactive = [
+                (key, session) for key, session in self._sessions.items()
+                if _still_idle(key, session)
             ]
+            inactive_keys = [key for key, _ in inactive]
 
             # Remove chatting roles and evict
-            for key in inactive_keys:
+            for key, session in inactive:
+                if not _still_idle(key, session):
+                    continue
                 # Skip shared thread sessions — no specific user to remove role from
                 if key.user_id == 0 or key.guild_id == 0:
                     del self._sessions[key]
@@ -18889,16 +18902,18 @@ class BBSBot(commands.Bot):
                         try:
                             member = await guild.fetch_member(key.user_id)
                         except (discord.NotFound, discord.HTTPException):
-                            del self._sessions[key]
+                            if _still_idle(key, session):
+                                del self._sessions[key]
                             continue
-                        if member:
+                        if member and _still_idle(key, session):
                             await self._remove_chatting_role(member)
                 except discord.Forbidden:
                     log.debug("Missing permissions to remove chatting role for user %s in guild %s", key.user_id, key.guild_id)
                 except Exception:
                     log.exception("Failed to remove chatting role for user %s in guild %s", key.user_id, key.guild_id)
 
-                del self._sessions[key]
+                if _still_idle(key, session):
+                    del self._sessions[key]
 
             # Clean up stale locks
             if inactive_keys:
