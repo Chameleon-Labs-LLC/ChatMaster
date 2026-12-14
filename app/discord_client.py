@@ -1,5 +1,6 @@
 from __future__ import annotations
 import asyncio
+import contextlib
 import json
 import logging
 import math
@@ -18839,6 +18840,18 @@ class BBSBot(commands.Bot):
         # Call parent close
         await super().close()
 
+    @contextlib.asynccontextmanager
+    async def _conversation_turn(self, lock: asyncio.Lock, key, session):
+        """Hold a conversation's lock for one turn. When the turn ends, count
+        that as activity, so a long reply does not leave its session looking
+        idle. A session that was reset or replaced meanwhile is left alone."""
+        async with lock:
+            try:
+                yield
+            finally:
+                if session is not None and self._sessions.get(key) is session:
+                    session.last_active = time.monotonic()
+
     def _session_timeout_seconds(self) -> int:
         """Configured chat-session inactivity timeout, in seconds."""
         try:
@@ -18855,9 +18868,12 @@ class BBSBot(commands.Bot):
             timeout_seconds = self._session_timeout_seconds()
 
             # Find inactive sessions
+            # A reply has no time limit, so one can outlast the idle cutoff.
+            # A session whose turn is still running is not idle.
             inactive_keys = [
                 key for key, session in self._sessions.items()
                 if now - session.last_active > timeout_seconds
+                and not self.conversation_router.is_busy(key)
             ]
 
             # Remove chatting roles and evict
@@ -23103,7 +23119,7 @@ class BBSBot(commands.Bot):
         # ════════════════════════════════════════════════════════════════════
         # CONVERSATION LOCK: Ensure serialized processing for this track
         # ════════════════════════════════════════════════════════════════════
-        async with conversation_lock:
+        async with self._conversation_turn(conversation_lock, key, s):
             # Record this turn inside the lock and keep a reference to its exact
             # entry. The session fallback below reads the live s.history minus
             # this entry, so it reflects earlier replies and any clear (e.g. a

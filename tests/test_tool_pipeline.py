@@ -457,9 +457,9 @@ class TestAgentLoop:
         @reg.register(
             name="slow_tool",
             description="Slow",
-            parameters={"type": "object", "properties": {}},
+            parameters={"type": "object", "properties": {"n": {"type": "integer"}}},
         )
-        async def slow_tool(*, ctx: ToolContext) -> ToolResult:
+        async def slow_tool(*, n: int, ctx: ToolContext) -> ToolResult:
             await asyncio.sleep(0.05)
             return ToolResult(content="done", status="success")
 
@@ -487,6 +487,7 @@ class TestAgentLoop:
         assert result.hit_limit is False
         assert result.limit_reason is None
         assert result.iterations == 4
+        assert [r.result_status for r in result.tool_calls_made] == ["success"] * 4
         assert result.text == "finally done"
 
     @pytest.mark.asyncio

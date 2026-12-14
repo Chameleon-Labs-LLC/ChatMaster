@@ -4,6 +4,8 @@ from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import time
+
 import discord
 import pytest
 from discord import app_commands
@@ -346,7 +348,8 @@ async def test_cleanup_chatting_roles_handles_conversation_scoped_session_keys()
             hush=False,
         )
     }
-    bot._sessions[key].last_active = 0
+    # Far enough back to be idle however long this machine has been up.
+    bot._sessions[key].last_active = time.monotonic() - 1_000_000
     bot.get_guild = lambda guild_id: None
     bot._update_bot_status = AsyncMock()
 

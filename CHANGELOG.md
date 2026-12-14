@@ -13,7 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - When the tool round limit stops a reply, or the model asks for the same tool round twice, ChatMaster now answers from what its tools already found instead of sending "I reached the maximum number of tool iterations."
 - Admins: `/toolconfig` no longer has the `timeout` and `call_timeout` options; `max_iterations` is unchanged. Values saved for the removed options are ignored.
 - Config: `llm.tool_timeout_seconds` and `llm.tool_call_timeout` are no longer read. `llm.timeout_s` now applies only to the short message-classification calls.
-- A chat model call that gets no answer at all for 10 minutes is still dropped as a dead connection. Network and git calls keep their own guards.
+- A chat model call that gets no answer at all for 10 minutes, retries included, is still dropped as a dead connection. Network and git calls keep their own guards.
+- A chat session is no longer expired while its reply is still running, and a finished reply counts as activity.
 - The log line for a stopped tool loop now names the brake, the elapsed time and each tool's status and duration.
 
 ## [0.25.2] - 2026-12-13
