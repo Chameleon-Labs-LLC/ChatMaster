@@ -73,21 +73,37 @@ async def _add(db, guild_id, title):
         return cur.lastrowid
 
 
-async def test_label_binds_to_its_id_even_if_another_contest_has_the_label_as_title(db):
+async def test_a_literal_title_wins_over_a_label_reading(db):
+    # Contest A is "First…", contest B is literally titled "First… (#A)".
     cid = db.test_ids[LABEL_TITLE]
     label = f"{LABEL_TITLE} (#{cid})"
-    impostor = await _add(db, 1, label)
-    assert (await db.resolve_contest(1, label))[0] == cid
-    # The impostor is still reachable by its ID and by its own label.
-    assert (await db.resolve_contest(1, str(impostor)))[0] == impostor
-    assert (await db.resolve_contest(1, f"{label} (#{impostor})"))[0] == impostor
+    literal = await _add(db, 1, label)
+    assert (await db.resolve_contest(1, label))[0] == literal
+    # The autocomplete value names each contest by ID, whatever its title.
+    assert (await db.resolve_contest(1, f"#{cid}"))[0] == cid
+    assert (await db.resolve_contest(1, f"#{literal}"))[0] == literal
 
 
-async def test_literal_title_that_looks_like_a_label_for_a_different_contest(db):
-    # "Finals (#N)" is a real title and contest N is something else: the title wins.
-    other = db.test_ids["Warm up"]
-    literal = await _add(db, 1, f"Finals (#{other})")
-    assert (await db.resolve_contest(1, f"Finals (#{other})"))[0] == literal
+async def test_hash_id_is_an_id_before_it_is_a_title(db):
+    cid = db.test_ids["Warm up"]
+    titled = await _add(db, 1, f"#{cid}")
+    assert (await db.resolve_contest(1, f"#{cid}"))[0] == cid
+    assert (await db.resolve_contest(1, f"#{titled}"))[0] == titled
+    # With no such ID in this guild, "#N" can still be a title.
+    odd = await _add(db, 1, "#99999")
+    assert (await db.resolve_contest(1, "#99999"))[0] == odd
+
+
+@pytest.mark.parametrize("number", ["9223372036854775808", "9" * 40])
+async def test_out_of_range_ids_are_unmatched_and_titles_still_work(db, number):
+    assert await db.resolve_contest(1, number) is None
+    assert await db.resolve_contest(1, f"#{number}") is None
+    assert await db.resolve_contest(1, number, prefer_id=True) is None
+    assert await db.resolve_contest(1, f"Nothing (#{number})") is None
+    literal = await _add(db, 1, f"Finals (#{number})")
+    assert (await db.resolve_contest(1, f"Finals (#{number})"))[0] == literal
+    # A label with an unusable ID falls back to its title part.
+    assert (await db.resolve_contest(1, f"Warm up (#{number})"))[0] == db.test_ids["Warm up"]
 
 
 async def test_exact_title_with_outer_spaces_wins_over_the_trimmed_one(db):

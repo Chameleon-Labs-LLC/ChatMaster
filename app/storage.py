@@ -6715,12 +6715,12 @@ class Storage:
         of this guild. Returns the same tuple as get_contest, or None.
 
         Order, first match wins:
-        1. with ``prefer_id``, a bare number as an ID (contest_view, whose
-           list tells users to open a contest by its ID);
-        2. a label whose ID names a contest that carries the label's title;
-        3. the text as typed as an exact title, then with outer spaces removed;
-        4. a label's ID alone (the contest was renamed since), then its title;
-        5. the text as an ID.
+        1. "#N" as an ID: the value the autocomplete list sends for a picked
+           entry, so a pick always names its own contest. With ``prefer_id``
+           a bare number too (contest_view, whose list names IDs);
+        2. the text as typed as an exact title, then with outer spaces removed;
+        3. a label's ID, then the label's title part;
+        4. a bare number as an ID.
         """
         raw = ref or ""
         text = raw.strip()
@@ -6728,32 +6728,27 @@ class Storage:
             return None
 
         async def by_id(number: str):
-            try:
-                row = await self.get_contest(int(number))
-            except ValueError:
+            # SQLite holds signed 64-bit integers; a longer number is no ID.
+            if not number.isascii() or not number.isdigit() or len(number) > 18:
                 return None
+            row = await self.get_contest(int(number))
             # get_contest is not guild-scoped: never hand back another guild's.
             return row if row and row[1] == str(guild_id) else None
 
-        if prefer_id and text.isdigit():
-            found = await by_id(text)
+        if text.startswith("#") or prefer_id:
+            found = await by_id(text.removeprefix("#"))
             if found:
                 return found
-
-        label = re.fullmatch(r"(.*\S)\s*\(#(\d+)\)", text, flags=re.DOTALL)
-        labelled = await by_id(label.group(2)) if label else None
-        if labelled and labelled[2].strip().lower() == label.group(1).strip().lower():
-            # Exactly what the autocomplete list showed for this contest.
-            return labelled
 
         for title in dict.fromkeys((raw, text)):
             found = await self.get_contest_by_title(guild_id, title)
             if found:
                 return found
 
+        label = re.fullmatch(r"(.*\S)\s*\(#(\d+)\)", text, flags=re.DOTALL)
         if label:
-            return labelled or await self.get_contest_by_title(guild_id, label.group(1))
-        return await by_id(text.lstrip("#"))
+            return await by_id(label.group(2)) or await self.get_contest_by_title(guild_id, label.group(1))
+        return await by_id(text)
 
     async def get_all_contests_for_guild(self, guild_id: int, active_only: bool = True) -> list[tuple[int, str, bool]]:
         """Get all contests for autocomplete. Returns [(id, title, is_active)]."""

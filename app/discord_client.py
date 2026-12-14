@@ -8447,7 +8447,11 @@ class BBSBot(commands.Bot):
         # /bbs contest_list - List active contests
         @bbs_group.command(name="contest_list", description="List active contests")
         async def contest_list(interaction: discord.Interaction):
-            contests = await self.storage.get_active_contests(interaction.guild.id if interaction.guild else None)
+            if not interaction.guild:
+                # No guild would list every server's contests.
+                await interaction.response.send_message("This command requires a guild.", ephemeral=True)
+                return
+            contests = await self.storage.get_active_contests(interaction.guild.id)
             if not contests:
                 await interaction.response.send_message("No active contests right now.", ephemeral=True)
                 return
@@ -8994,7 +8998,9 @@ class BBSBot(commands.Bot):
                 contests = await self.storage.get_all_contests_for_guild(guild_id, active_only=False)
                 cur = (current or "").lower()
                 matches = [(cid, title) for cid, title, _ in contests if cur in title.lower()]
-                return [app_commands.Choice(name=f"{title} (#{cid})", value=title) for cid, title in matches[:25]]
+                # The value is the ID ("#2"), never the title: two contests can
+                # share a title, and a title can look like another's label.
+                return [app_commands.Choice(name=f"{title} (#{cid})"[:100], value=f"#{cid}") for cid, title in matches[:25]]
             except Exception:
                 return []
 
