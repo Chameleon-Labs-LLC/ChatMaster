@@ -6706,6 +6706,52 @@ class Storage:
                     row[10], row[11], row[12], row[13]
                 )
 
+    async def resolve_contest(self, guild_id: int, ref: str, *, prefer_id: bool = False) -> tuple[int, str, str, str, str, str | None, str | None, bool, str, str, str | None, str | None, str | None, str | None] | None:
+        """Find one of this guild's contests from what a user typed or picked.
+
+        Accepts a title, an ID ("2" or "#2"), or the label the autocomplete
+        list shows ("Title (#2)"): Discord sends that label as typed text when
+        the entry is not picked from the list. An ID only matches a contest
+        of this guild. Returns the same tuple as get_contest, or None.
+
+        Order, first match wins:
+        1. "#N" as an ID: the value the autocomplete list sends for a picked
+           entry, so a pick always names its own contest. With ``prefer_id``
+           a bare number too (contest_view, whose list names IDs);
+        2. the text as typed as an exact title, then with outer spaces removed;
+        3. a label's ID, then the label's title part;
+        4. a bare number as an ID.
+        """
+        raw = ref or ""
+        text = raw.strip()
+        if not text:
+            return None
+
+        async def by_id(number: str):
+            # SQLite holds signed 64-bit integers; anything larger is no ID.
+            if not number.isascii() or not number.isdigit() or len(number) > 19:
+                return None
+            if int(number) > 2**63 - 1:
+                return None
+            row = await self.get_contest(int(number))
+            # get_contest is not guild-scoped: never hand back another guild's.
+            return row if row and row[1] == str(guild_id) else None
+
+        if text.startswith("#") or prefer_id:
+            found = await by_id(text.removeprefix("#"))
+            if found:
+                return found
+
+        for title in dict.fromkeys((raw, text)):
+            found = await self.get_contest_by_title(guild_id, title)
+            if found:
+                return found
+
+        label = re.fullmatch(r"(.*\S)\s*\(#(\d+)\)", text, flags=re.DOTALL)
+        if label:
+            return await by_id(label.group(2)) or await self.get_contest_by_title(guild_id, label.group(1))
+        return await by_id(text)
+
     async def get_all_contests_for_guild(self, guild_id: int, active_only: bool = True) -> list[tuple[int, str, bool]]:
         """Get all contests for autocomplete. Returns [(id, title, is_active)]."""
         async with self.get_connection() as db:

@@ -244,6 +244,15 @@ _ISSUE_LINK_NOT_SAVED_NOTE = (
 )
 
 
+def contest_choice_label(contest_id: int, title: str) -> str:
+    """The autocomplete label "Title (#ID)", within Discord's 100 characters.
+    Only the title is shortened: the ID is what tells two contests apart."""
+    suffix = f" (#{contest_id})"
+    room = 100 - len(suffix)
+    shown = title if len(title) <= room else title[: room - 1].rstrip() + "…"
+    return f"{shown}{suffix}"
+
+
 def _filing_may_have_posted(progress: dict) -> bool:
     """Whether GitHub may hold the issue of a filing that ended without a
     URL: its POST was sent and GitHub did not say it created nothing."""
@@ -8447,7 +8456,11 @@ class BBSBot(commands.Bot):
         # /bbs contest_list - List active contests
         @bbs_group.command(name="contest_list", description="List active contests")
         async def contest_list(interaction: discord.Interaction):
-            contests = await self.storage.get_active_contests(interaction.guild.id if interaction.guild else None)
+            if not interaction.guild:
+                # No guild would list every server's contests.
+                await interaction.response.send_message("This command requires a guild.", ephemeral=True)
+                return
+            contests = await self.storage.get_active_contests(interaction.guild.id)
             if not contests:
                 await interaction.response.send_message("No active contests right now.", ephemeral=True)
                 return
@@ -8501,16 +8514,9 @@ class BBSBot(commands.Bot):
         async def contest_view(interaction: discord.Interaction, id: str):
             guild_id = interaction.guild.id if interaction.guild else None
 
-            # Try by ID first, then by title
-            c = None
-            try:
-                contest_id = int(id)
-                c = await self.storage.get_contest(contest_id)
-            except ValueError:
-                pass
-
-            if not c and guild_id:
-                c = await self.storage.get_contest_by_title(guild_id, id)
+            # By ID first (the contest list names IDs), then title or autocomplete
+            # label; only this guild's contests
+            c = await self.storage.resolve_contest(guild_id, id, prefer_id=True) if guild_id else None
 
             if not c:
                 await interaction.response.send_message(f"Contest '{id}' not found. Use ID or title.", ephemeral=True)
@@ -8589,14 +8595,8 @@ class BBSBot(commands.Bot):
                 await interaction.response.send_message("This command requires a guild.", ephemeral=True)
                 return
 
-            # Find contest by title first, then by ID
-            c = await self.storage.get_contest_by_title(guild_id, contest)
-            if not c:
-                try:
-                    contest_id = int(contest)
-                    c = await self.storage.get_contest(contest_id)
-                except ValueError:
-                    pass
+            # By title, ID, or the autocomplete label ("Title (#2)"); this guild only
+            c = await self.storage.resolve_contest(guild_id, contest)
 
             if not c:
                 await interaction.response.send_message(f"Contest '{contest}' not found. Use title or ID.", ephemeral=True)
@@ -8732,14 +8732,8 @@ class BBSBot(commands.Bot):
                 await interaction.response.send_message("This command requires a guild.", ephemeral=True)
                 return
 
-            # Find contest by title first, then by ID
-            c = await self.storage.get_contest_by_title(guild_id, contest)
-            if not c:
-                try:
-                    contest_id = int(contest)
-                    c = await self.storage.get_contest(contest_id)
-                except ValueError:
-                    pass
+            # By title, ID, or the autocomplete label ("Title (#2)"); this guild only
+            c = await self.storage.resolve_contest(guild_id, contest)
 
             if not c:
                 await interaction.response.send_message(f"Contest '{contest}' not found. Use title or ID.", ephemeral=True)
@@ -8854,6 +8848,10 @@ class BBSBot(commands.Bot):
             if not self._is_moderator(interaction):
                 await interaction.response.send_message("Moderators only.", ephemeral=True)
                 return
+            if not interaction.guild:
+                # A contest with no server could never be listed or opened.
+                await interaction.response.send_message("This command requires a guild.", ephemeral=True)
+                return
 
             try:
                 if end_date:
@@ -8891,7 +8889,7 @@ class BBSBot(commands.Bot):
                 return
 
             cid = await self.storage.create_contest(
-                guild_id=interaction.guild.id if interaction.guild else 0,
+                guild_id=interaction.guild.id,
                 title=title,
                 description=description,
                 start_date=now_iso(),
@@ -8972,8 +8970,12 @@ class BBSBot(commands.Bot):
                     )
                     return
 
+            if not interaction.guild:
+                # A contest with no server could never be listed or opened.
+                await interaction.response.send_message("This command requires a guild.", ephemeral=True)
+                return
             cid = await self.storage.create_contest(
-                guild_id=interaction.guild.id if interaction.guild else 0,
+                guild_id=interaction.guild.id,
                 title=title,
                 description=description,
                 start_date=now_iso(),
@@ -9013,7 +9015,12 @@ class BBSBot(commands.Bot):
                 contests = await self.storage.get_all_contests_for_guild(guild_id, active_only=False)
                 cur = (current or "").lower()
                 matches = [(cid, title) for cid, title, _ in contests if cur in title.lower()]
-                return [app_commands.Choice(name=f"{title} (#{cid})", value=title) for cid, title in matches[:25]]
+                # The value is the ID ("#2"), never the title: two contests can
+                # share a title, and a title can look like another's label.
+                return [
+                    app_commands.Choice(name=contest_choice_label(cid, title), value=f"#{cid}")
+                    for cid, title in matches[:25]
+                ]
             except Exception:
                 return []
 
@@ -9043,15 +9050,8 @@ class BBSBot(commands.Bot):
                 await interaction.response.send_message("This command requires a guild.", ephemeral=True)
                 return
 
-            # Find contest by title first, then by ID
-            c = await self.storage.get_contest_by_title(guild_id, contest)
-            if not c:
-                # Try parsing as ID
-                try:
-                    contest_id = int(contest)
-                    c = await self.storage.get_contest(contest_id)
-                except ValueError:
-                    pass
+            # By title, ID, or the autocomplete label ("Title (#2)"); this guild only
+            c = await self.storage.resolve_contest(guild_id, contest)
 
             if not c:
                 await interaction.response.send_message(f"Contest '{contest}' not found. Use title or ID.", ephemeral=True)
@@ -9109,14 +9109,8 @@ class BBSBot(commands.Bot):
                 await interaction.response.send_message("This command requires a guild.", ephemeral=True)
                 return
 
-            # Find contest by title first, then by ID
-            c = await self.storage.get_contest_by_title(guild_id, contest)
-            if not c:
-                try:
-                    contest_id = int(contest)
-                    c = await self.storage.get_contest(contest_id)
-                except ValueError:
-                    pass
+            # By title, ID, or the autocomplete label ("Title (#2)"); this guild only
+            c = await self.storage.resolve_contest(guild_id, contest)
 
             if not c:
                 await interaction.response.send_message(f"Contest '{contest}' not found. Use title or ID.", ephemeral=True)
