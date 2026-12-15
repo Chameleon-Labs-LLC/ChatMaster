@@ -459,7 +459,7 @@ async def test_thread_on_address_stores_the_new_thread_on_the_draft():
     from app.discord_client import _ChannelOverrideMessageProxy
 
     bot = make_bot()
-    bot.storage.update_report_draft = AsyncMock(return_value=True)
+    bot.storage.bind_draft_thread = AsyncMock(return_value=True)
     original = SimpleNamespace(channel=SimpleNamespace(id=10))
     proxy = _ChannelOverrideMessageProxy(original, SimpleNamespace(id=99))
     draft = _draft(channel_id=10)
@@ -467,7 +467,7 @@ async def test_thread_on_address_stores_the_new_thread_on_the_draft():
 
     await bot._adopt_interview_thread(proxy, draft)
 
-    bot.storage.update_report_draft.assert_awaited_once_with(5, thread_id=99)
+    bot.storage.bind_draft_thread.assert_awaited_once_with(5, 99)
     # a later reply posted straight in thread 99 now reaches the interview
     assert interview_should_capture(draft, channel_id=99, content="done", mentioned=True, now=NOW)
     # sibling thread 77 under channel 10 still does not
@@ -479,10 +479,10 @@ async def test_adopt_thread_leaves_plain_messages_and_known_threads_alone():
     from app.discord_client import _ChannelOverrideMessageProxy
 
     bot = make_bot()
-    bot.storage.update_report_draft = AsyncMock(return_value=True)
+    bot.storage.bind_draft_thread = AsyncMock(return_value=True)
     await bot._adopt_interview_thread(SimpleNamespace(channel=SimpleNamespace(id=10)), {"id": 5})
     draft = {"id": 5, "thread_id": 42}
     proxy = _ChannelOverrideMessageProxy(SimpleNamespace(channel=SimpleNamespace(id=10)), SimpleNamespace(id=99))
     await bot._adopt_interview_thread(proxy, draft)
-    bot.storage.update_report_draft.assert_not_awaited()
+    bot.storage.bind_draft_thread.assert_not_awaited()
     assert draft["thread_id"] == 42

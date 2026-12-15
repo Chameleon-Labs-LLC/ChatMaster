@@ -502,6 +502,27 @@ async def test_a_closed_draft_is_created_filled_and_never_active(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_bind_draft_thread_survives_a_submit_that_is_released(tmp_path):
+    storage = Storage(str(tmp_path / "bind.sqlite3"))
+    await storage.init()
+    try:
+        draft_id = await storage.create_report_draft(guild_id=1, user_id=2, channel_id=3)
+        await storage.update_draft_status(draft_id, "submitting")
+        assert await storage.bind_draft_thread(draft_id, 77)
+        assert not await storage.bind_draft_thread(draft_id, 88)  # never replaced
+        assert await storage.release_submitting_draft(draft_id)
+        draft = await storage.get_report_draft(draft_id)
+        assert (draft["status"], str(draft["thread_id"])) == ("active", "77")
+
+        closed = await storage.create_report_draft(guild_id=1, user_id=5, channel_id=3)
+        for status in ("submitted", "abandoned"):
+            await storage.update_draft_status(closed, status)
+            assert not await storage.bind_draft_thread(closed, 99)
+    finally:
+        await storage.close_all_connections()
+
+
+@pytest.mark.asyncio
 async def test_add_draft_attachment_reports_a_missing_draft(tmp_path):
     storage = Storage(str(tmp_path / "gone.sqlite3"))
     await storage.init()

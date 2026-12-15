@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Supporting a report that no longer exists now says so instead of confirming a support that was not stored.
 - `/report from-thread` saves the contributors in the same write as the rest of the draft, so a draft that Submit has already claimed is not changed afterwards.
 - The record kept for a report filed from chat is created already filled and closed. It could be left without its summary when the write came after the record was closed.
+- The thread an interview continues in is still recorded while Submit holds the draft, so replies in that thread reach the draft again if the submit files nothing.
 
 ## [0.26.4] - 2026-12-14
 

@@ -20866,7 +20866,7 @@ class BBSBot(commands.Bot):
             return
         thread_id = message.channel.id
         try:
-            if await self.storage.update_report_draft(draft["id"], thread_id=thread_id):
+            if await self.storage.bind_draft_thread(draft["id"], thread_id):
                 draft["thread_id"] = thread_id
         except Exception:
             log.exception("Could not store interview thread %s on draft %s", thread_id, draft.get("id"))

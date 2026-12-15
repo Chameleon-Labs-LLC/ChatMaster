@@ -3236,6 +3236,25 @@ class Storage:
             await db.commit()
             return cur.rowcount > 0
 
+    async def bind_draft_thread(self, draft_id: int, thread_id: int) -> bool:
+        """Record the Discord thread a draft's interview continues in.
+
+        The thread is where messages are routed, not report content, so it is
+        also stored while Submit holds the draft (``submitting``): a submit
+        that files nothing hands the draft back, and replies in that thread
+        must still reach it. A filed or abandoned draft is left alone, and a
+        thread already stored is never replaced. Returns True if it was stored.
+        """
+        async with self.get_connection() as db:
+            cur = await db.execute(
+                """UPDATE report_drafts SET thread_id = ?, updated_at = ?
+                   WHERE id = ? AND status IN ('active', 'submitting')
+                     AND thread_id IS NULL""",
+                (str(thread_id), _draft_stamp(), draft_id),
+            )
+            await db.commit()
+            return cur.rowcount > 0
+
     async def get_active_draft_for_user(
         self, guild_id: int, user_id: int, project: str | None = None
     ) -> dict | None:
