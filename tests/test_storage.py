@@ -456,6 +456,7 @@ async def test_draft_writers_refuse_a_draft_that_is_not_active(tmp_path, status)
 
         assert not await storage.update_report_draft(
             draft_id, title="late", fields={"b": 2}, increment_messages=True,
+            contributors=[{"display_name": "Late"}],
         )
         assert not await storage.add_draft_attachment(
             draft_id, filename="late.png", url="u2", discord_url="u2",
@@ -464,6 +465,38 @@ async def test_draft_writers_refuse_a_draft_that_is_not_active(tmp_path, status)
         assert after == before
         assert after["title"] == "T" and after["fields"] == {"a": 1}
         assert [a["filename"] for a in after["attachments"]] == ["a.png"]
+    finally:
+        await storage.close_all_connections()
+
+
+@pytest.mark.asyncio
+async def test_update_report_draft_saves_contributors_on_an_active_draft(tmp_path):
+    storage = Storage(str(tmp_path / "contrib.sqlite3"))
+    await storage.init()
+    try:
+        draft_id = await storage.create_report_draft(guild_id=1, user_id=2)
+        people = [{"display_name": "Bob"}]
+        assert await storage.update_report_draft(draft_id, from_thread=True, contributors=people)
+        assert (await storage.get_report_draft(draft_id))["contributors"] == people
+    finally:
+        await storage.close_all_connections()
+
+
+@pytest.mark.asyncio
+async def test_a_closed_draft_is_created_filled_and_never_active(tmp_path):
+    # The audit record of a report filed from chat: nobody can abandon or
+    # claim it before its summary is written.
+    storage = Storage(str(tmp_path / "closed.sqlite3"))
+    await storage.init()
+    try:
+        draft_id = await storage.create_report_draft(
+            guild_id=1, user_id=2, channel_id=3, project="p", category="error",
+            title="T", description="D", closed=True,
+        )
+        draft = await storage.get_report_draft(draft_id)
+        assert (draft["status"], draft["title"], draft["description"]) == ("submitted", "T", "D")
+        assert draft["messages_count"] == 1
+        assert await storage.get_active_draft_for_user(1, 2) is None
     finally:
         await storage.close_all_connections()
 

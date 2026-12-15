@@ -1330,17 +1330,16 @@ async def test_execute_report_creation_logs_chat_report_notifications(monkeypatc
         thread_id=None,
         project="ChatMaster",
         category="error",
-    )
-    bot.storage.update_report_draft.assert_awaited_once_with(
-        88,
         title="Saving settings crashes",
         description="It crashes right after clicking Save.",
-        increment_messages=True,
+        closed=True,
     )
+    # Filled and closed in the insert: no later write, no status change.
+    bot.storage.update_report_draft.assert_not_awaited()
     bot._maybe_log_and_notify_report_start.assert_awaited_once()
     assert bot._maybe_log_and_notify_report_start.await_args.kwargs["heading"] == "Software report filed from chat"
     assert bot._maybe_log_and_notify_report_start.await_args.kwargs["source_label"] == "chat report mode"
-    bot.storage.update_draft_status.assert_awaited_once_with(88, "submitted")
+    bot.storage.update_draft_status.assert_not_awaited()
 
 
 # ---------------------------------------------------------------------------

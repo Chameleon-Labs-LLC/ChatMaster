@@ -197,20 +197,22 @@ def test_llm_failure_leaves_report_mode():
 
 
 # ------------------------------------------------ synthetic relay draft
-async def test_relay_draft_is_closed_even_when_relay_fails():
+async def test_relay_draft_is_created_closed_and_filled():
     bot = object.__new__(BBSBot)
     bot.storage = SimpleNamespace(
         create_report_draft=AsyncMock(return_value=3),
-        update_report_draft=AsyncMock(),
         get_report_draft=AsyncMock(return_value={"id": 3}),
-        update_draft_status=AsyncMock(),
     )
     bot._maybe_log_and_notify_report_start = AsyncMock(side_effect=RuntimeError("relay down"))
     message = SimpleNamespace(content="file a bug for CM", channel=SimpleNamespace(id=5))
     request = SimpleNamespace(project="ChatMaster", category="error", title="t", details="d")
     with pytest.raises(RuntimeError):
         await bot._log_chat_report_notification(message, SimpleNamespace(id=1), SimpleNamespace(id=2), request)
-    bot.storage.update_draft_status.assert_awaited_once_with(3, "submitted")
+    # Closed and filled in the one insert: no later write can be refused, and
+    # a failed relay leaves no active draft behind.
+    kwargs = bot.storage.create_report_draft.await_args.kwargs
+    assert kwargs["closed"] is True
+    assert (kwargs["title"], kwargs["description"]) == ("t", "d")
 
 
 # ------------------------------------------------------ direct filing path

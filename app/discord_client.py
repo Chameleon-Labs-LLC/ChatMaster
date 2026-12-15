@@ -6256,6 +6256,12 @@ class BBSBot(commands.Bot):
                 title=synthesis.get("title"),
                 description=synthesis.get("description"),
                 fields=synthesis.get("fields", {}),
+                # In the same guarded write: a draft that Submit has claimed
+                # never gets contributors the filed report does not have.
+                **(
+                    {"contributors": synthesis["contributors"]}
+                    if synthesis.get("contributors") else {}
+                ),
             ):
                 # The draft is not deleted here: a write is refused only when
                 # something else (a Submit) holds the draft, and it is empty.
@@ -6264,16 +6270,6 @@ class BBSBot(commands.Bot):
                     ephemeral=True,
                 )
                 return
-
-            # Add contributors
-            if synthesis.get("contributors"):
-                import json as json_lib
-                async with self.storage.get_connection() as db:
-                    await db.execute(
-                        "UPDATE report_drafts SET contributors = ? WHERE id = ?",
-                        (json_lib.dumps(synthesis["contributors"]), draft_id)
-                    )
-                    await db.commit()
 
             # Show preview
             draft = await self.storage.get_report_draft(draft_id)
@@ -20835,6 +20831,9 @@ class BBSBot(commands.Bot):
 
         thread_id = getattr(message.channel, "id", None) if isinstance(message.channel, discord.Thread) else None
         channel_id = getattr(message.channel, "id", None)
+        # The record is created already filled and closed ("submitted"). It is
+        # never active, so it cannot capture the user's later messages as
+        # interview answers (#115), and nobody can abandon it half written.
         draft_id = await self.storage.create_report_draft(
             guild_id=guild.id,
             user_id=user.id,
@@ -20842,28 +20841,20 @@ class BBSBot(commands.Bot):
             thread_id=thread_id,
             project=report_request.project,
             category=report_request.category,
+            title=report_request.title,
+            description=report_request.details,
+            closed=True,
         )
-        # The draft starts "active". Close it however this ends: a draft left
-        # active captures the user's later messages as interview answers (#115).
-        try:
-            await self.storage.update_report_draft(
-                draft_id,
-                title=report_request.title,
-                description=report_request.details,
-                increment_messages=True,
-            )
-            draft = await self.storage.get_report_draft(draft_id)
-            if draft is None:
-                return
+        draft = await self.storage.get_report_draft(draft_id)
+        if draft is None:
+            return
 
-            await self._maybe_log_and_notify_report_start(
-                message,
-                draft,
-                heading="Software report filed from chat",
-                source_label="chat report mode",
-            )
-        finally:
-            await self.storage.update_draft_status(draft_id, "submitted")
+        await self._maybe_log_and_notify_report_start(
+            message,
+            draft,
+            heading="Software report filed from chat",
+            source_label="chat report mode",
+        )
 
     async def _adopt_interview_thread(self, message, draft: dict) -> None:
         """Store the thread that thread-on-address opened for a draft's mention.

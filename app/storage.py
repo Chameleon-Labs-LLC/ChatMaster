@@ -3069,8 +3069,17 @@ class Storage:
         thread_id: int | None = None,
         project: str | None = None,
         category: str | None = None,
+        *,
+        title: str | None = None,
+        description: str | None = None,
+        closed: bool = False,
     ) -> int:
         """Create a new report draft for the interview system.
+
+        ``closed`` creates the draft already ``submitted``, with its title and
+        description, for a record that never takes part in an interview (the
+        audit record of a report filed from chat). Such a draft is never
+        active, so nobody can abandon or claim it before it is filled.
 
         Returns the draft ID.
         """
@@ -3079,9 +3088,10 @@ class Storage:
             now = _draft_stamp()
             cur = await db.execute(
                 """INSERT INTO report_drafts
-                   (guild_id, user_id, channel_id, thread_id, project, category, fields, attachments,
+                   (guild_id, user_id, channel_id, thread_id, project, category, title, description,
+                    fields, attachments,
                     contributors, status, messages_count, created_at, updated_at, from_thread)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     str(guild_id),
                     str(user_id),
@@ -3089,11 +3099,13 @@ class Storage:
                     str(thread_id) if thread_id else None,
                     project,
                     category,
+                    title,
+                    description,
                     json.dumps({}),  # fields
                     json.dumps([]),  # attachments
                     json.dumps([]),  # contributors
-                    "active",
-                    0,  # messages_count
+                    "submitted" if closed else "active",
+                    1 if closed else 0,  # messages_count
                     now,
                     now,
                     0,  # from_thread: not from a thread (NULL means unknown)
@@ -3146,7 +3158,8 @@ class Storage:
         """Update a report draft with provided fields.
 
         Supported fields: project, category, title, description, fields,
-                         messages_count, last_extraction, missing_fields, thread_id, from_thread
+                         messages_count, last_extraction, missing_fields, thread_id, from_thread,
+                         contributors
 
         The 'fields' parameter is MERGED with existing fields, not replaced.
         Only an active draft is written; returns False when nothing was saved.
@@ -3185,7 +3198,8 @@ class Storage:
             # Build update query dynamically
             allowed_fields = {
                 "project", "category", "title", "description", "fields",
-                "messages_count", "last_extraction", "missing_fields", "thread_id", "from_thread"
+                "messages_count", "last_extraction", "missing_fields", "thread_id", "from_thread",
+                "contributors",
             }
             updates = []
             values = []
@@ -3194,7 +3208,7 @@ class Storage:
                 if key in allowed_fields:
                     updates.append(f"{key} = ?")
                     # JSON serialize dict/list fields
-                    if key in ("fields", "last_extraction", "missing_fields"):
+                    if key in ("fields", "last_extraction", "missing_fields", "contributors"):
                         values.append(json.dumps(value) if value is not None else None)
                     elif key == "thread_id":
                         values.append(str(value) if value else None)
