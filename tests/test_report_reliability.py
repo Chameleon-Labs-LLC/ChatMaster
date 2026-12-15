@@ -522,4 +522,5 @@ async def test_refused_edit_reply_says_what_part_of_the_message_was_saved():
     message = SimpleNamespace(reply=AsyncMock())
     await bot._reply_draft_edit_not_saved(message, {"id": 5}, attachments_saved=1)
     text = message.reply.await_args.args[0]
-    assert "only the first 1 attachment(s)" in text and "rest of the message was **not** added" in text
+    assert "only 1 attachment(s) of this message" in text and "rest of the message was **not** added" in text
+    assert "first" not in text

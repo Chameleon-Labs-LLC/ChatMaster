@@ -20890,7 +20890,7 @@ class BBSBot(commands.Bot):
         say so instead of acting as if the detail was added.
         """
         lost = (
-            f"so only the first {attachments_saved} attachment(s) of this message "
+            f"so only {attachments_saved} attachment(s) of this message "
             "reached it; the rest of the message was **not** added."
             if attachments_saved
             else "so this message was **not** added to it."
