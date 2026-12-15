@@ -495,7 +495,7 @@ async def test_adopt_thread_leaves_plain_messages_and_known_threads_alone():
     [
         ("submitting", "being submitted right now", "already"),
         ("submitted", "already submitted", "being submitted"),
-        ("abandoned", "already closed", "being submitted"),
+        ("abandoned", "already closed", "filed report"),
     ],
 )
 async def test_refused_draft_edit_reply_matches_the_draft_status(status, expected, absent):

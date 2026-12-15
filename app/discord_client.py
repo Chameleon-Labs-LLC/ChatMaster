@@ -20881,6 +20881,7 @@ class BBSBot(commands.Bot):
 
     async def _draft_refused_reply(
         self, draft_id, lost: str, *, when_closed: str, when_reopened: str,
+        when_abandoned: str | None = None,
     ) -> str:
         """Word the reply for a draft write that was refused (issue #14).
 
@@ -20898,7 +20899,8 @@ class BBSBot(commands.Bot):
         if status == "submitted":
             return f"⚠️ Draft #{draft_id} was already submitted, {lost} {when_closed}"
         if status == "abandoned":
-            return f"⚠️ Draft #{draft_id} was already closed, {lost} {when_closed}"
+            # An abandoned draft filed nothing: never point to a filed report.
+            return f"⚠️ Draft #{draft_id} was already closed, {lost} {when_abandoned or when_closed}"
         return (
             f"⚠️ Draft #{draft_id} is being submitted right now, {lost} "
             "Wait for the result of the submit. If the report is filed, add the detail "
@@ -20928,6 +20930,7 @@ class BBSBot(commands.Bot):
                 "If the detail matters, add it as a comment on the filed report "
                 "or start a new one with `/report start`."
             ),
+            when_abandoned="If the detail matters, start a new report with `/report start`.",
             when_reopened=(
                 "send the rest of the message again, without the attachment(s) already saved."
                 if attachments_saved else "send the message again."
