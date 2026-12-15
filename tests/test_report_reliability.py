@@ -518,7 +518,7 @@ async def test_refused_edit_during_submit_does_not_ask_to_resend_saved_attachmen
     message = SimpleNamespace(reply=AsyncMock())
     await bot._reply_draft_edit_not_saved(message, {"id": 5}, attachments_saved=1)
     text = message.reply.await_args.args[0]
-    assert "without the attachment(s) already saved" in text
+    assert "send again only what is missing" in text and "`/report preview`" in text
     # the resend advice holds only if this same draft is open again
     assert "`/report resume`: if it shows draft #5" in text
 

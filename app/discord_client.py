@@ -5877,10 +5877,12 @@ class BBSBot(commands.Bot):
                             draft_id,
                             "so your text was **not** added to it.",
                             when_closed="Please send your suggestion again.",
-                            # `/report start` would stop at the open draft, so
-                            # the text goes into that draft's conversation.
+                            # Starting again would stop at the open draft, and
+                            # a mention would show the privately entered text
+                            # to the channel: the empty draft is abandoned first.
                             when_reopened=(
-                                "mention me there with your suggestion text to add it to that draft."
+                                "it holds none of your text: close it with `/report abandon`, "
+                                "then start your suggestion again."
                             ),
                         )),
                         ephemeral=True,
@@ -8100,10 +8102,12 @@ class BBSBot(commands.Bot):
                                 draft_id,
                                 "so your feedback text was **not** added to it.",
                                 when_closed="Please run `/feedback` again.",
-                                # `/feedback` would stop at the open draft, so
-                                # the text goes into that draft's conversation.
+                                # `/feedback` would stop at the open draft, and
+                                # a mention would show the privately entered
+                                # text to the channel: abandon the draft first.
                                 when_reopened=(
-                                    "mention me there with your feedback text to add it to that draft."
+                                    "it holds none of your text: close it with `/report abandon`, "
+                                    "then run `/feedback` again."
                                 ),
                             ))
                         ),
@@ -20953,7 +20957,11 @@ class BBSBot(commands.Bot):
             ),
             when_abandoned="If the detail matters, start a new report with `/report start`.",
             when_reopened=(
-                "send the rest of the message again, without the attachment(s) already saved."
+                # No list of files to leave out: another message may have
+                # rewritten the attachment list since. The preview is the
+                # authority on what the draft holds.
+                "check with `/report preview` what the draft holds, then send again "
+                "only what is missing."
                 if attachments_saved else "send the message again."
             ),
         )
