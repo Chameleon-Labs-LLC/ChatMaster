@@ -20880,21 +20880,39 @@ class BBSBot(commands.Bot):
         claimed it, or it was filed or abandoned. The write was refused, so
         say so instead of acting as if the detail was added.
         """
+        # A draft that Submit still holds may come back to active (the submit
+        # can file nothing), so it is not described as filed or closed.
+        status = None
         try:
-            await message.reply(
-                _sanitize(
-                    f"⚠️ Draft #{draft.get('id')} was already submitted or closed, "
-                    + (
-                        f"so only the first {attachments_saved} attachment(s) of this message "
-                        "reached it; the rest of the message was **not** added. "
-                        if attachments_saved
-                        else "so this message was **not** added to it. "
-                    )
-                    + "If the detail matters, "
-                    "add it as a comment on the filed report or start a new one with `/report start`."
-                ),
-                mention_author=False,
+            current = await self.storage.get_report_draft(draft.get("id"))
+            status = (current or {}).get("status")
+        except Exception:
+            log.exception("Could not read the status of draft %s", draft.get("id"))
+        added = (
+            f"so only the first {attachments_saved} attachment(s) of this message "
+            "reached it; the rest of the message was **not** added. "
+            if attachments_saved
+            else "so this message was **not** added to it. "
+        )
+        if status in ("submitted", "abandoned"):
+            text = (
+                f"⚠️ Draft #{draft.get('id')} was already "
+                f"{'submitted' if status == 'submitted' else 'closed'}, " + added
+                + "If the detail matters, "
+                + (
+                    "add it as a comment on the filed report or "
+                    if status == "submitted" else ""
+                )
+                + "start a new one with `/report start`."
             )
+        else:
+            text = (
+                f"⚠️ Draft #{draft.get('id')} is being submitted right now, " + added
+                + "Wait for the result of the submit: if the report is filed, add the "
+                "detail as a comment on it; if the submit fails, send the message again."
+            )
+        try:
+            await message.reply(_sanitize(text), mention_author=False)
         except Exception:
             log.exception("Could not tell the user draft %s refused an edit", draft.get("id"))
 

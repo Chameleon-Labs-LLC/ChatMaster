@@ -486,3 +486,25 @@ async def test_adopt_thread_leaves_plain_messages_and_known_threads_alone():
     await bot._adopt_interview_thread(proxy, draft)
     bot.storage.bind_draft_thread.assert_not_awaited()
     assert draft["thread_id"] == 42
+
+
+# ------------------------------------------------ refused draft edit reply
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "status, expected, absent",
+    [
+        ("submitting", "being submitted right now", "already"),
+        ("submitted", "already submitted", "being submitted"),
+        ("abandoned", "already closed", "comment on the filed report"),
+    ],
+)
+async def test_refused_draft_edit_reply_matches_the_draft_status(status, expected, absent):
+    # A draft that Submit still holds may come back to active, so the reply
+    # must not call it filed or closed.
+    bot = object.__new__(BBSBot)
+    bot.storage = SimpleNamespace(get_report_draft=AsyncMock(return_value={"id": 5, "status": status}))
+    message = SimpleNamespace(reply=AsyncMock())
+    await bot._reply_draft_edit_not_saved(message, {"id": 5})
+    text = message.reply.await_args.args[0]
+    assert expected in text and absent not in text
+    assert "**not** added" in text
