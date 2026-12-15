@@ -5873,8 +5873,12 @@ class BBSBot(commands.Bot):
                     # Something else (a Submit) took the draft first: do not
                     # show a preview that implies the text was saved.
                     await interaction.followup.send(
-                        f"Draft #{draft_id} was already submitted or closed, so your text was "
-                        "**not** added to it. Please send your suggestion again.",
+                        _sanitize(await self._draft_refused_reply(
+                            draft_id,
+                            "so your text was **not** added to it.",
+                            when_closed="Please send your suggestion again.",
+                            when_reopened="send your suggestion again.",
+                        )),
                         ephemeral=True,
                     )
                     return
@@ -8088,8 +8092,12 @@ class BBSBot(commands.Bot):
                             f"@mention me in a channel to add details, or use `/report resume` / `/report preview`."
                             if seeded else
                             # Something else took the draft before the text was saved.
-                            f"⚠️ Draft **#{draft_id}** was already submitted or closed, so your feedback "
-                            f"text was **not** added to it. Please run `/feedback` again."
+                            _sanitize(await _self._draft_refused_reply(
+                                draft_id,
+                                "so your feedback text was **not** added to it.",
+                                when_closed="Please run `/feedback` again.",
+                                when_reopened="run `/feedback` again.",
+                            ))
                         ),
                         embed=None, view=None,
                     )
@@ -20871,6 +20879,33 @@ class BBSBot(commands.Bot):
         except Exception:
             log.exception("Could not store interview thread %s on draft %s", thread_id, draft.get("id"))
 
+    async def _draft_refused_reply(
+        self, draft_id, lost: str, *, when_closed: str, when_reopened: str,
+    ) -> str:
+        """Word the reply for a draft write that was refused (issue #14).
+
+        ``lost`` says what was not added. A draft that Submit still holds may
+        come back to active, or be abandoned when its owner has opened
+        another draft meanwhile, so it is not called filed or closed, and the
+        resend advice holds only if this same draft is open again.
+        """
+        status = None
+        try:
+            current = await self.storage.get_report_draft(draft_id)
+            status = (current or {}).get("status")
+        except Exception:
+            log.exception("Could not read the status of draft %s", draft_id)
+        if status == "submitted":
+            return f"⚠️ Draft #{draft_id} was already submitted, {lost} {when_closed}"
+        if status == "abandoned":
+            return f"⚠️ Draft #{draft_id} was already closed, {lost} {when_closed}"
+        return (
+            f"⚠️ Draft #{draft_id} is being submitted right now, {lost} "
+            "Wait for the result of the submit. If the report is filed, add the detail "
+            f"as a comment on it. If the submit fails and draft #{draft_id} is open again, "
+            f"{when_reopened} If it is not, start a new one with `/report start`."
+        )
+
     async def _reply_draft_edit_not_saved(
         self, message: discord.Message, draft: dict, *, attachments_saved: int = 0,
     ) -> None:
@@ -20880,41 +20915,24 @@ class BBSBot(commands.Bot):
         claimed it, or it was filed or abandoned. The write was refused, so
         say so instead of acting as if the detail was added.
         """
-        # A draft that Submit still holds may come back to active (the submit
-        # can file nothing), so it is not described as filed or closed.
-        status = None
-        try:
-            current = await self.storage.get_report_draft(draft.get("id"))
-            status = (current or {}).get("status")
-        except Exception:
-            log.exception("Could not read the status of draft %s", draft.get("id"))
-        added = (
+        lost = (
             f"so only the first {attachments_saved} attachment(s) of this message "
-            "reached it; the rest of the message was **not** added. "
+            "reached it; the rest of the message was **not** added."
             if attachments_saved
-            else "so this message was **not** added to it. "
+            else "so this message was **not** added to it."
         )
-        if status in ("submitted", "abandoned"):
-            text = (
-                f"⚠️ Draft #{draft.get('id')} was already "
-                f"{'submitted' if status == 'submitted' else 'closed'}, " + added
-                + "If the detail matters, "
-                + (
-                    "add it as a comment on the filed report or "
-                    if status == "submitted" else ""
-                )
-                + "start a new one with `/report start`."
-            )
-        else:
-            text = (
-                f"⚠️ Draft #{draft.get('id')} is being submitted right now, " + added
-                + "Wait for the result of the submit: if the report is filed, add the "
-                "detail as a comment on it; if the submit fails, send "
-                + (
-                    "the rest of the message again, without the attachment(s) already saved."
-                    if attachments_saved else "the message again."
-                )
-            )
+        text = await self._draft_refused_reply(
+            draft.get("id"),
+            lost,
+            when_closed=(
+                "If the detail matters, add it as a comment on the filed report "
+                "or start a new one with `/report start`."
+            ),
+            when_reopened=(
+                "send the rest of the message again, without the attachment(s) already saved."
+                if attachments_saved else "send the message again."
+            ),
+        )
         try:
             await message.reply(_sanitize(text), mention_author=False)
         except Exception:

@@ -495,7 +495,7 @@ async def test_adopt_thread_leaves_plain_messages_and_known_threads_alone():
     [
         ("submitting", "being submitted right now", "already"),
         ("submitted", "already submitted", "being submitted"),
-        ("abandoned", "already closed", "comment on the filed report"),
+        ("abandoned", "already closed", "being submitted"),
     ],
 )
 async def test_refused_draft_edit_reply_matches_the_draft_status(status, expected, absent):
@@ -518,3 +518,18 @@ async def test_refused_edit_during_submit_does_not_ask_to_resend_saved_attachmen
     await bot._reply_draft_edit_not_saved(message, {"id": 5}, attachments_saved=1)
     text = message.reply.await_args.args[0]
     assert "without the attachment(s) already saved" in text
+    # the resend advice holds only if this same draft is open again
+    assert "draft #5 is open again" in text
+
+
+@pytest.mark.asyncio
+async def test_refused_seed_reply_says_wait_while_the_draft_is_submitting():
+    bot = object.__new__(BBSBot)
+    bot.storage = SimpleNamespace(get_report_draft=AsyncMock(return_value={"id": 9, "status": "submitting"}))
+    text = await bot._draft_refused_reply(
+        9, "so your text was **not** added to it.",
+        when_closed="Please send your suggestion again.",
+        when_reopened="send your suggestion again.",
+    )
+    assert "being submitted right now" in text and "Wait for the result" in text
+    assert "already" not in text and "send your suggestion again." in text
