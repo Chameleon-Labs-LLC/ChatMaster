@@ -1206,6 +1206,7 @@ def build_help_entries() -> tuple[dict, set]:
             "investigation ignores them (default on). Every project name pointing at the same repo is affected. "
             "public:true lets reports be posted publicly in redacted form after the reporter agrees; it needs a "
             "private_repo, given now or already stored, and both repositories are checked against GitHub first. "
+            "Within one server a repository cannot be one project's public repo and another project's private_repo; such a command is refused and names the other project. "
             "public:false turns that off and keeps the private repo, so every report then goes to the private repo. "
             "private_repo:none clears the private repo, which is refused while the repo is public; full reports then "
             "go to the main repo, so clear it only if the main repo is private."

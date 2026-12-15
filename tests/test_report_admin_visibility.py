@@ -1405,3 +1405,77 @@ async def test_re_add_refused_when_the_repo_changed_while_checking(env):
     interaction = await env.add(repo="your-org/elsewhere")
     assert "changed by someone else" in text_of(interaction)
     assert (await env.store.get_report_repo(GUILD, NAME))[2] == "your-org/third"
+
+
+# --- issue 16: one repository, two roles in the same server ---------------------
+
+OTHER_NAME = "Other"
+THIRD_REPO = "your-org/other-private"
+
+
+async def test_add_repo_refuses_a_private_repo_that_is_another_projects_public_repo(env):
+    await env.add(public=True, private_repo=PRIVATE_REPO)
+    env.gh.private[THIRD_REPO] = True
+    # GitHub would not stop this: asked about PUBLIC_REPO as a private
+    # repository it says "public", but the clash is named first and by project.
+    interaction = await env.add(name=OTHER_NAME, repo=THIRD_REPO, private_repo=PUBLIC_REPO.upper())
+    text = text_of(interaction)
+    assert "Not saved" in text and f"**{NAME}**" in text and "public repository" in text
+    assert await env.store.get_report_repo(GUILD, OTHER_NAME) is None
+
+
+async def test_add_repo_refuses_public_on_another_projects_private_repo(env):
+    await env.add(private_repo=PRIVATE_REPO)
+    env.gh.private[PRIVATE_REPO] = False  # public on GitHub by now
+    env.gh.private[THIRD_REPO] = True
+    interaction = await env.add(
+        name=OTHER_NAME, repo=PRIVATE_REPO, public=True, private_repo=THIRD_REPO,
+    )
+    text = text_of(interaction)
+    assert "Not saved" in text and f"**{NAME}**" in text and "private repository of project" in text
+    assert await env.store.get_report_repo(GUILD, OTHER_NAME) is None
+
+
+async def test_edit_repo_refuses_both_directions(env):
+    await env.add(public=True, private_repo=PRIVATE_REPO)
+    env.gh.private[THIRD_REPO] = True
+    await env.add(name=OTHER_NAME, repo=THIRD_REPO)
+
+    interaction = await env.edit(name=OTHER_NAME, private_repo=PUBLIC_REPO)
+    assert "public repository of project" in text_of(interaction)
+    assert await stored(env.store, OTHER_NAME) == (False, None)
+
+    # The reverse: the first project's private repository made public elsewhere.
+    env.gh.private[PRIVATE_REPO] = False
+    interaction = await env.edit(
+        name=OTHER_NAME, repo=PRIVATE_REPO, public=True, private_repo=THIRD_REPO,
+    )
+    assert "private repository of project" in text_of(interaction)
+    assert (await env.store.get_report_repo(GUILD, OTHER_NAME))[2] == THIRD_REPO
+
+
+async def test_two_projects_may_share_a_private_repo_and_other_servers_do_not_count(env):
+    await env.add(public=True, private_repo=PRIVATE_REPO)
+    env.gh.private[THIRD_REPO] = False
+    interaction = await env.add(name=OTHER_NAME, repo=THIRD_REPO, public=True, private_repo=PRIVATE_REPO)
+    assert "Added repo" in text_of(interaction)
+
+    # Another server's project is never read for this check.
+    assert await env.bot._report_role_conflict(
+        guild_id=OTHER_GUILD, name="X", repo="a/b", public=False, private=PUBLIC_REPO,
+    ) is None
+
+
+async def test_edit_repo_other_fields_are_not_refused_by_an_existing_clash(env):
+    # A clash stored by an earlier build does not block unrelated edits.
+    await env.add(public=True, private_repo=PRIVATE_REPO)
+    env.gh.private[THIRD_REPO] = True
+    await env.add(name=OTHER_NAME, repo=THIRD_REPO)
+    async with env.store.get_connection() as db:
+        await db.execute(
+            "UPDATE report_repos SET private_repo = ? WHERE guild_id = ? AND name = ?",
+            (PUBLIC_REPO, str(GUILD), OTHER_NAME),
+        )
+        await db.commit()
+    interaction = await env.edit(name=OTHER_NAME, categories="error")
+    assert "Updated repo" in text_of(interaction)

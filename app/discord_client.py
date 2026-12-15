@@ -7247,7 +7247,15 @@ class BBSBot(commands.Bot):
                     # A route to the old repository was left exposed meanwhile.
                     changed = _REPORT_TARGET_CHANGED_WHILE_CHECKING.format(name=clean_name)
                 else:
-                    changed = None
+                    # Another project may have been saved while GitHub was
+                    # asked: the clash between projects is read again here,
+                    # under the lock every target change takes.
+                    changed = await self._report_role_conflict(
+                        guild_id=guild_id, name=clean_name, repo=clean_repo,
+                        public=bool(will_be_public),
+                        private=given_private if given_private is not None else stored_private,
+                    )
+                if not changed:
                     await self.storage.add_report_repo(
                         guild_id=guild_id,
                         name=clean_name,
@@ -7537,6 +7545,18 @@ class BBSBot(commands.Bot):
                     # A route to the old repository appeared while checking.
                     changed = _REPORT_TARGET_CHANGED_WHILE_CHECKING.format(name=clean_name)
                     updated = False
+                elif touches_target and (
+                    conflict := await self._report_role_conflict(
+                        guild_id=guild_id, name=clean_name, repo=target_repo,
+                        public=bool(will_be_public),
+                        private="" if clear_private else (
+                            given_private if given_private is not None else stored_private
+                        ),
+                    )
+                ):
+                    # Another project was saved while GitHub was asked.
+                    changed = conflict
+                    updated = False
                 else:
                     changed = None
                     updated = await self.storage.update_report_repo(
@@ -7580,6 +7600,7 @@ class BBSBot(commands.Bot):
                 "investigation ignores them (default on). Every project name pointing at the same repo is affected. "
                 "`public:True` lets reports be posted publicly in redacted form after the reporter agrees; it needs a "
                 "`private_repo`, given now or already stored, and both repositories are checked against GitHub first. "
+                "Within one server a repository cannot be one project's public repo and another project's `private_repo`; such a command is refused and names the other project. "
                 "`public:False` turns that off and keeps the private repo, so every report then goes to the private repo. "
                 "`private_repo:none` clears the private repo, which is refused while the repo is public; full reports then "
                 "go to the main repo, so clear it only if the main repo is private."
@@ -19856,6 +19877,40 @@ class BBSBot(commands.Bot):
             self.__dict__["_report_target_lock"] = lock
         return lock
 
+    async def _report_role_conflict(
+        self, *, guild_id: int, name: str, repo: str, public: bool, private: str | None,
+    ) -> str | None:
+        """Why this target clashes with another project of the same server,
+        or None (issue #16).
+
+        One repository cannot be the public main repository of one project
+        and the private repository of another: full reports for the second
+        would be filed where the first posts redacted ones. Only this
+        server's own rows are read, so the other project may be named."""
+        private = (private or "").strip() if isinstance(private, str) else ""
+        repo = (repo or "").strip()
+        if not private and not public:
+            return None
+        for other_name, other_repo, _on, _cats, other_public, other_private in (
+            await self.storage.list_report_target_rows(guild_id)
+        ):
+            if (other_name or "").strip().lower() == name.strip().lower():
+                continue
+            other = _normalised_report_target(other_repo, other_public, other_private)
+            if private and other.public and (other.repo or "").strip().lower() == private.lower():
+                return (
+                    f"Not saved: `{private}` is the public repository of project "
+                    f"**{other_name}** in this server, so it cannot be the private "
+                    f"repository for **{name}**. Use a different private repository."
+                )
+            if public and other.private_repo and other.private_repo.lower() == repo.lower():
+                return (
+                    f"Not saved: `{repo}` is the private repository of project "
+                    f"**{other_name}** in this server, so **{name}** cannot be public "
+                    "on it. Change that project's private repository first."
+                )
+        return None
+
     async def _report_target_refusal(
         self,
         *,
@@ -19933,6 +19988,13 @@ class BBSBot(commands.Bot):
                     f"Not saved: the private repository for `{repo}` must differ from `{repo}` "
                     f"(compared ignoring case); `{effective}` is the same repository."
                 )
+
+        if guild_id is not None:
+            conflict = await self._report_role_conflict(
+                guild_id=guild_id, name=name, repo=repo, public=bool(public), private=effective,
+            )
+            if conflict:
+                return conflict
 
         async def state_of(target_repo: str) -> tuple[str | None, str | None]:
             client = GitHubIssueClient(repo=target_repo)
