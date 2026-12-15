@@ -508,8 +508,8 @@ async def test_bind_draft_thread_survives_a_submit_that_is_released(tmp_path):
     try:
         draft_id = await storage.create_report_draft(guild_id=1, user_id=2, channel_id=3)
         await storage.update_draft_status(draft_id, "submitting")
-        assert await storage.bind_draft_thread(draft_id, 77)
-        assert not await storage.bind_draft_thread(draft_id, 88)  # never replaced
+        assert await storage.bind_draft_thread(draft_id, 88)
+        assert await storage.bind_draft_thread(draft_id, 77)  # the last write wins
         assert await storage.release_submitting_draft(draft_id)
         draft = await storage.get_report_draft(draft_id)
         assert (draft["status"], str(draft["thread_id"])) == ("active", "77")

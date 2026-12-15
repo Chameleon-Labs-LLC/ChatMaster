@@ -3242,14 +3242,15 @@ class Storage:
         The thread is where messages are routed, not report content, so it is
         also stored while Submit holds the draft (``submitting``): a submit
         that files nothing hands the draft back, and replies in that thread
-        must still reach it. A filed or abandoned draft is left alone, and a
-        thread already stored is never replaced. Returns True if it was stored.
+        must still reach it. A filed or abandoned draft is left alone. The last
+        write wins, as before: when two addressed messages open two threads for
+        one draft, the later thread is the one that keeps working. Returns
+        True if it was stored.
         """
         async with self.get_connection() as db:
             cur = await db.execute(
                 """UPDATE report_drafts SET thread_id = ?, updated_at = ?
-                   WHERE id = ? AND status IN ('active', 'submitting')
-                     AND thread_id IS NULL""",
+                   WHERE id = ? AND status IN ('active', 'submitting')""",
                 (str(thread_id), _draft_stamp(), draft_id),
             )
             await db.commit()

@@ -508,3 +508,13 @@ async def test_refused_draft_edit_reply_matches_the_draft_status(status, expecte
     text = message.reply.await_args.args[0]
     assert expected in text and absent not in text
     assert "**not** added" in text
+
+
+@pytest.mark.asyncio
+async def test_refused_edit_during_submit_does_not_ask_to_resend_saved_attachments():
+    bot = object.__new__(BBSBot)
+    bot.storage = SimpleNamespace(get_report_draft=AsyncMock(return_value={"id": 5, "status": "submitting"}))
+    message = SimpleNamespace(reply=AsyncMock())
+    await bot._reply_draft_edit_not_saved(message, {"id": 5}, attachments_saved=1)
+    text = message.reply.await_args.args[0]
+    assert "without the attachment(s) already saved" in text

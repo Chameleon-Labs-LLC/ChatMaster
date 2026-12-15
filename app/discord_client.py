@@ -20909,7 +20909,11 @@ class BBSBot(commands.Bot):
             text = (
                 f"⚠️ Draft #{draft.get('id')} is being submitted right now, " + added
                 + "Wait for the result of the submit: if the report is filed, add the "
-                "detail as a comment on it; if the submit fails, send the message again."
+                "detail as a comment on it; if the submit fails, send "
+                + (
+                    "the rest of the message again, without the attachment(s) already saved."
+                    if attachments_saved else "the message again."
+                )
             )
         try:
             await message.reply(_sanitize(text), mention_author=False)
