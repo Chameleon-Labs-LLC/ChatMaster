@@ -5874,16 +5874,7 @@ class BBSBot(commands.Bot):
                     # show a preview that implies the text was saved.
                     await interaction.followup.send(
                         _sanitize(await self._draft_refused_reply(
-                            draft_id,
-                            "so your text was **not** added to it.",
-                            when_closed="Please send your suggestion again.",
-                            # Starting again would stop at the open draft, and
-                            # a mention would show the privately entered text
-                            # to the channel: the empty draft is abandoned first.
-                            when_reopened=(
-                                "it holds none of your text: close it with `/report abandon`, "
-                                "then start your suggestion again."
-                            ),
+                            draft_id, "so your text was **not** added to it.",
                         )),
                         ephemeral=True,
                     )
@@ -8099,16 +8090,7 @@ class BBSBot(commands.Bot):
                             if seeded else
                             # Something else took the draft before the text was saved.
                             _sanitize(await _self._draft_refused_reply(
-                                draft_id,
-                                "so your feedback text was **not** added to it.",
-                                when_closed="Please run `/feedback` again.",
-                                # `/feedback` would stop at the open draft, and
-                                # a mention would show the privately entered
-                                # text to the channel: abandon the draft first.
-                                when_reopened=(
-                                    "it holds none of your text: close it with `/report abandon`, "
-                                    "then run `/feedback` again."
-                                ),
+                                draft_id, "so your feedback text was **not** added to it.",
                             ))
                         ),
                         embed=None, view=None,
@@ -20891,16 +20873,16 @@ class BBSBot(commands.Bot):
         except Exception:
             log.exception("Could not store interview thread %s on draft %s", thread_id, draft.get("id"))
 
-    async def _draft_refused_reply(
-        self, draft_id, lost: str, *, when_closed: str, when_reopened: str,
-        when_abandoned: str | None = None,
-    ) -> str:
+    async def _draft_refused_reply(self, draft_id, lost: str) -> str:
         """Word the reply for a draft write that was refused (issue #14).
 
-        ``lost`` says what was not added. A draft that Submit still holds may
-        come back to active, or be abandoned when its owner has opened
-        another draft meanwhile, so it is not called filed or closed, and the
-        resend advice holds only if this same draft is open again.
+        ``lost`` says what was not added. The reply states the draft's state
+        and nothing more. It gives no recovery steps on purpose: what is safe
+        to do next depends on things this reply cannot know (whether the
+        submit files, which draft is open afterwards, what the draft holds,
+        whether the text was entered privately), and wrong advice is worse
+        than none. A draft that Submit still holds may come back to active,
+        so it is not called filed or closed.
         """
         status = None
         try:
@@ -20909,29 +20891,16 @@ class BBSBot(commands.Bot):
         except Exception:
             log.exception("Could not read the status of draft %s", draft_id)
         if status == "submitted":
-            return f"⚠️ Draft #{draft_id} was already submitted, {lost} {when_closed}"
+            return f"⚠️ Draft #{draft_id} was already submitted, {lost}"
         if status == "abandoned":
-            # An abandoned draft filed nothing: never point to a filed report.
-            return f"⚠️ Draft #{draft_id} was already closed, {lost} {when_abandoned or when_closed}"
-        # The resend is never left to the ordinary chat lookup alone: the
-        # reporter first checks with `/report resume` that this same draft is
-        # the open one (another draft may have been started meanwhile).
-        check = (
-            f"run `/report resume`: if it shows draft #{draft_id}, {when_reopened} "
-            "If it shows another draft or none, start a new report with `/report start`."
-        )
+            return f"⚠️ Draft #{draft_id} was already closed, {lost}"
         if status == "active":
             # The submit already ended without filing and handed the draft back.
             return (
                 f"⚠️ Draft #{draft_id} was being submitted when this arrived, {lost} "
-                f"It is open again now, so {check}"
+                "The draft is open again."
             )
-        return (
-            f"⚠️ Draft #{draft_id} is being submitted right now, {lost} "
-            "The submit will say whether the report was filed; if no result arrives "
-            "within a minute, check anyway. If the report is filed, add the detail "
-            f"as a comment on it. If it is not, {check}"
-        )
+        return f"⚠️ Draft #{draft_id} is being submitted right now, {lost}"
 
     async def _reply_draft_edit_not_saved(
         self, message: discord.Message, draft: dict, *, attachments_saved: int = 0,
@@ -20948,23 +20917,7 @@ class BBSBot(commands.Bot):
             if attachments_saved
             else "so this message was **not** added to it."
         )
-        text = await self._draft_refused_reply(
-            draft.get("id"),
-            lost,
-            when_closed=(
-                "If the detail matters, add it as a comment on the filed report "
-                "or start a new one with `/report start`."
-            ),
-            when_abandoned="If the detail matters, start a new report with `/report start`.",
-            when_reopened=(
-                # No list of files to leave out: another message may have
-                # rewritten the attachment list since. The preview is the
-                # authority on what the draft holds.
-                "check with `/report preview` what the draft holds, then send again "
-                "only what is missing."
-                if attachments_saved else "send the message again."
-            ),
-        )
+        text = await self._draft_refused_reply(draft.get("id"), lost)
         try:
             await message.reply(_sanitize(text), mention_author=False)
         except Exception:

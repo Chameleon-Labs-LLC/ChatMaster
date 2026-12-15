@@ -494,9 +494,9 @@ async def test_adopt_thread_leaves_plain_messages_and_known_threads_alone():
     "status, expected, absent",
     [
         ("submitting", "being submitted right now", "already"),
-        ("active", "It is open again now", "within a minute"),
+        ("active", "The draft is open again", "right now"),
         ("submitted", "already submitted", "being submitted"),
-        ("abandoned", "already closed", "filed report"),
+        ("abandoned", "already closed", "being submitted"),
     ],
 )
 async def test_refused_draft_edit_reply_matches_the_draft_status(status, expected, absent):
@@ -509,28 +509,17 @@ async def test_refused_draft_edit_reply_matches_the_draft_status(status, expecte
     text = message.reply.await_args.args[0]
     assert expected in text and absent not in text
     assert "**not** added" in text
+    # The reply states what happened and gives no recovery steps: none of
+    # them is safe for every case (privacy, which draft is open, what it holds).
+    for advice in ("/report", "/feedback", "again.", "mention me"):
+        assert advice not in text.replace("open again.", "")
 
 
 @pytest.mark.asyncio
-async def test_refused_edit_during_submit_does_not_ask_to_resend_saved_attachments():
+async def test_refused_edit_reply_says_what_part_of_the_message_was_saved():
     bot = object.__new__(BBSBot)
     bot.storage = SimpleNamespace(get_report_draft=AsyncMock(return_value={"id": 5, "status": "submitting"}))
     message = SimpleNamespace(reply=AsyncMock())
     await bot._reply_draft_edit_not_saved(message, {"id": 5}, attachments_saved=1)
     text = message.reply.await_args.args[0]
-    assert "send again only what is missing" in text and "`/report preview`" in text
-    # the resend advice holds only if this same draft is open again
-    assert "`/report resume`: if it shows draft #5" in text
-
-
-@pytest.mark.asyncio
-async def test_refused_seed_reply_says_wait_while_the_draft_is_submitting():
-    bot = object.__new__(BBSBot)
-    bot.storage = SimpleNamespace(get_report_draft=AsyncMock(return_value={"id": 9, "status": "submitting"}))
-    text = await bot._draft_refused_reply(
-        9, "so your text was **not** added to it.",
-        when_closed="Please send your suggestion again.",
-        when_reopened="send your suggestion again.",
-    )
-    assert "being submitted right now" in text and "within a minute, check anyway" in text
-    assert "already" not in text and "send your suggestion again." in text
+    assert "only the first 1 attachment(s)" in text and "rest of the message was **not** added" in text
