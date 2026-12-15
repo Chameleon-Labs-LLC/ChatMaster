@@ -5877,7 +5877,11 @@ class BBSBot(commands.Bot):
                             draft_id,
                             "so your text was **not** added to it.",
                             when_closed="Please send your suggestion again.",
-                            when_reopened="send your suggestion again.",
+                            # `/report start` would stop at the open draft, so
+                            # the text goes into that draft's conversation.
+                            when_reopened=(
+                                "mention me there with your suggestion text to add it to that draft."
+                            ),
                         )),
                         ephemeral=True,
                     )
@@ -5999,7 +6003,7 @@ class BBSBot(commands.Bot):
             preview = format_draft_preview(draft)
             missing = get_missing_fields(draft)
 
-            msg = f"**Resuming your draft:**\n\n{preview}\n\n"
+            msg = f"**Resuming your draft #{draft['id']}:**\n\n{preview}\n\n"
             home = draft.get("thread_id") or draft.get("channel_id")
             if home and str(home) != str(getattr(interaction.channel, "id", "")):
                 msg += f"Continue in <#{home}>: mention me there to add details.\n\n"
@@ -8096,7 +8100,11 @@ class BBSBot(commands.Bot):
                                 draft_id,
                                 "so your feedback text was **not** added to it.",
                                 when_closed="Please run `/feedback` again.",
-                                when_reopened="run `/feedback` again.",
+                                # `/feedback` would stop at the open draft, so
+                                # the text goes into that draft's conversation.
+                                when_reopened=(
+                                    "mention me there with your feedback text to add it to that draft."
+                                ),
                             ))
                         ),
                         embed=None, view=None,
@@ -20916,8 +20924,9 @@ class BBSBot(commands.Bot):
             )
         return (
             f"⚠️ Draft #{draft_id} is being submitted right now, {lost} "
-            "Wait for the result of the submit. If the report is filed, add the detail "
-            f"as a comment on it. If the submit fails, {check}"
+            "The submit will say whether the report was filed; if no result arrives "
+            "within a minute, check anyway. If the report is filed, add the detail "
+            f"as a comment on it. If it is not, {check}"
         )
 
     async def _reply_draft_edit_not_saved(

@@ -494,7 +494,7 @@ async def test_adopt_thread_leaves_plain_messages_and_known_threads_alone():
     "status, expected, absent",
     [
         ("submitting", "being submitted right now", "already"),
-        ("active", "It is open again now", "Wait for the result"),
+        ("active", "It is open again now", "within a minute"),
         ("submitted", "already submitted", "being submitted"),
         ("abandoned", "already closed", "filed report"),
     ],
@@ -532,5 +532,5 @@ async def test_refused_seed_reply_says_wait_while_the_draft_is_submitting():
         when_closed="Please send your suggestion again.",
         when_reopened="send your suggestion again.",
     )
-    assert "being submitted right now" in text and "Wait for the result" in text
+    assert "being submitted right now" in text and "within a minute, check anyway" in text
     assert "already" not in text and "send your suggestion again." in text
