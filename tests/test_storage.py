@@ -502,6 +502,32 @@ async def test_a_closed_draft_is_created_filled_and_never_active(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_a_draft_made_from_known_content_is_never_active_and_empty(tmp_path):
+    # A seed text or a thread synthesis is stored by the insert itself, so a
+    # Submit that claims the draft at once still finds its content.
+    storage = Storage(str(tmp_path / "seeded.sqlite3"))
+    await storage.init()
+    try:
+        people = [{"display_name": "A", "contribution_summary": "x"}]
+        draft_id = await storage.create_report_draft(
+            guild_id=1, user_id=2, channel_id=3, thread_id=4, project="p", category="error",
+            title="T", description="D", fields={"steps": "s"}, contributors=people,
+            from_thread=True, messages_count=1,
+        )
+        assert await storage.transition_draft_status(draft_id, "active", "submitting")
+        draft = await storage.get_report_draft(draft_id)
+        assert (draft["title"], draft["description"], draft["fields"]) == ("T", "D", {"steps": "s"})
+        assert draft["contributors"] == people and draft["from_thread"] is True
+        assert draft["messages_count"] == 1
+
+        plain = await storage.get_report_draft(await storage.create_report_draft(guild_id=1, user_id=5))
+        assert (plain["fields"], plain["contributors"], plain["from_thread"]) == ({}, [], False)
+        assert plain["messages_count"] == 0 and plain["status"] == "active"
+    finally:
+        await storage.close_all_connections()
+
+
+@pytest.mark.asyncio
 async def test_bind_draft_thread_survives_a_submit_that_is_released(tmp_path):
     storage = Storage(str(tmp_path / "bind.sqlite3"))
     await storage.init()

@@ -243,6 +243,15 @@ class GitHubIssueClient:
                         data = await resp.json()
                         issue_url = data.get("html_url")
                         issue_number = data.get("number")
+                        # Only a non-blank http(s) link counts: anything else
+                        # (missing, blank, not a string) is "created, no link".
+                        if isinstance(issue_url, str):
+                            issue_url = issue_url.strip()
+                        if not (
+                            isinstance(issue_url, str)
+                            and issue_url.startswith(("https://", "http://"))
+                        ):
+                            issue_url = None
                         logger.info(f"Created GitHub issue #{issue_number}: {issue_url}")
                         if issue_url:
                             self.last_create_outcome = "created"

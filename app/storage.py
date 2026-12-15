@@ -3072,9 +3072,19 @@ class Storage:
         *,
         title: str | None = None,
         description: str | None = None,
+        fields: dict | None = None,
+        contributors: list | None = None,
+        from_thread: bool = False,
+        messages_count: int | None = None,
         closed: bool = False,
     ) -> int:
         """Create a new report draft for the interview system.
+
+        ``title``, ``description``, ``fields``, ``contributors`` and
+        ``from_thread`` are stored by the same insert that creates the draft,
+        so a draft made from known content (a seed text, a thread synthesis)
+        is never active and empty: no Submit can claim it before its content
+        is there, and the privacy marker is never written after the text.
 
         ``closed`` creates the draft already ``submitted``, with its title and
         description, for a record that never takes part in an interview (the
@@ -3101,14 +3111,14 @@ class Storage:
                     category,
                     title,
                     description,
-                    json.dumps({}),  # fields
+                    json.dumps(fields or {}),
                     json.dumps([]),  # attachments
-                    json.dumps([]),  # contributors
+                    json.dumps(contributors or []),
                     "submitted" if closed else "active",
-                    1 if closed else 0,  # messages_count
+                    messages_count if messages_count is not None else (1 if closed else 0),
                     now,
                     now,
-                    0,  # from_thread: not from a thread (NULL means unknown)
+                    1 if from_thread else 0,  # 0: not from a thread (NULL means unknown)
                 ),
             )
             await db.commit()

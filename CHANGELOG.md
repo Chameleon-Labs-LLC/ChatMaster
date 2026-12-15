@@ -13,7 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An interview report whose submit stops before anything is sent to GitHub no longer leaves a report row behind, so a retry leaves one row, not two (#17). The row is kept when it has a comment or a support, when the report was held back by the daily cap, or when the draft cannot be retried.
 - A message or attachment that reaches a report draft after Submit was pressed, or after the draft was filed or abandoned, is no longer saved silently and left out of the filed report. The bot now replies that it was not added (#14).
 - Supporting a report that no longer exists now says so instead of confirming a support that was not stored.
-- `/report from-thread` saves the contributors in the same write as the rest of the draft, so a draft that Submit has already claimed is not changed afterwards.
+- A draft started from known content (`/report from-thread`, a suggestion typed with its text, a bug filed from `/feedback`) is created already holding that content. It used to be created empty and filled a moment later, so a Submit in between could file or lock the draft without it.
+- A link in GitHub's reply that is blank or not a web address is treated as no link, so the "created, no link" notice is still sent.
 - The record kept for a report filed from chat is created already filled and closed. It could be left without its summary when the write came after the record was closed.
 - The thread an interview continues in is still recorded while Submit holds the draft, so replies in that thread reach the draft again if the submit files nothing.
 

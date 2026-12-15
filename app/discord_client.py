@@ -5848,37 +5848,37 @@ class BBSBot(commands.Bot):
                 )
                 return
 
+            # The text is read before the draft exists, and the draft is
+            # created already holding it: there is no moment when the draft is
+            # active and empty, so a Submit can never get in ahead of the seed.
+            extracted = await extract_from_message(
+                _sanitize(text.strip()),
+                {"category": "suggestion", "title": None, "description": None, "fields": {}},
+                self.llm_client,
+            ) or {}
+            # The reading takes a while: check again that no other draft was
+            # started meanwhile, so this one cannot shadow it.
+            existing = await self.storage.get_active_draft_for_user(guild_id, interaction.user.id)
+            if existing:
+                await interaction.followup.send(
+                    f"You already have an active report draft: **{existing.get('title') or '(untitled)'}** "
+                    f"(#{existing['id']}). Continue it with `/report resume` or `/report preview`, "
+                    f"or drop it with `/report abandon` — then send your suggestion again.",
+                    ephemeral=True,
+                )
+                return
+            structured_fields = {
+                key: value for key, value in extracted.items()
+                if key not in ("title", "description")
+            }
             draft_id = await self.storage.create_report_draft(
                 guild_id=guild_id, user_id=interaction.user.id,
                 channel_id=interaction.channel_id, project=project, category="suggestion",
+                title=extracted.get("title"),
+                description=extracted.get("description"),
+                fields=structured_fields,
+                messages_count=1 if extracted else 0,
             )
-            draft = await self.storage.get_report_draft(draft_id)
-            extracted = await extract_from_message(_sanitize(text.strip()), draft, self.llm_client)
-            if extracted:
-                core_fields = {}
-                structured_fields = {}
-                for key, value in extracted.items():
-                    if key in ("title", "description"):
-                        core_fields[key] = value
-                    else:
-                        structured_fields[key] = value
-
-                extra = {"fields": structured_fields} if structured_fields else {}
-                if not await self.storage.update_report_draft(
-                    draft_id,
-                    **core_fields,
-                    **extra,
-                    increment_messages=True,
-                ):
-                    # Something else (a Submit) took the draft first: do not
-                    # show a preview that implies the text was saved.
-                    await interaction.followup.send(
-                        _sanitize(await self._draft_refused_reply(
-                            draft_id, "so your text was **not** added to it.",
-                        )),
-                        ephemeral=True,
-                    )
-                    return
             draft = await self.storage.get_report_draft(draft_id)
 
             missing = get_missing_fields(draft)
@@ -6236,6 +6236,11 @@ class BBSBot(commands.Bot):
             synthesis = await synthesize_thread(messages, self.llm_client)
 
             # Create draft from synthesis
+            # The synthesis summarises other people's messages, so this draft
+            # is never filed publicly. The marker, the thread text and the
+            # contributors are stored by the insert that creates the draft:
+            # the text is never stored without the marker, and the draft is
+            # never active and empty, so no Submit can claim it half made.
             draft_id = await self.storage.create_report_draft(
                 guild_id=guild_id,
                 user_id=interaction.user.id,
@@ -6243,34 +6248,12 @@ class BBSBot(commands.Bot):
                 thread_id=target_thread.id,
                 project=project,
                 category=report_category(synthesis.get("category")),
-            )
-            # The synthesis summarises other people's messages, so this draft
-            # is never filed publicly. Mark it before any thread text is
-            # written to it: if this fails, the draft holds nothing from the
-            # thread.
-            # The marker and the thread text go in one write, so the text can
-            # never be stored without the marker. A refused write (the draft
-            # is no longer active) leaves nothing from the thread behind.
-            if not await self.storage.update_report_draft(
-                draft_id,
-                from_thread=True,
                 title=synthesis.get("title"),
                 description=synthesis.get("description"),
-                fields=synthesis.get("fields", {}),
-                # In the same guarded write: a draft that Submit has claimed
-                # never gets contributors the filed report does not have.
-                **(
-                    {"contributors": synthesis["contributors"]}
-                    if synthesis.get("contributors") else {}
-                ),
-            ):
-                # The draft is not deleted here: a write is refused only when
-                # something else (a Submit) holds the draft, and it is empty.
-                await interaction.followup.send(
-                    "The draft could not be prepared from that thread. Please try again.",
-                    ephemeral=True,
-                )
-                return
+                fields=synthesis.get("fields") or {},
+                contributors=synthesis.get("contributors") or [],
+                from_thread=True,
+            )
 
             # Show preview
             draft = await self.storage.get_report_draft(draft_id)
@@ -8076,22 +8059,17 @@ class BBSBot(commands.Bot):
                         )
                         view.stop()
                         return
+                    # Created already holding the feedback text, so the draft
+                    # is never active and empty.
                     draft_id = await _self.storage.create_report_draft(
                         guild_id=guild_id, user_id=user_id, channel_id=inter.channel_id,
                         project=cls.matched_project, category="error",
-                    )
-                    seeded = await _self.storage.update_report_draft(
-                        draft_id, title=cls.title, description=text,
+                        title=cls.title, description=text,
                     )
                     await bitx.response.edit_message(
                         content=(
                             f"📋 Started bug-report draft **#{draft_id}** for **{cls.matched_project}** — "
                             f"@mention me in a channel to add details, or use `/report resume` / `/report preview`."
-                            if seeded else
-                            # Something else took the draft before the text was saved.
-                            _sanitize(await _self._draft_refused_reply(
-                                draft_id, "so your feedback text was **not** added to it.",
-                            ))
                         ),
                         embed=None, view=None,
                     )
