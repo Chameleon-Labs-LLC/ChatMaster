@@ -444,6 +444,10 @@ class _Session5xx(_Session):
     (_session_with_link("   "), "created_no_link", None),
     (_session_with_link("issues/7"), "created_no_link", None),
     (_session_with_link(7), "created_no_link", None),
+    (_session_with_link("https://"), "created_no_link", None),
+    (_session_with_link("https:///o/r/issues/7"), "created_no_link", None),
+    (_session_with_link("ftp://github.com/o/r/issues/7"), "created_no_link", None),
+    (_session_with_link("https://[bad"), "created_no_link", None),
     (_session_with_link(" https://github.com/o/r/issues/7 "), "created", "https://github.com/o/r/issues/7"),
     (_Session5xx, "uncertain", None),
 ])

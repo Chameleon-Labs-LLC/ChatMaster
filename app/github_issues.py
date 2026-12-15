@@ -14,6 +14,7 @@ import os
 import aiohttp
 import logging
 from typing import Literal, Optional
+from urllib.parse import urlsplit
 
 logger = logging.getLogger(__name__)
 
@@ -120,6 +121,21 @@ def issue_title(category: str, title: str) -> str:
 def with_skip_agent_marker(body: str) -> str:
     """``body`` as ``create_issue`` posts it with ``skip_agent``."""
     return body + f"\n{SKIP_AGENT_MARKER}\n"
+
+
+def _usable_link(value) -> str | None:
+    """Return ``value`` stripped when it is an http(s) URL with a host, else None."""
+    if not isinstance(value, str):
+        return None
+    link = value.strip()
+    try:
+        parts = urlsplit(link)
+        host = parts.hostname
+    except ValueError:
+        return None
+    if parts.scheme not in ("http", "https") or not host:
+        return None
+    return link
 
 
 class GitHubIssueClient:
@@ -243,15 +259,10 @@ class GitHubIssueClient:
                         data = await resp.json()
                         issue_url = data.get("html_url")
                         issue_number = data.get("number")
-                        # Only a non-blank http(s) link counts: anything else
-                        # (missing, blank, not a string) is "created, no link".
-                        if isinstance(issue_url, str):
-                            issue_url = issue_url.strip()
-                        if not (
-                            isinstance(issue_url, str)
-                            and issue_url.startswith(("https://", "http://"))
-                        ):
-                            issue_url = None
+                        # Only an http(s) link with a host counts: anything
+                        # else (missing, blank, not a string, no host) is
+                        # "created, no link".
+                        issue_url = _usable_link(issue_url)
                         logger.info(f"Created GitHub issue #{issue_number}: {issue_url}")
                         if issue_url:
                             self.last_create_outcome = "created"
