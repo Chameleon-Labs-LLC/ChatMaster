@@ -494,6 +494,7 @@ async def test_adopt_thread_leaves_plain_messages_and_known_threads_alone():
     "status, expected, absent",
     [
         ("submitting", "being submitted right now", "already"),
+        ("active", "It is open again now", "Wait for the result"),
         ("submitted", "already submitted", "being submitted"),
         ("abandoned", "already closed", "filed report"),
     ],
@@ -519,7 +520,7 @@ async def test_refused_edit_during_submit_does_not_ask_to_resend_saved_attachmen
     text = message.reply.await_args.args[0]
     assert "without the attachment(s) already saved" in text
     # the resend advice holds only if this same draft is open again
-    assert "draft #5 is open again" in text
+    assert "`/report resume`: if it shows draft #5" in text
 
 
 @pytest.mark.asyncio

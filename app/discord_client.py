@@ -20901,11 +20901,23 @@ class BBSBot(commands.Bot):
         if status == "abandoned":
             # An abandoned draft filed nothing: never point to a filed report.
             return f"⚠️ Draft #{draft_id} was already closed, {lost} {when_abandoned or when_closed}"
+        # The resend is never left to the ordinary chat lookup alone: the
+        # reporter first checks with `/report resume` that this same draft is
+        # the open one (another draft may have been started meanwhile).
+        check = (
+            f"run `/report resume`: if it shows draft #{draft_id}, {when_reopened} "
+            "If it shows another draft or none, start a new report with `/report start`."
+        )
+        if status == "active":
+            # The submit already ended without filing and handed the draft back.
+            return (
+                f"⚠️ Draft #{draft_id} was being submitted when this arrived, {lost} "
+                f"It is open again now, so {check}"
+            )
         return (
             f"⚠️ Draft #{draft_id} is being submitted right now, {lost} "
             "Wait for the result of the submit. If the report is filed, add the detail "
-            f"as a comment on it. If the submit fails and draft #{draft_id} is open again, "
-            f"{when_reopened} If it is not, start a new one with `/report start`."
+            f"as a comment on it. If the submit fails, {check}"
         )
 
     async def _reply_draft_edit_not_saved(
