@@ -552,3 +552,13 @@ async def test_private_filing_without_opt_out_has_no_marker(store, monkeypatch, 
     await _file(store, PUB_TARGET, "private")
     assert SKIP_AGENT_MARKER not in S.posts[0][1]["body"]
     assert sorted(seen) == sorted([PRIVATE, PUBLIC])
+
+
+@pytest.mark.parametrize("url", [None, ""])
+def test_a_created_issue_with_no_usable_link_counts_as_created_without_link(url):
+    # A 201 whose body holds an empty link has no link either.
+    from app.report_filing import _created_without_link
+
+    assert _created_without_link(url, {"outcome": "created_no_link"}) is True
+    assert _created_without_link("https://github.com/o/r/issues/1", {"outcome": "created"}) is False
+    assert _created_without_link(url, {"outcome": "timeout"}) is False

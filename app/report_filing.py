@@ -213,7 +213,8 @@ _UNCERTAIN_OUTCOMES = ("created", "created_no_link", "uncertain", "timeout")
 
 
 def _created_without_link(url: str | None, outcome: dict) -> bool:
-    return url is None and outcome.get("outcome") == "created_no_link"
+    # ``not url``: a 201 whose body holds an empty link has no link either.
+    return not url and outcome.get("outcome") == "created_no_link"
 
 
 def _timed_out(url: str | None, outcome: dict) -> bool:

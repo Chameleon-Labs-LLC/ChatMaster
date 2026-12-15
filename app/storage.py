@@ -2133,25 +2133,30 @@ class Storage:
             )
             await db.commit()
 
-    async def delete_unfiled_report(self, report_id: int) -> bool:
+    async def delete_unfiled_report(self, report_id: int, draft_id: int) -> bool:
         """Remove the report row of a submit that filed nothing, so a retry
         of the same draft does not leave two rows (issue 17).
 
-        Only a row with no GitHub issue link is removed, and only while it
-        has no comment (anyone's, the owner's included: a comment is typed
-        text a retry would not bring back) and no support from another user.
-        Its attachments go with it.
-        Returns True if a row was deleted.
+        Everything is checked in the one DELETE, so nothing can change
+        between the checks and the removal. The row goes only when:
+
+        - it has no GitHub issue link;
+        - draft ``draft_id`` is ``active`` again, so its owner can retry it
+          (a draft abandoned instead keeps its report row);
+        - it has no comment and no support, anyone's: those were confirmed
+          to a user and a retry would not bring them back.
+
+        Its attachments go with it. Returns True if a row was deleted.
         """
         async with self.get_connection() as db:
             cur = await db.execute(
                 """DELETE FROM reports
                    WHERE id = ? AND github_issue_url IS NULL
-                     AND NOT EXISTS (SELECT 1 FROM report_supports s
-                                     WHERE s.report_id = reports.id AND s.user_id != reports.user_id)
-                     AND NOT EXISTS (SELECT 1 FROM report_comments c
-                                     WHERE c.report_id = reports.id)""",
-                (report_id,),
+                     AND EXISTS (SELECT 1 FROM report_drafts d
+                                 WHERE d.id = ? AND d.status = 'active')
+                     AND NOT EXISTS (SELECT 1 FROM report_supports s WHERE s.report_id = reports.id)
+                     AND NOT EXISTS (SELECT 1 FROM report_comments c WHERE c.report_id = reports.id)""",
+                (report_id, draft_id),
             )
             await db.commit()
             return cur.rowcount > 0

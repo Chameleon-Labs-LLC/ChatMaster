@@ -5616,10 +5616,9 @@ class BBSBot(commands.Bot):
                 )
             else:
                 # Support existing and add optional comment
-                # The comment goes first: once stored it keeps the report row
-                # from being removed by a failed submit's clean-up, so the
-                # support that follows cannot lose it. Either write is refused
-                # when the picked report is gone, and nothing is confirmed.
+                # Either write is refused when the picked report is gone, and
+                # nothing that was not stored is confirmed. A stored comment
+                # or support keeps the row from a failed submit's clean-up.
                 if comment_val and await self.storage.add_report_comment(
                     rid, interaction.user.id, comment_val[:500],
                 ) is None:
@@ -21479,22 +21478,20 @@ class BBSBot(commands.Bot):
                         )
                     else:
                         await asyncio.sleep(0.5 * (attempt + 1))
-            if released:
-                # Handed back only if it is active again: a draft abandoned
-                # because its owner opened another one cannot be retried, so
-                # its report row is kept. Unknown counts as not handed back.
-                try:
-                    current = await self.storage.get_report_draft(draft["id"])
-                    released = isinstance(current, dict) and current.get("status") == "active"
-                except Exception:
-                    released = False
-                    log.exception("Could not re-read draft %s after releasing it", draft["id"])
-            if released and report_id is not None and not github_url and not uncertain:
+            if (
+                released and report_id is not None and not github_url and not uncertain
+                # A cap hit posts nothing but still saves the full report on
+                # this row, possibly after this point: that row is the
+                # report, not a leftover of a failed attempt.
+                and not filing_progress.get("capped")
+            ):
                 # Nothing reached GitHub and the draft went back to its owner:
                 # the row made for this attempt would otherwise stay beside
-                # the one the next Submit creates.
+                # the one the next Submit creates. The delete itself checks
+                # that the draft is active again and the row has no support
+                # or comment.
                 try:
-                    await self.storage.delete_unfiled_report(report_id)
+                    await self.storage.delete_unfiled_report(report_id, draft["id"])
                 except Exception:
                     log.exception(
                         "Could not remove unfiled report #%s after a failed submit of draft %s",

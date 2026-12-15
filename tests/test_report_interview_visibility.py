@@ -1684,37 +1684,54 @@ async def test_retry_after_a_pre_post_stall_leaves_one_report_row(env):
     assert (await env.store.get_report_draft(draft["id"]))["status"] == "submitted"
 
 
-async def test_delete_unfiled_report_keeps_a_filed_one(env):
-    filed = await env.store.create_report(guild_id=GUILD, user_id=1, category="error", title="Filed", details="d")
-    await env.store.update_report_github_url(filed, "https://github.com/o/r/issues/1")
-    unfiled = await env.store.create_report(guild_id=GUILD, user_id=1, category="error", title="Unfiled", details="d")
+async def _active_draft(env) -> int:
+    return (await make_draft(env.store))["id"]
 
-    assert await env.store.delete_unfiled_report(filed) is False
-    assert await env.store.delete_unfiled_report(unfiled) is True
-    assert await env.store.delete_unfiled_report(unfiled) is False
+
+async def _unfiled(env, title="T") -> int:
+    return await env.store.create_report(guild_id=GUILD, user_id=1, category="error", title=title, details="d")
+
+
+async def test_delete_unfiled_report_keeps_a_filed_one(env):
+    draft_id = await _active_draft(env)
+    filed = await _unfiled(env, "Filed")
+    await env.store.update_report_github_url(filed, "https://github.com/o/r/issues/1")
+    unfiled = await _unfiled(env, "Unfiled")
+
+    assert await env.store.delete_unfiled_report(filed, draft_id) is False
+    assert await env.store.delete_unfiled_report(unfiled, draft_id) is True
+    assert await env.store.delete_unfiled_report(unfiled, draft_id) is False
     assert [r[0] for r in await report_rows(env.store)] == [filed]
 
 
-# --- CodeRabbit round 1 on the 0.26.5 PR ----------------------------------------
+# --- CodeRabbit rounds on the 0.26.5 PR -----------------------------------------
 
 
-@pytest.mark.parametrize("kind", ["support", "comment"])
-async def test_delete_unfiled_report_keeps_another_users_contribution(env, kind):
-    # Someone else supported or commented on the row before the submit
-    # failed: their contribution is never deleted with it.
-    rid = await env.store.create_report(guild_id=GUILD, user_id=1, category="error", title="T", details="d")
-    if kind == "support":
-        assert await env.store.add_report_support(rid, 2) is True
+@pytest.mark.parametrize("kind", ["support", "own support", "comment", "own comment"])
+async def test_delete_unfiled_report_keeps_a_row_with_a_contribution(env, kind):
+    # A stored support or comment was confirmed to a user, the owner
+    # included: it is never deleted with the row.
+    draft_id = await _active_draft(env)
+    rid = await _unfiled(env)
+    who = 1 if kind.startswith("own") else 2
+    if kind.endswith("support"):
+        assert await env.store.add_report_support(rid, who) is True
     else:
-        await env.store.add_report_comment(rid, 2, "me too")
-    assert await env.store.delete_unfiled_report(rid) is False
+        await env.store.add_report_comment(rid, who, "me too")
+    assert await env.store.delete_unfiled_report(rid, draft_id) is False
     assert [r[0] for r in await report_rows(env.store)] == [rid]
 
 
-async def test_delete_unfiled_report_ignores_the_owners_own_support(env):
-    rid = await env.store.create_report(guild_id=GUILD, user_id=1, category="error", title="T", details="d")
-    assert await env.store.add_report_support(rid, 1) is True
-    assert await env.store.delete_unfiled_report(rid) is True
+@pytest.mark.parametrize("status", ["submitting", "submitted", "abandoned"])
+async def test_delete_unfiled_report_needs_the_draft_active_again(env, status):
+    # Checked inside the DELETE: a draft that cannot be retried keeps its row.
+    draft_id = await _active_draft(env)
+    rid = await _unfiled(env)
+    await env.store.update_draft_status(draft_id, status)
+    assert await env.store.delete_unfiled_report(rid, draft_id) is False
+    assert await env.store.delete_unfiled_report(rid, draft_id + 999) is False
+    await env.store.update_draft_status(draft_id, "active")
+    assert await env.store.delete_unfiled_report(rid, draft_id) is True
 
 
 async def test_support_of_a_missing_report_is_not_confirmed(env):
@@ -1722,13 +1739,6 @@ async def test_support_of_a_missing_report_is_not_confirmed(env):
     assert await env.store.add_report_support(rid, 2) is True
     assert await env.store.add_report_support(rid, 2) is True  # already stored
     assert await env.store.add_report_support(rid + 999, 2) is False
-
-
-async def test_delete_unfiled_report_keeps_the_owners_own_comment(env):
-    # A comment is typed text a retry would not bring back, whoever wrote it.
-    rid = await env.store.create_report(guild_id=GUILD, user_id=1, category="error", title="T", details="d")
-    await env.store.add_report_comment(rid, 1, "one more detail")
-    assert await env.store.delete_unfiled_report(rid) is False
 
 
 async def test_failed_submit_keeps_the_row_when_the_draft_cannot_be_retried(env):
@@ -1764,3 +1774,26 @@ async def test_comment_on_a_missing_report_is_refused(env):
     async with env.store.get_connection() as db:
         cur = await db.execute("SELECT report_id, comment FROM report_comments")
         assert [tuple(r) for r in await cur.fetchall()] == [(rid, "detail")]
+
+
+async def test_failed_submit_keeps_the_row_of_a_capped_report(env):
+    # A cap hit posts nothing but saves the full report on this row, possibly
+    # late: the row is the report, not a leftover to clean up.
+    import asyncio
+
+    from app import report_filing
+
+    await add_target(env.store, public=False)
+    draft = await make_draft(env.store)
+    view = await show_preview(env, draft)
+    env.monkeypatch.setattr(dc, "_REPORT_FILING_LOCK_TIMEOUT", 0.01)
+    never = asyncio.Event()
+
+    async def capped_then_stuck(*args, outcome=None, **kwargs):
+        outcome["capped"] = True
+        await never.wait()
+
+    env.monkeypatch.setattr(report_filing, "create_capped_issue", capped_then_stuck)
+    await press_submit(view, make_interaction())
+    assert (await env.store.get_report_draft(draft["id"]))["status"] == "active"
+    assert len(await report_rows(env.store)) == 1
