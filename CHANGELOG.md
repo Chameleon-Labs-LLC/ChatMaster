@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.26.5] - 2026-12-15
+
+- Security: searches keep the user's text inside the bot's own repository; qualifiers such as `repo:` or `org:` in a search are treated as plain words.
+
 ## [0.26.4] - 2026-12-14
 
 - `/bbs_admin contest_edit` no longer answers "not found" when the contest arrives as its autocomplete label, such as `First to use all / commands (#2)`. The contest commands (`contest_edit`, `contest_end`, `contest_view`, `contest_progress` and `contest_standing`) now accept a title, an ID, `#ID` or that label (#24).

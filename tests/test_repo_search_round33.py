@@ -181,7 +181,7 @@ def _tm(fragment, matches=None):
 
 
 def _meta_item(path, text_matches, repo_id=5):
-    return {"path": path, "repository": {"id": repo_id}, "text_matches": text_matches}
+    return {"path": path, "repository": {"id": repo_id, "full_name": f"{OWNER}/{NAME}"}, "text_matches": text_matches}
 
 
 class TestApiMatchMetadata:
@@ -235,12 +235,18 @@ class TestApiMatchMetadata:
 
     def test_query_terms(self):
         assert rs._query_terms("needle in:file") == ["needle"]
-        assert rs._query_terms('"foo bar" -path:x NOT baz') == ["foo bar baz", "foo", "bar",
-                                                                 "baz"]
+        assert rs._query_terms('"foo bar" -path:x NOT baz') == ["foo bar baz", "foo bar",
+                                                                 "baz", "foo", "bar"]
+        # A quoted phrase is one term: its operator word stays (#144 review).
+        assert rs._query_terms('"foo NOT bar"') == ["foo NOT bar", "foo", "NOT", "bar"]
+        assert rs._query_terms('path:"src dir" needle') == ["needle"]
         assert rs._query_terms("in:file") == []
-        # Not qualifiers: kept as text.
-        assert rs._query_terms("std::vector") == ["std::vector"]
-        assert rs._query_terms("http://x") == ["http://x"]
+        # Not qualifiers: kept as text, then without the punctuation GitHub
+        # ignores, as later fallbacks (#144 review).
+        assert rs._query_terms("std::vector") == ["std::vector", "std vector",
+                                                  "std", "vector"]
+        assert rs._query_terms("http://x") == ["http://x", "http x", "http", "x"]
+        assert rs._query_terms('"needle()"') == ["needle()", "needle"]
 
 
 # ------------------------------------------------------------ formatter
