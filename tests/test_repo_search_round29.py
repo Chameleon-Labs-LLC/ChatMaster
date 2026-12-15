@@ -157,7 +157,7 @@ def _api_session(items, total=None, seen=None, incomplete=False):
 
 
 def _item(path, repo_id=5):
-    return {"path": path, "repository": {"id": repo_id},
+    return {"path": path, "repository": {"id": repo_id, "full_name": f"{OWNER}/{NAME}"},
             "text_matches": [{"fragment": f"x\nneedle in {path}\ny", "property": "content"}]}
 
 
@@ -539,7 +539,7 @@ class TestFormatterLowerBound:
 
 
 def _multi_item(path, fragments, repo_id=5):
-    return {"path": path, "repository": {"id": repo_id},
+    return {"path": path, "repository": {"id": repo_id, "full_name": f"{OWNER}/{NAME}"},
             "text_matches": [{"fragment": f"needle {n} in {path}", "property": "content"}
                              for n in range(fragments)]}
 

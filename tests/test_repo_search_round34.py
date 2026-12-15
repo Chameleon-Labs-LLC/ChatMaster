@@ -25,7 +25,7 @@ OWNER, NAME = "octo", "demo"
 
 
 def _file(path, n_fragments=1, prop="content", repo_id=5):
-    return {"path": path, "repository": {"id": repo_id},
+    return {"path": path, "repository": {"id": repo_id, "full_name": f"{OWNER}/{NAME}"},
             "text_matches": [{"fragment": f"x\nneedle {n} in {path}\ny", "property": prop}
                              for n in range(n_fragments)]}
 
@@ -145,7 +145,7 @@ class TestCapMessage:
 
 class TestPathMatches:
     async def test_path_match_is_not_a_snippet(self, monkeypatch):
-        item = {"path": "src/needle.py", "repository": {"id": 5}, "text_matches": [
+        item = {"path": "src/needle.py", "repository": {"id": 5, "full_name": f"{OWNER}/{NAME}"}, "text_matches": [
             {"fragment": "src/needle.py", "property": "path"},
             {"fragment": "x\nfound needle\ny", "property": "content"},
         ]}
@@ -161,7 +161,7 @@ class TestPathMatches:
         assert "GitHub reported 1 matching file(s)" in text
 
     async def test_missing_property_is_not_a_snippet(self, monkeypatch):
-        item = {"path": "a.py", "repository": {"id": 5},
+        item = {"path": "a.py", "repository": {"id": 5, "full_name": f"{OWNER}/{NAME}"},
                 "text_matches": [{"fragment": "needle"}]}
         out = await _api(monkeypatch, [item])
         assert out.results == []
