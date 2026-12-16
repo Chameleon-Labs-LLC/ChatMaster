@@ -54,6 +54,15 @@ class ReportTarget:
         return self.blocked is None and not self.public and not self.private_repo
 
 
+def full_report_destination(target: "ReportTarget | None") -> str | None:
+    """The repository a full-identity report for ``target`` would be filed
+    in, lower-cased for comparison: its private repository when one is set,
+    otherwise its main repository. None when the target files nothing."""
+    if target is None or target.blocked is not None:
+        return None
+    return (target.private_repo or target.repo or "").strip().lower() or None
+
+
 def valid_max_probability(value: Any) -> bool:
     """Whether ``value`` is a usable ``public_max_probability``: a real number
     (never a bool, so YAML ``true`` is not 1.0) above 0 and at most 1."""

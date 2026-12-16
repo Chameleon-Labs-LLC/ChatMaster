@@ -79,6 +79,7 @@ from app.report_visibility import (
     build_public_body,
     build_public_body_for_draft,
     decide_report_visibility,
+    full_report_destination,
     public_category_key,
     screening_text,
     screening_text_for_draft,
@@ -3889,11 +3890,25 @@ class BBSBot(commands.Bot):
             _origin_session = self._sessions.get(_session_key)
             _origin_report_start = _origin_session.report_start_turn if _origin_session else None
 
+            # Where the full report would go now, so Confirm can tell when an
+            # admin moved the project while the preview was open (#18). Only
+            # when the project files this category on GitHub at all.
+            _preview_destination: str | None = None
+            if _category in _categories and _guild is not None:
+                try:
+                    _preview_destination = full_report_destination(
+                        await self._report_target(_guild.id, _repo_name, row=_repo_config)
+                    )
+                except Exception:
+                    log.exception("Could not read the report target for the preview of %s", _repo_name)
+
             class _ReportConfirmView(discord.ui.View):
                 def __init__(self, author_id: int):
                     super().__init__(timeout=120)
                     self.author_id = author_id
                     self.message: discord.Message | None = None
+                    # The destination the requester last agreed to.
+                    self.destination: str | None = _preview_destination
 
                 async def interaction_check(self, interaction: discord.Interaction) -> bool:
                     if interaction.user.id != self.author_id:
@@ -3925,6 +3940,48 @@ class BBSBot(commands.Bot):
                     for item in self.children:
                         item.disabled = True  # type: ignore
                     await interaction.response.edit_message(view=self)
+
+                    # Issue #18: the target is read fresh at Confirm, which is
+                    # deliberate, so an admin may have moved the project to
+                    # another repository while the preview was open. Nothing
+                    # is saved or filed then: say so and ask again. The
+                    # repository is not named (it may be a private one the
+                    # requester cannot see).
+                    try:
+                        if _category in _categories:
+                            current = full_report_destination(
+                                await _self._report_target(_guild.id, _repo_name, row=_repo_config)
+                            )
+                            if current is not None and current != self.destination:
+                                self.destination = current
+                                for item in self.children:
+                                    item.disabled = False  # type: ignore
+                                notice = discord.Embed(
+                                    title="Report destination changed",
+                                    description=(
+                                        f"An admin changed where reports for **{_repo_name}** "
+                                        "are filed while this preview was open, so nothing was "
+                                        "filed yet. Press **Confirm** again to file it to the "
+                                        "new destination, or **Cancel**."
+                                    ),
+                                    color=discord.Color.orange(),
+                                )
+                                await interaction.edit_original_response(
+                                    embeds=[embed, notice], view=self,
+                                )
+                                log.info(
+                                    "Chat report for %s by %s: destination changed before Confirm; asked again",
+                                    _repo_name, _user.id,
+                                )
+                                return
+                    except Exception as e:
+                        log.error(f"Failed to check the report destination: {e}", exc_info=True)
+                        await interaction.followup.send(
+                            "❌ Couldn't check where this report goes, so nothing was filed. "
+                            "Please try again.", ephemeral=True)
+                        self.stop()
+                        return
+                    confirmed_destination = self.destination
 
                     # Create the report
                     try:
@@ -3985,6 +4042,21 @@ class BBSBot(commands.Bot):
                                 _guild.id, _repo_name, row=_repo_config,
                             )
                             fileable = _report_target_fileable(confirm_target)
+                            late_destination = full_report_destination(confirm_target)
+                            if late_destination is not None and late_destination != confirmed_destination:
+                                # Moved again in the moments since the check
+                                # above: never file where the requester did
+                                # not agree to (#18). The report is saved.
+                                fileable = False
+                                chat_note = (
+                                    "⚠️ The project's report destination changed again while this "
+                                    "report was being saved, so no GitHub issue was filed. The "
+                                    "report itself is saved; a server admin can follow it up."
+                                )
+                                log.warning(
+                                    "Chat report #%s for %s: destination changed during filing; not filed on GitHub",
+                                    report_id, _repo_name,
+                                )
                             if fileable:
                                 filing, target_public, chat_note, show_link = await _self._file_chat_report_issue(
                                     target=confirm_target,

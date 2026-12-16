@@ -954,7 +954,7 @@ async def test_kept_open_notes_name_the_reopen_command():
 LEGACY_REPO = "Org/LegacyRepo"
 
 
-async def chat_confirmed_after(env, change):
+async def chat_confirmed_after(env, change, again=True):
     """The AI chat tool's confirmation flow, with ``change`` (an async callable)
     run after the preview was shown and before Confirm is pressed."""
     user = chat_user()
@@ -968,7 +968,15 @@ async def chat_confirmed_after(env, change):
     confirm = next(item for item in view.children if getattr(item, "label", None) == "Confirm")
     interaction = make_interaction()
     interaction.response.edit_message = AsyncMock()
+    interaction.edit_original_response = AsyncMock()
     await confirm.callback(interaction)
+    if interaction.edit_original_response.await_count and again:
+        # Issue #18: the destination changed, so the first press only asked
+        # again. Nothing was saved or filed; the second press files.
+        assert env.issue_calls == [] and await report_rows(env.store) == []
+        assert all(not item.disabled for item in view.children)
+        await confirm.callback(interaction)
+    interaction.view = view
     return interaction
 
 
@@ -1157,6 +1165,71 @@ async def test_chat_confirm_checks_the_target_read_at_confirm_time(env):
     interaction = await chat_confirmed_after(env, add_private_repo)
     assert posted_repos(env) == [PRIVATE_REPO]
     assert "not set up" not in reply(interaction)
+
+
+async def test_chat_confirm_asks_again_when_the_destination_changed(env):
+    """Issue #18: a project moved while the preview was open is not filed to
+    the new repository on the first Confirm."""
+    await add_target(env.store, public=True)
+
+    async def move():
+        await env.store.update_report_repo(
+            GUILD, PROJECT, repo=LEGACY_REPO, public=False, clear_private_repo=True,
+        )
+
+    interaction = await chat_confirmed_after(env, move, again=False)
+    assert env.issue_calls == [] and env.session.posts == []
+    assert await report_rows(env.store) == []
+    assert interaction.sent == []
+    kwargs = interaction.edit_original_response.await_args.kwargs
+    notice = kwargs["embeds"][-1]
+    assert "changed where reports" in notice.description and PROJECT in notice.description
+    # The new repository is not named to the requester.
+    assert LEGACY_REPO not in notice.description and PRIVATE_REPO not in notice.description
+    assert all(not item.disabled for item in interaction.view.children)
+
+    # Pressing Confirm again files to the destination just announced.
+    confirm = next(i for i in interaction.view.children if getattr(i, "label", None) == "Confirm")
+    await confirm.callback(interaction)
+    assert posted_repos(env) == [LEGACY_REPO]
+    assert interaction.edit_original_response.await_count == 1
+
+
+async def test_chat_confirm_does_not_ask_again_when_the_destination_is_the_same(env):
+    await add_target(env.store, public=True)
+
+    async def unrelated_change():
+        await env.store.update_report_repo(GUILD, PROJECT, public=False)
+
+    interaction = await chat_confirmed_after(env, unrelated_change, again=False)
+    assert interaction.edit_original_response.await_count == 0
+    assert posted_repos(env) == [PRIVATE_REPO]
+
+
+async def test_chat_confirm_does_not_file_when_the_destination_moves_during_filing(env, monkeypatch):
+    """A second move between the check and the filing: the report is saved,
+    nothing goes to a repository the requester did not agree to."""
+    await add_target(env.store, public=True)
+    real = env.bot._report_target
+    calls = {"n": 0}
+
+    async def moving_target(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 3:  # preview, Confirm check, then the read that files
+            await env.store.update_report_repo(
+                GUILD, PROJECT, repo=LEGACY_REPO, public=False, clear_private_repo=True,
+            )
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(env.bot, "_report_target", moving_target)
+
+    async def nothing():
+        return None
+
+    interaction = await chat_confirmed_after(env, nothing)
+    assert env.issue_calls == [] and env.session.posts == []
+    assert "changed again" in reply(interaction) and "#1" in reply(interaction)
+    assert len(await report_rows(env.store)) == 1
 
 
 LONG_TITLE = "A" * 100 + "\n" + "B" * 139  # 240 characters with a line break
