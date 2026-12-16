@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.26.10] - 2026-12-16
 
-- `/repo index` now says who can use a private repository, under "Who can use it". A bot administrator who indexes one gets `full` access at once; before, even the administrator who indexed it was refused until they ran `/repo access` for themselves (ops #140, first part). A moderator who is not a bot administrator gets no access and is told a bot administrator must grant it. The grant follows the same rules as `/repo access`: it is tied to the confirmed GitHub repository and to that server's copy only.
+- `/repo index` now says who can use a private repository, under "Who can use it". A bot administrator who indexes one gets `full` access at once; before, even the administrator who indexed it was refused until they ran `/repo access` for themselves (ops #140, first part). A grant the administrator already has is never replaced. A moderator who is not a bot administrator gets no access and is told a bot administrator must grant it. The grant follows the same rules as `/repo access`: it is tied to the confirmed GitHub repository and to that server's copy only.
 
 ## [0.26.9] - 2026-12-16
 

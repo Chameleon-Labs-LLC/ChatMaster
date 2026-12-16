@@ -1942,7 +1942,7 @@ def build_help_entries() -> tuple[dict, set]:
             "**Access Levels (for private repos):**\n"
             "* `none` - Revoke access\n"
             "* `filtered` - Access with trade secret filtering\n"
-            "* `full` - Unrestricted access\n\n**Private repositories:** nobody can search one until access is granted. A bot administrator who indexes it gets `full` access automatically; a moderator does not, and a bot administrator grants access with `/repo access`."
+            "* `full` - Unrestricted access\n\n**Private repositories:** nobody can search one until access is granted. A bot administrator who indexes it gets `full` access automatically, unless they already have a grant, which is kept; a moderator does not, and a bot administrator grants access with `/repo access`."
         ),
         usages=[
             "/repo index repo_url:owner/repo",

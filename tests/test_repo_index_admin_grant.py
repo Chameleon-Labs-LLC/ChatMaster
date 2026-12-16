@@ -57,7 +57,7 @@ async def _note(storage, repo, user_id, admins=(7,)):
 async def test_admin_indexer_is_granted_full_access(db):
     repo = await _insert(db)
     note = await _note(db, repo, 7)
-    assert "You have full access" in note
+    assert "You now have full access" in note
     entry = await db.get_repo_access(repo.id, "7", expected_github_id=4242)
     assert entry["access_level"] == "full" and entry["granted_by"] == "7"
     assert entry["expires_at"] is None
@@ -67,7 +67,7 @@ async def test_admin_indexer_is_granted_full_access(db):
 async def test_moderator_indexer_gets_no_grant_and_is_told(db):
     repo = await _insert(db)
     note = await _note(db, repo, 8)
-    assert "bot administrator must grant access" in note
+    assert "indexing gave you none" in note
     assert await db.get_repo_access(repo.id, "8") is None
 
 
@@ -105,5 +105,29 @@ async def test_failed_permission_lookup_grants_nothing(db):
 
     bot = SimpleNamespace(storage=db, get_effective_permissions=boom)
     note = await BBSBot._grant_indexing_admin(bot, SimpleNamespace(id=7), repo)
-    assert "bot administrator must grant access" in note
+    assert "indexing gave you none" in note
     assert await db.get_repo_access(repo.id, "7") is None
+
+
+@pytest.mark.asyncio
+async def test_existing_grant_is_never_replaced(db):
+    """Indexing again must not turn a filtered or expiring grant into full."""
+    repo = await _insert(db)
+    assert await db.set_repo_access(
+        repo.id, "7", "filtered", granted_by="1",
+        expires_at="2099-01-01T00:00:00+00:00", expected_github_id=4242,
+    )
+    note = await _note(db, repo, 7)
+    assert "`filtered` access grant is unchanged" in note
+    entry = await db.get_repo_access(repo.id, "7")
+    assert entry["access_level"] == "filtered" and entry["granted_by"] == "1"
+    assert entry["expires_at"] == "2099-01-01T00:00:00+00:00"
+
+
+@pytest.mark.asyncio
+async def test_note_never_claims_nobody_else_has_access(db):
+    repo = await _insert(db)
+    assert await db.set_repo_access(repo.id, "99", "full", granted_by="1", expected_github_id=4242)
+    for user_id in (7, 8):
+        assert "Nobody" not in await _note(db, repo, user_id)
+    assert (await db.get_repo_access(repo.id, "99"))["access_level"] == "full"

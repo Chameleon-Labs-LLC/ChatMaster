@@ -2954,8 +2954,8 @@ class BBSBot(commands.Bot):
         if not (bool(repo_info.is_private) or repo_info.access_level != "public"):
             return None
         needs_admin = (
-            "Nobody can search it yet. A bot administrator must grant access with "
-            "`/repo access` first."
+            "Only people with an access grant can search it, and indexing gave you "
+            "none. A bot administrator grants access with `/repo access`."
         )
         try:
             # Effective permissions: an administrator emulating a lower
@@ -2966,6 +2966,19 @@ class BBSBot(commands.Bot):
         if not is_admin:
             return needs_admin
         user_id = str(user.id)
+        try:
+            # An entry this administrator already has (say, `filtered`, or
+            # one with an expiry) is an explicit decision: indexing again
+            # never replaces it.
+            existing = await self.storage.get_repo_access(repo_info.id, user_id)
+        except Exception:
+            log.exception("Could not read the indexing admin's grant (repo %s)", repo_info.id)
+            return needs_admin
+        if existing:
+            return (
+                f"Your existing `{existing.get('access_level')}` access grant is unchanged. "
+                "Others need their own grant from `/repo access`."
+            )
         try:
             metadata = repo_info.metadata if isinstance(repo_info.metadata, dict) else {}
             granted = await self.storage.set_repo_access(
@@ -2984,12 +2997,12 @@ class BBSBot(commands.Bot):
                 repo_info.id, user_id,
             )
             return (
-                "You have full access, as the bot administrator who indexed it. Nobody "
-                "else can search it until you grant them access with `/repo access`."
+                "You now have full access, as the bot administrator who indexed it. "
+                "Others need their own grant from `/repo access`."
             )
         return (
-            "Nobody can search it yet. Your own access could not be granted "
-            "automatically (the repository has no confirmed GitHub id yet); run "
+            "Your own access could not be granted automatically (the repository "
+            "has no confirmed GitHub id yet); run "
             "`/repo access` for yourself once `/repo status` shows it confirmed."
         )
 
@@ -14868,7 +14881,7 @@ class BBSBot(commands.Bot):
                 "**Access Levels (for private repos):**\n"
                 "• `none` - Revoke access\n"
                 "• `filtered` - Access with trade secret filtering\n"
-                "• `full` - Unrestricted access\n\n**Private repositories:** nobody can search one until access is granted. A bot administrator who indexes it gets `full` access automatically; a moderator does not, and a bot administrator grants access with `/repo access`."
+                "• `full` - Unrestricted access\n\n**Private repositories:** nobody can search one until access is granted. A bot administrator who indexes it gets `full` access automatically, unless they already have a grant, which is kept; a moderator does not, and a bot administrator grants access with `/repo access`."
             ),
             usages=[
                 "/repo index repo_url:owner/repo",
