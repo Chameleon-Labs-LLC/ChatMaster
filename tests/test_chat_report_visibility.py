@@ -28,7 +28,7 @@ from tests.test_report_project_visibility import (
 env = _project.env  # the /report project test harness, reused as a fixture
 
 
-async def _file(env, interaction, *, details=DETAILS, has_attachment=False):
+async def _file(env, interaction, *, details=DETAILS, has_attachment=False, expected_destination=None):
     store = env.store
     report_id = await store.create_report(
         guild_id=GUILD, user_id=interaction.user.id if interaction else 1001,
@@ -54,6 +54,7 @@ async def _file(env, interaction, *, details=DETAILS, has_attachment=False):
             reporter_user_id=user.id, server="Secret Guild Name",
         ),
         interaction=interaction,
+        expected_destination=expected_destination,
     )
 
 
@@ -119,3 +120,31 @@ async def test_quick_chat_report_without_interaction_stays_private(env):
 
     assert model.calls == []
     assert (await report_row(env.store, report_id))[1:] == ("private", "no_consent")
+
+
+async def test_destination_changed_after_confirm_files_nothing(env):
+    """#18: the reporter agreed to one destination at Confirm; a target that
+    resolves elsewhere at filing time files nothing (target_changed)."""
+    await env.store.add_report_repo(
+        guild_id=GUILD, name=PROJECT, repo=PRIVATE_REPO, categories=["error"],
+    )
+    interaction = make_interaction()
+
+    report_id, (filing, _public, _note, _show) = await _file(
+        env, interaction, expected_destination="org/somewhereelse",
+    )
+
+    assert env.session.posts == []
+    assert (await report_row(env.store, report_id))[1:] == ("private", "target_changed")
+
+
+async def test_unchanged_destination_after_confirm_files(env):
+    await env.store.add_report_repo(
+        guild_id=GUILD, name=PROJECT, repo=PRIVATE_REPO, categories=["error"],
+    )
+    interaction = make_interaction()
+
+    await _file(env, interaction, expected_destination=PRIVATE_REPO.lower())
+
+    (url, _payload), = env.session.posts
+    assert url == f"https://api.github.com/repos/{PRIVATE_REPO}/issues"

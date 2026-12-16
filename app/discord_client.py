@@ -374,8 +374,9 @@ def _report_gone_reply(rid: int, comment: str | None) -> str:
     )
     if not comment:
         return text
-    # Keep the fence intact when the comment itself contains one.
-    safe = comment[:500].replace("```", "`\u200b``")
+    # Keep the fence intact whatever backtick runs the comment holds: no
+    # two backticks stay adjacent.
+    safe = re.sub(r"`(?=`)", "`\u200b", comment[:500])
     return _sanitize(f"{text}\nYour comment, to copy:\n```\n{safe}\n```")
 
 
@@ -3910,6 +3911,12 @@ class BBSBot(commands.Bot):
                     self.message: discord.Message | None = None
                     # Updated when the reporter is asked again (#18).
                     self.expected_destination = _preview_destination
+                    # A press is being handled: a second one (a double
+                    # click, or one queued meanwhile) is refused.
+                    self.busy = False
+                    # When the reporter was last asked again: a press made
+                    # before that never saw the change and is refused.
+                    self.reasked_at = None
 
                 async def interaction_check(self, interaction: discord.Interaction) -> bool:
                     if interaction.user.id != self.author_id:
@@ -3936,6 +3943,18 @@ class BBSBot(commands.Bot):
 
                 @discord.ui.button(label="Confirm", style=discord.ButtonStyle.green, emoji="✅")
                 async def confirm_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+                    pressed_at = getattr(interaction, "created_at", None)
+                    if self.busy or (
+                        self.reasked_at is not None and pressed_at is not None
+                        and pressed_at <= self.reasked_at
+                    ):
+                        note = (
+                            "ℹ️ This report is already being filed." if self.busy
+                            else CHAT_REPORT_DESTINATION_CHANGED_NOTE
+                        )
+                        await interaction.response.send_message(note, ephemeral=True)
+                        return
+                    self.busy = True
                     # Disable buttons immediately
                     for item in self.children:
                         item.disabled = True  # type: ignore
@@ -3946,16 +3965,29 @@ class BBSBot(commands.Bot):
                     # previewed, ask again instead of filing (#18).
                     confirm_target = None
                     if _category in _categories:
+                        ask_again = None
                         try:
                             confirm_target = await _self._report_target(
                                 _guild.id, _repo_name, row=_repo_config,
                             )
                         except Exception:
+                            # Nothing is saved: the reporter can press again.
                             log.exception("Could not read the report target at Confirm")
-                            confirm_target = None
-                        destination = _full_report_destination(confirm_target)
-                        if destination is not None and destination != self.expected_destination:
-                            self.expected_destination = destination
+                            ask_again = (
+                                "⚠️ I couldn't check where this report goes, so nothing "
+                                "was filed. Press **Confirm** to try again, or **Cancel**."
+                            )
+                        else:
+                            destination = _full_report_destination(confirm_target)
+                            if destination is not None and destination != self.expected_destination:
+                                self.expected_destination = destination
+                                self.reasked_at = discord.utils.utcnow()
+                                ask_again = CHAT_REPORT_DESTINATION_CHANGED_NOTE
+                                log.info(
+                                    "Chat report for %s: destination changed before Confirm; asked again",
+                                    _repo_name,
+                                )
+                        if ask_again is not None:
                             for item in self.children:
                                 item.disabled = False  # type: ignore
                             try:
@@ -3963,15 +3995,10 @@ class BBSBot(commands.Bot):
                             except Exception:
                                 log.warning("Could not re-enable the report confirmation buttons")
                             try:
-                                await interaction.followup.send(
-                                    CHAT_REPORT_DESTINATION_CHANGED_NOTE, ephemeral=True,
-                                )
+                                await interaction.followup.send(ask_again, ephemeral=True)
                             except Exception:
-                                log.warning("Could not tell the reporter the destination changed")
-                            log.info(
-                                "Chat report for %s: destination changed before Confirm; asked again",
-                                _repo_name,
-                            )
+                                log.warning("Could not tell the reporter to confirm again")
+                            self.busy = False
                             return
 
                     # Stop the view's 120 s timer: the consent prompt for a
@@ -6067,7 +6094,8 @@ class BBSBot(commands.Bot):
             try:
                 await _seed_suggestion(interaction, text, project, guild_id, seed)
             finally:
-                seeds.remove(seed)
+                # By identity: another pending seed is an equal dict.
+                seeds[:] = [other for other in seeds if other is not seed]
                 if not seeds:
                     self._pending_suggestion_seeds_map().pop(seed_key, None)
 

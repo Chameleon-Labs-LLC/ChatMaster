@@ -1949,3 +1949,68 @@ async def test_abandon_with_nothing_pending_still_says_no_draft(env):
     abandoner = make_interaction()
     await _command(env.group, "abandon").callback(abandoner)
     assert abandoner.sent[0].content == "No active draft to abandon."
+
+
+# --- council review: Confirm presses after or during a re-ask ---------------
+
+
+async def _preview(env):
+    user = chat_user()
+    message = chat_message(user)
+    assert await env.bot._execute_report_creation(
+        ReportCreationRequest(PROJECT, "error", TITLE, DETAILS), GUILD_OBJ, user, message=message,
+    ) == ""
+    view = message.reply.await_args.kwargs["view"]
+    confirm = next(item for item in view.children if getattr(item, "label", None) == "Confirm")
+    return view, confirm
+
+
+def _press(created_at=None):
+    interaction = make_interaction()
+    interaction.response.edit_message = AsyncMock()
+    interaction.edit_original_response = AsyncMock()
+    if created_at is not None:
+        interaction.created_at = created_at
+    return interaction
+
+
+async def test_press_made_before_the_reask_is_refused(env):
+    import datetime as _dt
+
+    await add_target(env.store, public=False)
+    view, confirm = await _preview(env)
+    await env.store.update_report_repo(GUILD, PROJECT, repo=LEGACY_REPO)
+    tokens_for(env, LEGACY_REPO)
+    before = _dt.datetime.now(_dt.timezone.utc) - _dt.timedelta(seconds=5)
+    first = _press(created_at=before + _dt.timedelta(seconds=1))
+    await confirm.callback(first)
+    assert [m.content for m in first.sent] == [dc.CHAT_REPORT_DESTINATION_CHANGED_NOTE]
+    assert view.reasked_at is not None
+
+    queued = _press(created_at=before + _dt.timedelta(seconds=2))  # pressed before the re-ask
+    await confirm.callback(queued)
+    queued.response.send_message.assert_awaited_once()
+    assert queued.response.send_message.await_args.args[0] == dc.CHAT_REPORT_DESTINATION_CHANGED_NOTE
+    assert env.issue_calls == [] and await report_rows(env.store) == []
+
+
+async def test_second_press_while_busy_is_refused(env):
+    await add_target(env.store, public=False)
+    view, confirm = await _preview(env)
+    view.busy = True
+    press = _press()
+    await confirm.callback(press)
+    press.response.send_message.assert_awaited_once()
+    assert "already being filed" in press.response.send_message.await_args.args[0]
+    assert env.issue_calls == []
+
+
+async def test_target_read_failure_at_confirm_saves_nothing(env):
+    await add_target(env.store, public=False)
+    view, confirm = await _preview(env)
+    env.monkeypatch.setattr(env.bot, "_report_target", AsyncMock(side_effect=RuntimeError("db")))
+    press = _press()
+    await confirm.callback(press)
+    assert "couldn't check where this report goes" in press.sent[0].content
+    assert not view.busy and not any(item.disabled for item in view.children)
+    assert env.issue_calls == [] and await report_rows(env.store) == []

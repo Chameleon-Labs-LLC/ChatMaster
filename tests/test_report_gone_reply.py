@@ -26,3 +26,8 @@ def test_no_comment_gives_the_plain_sentence():
 def test_comment_is_capped():
     text = _report_gone_reply(7, "x" * 900)
     assert "x" * 500 in text and "x" * 501 not in text
+
+
+def test_long_backtick_runs_cannot_close_the_block():
+    text = _report_gone_reply(7, "a ```` b ````` c")
+    assert text.count("```") == 2
