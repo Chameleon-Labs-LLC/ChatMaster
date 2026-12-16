@@ -2914,13 +2914,23 @@ class BBSBot(commands.Bot):
             # Build formatted list of repos. The GitHub description is left
             # out on purpose: it is free text written by the repo owner (often
             # a third party) and would land unescaped in the system prompt.
+            # Each repository's acronym (ops #138) is derived from the names
+            # in this list only: this server's repositories that the
+            # requester may use.
+            from app.repo_aliases import alias_for, build_alias_map
+
+            alias_map = build_alias_map(repos)
             repo_lines = []
             for repo in repos:
                 name = repo.get('repo_name', 'Unknown')
                 url = repo.get('repo_url', '')
-                repo_lines.append(f"• {name} ({url})")
+                alias = alias_for(repo, alias_map)
+                short = f" [short name: {alias}]" if alias else ""
+                repo_lines.append(f"• {name}{short} ({url})")
 
-            return indexed_repos_context(repo_lines, code_search, tool_personalities), repos
+            return indexed_repos_context(
+                repo_lines, code_search, tool_personalities, has_aliases=bool(alias_map)
+            ), repos
 
         except Exception as e:
             log.warning("Failed to get indexed repos context: %s", e)
@@ -2929,7 +2939,8 @@ class BBSBot(commands.Bot):
             return REPO_LIST_UNAVAILABLE_CONTEXT, []
 
     def _detect_repo_reference(self, content: str, repos: list[dict]) -> tuple[str, str] | None:
-        """Detect if user's message references an indexed repository by name.
+        """Detect if user's message references an indexed repository by name,
+        or by its acronym written in capitals ("IAI" for ImageAI, ops #138).
 
         Args:
             content: User's message content
@@ -2957,6 +2968,14 @@ class BBSBot(commands.Bot):
             pattern = r'\b' + re.escape(name_lower) + r'\b'
             if re.search(pattern, content_lower):
                 return (repo_name, repo.get('repo_url', ''))
+
+        from app.repo_aliases import build_alias_map, find_alias
+
+        alias_map = build_alias_map(repos)
+        alias = find_alias(content, alias_map)
+        if alias:
+            repo = alias_map[alias]
+            return (repo.get('repo_name', ''), repo.get('repo_url', ''))
 
         return None
 

@@ -1649,6 +1649,10 @@ Feature modules, compliance subsystem, configuration, and utility helpers under 
 | RepoConfigParser._find_config_file | 61 | Locates the config file among accepted names |
 | RepoConfigParser._parse_config_data | 70 | Validates YAML data into RepoConfig |
 
+#### repo_aliases
+**Path**: `app/repo_aliases.py`
+**Purpose**: Acronyms for indexed repositories (ImageAI is IAI), derived from the repository names of one server. Pure helpers: `derive_acronym`, `build_alias_map`, `alias_for`, `find_alias`. Used by `_get_indexed_repos_context` and `_detect_repo_reference` in `discord_client.py`.
+
 #### repo_knowledge
 **Path**: `app/repo_knowledge.py` - 974 lines
 **Purpose**: Repository indexing engine for `/repo index` — clones GitHub repos, extracts files/symbols/docs into SQLite, and enforces security-filtered access.

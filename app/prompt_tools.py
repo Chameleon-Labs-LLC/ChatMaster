@@ -289,12 +289,22 @@ def tool_switch_targets(
     return labels
 
 
+REPO_ALIAS_RULE = (
+    "A short name in brackets is the acronym people use for that repository: when a user "
+    "writes it, they mean that repository. "
+)
+
+
 def indexed_repos_context(
     repo_lines: Iterable[str],
     code_search: bool,
     tool_personalities: Optional[Iterable[str]] = None,
+    has_aliases: bool = False,
 ) -> str:
     """Describe the guild's indexed repos.
+
+    ``has_aliases`` (ops #138) says that some lines carry a
+    ``[short name: XX]`` acronym, and adds a sentence on what it means.
 
     ``tool_personalities`` (issue #127) names the personalities here that have
     tools enabled. When code search is off, the model may only suggest
@@ -306,7 +316,10 @@ def indexed_repos_context(
             "# Indexed Code Repositories\n"
             "You can search these code repositories using the search_codebase or list_symbols tools:\n"
             + lines + "\n\n"
-            "When users mention these project names, use search_codebase to find relevant code "
+            + (REPO_ALIAS_RULE + "Pass that repository's URL as repo_url, never the short name. "
+               "If a short form could mean more than one project, ask which one is meant.\n\n"
+               if has_aliases else "")
+            + "When users mention these project names, use search_codebase to find relevant code "
             "instead of doing web searches. Always prefer searching indexed repos over web search "
             "for questions about these projects.\n\n"
             + REPO_HONESTY_RULE
@@ -327,7 +340,8 @@ def indexed_repos_context(
         "# Indexed Code Repositories\n"
         "This server has indexed these code repositories:\n"
         + lines + "\n\n"
-        "Code search is not available with the current personality, so you cannot look inside "
+        + (REPO_ALIAS_RULE + "\n\n" if has_aliases else "")
+        + "Code search is not available with the current personality, so you cannot look inside "
         "them. Don't claim to have searched them. If a user needs answers from the code, say so"
         + switch
     )
