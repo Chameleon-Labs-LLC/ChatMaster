@@ -165,6 +165,10 @@ llm:
    ```
    A channel grant covers everyone who can post in that channel or its
    threads, and the answers stay visible there. `@everyone` cannot be granted.
+   A role or channel grant hands the decision to Discord: anyone who can
+   assign that role, or change who can post in that channel, can extend the
+   access. Grant a role or channel only when its managers are trusted with
+   the repository.
 
 5. **Test it** (as a user who has access):
    ```
@@ -192,8 +196,8 @@ llm:
    /repo index repo_url:YourUsername/ChatMaster indexing_mode:full
    ```
 
-4. **Give each user who will ask about it access** (an administrator runs
-   this once per user; until then the bot refuses their queries):
+4. **Give access to whoever will ask about it** (an administrator runs this
+   for a member, a role or a channel; until then the bot refuses queries):
    ```
    /repo access repo_url:YourUsername/ChatMaster access_level:full user:@someone
    ```
@@ -226,8 +230,8 @@ unrestricted: their reads are not filtered for trade secrets. Grant
    /repo index repo_url:YourUsername/Library indexing_mode:structure_only
    ```
 
-4. **Give each user who will ask about it access** (an administrator runs
-   this once per user; until then the bot refuses their queries):
+4. **Give access to whoever will ask about it** (an administrator runs this
+   for a member, a role or a channel; until then the bot refuses queries):
    ```
    /repo access repo_url:YourUsername/Library access_level:filtered user:@someone
    ```

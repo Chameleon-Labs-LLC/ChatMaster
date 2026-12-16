@@ -15,7 +15,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from app.repo_cache import RepoCacheManager
 from app.repo_security import RepoSecurityFilter
 from app.retrieval_service import RetrievalService, RetrievalContext, SearchResult
-from app.time_utils import parse_stored_timestamp, utcnow
+
 from app.tool_pipeline import ToolContext, ToolRegistry, ToolResult
 
 from app.report_interview import report_category
@@ -688,15 +688,6 @@ def _github_read_headers(
     if github_token and _repo_is_restricted(repo_info):
         headers["Authorization"] = f"token {github_token}"
     return headers
-
-
-def _acl_entry_current(access: Dict[str, Any]) -> bool:
-    """True when an ACL entry has not expired (no expiry means current)."""
-    expires_at = access.get("expires_at")
-    if not expires_at:
-        return True
-    expiry = parse_stored_timestamp(expires_at)
-    return expiry is not None and expiry > utcnow()
 
 
 def _recorded_github_id(repo_info: Dict[str, Any]) -> Optional[int]:

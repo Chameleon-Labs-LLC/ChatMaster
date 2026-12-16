@@ -14964,11 +14964,13 @@ class BBSBot(commands.Bot):
                     note = (" Every member who holds the role can query it through the bot, "
                             "for as long as they hold it. The bot answers in the channel "
                             "where it is asked, so everyone who can read that channel sees "
-                            "the answer, with or without the role.")
+                            "the answer, with or without the role. Anyone who can assign "
+                            "this role in Discord can give the access to another member.")
                 else:
                     principal_key = channel_key(channel.id)
                     note = (" Anyone who can post in that channel or its threads can query "
-                            "the repository through the bot, and the answers stay visible there.")
+                            "the repository through the bot, and the answers stay visible there. "
+                            "Anyone who can change who posts in that channel can extend the access.")
             mention = _sanitize(targets[0].mention)
 
             user_id = principal_key

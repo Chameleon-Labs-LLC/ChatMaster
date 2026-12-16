@@ -14,10 +14,13 @@ Both permission paths (``app.tools.authorize_indexed_repo`` and
 """
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import Any, Iterable, Optional
 
 from app.time_utils import parse_stored_timestamp, utcnow
+
+log = logging.getLogger(__name__)
 
 ROLE_PREFIX = "role:"
 CHANNEL_PREFIX = "channel:"
@@ -114,7 +117,10 @@ def best_grant(entries: Iterable[dict]) -> tuple[Optional[str], str]:
 
 
 async def requester_from_channel(discord_channel: Any, user_id: Any) -> RepoRequester:
-    """Read the requester's roles and the channel lineage live from Discord.
+    """Read the requester's current roles and the channel lineage from Discord.
+
+    Roles come from the member cache the gateway keeps up to date, and from
+    a fetch only when the member is not cached.
 
     Fails closed: without a guild channel or a resolvable member, the result
     carries no roles and no channels, so only a user grant can match. A
@@ -130,7 +136,11 @@ async def requester_from_channel(discord_channel: Any, user_id: Any) -> RepoRequ
         member = guild.get_member(int(user_id))
         if member is None:
             member = await guild.fetch_member(int(user_id))
-    except Exception:
+    except Exception as exc:
+        # Fails closed: only a user grant can match. Logged so a Discord
+        # outage is not mistaken for a missing grant.
+        log.warning("Could not resolve member %s in guild %s for repository access: %s",
+                    user_id, getattr(guild, "id", None), type(exc).__name__)
         member = None
     if member is None:
         return RepoRequester(user_id=uid, guild_id=str(guild.id))

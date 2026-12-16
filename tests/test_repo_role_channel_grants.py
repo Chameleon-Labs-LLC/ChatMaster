@@ -15,7 +15,11 @@ from app.repo_access import (
 )
 from app.storage import Storage
 from app.time_utils import utcnow
-from app.tools import ToolExecutionError, authorize_indexed_repo, usable_indexed_repos
+from app.tool_pipeline import ToolContext
+from app.tools import (
+    FETCH_GITHUB_REPO_TOOL, GET_FILE_CONTENT_TOOL, LIST_SYMBOLS_TOOL, SEARCH_CODEBASE_TOOL,
+    ToolExecutionError, authorize_indexed_repo, get_pipeline_registry, usable_indexed_repos,
+)
 
 GUILD = "1"
 URL = "https://github.com/owner/priv"
@@ -194,6 +198,11 @@ async def test_check_access_uses_the_same_rule(db, tmp_path):
         denied, reason, _ = await knowledge.check_access(
             info, "42", "find foo", "search", guild_id=GUILD)
         assert denied is False and "No access" in reason
+        # Facts about another user are dropped, as in the tools' readers.
+        foreign, _, level = await knowledge.check_access(
+            info, "42", "find foo", "search", guild_id=GUILD,
+            requester=_who(user="999", channels=[500]))
+        assert foreign is False and level == "none"
     finally:
         await conn.close()
 
@@ -266,3 +275,33 @@ def test_principal_keys_round_trip():
     assert principal_mention("role:@everyone") == "unknown"
     with pytest.raises(ValueError):
         role_key("5; DROP")
+
+
+@pytest.mark.parametrize("target, tool, args", [
+    ("fetch_github_info", FETCH_GITHUB_REPO_TOOL["name"], {"repo_url": "owner/priv"}),
+    ("get_github_file_content", GET_FILE_CONTENT_TOOL["name"],
+     {"repo_url": "owner/priv", "file_path": "main.py"}),
+    ("search_repository", SEARCH_CODEBASE_TOOL["name"],
+     {"repo_url": "owner/priv", "query": "foo"}),
+    ("list_repository_symbols", LIST_SYMBOLS_TOOL["name"], {"repo_url": "owner/priv"}),
+])
+async def test_pipeline_handlers_pass_the_requester(monkeypatch, target, tool, args):
+    """Each repository handler hands the requester's Discord facts to its
+    reader; without them role and channel grants would silently never match."""
+    marker = object()
+    seen = {}
+
+    async def fake_requester(ctx):
+        return marker
+
+    async def fake_reader(*a, **kw):
+        seen.update(kw)
+        return "OK"
+
+    monkeypatch.setattr("app.tools._ctx_requester", fake_requester)
+    monkeypatch.setattr(f"app.tools.{target}", fake_reader)
+    result = await get_pipeline_registry().execute(
+        tool, args, ToolContext(channel_id=1, guild_id=1, user_id=42))
+    assert result.status == "success"
+    assert seen.get("requester") is marker
+

@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A blank or whitespace-only `anti_spam.alert_channel_id` or `discord.help_moderator_role_id` in `config.yaml` no longer stops the bot at startup, and a quoted `"0"` role id now means "none" like `0` does (ops #147).
 - `/report project`: when the report picked was removed before the comment was sent, the reply now gives the typed comment back, quoted, so it can be copied instead of retyped (#33).
 
+- `/repo access` now says, when it grants a role or a channel, that anyone who can assign that role or change who posts in that channel can extend the access. The guide says the same. A failed Discord member lookup during a repository request is now logged; it still refuses role and channel grants for that request.
+
 ## [0.26.10] - 2026-12-16
 
 - `/repo index` now says who can use a private repository, under "Who can use it". A bot administrator who indexes one gets `full` access at once; before, even the administrator who indexed it was refused until they ran `/repo access` for themselves (ops #140, first part). A grant the administrator already has is never replaced. A moderator who is not a bot administrator gets no access and is told a bot administrator must grant it. The grant follows the same rules as `/repo access`: it is tied to the confirmed GitHub repository and to that server's copy only.
