@@ -1479,3 +1479,11 @@ async def test_edit_repo_other_fields_are_not_refused_by_an_existing_clash(env):
         await db.commit()
     interaction = await env.edit(name=OTHER_NAME, categories="error")
     assert "Updated repo" in text_of(interaction)
+
+
+async def test_a_project_whose_name_differs_only_by_case_is_another_project(env):
+    await env.add(public=True, private_repo=PRIVATE_REPO)
+    env.gh.private[THIRD_REPO] = True
+    interaction = await env.add(name=NAME.lower(), repo=THIRD_REPO, private_repo=PUBLIC_REPO)
+    assert "public repository of project" in text_of(interaction)
+    assert await env.store.get_report_repo(GUILD, NAME.lower()) is None

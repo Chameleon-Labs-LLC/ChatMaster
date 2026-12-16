@@ -19894,7 +19894,8 @@ class BBSBot(commands.Bot):
         for other_name, other_repo, _on, _cats, other_public, other_private in (
             await self.storage.list_report_target_rows(guild_id)
         ):
-            if (other_name or "").strip().lower() == name.strip().lower():
+            # Exact match, as storage keys projects: "Alpha" and "alpha" are two.
+            if (other_name or "") == name:
                 continue
             other = _normalised_report_target(other_repo, other_public, other_private)
             if private and other.public and (other.repo or "").strip().lower() == private.lower():
