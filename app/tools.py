@@ -1637,7 +1637,7 @@ SEARCH_CODEBASE_TOOL: Dict[str, Any] = {
 
 LIST_SYMBOLS_TOOL: Dict[str, Any] = {
     "name": "list_symbols",
-    "description": "List all functions, classes, or methods in an indexed repository. Use this for API discovery and understanding code structure. Requires repository to be indexed first with /repo index.",
+    "description": "List all functions, classes (also C structs, enums and typedefs), methods, or macros (C #define, assembly EQU and MACRO) in an indexed repository. Use this for API discovery and understanding code structure. Requires repository to be indexed first with /repo index.",
     "parameters": {
         "type": "object",
         "properties": {
@@ -1647,8 +1647,8 @@ LIST_SYMBOLS_TOOL: Dict[str, Any] = {
             },
             "symbol_type": {
                 "type": "string",
-                "enum": ["all", "function", "class", "method"],
-                "description": "Type of symbols to list: 'all' (default), 'function', 'class', or 'method'"
+                "enum": ["all", "function", "class", "method", "macro"],
+                "description": "Type of symbols to list: 'all' (default), 'function', 'class', 'method', or 'macro'"
             },
             "symbol_name": {
                 "type": "string",
@@ -2631,7 +2631,7 @@ async def list_repository_symbols(
 
     Args:
         repo_url: GitHub repository URL
-        symbol_type: Symbol type filter ('all', 'function', 'class', 'method')
+        symbol_type: Symbol type filter ('all', 'function', 'class', 'method', 'macro')
         symbol_name: Optional name pattern filter
         limit: Maximum number of results
         guild_id: Guild the request originates from (for authorization)
@@ -2740,7 +2740,7 @@ async def _list_symbols_with(
 
         for sym in sorted(file_symbols, key=lambda s: s.line_start):
             # Format symbol entry
-            type_icon = {"function": "ƒ", "class": "C", "method": "m", "property": "p"}.get(sym.symbol_type, "•")
+            type_icon = {"function": "ƒ", "class": "C", "method": "m", "property": "p", "macro": "#"}.get(sym.symbol_type, "•")
             line_range = f"{sym.line_start}"
             if sym.line_end and sym.line_end != sym.line_start:
                 line_range += f"-{sym.line_end}"

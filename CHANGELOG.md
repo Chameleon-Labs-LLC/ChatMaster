@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.26.8] - 2026-12-16
+
+- `/repo index` now extracts symbols from C, C++ and assembly files, and indexes `.mjs`, `.cjs`, `.mts`, `.cts`, `.cc`, `.cxx`, `.hh`, `.hxx`, `.asm`, `.s`, `.inc`, `.nasm` and `.masm` files, which it used to skip. A DOS-era C repository had reported 13 symbols, all from its one `.js` file (ops #152). C and C++ give functions (including K&R definitions and `far`/`interrupt` qualifiers), structs, unions, enums, typedefs, classes with their methods, `#define` macros that have a value, and prototypes in header files. Assembly gives `PROC` blocks, top-level labels, macros, `EQU` constants and `STRUC` blocks. The symbol list tool accepts a new `macro` type. A repository indexed before this version needs `/repo index` with `rebuild:True` to pick up the new symbols.
+- JavaScript and TypeScript extraction no longer records `if (...) {`, `for (...) {`, `while (...) {` and `switch (...) {` as methods.
+
 ## [0.26.7] - 2026-12-16
 
 - `/report_admin add_repo` and `edit_repo` now refuse a `private_repo` that another project in the same server uses as its public repo, and refuse `public:True` on a repo that another project uses as its `private_repo`. Full reports could be filed into a repository where another project posts redacted ones (#16). Two projects may still share a private repo.
