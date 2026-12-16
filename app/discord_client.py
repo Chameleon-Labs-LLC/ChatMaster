@@ -813,13 +813,25 @@ class SpamBanProposalView(discord.ui.View):
             return None
         return inc
 
+    @staticmethod
+    def _timeout_over(inc: dict) -> bool:
+        """Whether the timeout this incident imposed has already ended. An
+        unreadable or missing expiry counts as not ended (the live case)."""
+        raw = inc.get("timeout_expires_at")
+        expires = parse_stored_timestamp(raw) if raw else None
+        return expires is not None and expires <= utcnow()
+
     @discord.ui.button(label="🔨 Ban all", style=discord.ButtonStyle.danger)
     async def ban_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         inc = await self._load(interaction)
         if inc is None:
             return
         guild = interaction.guild
-        delete_seconds = int(self.client.cfg.anti_spam.ban_delete_history_days) * 86400
+        stale = self._timeout_over(inc)
+        # An incident reviewed after its timeout ended (one posted late by
+        # /antispam channel) no longer owns the accounts' recent messages or
+        # the detector's current entry: ban, but delete no message history.
+        delete_seconds = 0 if stale else int(self.client.cfg.anti_spam.ban_delete_history_days) * 86400
         banned = []
         for uid in inc["account_ids"]:
             try:
@@ -830,7 +842,7 @@ class SpamBanProposalView(discord.ui.View):
             except Exception:
                 log.exception("anti-spam: ban failed for %s", uid)
         await self.client.storage.resolve_spam_incident(self.incident_id, "banned", interaction.user.id)
-        for uid in inc["account_ids"]:
+        for uid in ([] if stale else inc["account_ids"]):
             try:
                 self.client._spam_detector.clear(inc["guild_id"], uid, inc["fingerprint"])
             except Exception:
@@ -838,7 +850,9 @@ class SpamBanProposalView(discord.ui.View):
         for item in self.children:
             item.disabled = True
         await interaction.response.edit_message(
-            content=f"✅ Banned {len(banned)} account(s) — by {interaction.user.mention}", view=self)
+            content=(f"✅ Banned {len(banned)} account(s) — by {interaction.user.mention}"
+                     + (" (old incident: no message history was deleted)" if stale else "")),
+            view=self)
         self.stop()
 
     @discord.ui.button(label="✋ Dismiss (false positive)", style=discord.ButtonStyle.secondary)
@@ -847,7 +861,11 @@ class SpamBanProposalView(discord.ui.View):
         if inc is None:
             return
         guild = interaction.guild
-        for uid in inc["account_ids"]:
+        # Its timeout has ended: a timeout the account has now, and the
+        # detector's current entry, belong to something newer. Only the
+        # record is closed.
+        stale = self._timeout_over(inc)
+        for uid in ([] if stale else inc["account_ids"]):
             member = guild.get_member(uid)
             if member is not None:
                 try:
@@ -855,7 +873,7 @@ class SpamBanProposalView(discord.ui.View):
                 except Exception:
                     log.exception("anti-spam: untimeout failed for %s", uid)
         await self.client.storage.resolve_spam_incident(self.incident_id, "dismissed", interaction.user.id)
-        for uid in inc["account_ids"]:
+        for uid in ([] if stale else inc["account_ids"]):
             try:
                 self.client._spam_detector.clear(inc["guild_id"], uid, inc["fingerprint"])
             except Exception:
@@ -863,7 +881,10 @@ class SpamBanProposalView(discord.ui.View):
         for item in self.children:
             item.disabled = True
         await interaction.response.edit_message(
-            content=f"✋ Dismissed — timeouts lifted by {interaction.user.mention}", view=self)
+            content=(f"✋ Dismissed by {interaction.user.mention} — its timeout had already ended, "
+                     "so no current timeout was changed" if stale
+                     else f"✋ Dismissed — timeouts lifted by {interaction.user.mention}"),
+            view=self)
         self.stop()
 
 
@@ -3922,12 +3943,14 @@ class BBSBot(commands.Bot):
             # admin moved the project while the preview was open (#18). Only
             # when the project files this category on GitHub at all.
             _preview_destination: str | None = None
+            _preview_unread = False
             if _category in _categories and _guild is not None:
                 try:
                     _preview_destination = full_report_destination(
                         await self._report_target(_guild.id, _repo_name, row=_repo_config)
                     )
                 except Exception:
+                    _preview_unread = True
                     log.exception("Could not read the report target for the preview of %s", _repo_name)
 
             class _ReportConfirmView(discord.ui.View):
@@ -3937,6 +3960,10 @@ class BBSBot(commands.Bot):
                     self.message: discord.Message | None = None
                     # The destination the requester last agreed to.
                     self.destination: str | None = _preview_destination
+                    # True only when the preview's read failed. A preview
+                    # that read "no destination" keeps that answer, so a
+                    # destination appearing later is asked about.
+                    self.destination_unread: bool = _preview_unread
 
                 async def interaction_check(self, interaction: discord.Interaction) -> bool:
                     if interaction.user.id != self.author_id:
@@ -3980,10 +4007,11 @@ class BBSBot(commands.Bot):
                             current = full_report_destination(
                                 await _self._report_target(_guild.id, _repo_name, row=_repo_config)
                             )
-                            if current is not None and self.destination is None:
+                            if current is not None and self.destination_unread:
                                 # The preview could not read a destination,
                                 # so nothing changed from what was shown.
                                 self.destination = current
+                            self.destination_unread = False
                             if current is not None and current != self.destination:
                                 self.destination = current
                                 for item in self.children:
@@ -4011,7 +4039,14 @@ class BBSBot(commands.Bot):
                         await interaction.followup.send(
                             "❌ Couldn't check where this report goes, so nothing was filed. "
                             "Please try again.", ephemeral=True)
-                        self.stop()
+                        # Nothing was saved: leave the preview usable, so
+                        # Confirm can be pressed again (or it times out).
+                        for item in self.children:
+                            item.disabled = False  # type: ignore
+                        try:
+                            await interaction.edit_original_response(view=self)
+                        except Exception:
+                            log.warning("Could not re-enable the report preview buttons", exc_info=True)
                         return
                     confirmed_destination = self.destination
 

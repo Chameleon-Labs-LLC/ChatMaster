@@ -173,3 +173,54 @@ def test_masked_link_label_cannot_be_broken_out_of():
     assert "](https://evil.example)" not in text
     assert "](https://discord.com/channels/1/2/3)" in text
     assert "Caught: <t:" in text
+
+
+def _review(inc):
+    """A proposal view over a fake client, the pressed interaction and the
+    member whose timeout a Dismiss would lift."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    member = SimpleNamespace(timeout=AsyncMock())
+    guild = SimpleNamespace(get_member=lambda uid: member, ban=AsyncMock())
+    client = SimpleNamespace(
+        storage=SimpleNamespace(
+            get_spam_incident=AsyncMock(return_value=inc), resolve_spam_incident=AsyncMock()),
+        _spam_detector=MagicMock(),
+        cfg=SimpleNamespace(anti_spam=SimpleNamespace(ban_delete_history_days=7)),
+    )
+    interaction = SimpleNamespace(
+        guild=guild, user=SimpleNamespace(id=9, mention="<@9>"),
+        response=SimpleNamespace(edit_message=AsyncMock()))
+    return SpamBanProposalView(client, inc["id"]), client, interaction, member, guild
+
+
+def _stored_incident(expires):
+    return {"id": 1, "status": "pending", "guild_id": 1, "fingerprint": "f",
+            "account_ids": [5], "timeout_expires_at": expires}
+
+
+async def test_dismiss_of_an_old_incident_changes_no_current_timeout():
+    view, client, interaction, member, _guild = _review(_stored_incident("2020-01-01T00:00:00Z"))
+    await view.dismiss_btn.callback(interaction)
+    member.timeout.assert_not_awaited()
+    client._spam_detector.clear.assert_not_called()
+    client.storage.resolve_spam_incident.assert_awaited_once_with(1, "dismissed", 9)
+    assert "already ended" in interaction.response.edit_message.await_args.kwargs["content"]
+
+
+async def test_dismiss_of_a_live_incident_lifts_the_timeout():
+    view, client, interaction, member, _guild = _review(_stored_incident("2999-01-01T00:00:00Z"))
+    await view.dismiss_btn.callback(interaction)
+    member.timeout.assert_awaited_once()
+    client._spam_detector.clear.assert_called_once()
+
+
+async def test_ban_of_an_old_incident_deletes_no_message_history():
+    view, client, interaction, _member, guild = _review(_stored_incident("2020-01-01T00:00:00Z"))
+    await view.ban_btn.callback(interaction)
+    assert guild.ban.await_args.kwargs["delete_message_seconds"] == 0
+    client._spam_detector.clear.assert_not_called()
+
+    view, _client, interaction, _member, guild = _review(_stored_incident("2999-01-01T00:00:00Z"))
+    await view.ban_btn.callback(interaction)
+    assert guild.ban.await_args.kwargs["delete_message_seconds"] == 7 * 86400
