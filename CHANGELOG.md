@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A spam burst caught while no usable anti-spam alert channel was set could never be reviewed: the accounts stayed timed out with no Ban or Dismiss buttons anywhere (ops #146). `/antispam channel` now posts a server's earlier unreviewed incidents to the channel it sets, up to 10 per run, with the usual buttons, and says how many it posted and how many are still waiting. `/antispam status` shows the number waiting. (Moderator commands.)
 - An AI chat report whose project was moved to another repository while its preview was open is no longer filed there on the first Confirm (#18). The bot says the destination changed, files nothing, and asks again; a second Confirm files it to the new destination, and Cancel drops it. The new repository is not named, since it may be a private one. If the destination moves again in the moments between that check and the filing, the report is saved and no GitHub issue is filed.
+- The preview of an uploaded ODT or DOCX that cannot be read no longer tells the model to "read full file", which fails the same way (ops #136). It now says the file cannot be read, gives the reason when the file was refused (a part declares a DTD, or is over the size cap), and asks for a different copy: re-saved, or exported as PDF or plain text.
 
 ## [0.26.10] - 2026-12-16
 

@@ -307,16 +307,22 @@ def create_image_content(image_data: bytes, mime_type: str, text: Optional[str] 
 _MAX_XML_PART_BYTES = 50 * 1024 * 1024
 
 
+class DocumentRefusedError(ValueError):
+    """An uploaded document was refused by policy, not merely unreadable: a
+    part declares a DTD, or is larger than the size cap. Its message is safe
+    to show; reading the same bytes again fails the same way (ops #136)."""
+
+
 def _read_zip_part(zf, name: str, max_bytes: int = _MAX_XML_PART_BYTES) -> bytes:
     """Read one member of an uploaded zip, refusing ones over ``max_bytes``
     (checked against the declared size and again while reading)."""
     info = zf.getinfo(name)
     if info.file_size > max_bytes:
-        raise ValueError(f"{name} is too large ({info.file_size:,} bytes)")
+        raise DocumentRefusedError(f"{name} is too large ({info.file_size:,} bytes)")
     with zf.open(info) as fh:
         data = fh.read(max_bytes + 1)
     if len(data) > max_bytes:
-        raise ValueError(f"{name} is larger than {max_bytes:,} bytes")
+        raise DocumentRefusedError(f"{name} is larger than {max_bytes:,} bytes")
     return data
 
 
@@ -333,7 +339,7 @@ def _parse_untrusted_xml(data: bytes):
     from xml.parsers import expat
 
     def refuse(*_args):
-        raise ValueError("document declares a DTD; refusing to parse it")
+        raise DocumentRefusedError("document declares a DTD; refusing to parse it")
 
     screen = expat.ParserCreate()
     screen.StartDoctypeDeclHandler = refuse
@@ -344,6 +350,15 @@ def _parse_untrusted_xml(data: bytes):
     except expat.ExpatError as e:
         raise ValueError(f"malformed XML: {e}") from e
     return ET.fromstring(data)
+
+
+def _unreadable_document_reason(error: Exception) -> str:
+    """Why an ODT/DOCX could not be read, in words safe to show. A policy
+    refusal gives its own message; anything else (a broken zip, a missing
+    part, malformed XML) is reported without the raw error text."""
+    if isinstance(error, DocumentRefusedError):
+        return str(error)
+    return "it could not be read as a document"
 
 
 def extract_odt_text(file_data: bytes) -> str:
@@ -433,6 +448,7 @@ def create_document_content(
     # Metadata-only mode: return just file info + short preview
     if metadata_only:
         preview = ""
+        unreadable = ""  # why an ODT/DOCX could not be read at all
         if mime_lower.startswith('text/') or mime_lower in ('application/json', 'application/xml'):
             try:
                 # Get first 500 chars as preview
@@ -450,16 +466,32 @@ def create_document_content(
                 preview = full_text[:500]
                 if len(full_text) > 500:
                     preview += "\n[... preview truncated ...]"
-            except Exception:
-                preview = "(Could not generate preview)"
+            except Exception as e:
+                unreadable = _unreadable_document_reason(e)
         elif mime_lower == 'application/vnd.openxmlformats-officedocument.wordprocessingml.document':
             try:
                 full_text = extract_docx_text(file_data)
                 preview = full_text[:500]
                 if len(full_text) > 500:
                     preview += "\n[... preview truncated ...]"
-            except Exception:
-                preview = "(Could not generate preview)"
+            except Exception as e:
+                unreadable = _unreadable_document_reason(e)
+
+        if unreadable:
+            # A full read runs the same extraction on the same bytes and
+            # fails the same way, so it is not offered (ops #136).
+            log.warning("Document %s could not be read: %s", filename, unreadable)
+            return {
+                "type": "text",
+                "text": (
+                    f"📄 **File: {filename}**\n"
+                    f"- Type: {mime_type}\n"
+                    f"- Size: {file_size:,} bytes ({file_size // 1024} KB)\n"
+                    f"- This file cannot be read: {unreadable}.\n"
+                    f"*(Reading the full file will fail the same way. Ask the user for a "
+                    f"different copy: re-saved, or exported as PDF or plain text.)*"
+                )
+            }
 
         preview_block = f"- Preview:\n```\n{preview}\n```\n" if preview else ""
         return {
