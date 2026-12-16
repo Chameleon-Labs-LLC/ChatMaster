@@ -9,6 +9,20 @@ import os, yaml
 from app.model_registry import resolve
 
 
+def _optional_id(value: Any) -> int:
+    """A Discord id from config, or 0 for none. Unset, null, 0, "0", "" and a
+    whitespace-only string all mean none; a string is stripped first, so a
+    blank value cannot stop startup (ops #147). Anything else that is not a
+    whole number still raises, naming the value."""
+    if value is None or isinstance(value, bool):
+        return 0
+    if isinstance(value, str):
+        value = value.strip()
+        if not value:
+            return 0
+    return int(value)
+
+
 def _report_categories(value: Any) -> list[str]:
     """``create_for_categories`` as a list. The retired "other" is read as
     "suggestion" (general feedback is filed as one now), as project rows are."""
@@ -595,13 +609,13 @@ class AppConfig:
             buffer_retention_minutes=int(asp.get("buffer_retention_minutes", 10)),
             timeout_days=int(asp.get("timeout_days", 7)),
             ban_delete_history_days=int(asp.get("ban_delete_history_days", 7)),
-            alert_channel_id=int(asp.get("alert_channel_id") or 0),
+            alert_channel_id=_optional_id(asp.get("alert_channel_id")),
             trusted_bot_ids=[int(x) for x in asp.get("trusted_bot_ids", [])],
         )
 
         # Unset, 0 or null: elevated help links show to Administrators only
         raw_help_mod_role = d.get("help_moderator_role_id")
-        help_moderator_role_id = int(raw_help_mod_role) if raw_help_mod_role else None
+        help_moderator_role_id = _optional_id(raw_help_mod_role) or None
 
         return AppConfig(
             discord=DiscordSettings(

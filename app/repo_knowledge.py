@@ -3944,15 +3944,20 @@ class RepositoryKnowledge:
         # (given live Discord facts) their roles and the channel (ops #140).
         from app.repo_access import RepoRequester, best_grant
 
-        who = requester if requester is not None else RepoRequester(user_id=str(user_id))
-        keys = who.principal_keys(repo_info.guild_id) or [str(user_id)]
-        marks = ",".join("?" for _ in keys)
-        async with self.db.execute(
-            "SELECT access_level, expires_at FROM repo_access_control "
-            f"WHERE repo_id = ? AND user_id IN ({marks})",
-            (repo_info.id, *keys),
-        ) as cur:
-            rows = await cur.fetchall()
+        # Facts about another user are ignored, as in the tools' readers.
+        who = requester
+        if who is None or str(who.user_id) != str(user_id):
+            who = RepoRequester(user_id=str(user_id))
+        keys = who.principal_keys(repo_info.guild_id)
+        rows = []
+        if keys:
+            marks = ",".join("?" for _ in keys)
+            async with self.db.execute(
+                "SELECT access_level, expires_at FROM repo_access_control "
+                f"WHERE repo_id = ? AND user_id IN ({marks})",
+                (repo_info.id, *keys),
+            ) as cur:
+                rows = await cur.fetchall()
         user_access, why = best_grant(
             {"access_level": r[0], "expires_at": r[1]} for r in rows
         )

@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Callable, Optional
 
-from app.time_utils import to_discord_timestamp
+from app.time_utils import parse_stored_timestamp, to_discord_timestamp
 
 _WS_RE = re.compile(r"\s+")
 
@@ -204,6 +204,17 @@ def build_trigger_summary(trigger_type: str, n_channels: int, n_messages: int,
             f"within {single_window_seconds}s")
 
 
+_LINK_TEXT_SAFE = str.maketrans(
+    {"[": "⟦", "]": "⟧", "(": "❨", ")": "❩", "\r": " ", "\n": " "})
+
+
+def _link_text(text: str) -> str:
+    """Text safe inside the label of a masked link: brackets, parentheses and
+    line breaks from a spammer's message cannot end the label or swap the
+    link's target."""
+    return text.translate(_LINK_TEXT_SAFE)
+
+
 def build_proposal_payload(detection, account_meta, other_messages,
                            timeout_expires_at, sanitize,
                            trigger_summary: str = "",
@@ -225,8 +236,8 @@ def build_proposal_payload(detection, account_meta, other_messages,
         others = other_messages.get(uid, []) or []
         shown = others[:OTHER_MESSAGES_CAP]
         for o in shown:
-            snip = sanitize(str(o.get("snippet", "")))[:60]
-            lines.append(f"• [#{o.get('channel_name', '?')} · {snip}]({o.get('jump_url', '')})")
+            snip = _link_text(sanitize(str(o.get("snippet", "")))[:60])
+            lines.append(f"• [#{_link_text(str(o.get('channel_name', '?')))} · {snip}]({o.get('jump_url', '')})")
         if len(others) > OTHER_MESSAGES_CAP:
             lines.append(f"• …and {len(others) - OTHER_MESSAGES_CAP} more")
     if sample_caption:
@@ -236,4 +247,47 @@ def build_proposal_payload(detection, account_meta, other_messages,
         f"({to_discord_timestamp(timeout_expires_at, 'R')}). "
         f"Ignoring this leaves the timeout in place; it expires automatically."
     )
+    return {"title": title, "lines": lines, "footer": footer}
+
+
+def build_backfill_payload(incident: dict, sanitize, timeout_expires_at=None) -> dict:
+    """Review text for a stored incident that was never reported, because no
+    alert channel was usable when it happened. Built from the saved row only:
+    the live detection (member join dates, forwarded sample) is gone."""
+    ids = incident.get("account_ids") or []
+    n = len(ids)
+    title = f"🚨 Unreviewed spam burst — {n} account{'s' if n != 1 else ''}"
+    kind = ("Cross-channel raid" if incident.get("trigger_type") == "cross_channel"
+            else "Single-channel flood")
+    channels = incident.get("channels_hit") or []
+    lines = [
+        f"{kind}: {int(incident.get('deleted_message_count') or 0)} message(s) deleted "
+        f"across {len(channels)} channel(s).",
+        "No usable alert channel was set when this happened, so it is shown now.",
+    ]
+    happened = parse_stored_timestamp(incident.get("created_at")) if incident.get("created_at") else None
+    if happened is not None:
+        lines.append(f"Caught: {to_discord_timestamp(happened, 'F')} ({to_discord_timestamp(happened, 'R')}).")
+    if channels:
+        lines.append("Channels: " + ", ".join(f"<#{int(c)}>" for c in channels[:10]))
+    others_by_uid = incident.get("other_messages") or {}
+    for uid in ids:
+        lines.append(f"**<@{int(uid)}>**")
+        others = others_by_uid.get(str(uid), []) or []
+        for o in others[:OTHER_MESSAGES_CAP]:
+            snip = _link_text(sanitize(str(o.get("snippet", "")))[:60])
+            lines.append(f"• [#{_link_text(sanitize(str(o.get('channel_name', '?'))))} · {snip}]({o.get('jump_url', '')})")
+        if len(others) > OTHER_MESSAGES_CAP:
+            lines.append(f"• …and {len(others) - OTHER_MESSAGES_CAP} more")
+    sample = sanitize(str(incident.get("sample_content") or "")).replace("`", "'").strip()
+    if sample:
+        lines.append(f"Matched content (normalised): `{sample[:200]}`")
+    if timeout_expires_at is not None:
+        footer = (
+            f"Timeout expires: {to_discord_timestamp(timeout_expires_at, 'F')} "
+            f"({to_discord_timestamp(timeout_expires_at, 'R')}). "
+            f"Ignoring this leaves the timeout in place; it expires automatically."
+        )
+    else:
+        footer = "Ignoring this leaves the timeout in place; it expires automatically."
     return {"title": title, "lines": lines, "footer": footer}

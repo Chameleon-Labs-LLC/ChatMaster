@@ -93,6 +93,12 @@
 - When several grants apply, the highest level wins (`full` over `filtered`)
 - `/repo status` shows how many users, roles and channels hold a grant, and sends a bot administrator the list privately
 
+### 1.2c Reviewing Spam Bursts Caught Without an Alert Channel (moderator)
+
+**[SCREEN: Run `/antispam channel channel:#mod-alerts`]**
+
+"If a spam burst was caught while no usable alert channel was set, the accounts were timed out but nobody saw a review message. Setting the alert channel with `/antispam channel` now posts those earlier incidents there, up to 10 per run, with the usual Ban and Dismiss buttons. `/antispam status` shows how many are still waiting."
+
 ### 1.3 Rebuilding a Repository Index (moderator)
 ```
 /repo index repo_url:owner/repo rebuild:True

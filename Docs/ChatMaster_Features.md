@@ -242,6 +242,12 @@ proposal to a moderation channel. The proposal shows when the timeout expires an
 links to any other messages the accounts posted. Configure with
 `/antispam status`, `/antispam enabled on|off`, and `/antispam channel #ch`.
 
+If a burst is caught while no usable alert channel is set, the offenders are
+still timed out and the burst deleted, and the incident is kept. Setting a
+channel with `/antispam channel` posts those earlier incidents there (up to 10
+per run) with the same **Ban all** and **Dismiss** buttons, and
+`/antispam status` shows how many are waiting.
+
 ### Privacy Controls
 
 GDPR-compliant data management:

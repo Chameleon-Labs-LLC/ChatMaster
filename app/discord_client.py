@@ -79,6 +79,7 @@ from app.report_visibility import (
     build_public_body,
     build_public_body_for_draft,
     decide_report_visibility,
+    full_report_destination,
     public_category_key,
     screening_text,
     screening_text_for_draft,
@@ -530,6 +531,14 @@ def _format_discord_markdown(text: str) -> str:
 
     return text
 
+def _quoted_for_copy(text: str) -> str:
+    """``text`` as a Discord block quote, each line prefixed with ``> ``, so
+    it shows as the user typed it and can be copied back. Markdown that would
+    end the quote or render as something else is escaped."""
+    escaped = discord.utils.escape_markdown(text or "")
+    return "\n".join(f"> {line}" for line in escaped.splitlines() or [""])
+
+
 def _ephemeral_msg(content: str) -> str:
     """Prepend dash emoji to indicate ephemeral (user-only) message.
 
@@ -804,13 +813,25 @@ class SpamBanProposalView(discord.ui.View):
             return None
         return inc
 
+    @staticmethod
+    def _timeout_over(inc: dict) -> bool:
+        """Whether the timeout this incident imposed has already ended. An
+        unreadable or missing expiry counts as not ended (the live case)."""
+        raw = inc.get("timeout_expires_at")
+        expires = parse_stored_timestamp(raw) if raw else None
+        return expires is not None and expires <= utcnow()
+
     @discord.ui.button(label="🔨 Ban all", style=discord.ButtonStyle.danger)
     async def ban_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         inc = await self._load(interaction)
         if inc is None:
             return
         guild = interaction.guild
-        delete_seconds = int(self.client.cfg.anti_spam.ban_delete_history_days) * 86400
+        stale = self._timeout_over(inc)
+        # An incident reviewed after its timeout ended (one posted late by
+        # /antispam channel) no longer owns the accounts' recent messages or
+        # the detector's current entry: ban, but delete no message history.
+        delete_seconds = 0 if stale else int(self.client.cfg.anti_spam.ban_delete_history_days) * 86400
         banned = []
         for uid in inc["account_ids"]:
             try:
@@ -821,7 +842,7 @@ class SpamBanProposalView(discord.ui.View):
             except Exception:
                 log.exception("anti-spam: ban failed for %s", uid)
         await self.client.storage.resolve_spam_incident(self.incident_id, "banned", interaction.user.id)
-        for uid in inc["account_ids"]:
+        for uid in ([] if stale else inc["account_ids"]):
             try:
                 self.client._spam_detector.clear(inc["guild_id"], uid, inc["fingerprint"])
             except Exception:
@@ -829,7 +850,9 @@ class SpamBanProposalView(discord.ui.View):
         for item in self.children:
             item.disabled = True
         await interaction.response.edit_message(
-            content=f"✅ Banned {len(banned)} account(s) — by {interaction.user.mention}", view=self)
+            content=(f"✅ Banned {len(banned)} account(s) — by {interaction.user.mention}"
+                     + (" (old incident: no message history was deleted)" if stale else "")),
+            view=self)
         self.stop()
 
     @discord.ui.button(label="✋ Dismiss (false positive)", style=discord.ButtonStyle.secondary)
@@ -838,7 +861,11 @@ class SpamBanProposalView(discord.ui.View):
         if inc is None:
             return
         guild = interaction.guild
-        for uid in inc["account_ids"]:
+        # Its timeout has ended: a timeout the account has now, and the
+        # detector's current entry, belong to something newer. Only the
+        # record is closed.
+        stale = self._timeout_over(inc)
+        for uid in ([] if stale else inc["account_ids"]):
             member = guild.get_member(uid)
             if member is not None:
                 try:
@@ -846,7 +873,7 @@ class SpamBanProposalView(discord.ui.View):
                 except Exception:
                     log.exception("anti-spam: untimeout failed for %s", uid)
         await self.client.storage.resolve_spam_incident(self.incident_id, "dismissed", interaction.user.id)
-        for uid in inc["account_ids"]:
+        for uid in ([] if stale else inc["account_ids"]):
             try:
                 self.client._spam_detector.clear(inc["guild_id"], uid, inc["fingerprint"])
             except Exception:
@@ -854,7 +881,10 @@ class SpamBanProposalView(discord.ui.View):
         for item in self.children:
             item.disabled = True
         await interaction.response.edit_message(
-            content=f"✋ Dismissed — timeouts lifted by {interaction.user.mention}", view=self)
+            content=(f"✋ Dismissed by {interaction.user.mention} — its timeout had already ended, "
+                     "so no current timeout was changed" if stale
+                     else f"✋ Dismissed — timeouts lifted by {interaction.user.mention}"),
+            view=self)
         self.stop()
 
 
@@ -926,6 +956,9 @@ class BBSBot(commands.Bot):
         self.storage = storage
         asp = self.cfg.anti_spam
         self._spam_buffer = MessageBuffer(retention_minutes=asp.buffer_retention_minutes)
+        # One at a time per guild, so two moderators cannot post the same
+        # unreported incident twice.
+        self._spam_backfill_locks: dict[int, asyncio.Lock] = {}
         self._spam_detector = SpamDetector(
             self._spam_buffer,
             DetectorConfig(
@@ -1386,60 +1419,65 @@ class BBSBot(commands.Bot):
                 "deleted_count": len(burst_ids),
             }
 
-        incident_id = await self.storage.create_spam_incident(
-            guild_id=guild.id,
-            fingerprint=detection.fingerprint,
-            trigger_type=detection.trigger_type,
-            account_ids=list(detection.accounts.keys()),
-            sample_content=_sanitize(detection.fingerprint[:300]),
-            channels_hit=list(channels_hit_all),
-            deleted_message_count=deleted_total,
-            other_messages={str(k): v for k, v in other_messages.items()},
-            timeout_expires_at=expires.isoformat().replace("+00:00", "Z"),
-            alert_channel_id=alert_channel_id,
-        )
+        # Held from the insert until the alert message id is stored, so
+        # /antispam channel (which takes the same lock) cannot pick this
+        # incident up as unreported while its alert is being sent. A send
+        # that fails leaves the incident unreported, for the backfill.
+        async with self._spam_backfill_lock(guild.id):
+            incident_id = await self.storage.create_spam_incident(
+                guild_id=guild.id,
+                fingerprint=detection.fingerprint,
+                trigger_type=detection.trigger_type,
+                account_ids=list(detection.accounts.keys()),
+                sample_content=_sanitize(detection.fingerprint[:300]),
+                channels_hit=list(channels_hit_all),
+                deleted_message_count=deleted_total,
+                other_messages={str(k): v for k, v in other_messages.items()},
+                timeout_expires_at=expires.isoformat().replace("+00:00", "Z"),
+                alert_channel_id=alert_channel_id,
+            )
 
-        trigger_summary = build_trigger_summary(
-            detection.trigger_type, len(channels_hit_all), deleted_total,
-            asp.cross_channel_window_seconds, asp.window_seconds,
-        )
-        sample_caption = ("↑ Forwarded sample of the deleted content shown above."
-                          if forwarded_ok else "")
-        payload = build_proposal_payload(
-            detection, account_meta,
-            {k: v for k, v in other_messages.items()},
-            timeout_expires_at=expires, sanitize=_sanitize,
-            trigger_summary=trigger_summary, sample_caption=sample_caption,
-        )
-        footer = payload["footer"]
-        body = "\n".join(payload["lines"])
-        max_body = 4096 - len(footer) - 2  # Discord embed description limit is 4096
-        embed = discord.Embed(
-            title=payload["title"],
-            description=body[:max_body] + "\n\n" + footer,
-            color=discord.Color.red(),
-        )
+            trigger_summary = build_trigger_summary(
+                detection.trigger_type, len(channels_hit_all), deleted_total,
+                asp.cross_channel_window_seconds, asp.window_seconds,
+            )
+            sample_caption = ("↑ Forwarded sample of the deleted content shown above."
+                              if forwarded_ok else "")
+            payload = build_proposal_payload(
+                detection, account_meta,
+                {k: v for k, v in other_messages.items()},
+                timeout_expires_at=expires, sanitize=_sanitize,
+                trigger_summary=trigger_summary, sample_caption=sample_caption,
+            )
+            footer = payload["footer"]
+            body = "\n".join(payload["lines"])
+            max_body = 4096 - len(footer) - 2  # Discord embed description limit is 4096
+            embed = discord.Embed(
+                title=payload["title"],
+                description=body[:max_body] + "\n\n" + footer,
+                color=discord.Color.red(),
+            )
 
-        if alert_channel is None:
-            if not alert_channel_id:
-                log.warning(
-                    "anti-spam: no alert channel configured for guild %s; incident %s not reported "
-                    "(set one with /antispam channel)", guild.id, incident_id)
-            else:
-                log.error("anti-spam: alert channel %s not found; incident %s", alert_channel_id, incident_id)
-            # No proposal is posted, so its Ban/Dismiss buttons can never
-            # clear the detector. Clear it here, or the same accounts and
-            # content are never detected again. Drop the handled burst from
-            # the buffer first, so only fresh messages can trip it again.
-            for uid, matched in detection.accounts.items():
-                self._spam_buffer.discard(guild.id, uid, {r.message_id for r in matched})
-                self._spam_detector.clear(guild.id, uid, detection.fingerprint)
-            return
-        view = SpamBanProposalView(self, incident_id)
-        sent = await alert_channel.send(embed=embed, view=view)
-        await self.storage.set_spam_incident_alert_message(incident_id, alert_channel_id, sent.id)
-        log.info("anti-spam: incident %s — %s, %d account(s), %d msg(s) deleted, sample forwarded=%s",
-                 incident_id, detection.trigger_type, len(detection.accounts), deleted_total, forwarded_ok)
+            if alert_channel is None:
+                if not alert_channel_id:
+                    log.warning(
+                        "anti-spam: no alert channel configured for guild %s; incident %s not reported "
+                        "(set one with /antispam channel)", guild.id, incident_id)
+                else:
+                    log.error("anti-spam: alert channel %s not found; incident %s", alert_channel_id, incident_id)
+                # No proposal is posted, so its Ban/Dismiss buttons can never
+                # clear the detector. Clear it here, or the same accounts and
+                # content are never detected again. Drop the handled burst from
+                # the buffer first, so only fresh messages can trip it again.
+                for uid, matched in detection.accounts.items():
+                    self._spam_buffer.discard(guild.id, uid, {r.message_id for r in matched})
+                    self._spam_detector.clear(guild.id, uid, detection.fingerprint)
+                return
+            view = SpamBanProposalView(self, incident_id)
+            sent = await alert_channel.send(embed=embed, view=view)
+            await self.storage.set_spam_incident_alert_message(incident_id, alert_channel_id, sent.id)
+            log.info("anti-spam: incident %s — %s, %d account(s), %d msg(s) deleted, sample forwarded=%s",
+                     incident_id, detection.trigger_type, len(detection.accounts), deleted_total, forwarded_ok)
 
     def _spam_discord_ts(self, dt) -> str:
         from app.time_utils import to_discord_timestamp
@@ -1466,6 +1504,65 @@ class BBSBot(commands.Bot):
         except Exception:
             log.exception("anti-spam: failed to fetch channel %s", channel_id)
             return None
+
+    def _spam_backfill_lock(self, guild_id: int) -> asyncio.Lock:
+        """The per-guild lock shared by the live alert send and the backfill,
+        so one incident never gets two review messages."""
+        locks = getattr(self, "_spam_backfill_locks", None)
+        if locks is None:
+            locks = self._spam_backfill_locks = {}
+        return locks.setdefault(guild_id, asyncio.Lock())
+
+    async def _post_unreported_spam_incidents(self, guild, channel, limit: int = 10) -> tuple[int, int]:
+        """Post this guild's pending incidents that never got a review message
+        to `channel`, with the Ban/Dismiss buttons (ChatMaster-ops issue 146).
+        Returns (posted, still_waiting). A send failure stops the run, so the
+        rest stay waiting for the next try."""
+        from datetime import datetime
+        from app.anti_spam import build_backfill_payload
+        lock = self._spam_backfill_lock(guild.id)
+        posted = 0
+        async with lock:
+            incidents = await self.storage.get_unreported_spam_incidents(guild.id, limit=limit)
+            for inc in incidents:
+                expires = None
+                try:
+                    raw = inc.get("timeout_expires_at")
+                    if raw:
+                        expires = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+                except ValueError:
+                    expires = None
+                payload = build_backfill_payload(inc, _sanitize, timeout_expires_at=expires)
+                footer = payload["footer"]
+                body = "\n".join(payload["lines"])
+                max_body = 4096 - len(footer) - 2
+                embed = discord.Embed(
+                    title=payload["title"],
+                    description=body[:max_body] + "\n\n" + footer,
+                    color=discord.Color.red(),
+                )
+                try:
+                    sent = await channel.send(
+                        embed=embed, view=SpamBanProposalView(self, inc["id"]),
+                        allowed_mentions=discord.AllowedMentions.none())
+                except Exception:
+                    log.exception("anti-spam: could not post unreported incident %s to channel %s",
+                                  inc["id"], getattr(channel, "id", "?"))
+                    break
+                posted += 1
+                try:
+                    await self.storage.set_spam_incident_alert_message(inc["id"], channel.id, sent.id)
+                except Exception:
+                    # Posted but not recorded: stop, so this run still answers
+                    # the moderator. The incident may be posted once more.
+                    log.exception("anti-spam: posted incident %s but could not record its message",
+                                  inc["id"])
+                    break
+            remaining = await self.storage.count_unreported_spam_incidents(guild.id)
+        if posted:
+            log.info("anti-spam: posted %d unreported incident(s) for guild %s; %d still waiting",
+                     posted, guild.id, remaining)
+        return posted, remaining
 
     async def _register_pending_spam_views(self) -> None:
         try:
@@ -3842,11 +3939,31 @@ class BBSBot(commands.Bot):
             _origin_session = self._sessions.get(_session_key)
             _origin_report_start = _origin_session.report_start_turn if _origin_session else None
 
+            # Where the full report would go now, so Confirm can tell when an
+            # admin moved the project while the preview was open (#18). Only
+            # when the project files this category on GitHub at all.
+            _preview_destination: str | None = None
+            _preview_unread = False
+            if _category in _categories and _guild is not None:
+                try:
+                    _preview_destination = full_report_destination(
+                        await self._report_target(_guild.id, _repo_name, row=_repo_config)
+                    )
+                except Exception:
+                    _preview_unread = True
+                    log.exception("Could not read the report target for the preview of %s", _repo_name)
+
             class _ReportConfirmView(discord.ui.View):
                 def __init__(self, author_id: int):
                     super().__init__(timeout=120)
                     self.author_id = author_id
                     self.message: discord.Message | None = None
+                    # The destination the requester last agreed to.
+                    self.destination: str | None = _preview_destination
+                    # True only when the preview's read failed. A preview
+                    # that read "no destination" keeps that answer, so a
+                    # destination appearing later is asked about.
+                    self.destination_unread: bool = _preview_unread
 
                 async def interaction_check(self, interaction: discord.Interaction) -> bool:
                     if interaction.user.id != self.author_id:
@@ -3878,6 +3995,60 @@ class BBSBot(commands.Bot):
                     for item in self.children:
                         item.disabled = True  # type: ignore
                     await interaction.response.edit_message(view=self)
+
+                    # Issue #18: the target is read fresh at Confirm, which is
+                    # deliberate, so an admin may have moved the project to
+                    # another repository while the preview was open. Nothing
+                    # is saved or filed then: say so and ask again. The
+                    # repository is not named (it may be a private one the
+                    # requester cannot see).
+                    try:
+                        if _category in _categories:
+                            current = full_report_destination(
+                                await _self._report_target(_guild.id, _repo_name, row=_repo_config)
+                            )
+                            if current is not None and self.destination_unread:
+                                # The preview could not read a destination,
+                                # so nothing changed from what was shown.
+                                self.destination = current
+                            self.destination_unread = False
+                            if current is not None and current != self.destination:
+                                self.destination = current
+                                for item in self.children:
+                                    item.disabled = False  # type: ignore
+                                notice = discord.Embed(
+                                    title="Report destination changed",
+                                    description=(
+                                        f"An admin changed where reports for **{_repo_name}** "
+                                        "are filed while this preview was open, so nothing was "
+                                        "filed yet. Press **Confirm** again to file it to the "
+                                        "new destination, or **Cancel**."
+                                    ),
+                                    color=discord.Color.orange(),
+                                )
+                                await interaction.edit_original_response(
+                                    embeds=[embed, notice], view=self,
+                                )
+                                log.info(
+                                    "Chat report for %s by %s: destination changed before Confirm; asked again",
+                                    _repo_name, _user.id,
+                                )
+                                return
+                    except Exception as e:
+                        log.error(f"Failed to check the report destination: {e}", exc_info=True)
+                        await interaction.followup.send(
+                            "❌ Couldn't check where this report goes, so nothing was filed. "
+                            "Please try again.", ephemeral=True)
+                        # Nothing was saved: leave the preview usable, so
+                        # Confirm can be pressed again (or it times out).
+                        for item in self.children:
+                            item.disabled = False  # type: ignore
+                        try:
+                            await interaction.edit_original_response(view=self)
+                        except Exception:
+                            log.warning("Could not re-enable the report preview buttons", exc_info=True)
+                        return
+                    confirmed_destination = self.destination
 
                     # Create the report
                     try:
@@ -3938,9 +4109,25 @@ class BBSBot(commands.Bot):
                                 _guild.id, _repo_name, row=_repo_config,
                             )
                             fileable = _report_target_fileable(confirm_target)
+                            late_destination = full_report_destination(confirm_target)
+                            if late_destination is not None and late_destination != confirmed_destination:
+                                # Moved again in the moments since the check
+                                # above: never file where the requester did
+                                # not agree to (#18). The report is saved.
+                                fileable = False
+                                chat_note = (
+                                    "⚠️ The project's report destination changed again while this "
+                                    "report was being saved, so no GitHub issue was filed. The "
+                                    "report itself is saved; a server admin can follow it up."
+                                )
+                                log.warning(
+                                    "Chat report #%s for %s: destination changed during filing; not filed on GitHub",
+                                    report_id, _repo_name,
+                                )
                             if fileable:
                                 filing, target_public, chat_note, show_link = await _self._file_chat_report_issue(
                                     target=confirm_target,
+                                    confirmed_destination=confirmed_destination,
                                     guild=_guild,
                                     user=_user,
                                     report_id=report_id,
@@ -5726,10 +5913,16 @@ class BBSBot(commands.Bot):
                 if comment_val and await self.storage.add_report_comment(
                     rid, interaction.user.id, comment_val[:500],
                 ) is None:
+                    # Give the typed comment back so it need not be retyped (#33).
                     await interaction.followup.send(
-                        f"Report #{rid} is no longer available, so your support and comment "
-                        "were not added. Please run `/report project` again.",
+                        _sanitize(
+                            f"Report #{rid} is no longer available, so your support and comment "
+                            "were not added. Please run `/report project` again.\n"
+                            "Your comment, to copy:\n"
+                            + _quoted_for_copy(comment_val[:500])
+                        ),
                         ephemeral=True,
+                        allowed_mentions=discord.AllowedMentions.none(),
                     )
                     return
                 if not await self.storage.add_report_support(rid, interaction.user.id):
@@ -14831,11 +15024,13 @@ class BBSBot(commands.Bot):
                     note = (" Every member who holds the role can query it through the bot, "
                             "for as long as they hold it. The bot answers in the channel "
                             "where it is asked, so everyone who can read that channel sees "
-                            "the answer, with or without the role.")
+                            "the answer, with or without the role. Anyone who can assign "
+                            "this role in Discord can give the access to another member.")
                 else:
                     principal_key = channel_key(channel.id)
                     note = (" Anyone who can post in that channel or its threads can query "
-                            "the repository through the bot, and the answers stay visible there.")
+                            "the repository through the bot, and the answers stay visible there. "
+                            "Anyone who can change who posts in that channel can extend the access.")
             mention = _sanitize(targets[0].mention)
 
             user_id = principal_key
@@ -18690,6 +18885,11 @@ class BBSBot(commands.Bot):
             ]
             if missing:
                 lines.append(f"⚠ **Missing permissions:** {', '.join(missing)}")
+            waiting = await self.storage.count_unreported_spam_incidents(interaction.guild_id)
+            if waiting:
+                lines.append(
+                    f"⚠ **Unreviewed incidents:** {waiting} happened with no usable alert channel. "
+                    f"Run `/antispam channel` to post them for review.")
             await interaction.response.send_message("\n".join(lines), ephemeral=True)
 
         @antispam_group.command(name="enabled", description="Enable/disable anti-spam here")
@@ -18710,7 +18910,26 @@ class BBSBot(commands.Bot):
                 await interaction.response.send_message("Moderators only.", ephemeral=True)
                 return
             await self.storage.set_setting(interaction.guild_id, "anti_spam_alert_channel", str(channel.id))
-            await interaction.response.send_message(f"Alert channel set to {channel.mention}.", ephemeral=True)
+            waiting = await self.storage.count_unreported_spam_incidents(interaction.guild_id)
+            if not waiting:
+                await interaction.response.send_message(
+                    f"Alert channel set to {channel.mention}.", ephemeral=True)
+                return
+            # Incidents from before a usable channel existed have no review
+            # message; post them now so they can be banned or dismissed.
+            await interaction.response.defer(ephemeral=True)
+            posted, remaining = await self._post_unreported_spam_incidents(interaction.guild, channel)
+            msg = f"Alert channel set to {channel.mention}."
+            if posted:
+                msg += (f" Posted {posted} earlier spam incident(s) there that had no alert "
+                        f"channel when they happened.")
+            if remaining and posted:
+                msg += f" {remaining} more are waiting; run this command again to post them."
+            elif remaining:
+                msg += (f" {remaining} earlier spam incident(s) are waiting for review, but I could "
+                        f"not post there. Check that I can send messages and embeds in that "
+                        f"channel, then run this command again.")
+            await interaction.followup.send(msg, ephemeral=True)
 
         _add_help("antispam status", "Show anti-spam status for this server",
                   "Displays whether anti-spam is enabled, the alert channel, the trigger "
@@ -18721,7 +18940,9 @@ class BBSBot(commands.Bot):
                   usages=["/antispam enabled state:on", "/antispam enabled state:off"],
                   category="Moderation", requires_moderator=True, ephemeral=True)
         _add_help("antispam channel", "Set the anti-spam alert channel",
-                  "Sets the channel where ban proposals are posted when a spam burst is detected.",
+                  "Sets the channel where ban proposals are posted when a spam burst is detected. "
+                  "Spam incidents that happened while no usable alert channel was set are posted "
+                  "there too (up to 10 per run), so they can be banned or dismissed.",
                   usages=["/antispam channel channel:#mod-alerts"],
                   category="Moderation", requires_moderator=True, ephemeral=True)
 
@@ -20988,6 +21209,7 @@ class BBSBot(commands.Bot):
         has_attachment: bool,
         private_issue_kwargs: dict,
         target: ReportTarget | None = None,
+        confirmed_destination: str | None = None,
     ) -> tuple[FilingResult | None, bool, str | None, bool]:
         """File the GitHub issue for a report from the AI chat tool.
 
@@ -21002,6 +21224,27 @@ class BBSBot(commands.Bot):
         # it) and again just before filing.
         if target is None:
             target = await self._report_target(guild.id, repo_config[1], row=repo_config)
+        resolve = self._report_target_resolver(
+            guild.id, repo_config[1], started_repo=repo_config[2],
+        )
+        if confirmed_destination is not None:
+            # The requester agreed to one destination at Confirm (#18). The
+            # final read, under the report target lock, treats any other
+            # destination as no target: the report stays saved and nothing
+            # is filed on GitHub.
+            read_target = resolve
+
+            async def resolve() -> ReportTarget | None:
+                current = await read_target()
+                destination = full_report_destination(current)
+                if destination is not None and destination != confirmed_destination:
+                    log.warning(
+                        "Chat report #%s for %s: destination changed after Confirm; "
+                        "not filed on GitHub", report_id, repo_config[1],
+                    )
+                    return None
+                return current
+
         filing, note, show_link = await self._decide_and_file_report(
             None,
             target=target,
@@ -21013,9 +21256,7 @@ class BBSBot(commands.Bot):
             reporter_choice=None,
             has_attachment=has_attachment,
             private_issue_kwargs=private_issue_kwargs,
-            resolve=self._report_target_resolver(
-                guild.id, repo_config[1], started_repo=repo_config[2],
-            ),
+            resolve=resolve,
             guild_id=guild.id,
             user_id=user.id,
         )

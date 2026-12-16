@@ -680,7 +680,7 @@ Async SQLite persistence layer (aiosqlite) — a single `Storage` class exposing
 | `bind_board` / `list_boards` / `unbind_board` | 3361 / 3370 / 3375 | Board channel bindings |
 | `record_private_channel` / `list_private_channels` / `get_all_private_channel_ids` / `count_private_channels` / `is_owner` / `get_private_owner` | 3385 / 3394 / 3402 / 3412 / 3421 / 3703 | Private-channel ownership records |
 | `set_setting` / `get_setting` | 3430 / 3439 | Per-guild settings KV |
-| `create_spam_incident` / `set_spam_incident_alert_message` / `get_spam_incident` / `resolve_spam_incident` / `get_pending_spam_incidents` | 3449 / 3473 / 3503 / 3515 / 3523 | Anti-spam incident tracking (`_row_to_incident` helper at 3483) |
+| `create_spam_incident` / `set_spam_incident_alert_message` / `get_spam_incident` / `resolve_spam_incident` / `get_pending_spam_incidents` | 3449 / 3473 / 3503 / 3515 / 3523 | Anti-spam incident tracking (`_row_to_incident` helper at 3483); `get_unreported_spam_incidents` / `count_unreported_spam_incidents` list one guild's pending incidents with no review message, posted by `BBSBot._post_unreported_spam_incidents` from `/antispam channel` |
 | `exclude_channel` / `include_channel` / `is_channel_excluded` / `list_excluded_channels` | 3536 / 3549 / 3573 / 3582 | Bot channel exclusion list |
 | `grant_key` / `revoke_key` / `list_keys` / `has_key` / `use_key` | 3591 / 3600 / 3608 / 3637 / 3660* | Capability keys with uses/expiry (`use_key` at 3662; validity check `_is_key_valid_row` at 3627) |
 | `set_channel_requirement` / `get_channel_requirement` / `remove_channel_requirement` / `check_channel_access` | 3821 / 3831 / 3841 / 3847 | Key-gated channel access |

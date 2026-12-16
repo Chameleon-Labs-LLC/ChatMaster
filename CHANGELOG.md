@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.26.11] - 2026-12-16
+
+- A spam burst caught while no usable anti-spam alert channel was set could never be reviewed: the accounts stayed timed out with no Ban or Dismiss buttons anywhere (ops #146). `/antispam channel` now posts a server's earlier unreviewed incidents to the channel it sets, up to 10 per run, with the usual buttons, and says how many it posted and how many are still waiting. `/antispam status` shows the number waiting. (Moderator commands.)
+- An AI chat report whose project was moved to another repository while its preview was open is no longer filed there on the first Confirm (#18). The bot says the destination changed, files nothing, and asks again; a second Confirm files it to the new destination, and Cancel drops it. The new repository is not named, since it may be a private one. If the destination moves again in the moments between that check and the filing, the report is saved and no GitHub issue is filed.
+- The preview of an uploaded ODT or DOCX that cannot be read no longer tells the model to "read full file", which fails the same way (ops #136). It now says the file cannot be read, gives the reason when the file was refused (a part declares a DTD, or is over the size cap), and asks for a different copy: re-saved, or exported as PDF or plain text.
+- A blank or whitespace-only `anti_spam.alert_channel_id` or `discord.help_moderator_role_id` in `config.yaml` no longer stops the bot at startup, and a quoted `"0"` role id now means "none" like `0` does (ops #147).
+- `/report project`: when the report picked was removed before the comment was sent, the reply now gives the typed comment back, quoted, so it can be copied instead of retyped (#33).
+
+- `/repo access` now says, when it grants a role or a channel, that anyone who can assign that role or change who posts in that channel can extend the access. The guide says the same. A failed Discord member lookup during a repository request is now logged; it still refuses role and channel grants for that request.
+
+- A chat report is never filed to a destination set after Confirm was pressed: the destination agreed at Confirm is checked again at the final read before filing, and a different one files nothing (the report stays saved). An anti-spam alert that is being sent is no longer picked up by `/antispam channel` as unreviewed, which could post it twice.
+
+- Anti-spam review messages: text from a spammer's message can no longer break out of a link label and point the link somewhere else. A backfilled incident says when it was caught.
+
+- An anti-spam incident reviewed after its timeout has ended (one posted late by `/antispam channel`) no longer touches newer state: **Dismiss** closes the record without lifting whatever timeout the account has now, and **Ban all** bans without deleting message history. A chat report preview that had no GitHub destination asks again at Confirm when one has appeared, and a failed destination check leaves the preview's buttons usable.
+
 ## [0.26.10] - 2026-12-16
 
 - `/repo index` now says who can use a private repository, under "Who can use it". A bot administrator who indexes one gets `full` access at once; before, even the administrator who indexed it was refused until they ran `/repo access` for themselves (ops #140, first part). A grant the administrator already has is never replaced. A moderator who is not a bot administrator gets no access and is told a bot administrator must grant it. The grant follows the same rules as `/repo access`: it is tied to the confirmed GitHub repository and to that server's copy only.

@@ -4535,6 +4535,32 @@ class Storage:
                 rows = await cur.fetchall()
                 return [self._row_to_incident(r) for r in rows]
 
+    async def get_unreported_spam_incidents(self, guild_id: int, limit: int = 10) -> list[dict]:
+        """One guild's pending incidents that never got a review message
+        (no alert channel was usable when they happened), oldest first."""
+        async with self.get_connection() as db:
+            async with db.execute(
+                "SELECT id, guild_id, fingerprint, trigger_type, account_ids, "
+                "sample_content, channels_hit, deleted_message_count, other_messages, "
+                "timeout_expires_at, alert_channel_id, alert_message_id, status, "
+                "resolved_by, resolved_at, created_at FROM spam_incidents "
+                "WHERE guild_id=? AND status='pending' AND alert_message_id IS NULL "
+                "ORDER BY id LIMIT ?",
+                (str(guild_id), int(limit)),
+            ) as cur:
+                rows = await cur.fetchall()
+                return [self._row_to_incident(r) for r in rows]
+
+    async def count_unreported_spam_incidents(self, guild_id: int) -> int:
+        async with self.get_connection() as db:
+            async with db.execute(
+                "SELECT COUNT(*) FROM spam_incidents "
+                "WHERE guild_id=? AND status='pending' AND alert_message_id IS NULL",
+                (str(guild_id),),
+            ) as cur:
+                row = await cur.fetchone()
+                return int(row[0]) if row else 0
+
     # Excluded channels API (bot ignores messages in these channels)
     async def exclude_channel(self, guild_id: int, channel_id: int):
         """Add a channel to the exclusion list for a guild."""

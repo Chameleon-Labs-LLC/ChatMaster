@@ -42,3 +42,44 @@ def test_anti_spam_overrides(tmp_path):
     assert cfg.anti_spam.cross_channel_min_channels == 4
     assert cfg.anti_spam.alert_channel_id == 999
     assert cfg.anti_spam.trusted_bot_ids == [111, 222]
+
+
+import pytest
+
+
+@pytest.mark.parametrize("raw,expected_channel,expected_role", [
+    ('""', 0, None),
+    ('" "', 0, None),
+    ("0", 0, None),
+    ('"0"', 0, None),
+    ("null", 0, None),
+    ('" 123 "', 123, 123),
+    ("456", 456, 456),
+])
+def test_blank_and_zero_ids_mean_none(tmp_path, raw, expected_channel, expected_role):
+    """Ops #147: a whitespace-only id used to stop startup, and a quoted "0"
+    role id became 0 instead of None."""
+    cfg_file = tmp_path / "config.yaml"
+    cfg_file.write_text(
+        f"discord:\n  token: x\n  guild_id: 1\n  help_moderator_role_id: {raw}\n"
+        "app:\n  theme: {font_mono: a, base_bg: b, base_fg: c, accent1: d, accent2: e}\n"
+        "llm: {}\n"
+        f"anti_spam:\n  alert_channel_id: {raw}\n",
+        encoding="utf-8",
+    )
+    cfg = AppConfig.load(str(cfg_file))
+    assert cfg.anti_spam.alert_channel_id == expected_channel
+    assert cfg.discord.help_moderator_role_id == expected_role
+
+
+def test_a_non_numeric_id_still_fails_loudly(tmp_path):
+    cfg_file = tmp_path / "config.yaml"
+    cfg_file.write_text(
+        "discord:\n  token: x\n  guild_id: 1\n"
+        "app:\n  theme: {font_mono: a, base_bg: b, base_fg: c, accent1: d, accent2: e}\n"
+        "llm: {}\n"
+        "anti_spam:\n  alert_channel_id: mod-alerts\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError):
+        AppConfig.load(str(cfg_file))
