@@ -1398,60 +1398,65 @@ class BBSBot(commands.Bot):
                 "deleted_count": len(burst_ids),
             }
 
-        incident_id = await self.storage.create_spam_incident(
-            guild_id=guild.id,
-            fingerprint=detection.fingerprint,
-            trigger_type=detection.trigger_type,
-            account_ids=list(detection.accounts.keys()),
-            sample_content=_sanitize(detection.fingerprint[:300]),
-            channels_hit=list(channels_hit_all),
-            deleted_message_count=deleted_total,
-            other_messages={str(k): v for k, v in other_messages.items()},
-            timeout_expires_at=expires.isoformat().replace("+00:00", "Z"),
-            alert_channel_id=alert_channel_id,
-        )
+        # Held from the insert until the alert message id is stored, so
+        # /antispam channel (which takes the same lock) cannot pick this
+        # incident up as unreported while its alert is being sent. A send
+        # that fails leaves the incident unreported, for the backfill.
+        async with self._spam_backfill_lock(guild.id):
+            incident_id = await self.storage.create_spam_incident(
+                guild_id=guild.id,
+                fingerprint=detection.fingerprint,
+                trigger_type=detection.trigger_type,
+                account_ids=list(detection.accounts.keys()),
+                sample_content=_sanitize(detection.fingerprint[:300]),
+                channels_hit=list(channels_hit_all),
+                deleted_message_count=deleted_total,
+                other_messages={str(k): v for k, v in other_messages.items()},
+                timeout_expires_at=expires.isoformat().replace("+00:00", "Z"),
+                alert_channel_id=alert_channel_id,
+            )
 
-        trigger_summary = build_trigger_summary(
-            detection.trigger_type, len(channels_hit_all), deleted_total,
-            asp.cross_channel_window_seconds, asp.window_seconds,
-        )
-        sample_caption = ("↑ Forwarded sample of the deleted content shown above."
-                          if forwarded_ok else "")
-        payload = build_proposal_payload(
-            detection, account_meta,
-            {k: v for k, v in other_messages.items()},
-            timeout_expires_at=expires, sanitize=_sanitize,
-            trigger_summary=trigger_summary, sample_caption=sample_caption,
-        )
-        footer = payload["footer"]
-        body = "\n".join(payload["lines"])
-        max_body = 4096 - len(footer) - 2  # Discord embed description limit is 4096
-        embed = discord.Embed(
-            title=payload["title"],
-            description=body[:max_body] + "\n\n" + footer,
-            color=discord.Color.red(),
-        )
+            trigger_summary = build_trigger_summary(
+                detection.trigger_type, len(channels_hit_all), deleted_total,
+                asp.cross_channel_window_seconds, asp.window_seconds,
+            )
+            sample_caption = ("↑ Forwarded sample of the deleted content shown above."
+                              if forwarded_ok else "")
+            payload = build_proposal_payload(
+                detection, account_meta,
+                {k: v for k, v in other_messages.items()},
+                timeout_expires_at=expires, sanitize=_sanitize,
+                trigger_summary=trigger_summary, sample_caption=sample_caption,
+            )
+            footer = payload["footer"]
+            body = "\n".join(payload["lines"])
+            max_body = 4096 - len(footer) - 2  # Discord embed description limit is 4096
+            embed = discord.Embed(
+                title=payload["title"],
+                description=body[:max_body] + "\n\n" + footer,
+                color=discord.Color.red(),
+            )
 
-        if alert_channel is None:
-            if not alert_channel_id:
-                log.warning(
-                    "anti-spam: no alert channel configured for guild %s; incident %s not reported "
-                    "(set one with /antispam channel)", guild.id, incident_id)
-            else:
-                log.error("anti-spam: alert channel %s not found; incident %s", alert_channel_id, incident_id)
-            # No proposal is posted, so its Ban/Dismiss buttons can never
-            # clear the detector. Clear it here, or the same accounts and
-            # content are never detected again. Drop the handled burst from
-            # the buffer first, so only fresh messages can trip it again.
-            for uid, matched in detection.accounts.items():
-                self._spam_buffer.discard(guild.id, uid, {r.message_id for r in matched})
-                self._spam_detector.clear(guild.id, uid, detection.fingerprint)
-            return
-        view = SpamBanProposalView(self, incident_id)
-        sent = await alert_channel.send(embed=embed, view=view)
-        await self.storage.set_spam_incident_alert_message(incident_id, alert_channel_id, sent.id)
-        log.info("anti-spam: incident %s — %s, %d account(s), %d msg(s) deleted, sample forwarded=%s",
-                 incident_id, detection.trigger_type, len(detection.accounts), deleted_total, forwarded_ok)
+            if alert_channel is None:
+                if not alert_channel_id:
+                    log.warning(
+                        "anti-spam: no alert channel configured for guild %s; incident %s not reported "
+                        "(set one with /antispam channel)", guild.id, incident_id)
+                else:
+                    log.error("anti-spam: alert channel %s not found; incident %s", alert_channel_id, incident_id)
+                # No proposal is posted, so its Ban/Dismiss buttons can never
+                # clear the detector. Clear it here, or the same accounts and
+                # content are never detected again. Drop the handled burst from
+                # the buffer first, so only fresh messages can trip it again.
+                for uid, matched in detection.accounts.items():
+                    self._spam_buffer.discard(guild.id, uid, {r.message_id for r in matched})
+                    self._spam_detector.clear(guild.id, uid, detection.fingerprint)
+                return
+            view = SpamBanProposalView(self, incident_id)
+            sent = await alert_channel.send(embed=embed, view=view)
+            await self.storage.set_spam_incident_alert_message(incident_id, alert_channel_id, sent.id)
+            log.info("anti-spam: incident %s — %s, %d account(s), %d msg(s) deleted, sample forwarded=%s",
+                     incident_id, detection.trigger_type, len(detection.accounts), deleted_total, forwarded_ok)
 
     def _spam_discord_ts(self, dt) -> str:
         from app.time_utils import to_discord_timestamp
@@ -1479,6 +1484,14 @@ class BBSBot(commands.Bot):
             log.exception("anti-spam: failed to fetch channel %s", channel_id)
             return None
 
+    def _spam_backfill_lock(self, guild_id: int) -> asyncio.Lock:
+        """The per-guild lock shared by the live alert send and the backfill,
+        so one incident never gets two review messages."""
+        locks = getattr(self, "_spam_backfill_locks", None)
+        if locks is None:
+            locks = self._spam_backfill_locks = {}
+        return locks.setdefault(guild_id, asyncio.Lock())
+
     async def _post_unreported_spam_incidents(self, guild, channel, limit: int = 10) -> tuple[int, int]:
         """Post this guild's pending incidents that never got a review message
         to `channel`, with the Ban/Dismiss buttons (ChatMaster-ops issue 146).
@@ -1486,7 +1499,7 @@ class BBSBot(commands.Bot):
         rest stay waiting for the next try."""
         from datetime import datetime
         from app.anti_spam import build_backfill_payload
-        lock = self._spam_backfill_locks.setdefault(guild.id, asyncio.Lock())
+        lock = self._spam_backfill_lock(guild.id)
         posted = 0
         async with lock:
             incidents = await self.storage.get_unreported_spam_incidents(guild.id, limit=limit)
@@ -4068,6 +4081,7 @@ class BBSBot(commands.Bot):
                             if fileable:
                                 filing, target_public, chat_note, show_link = await _self._file_chat_report_issue(
                                     target=confirm_target,
+                                    confirmed_destination=confirmed_destination,
                                     guild=_guild,
                                     user=_user,
                                     report_id=report_id,
@@ -21149,6 +21163,7 @@ class BBSBot(commands.Bot):
         has_attachment: bool,
         private_issue_kwargs: dict,
         target: ReportTarget | None = None,
+        confirmed_destination: str | None = None,
     ) -> tuple[FilingResult | None, bool, str | None, bool]:
         """File the GitHub issue for a report from the AI chat tool.
 
@@ -21163,6 +21178,27 @@ class BBSBot(commands.Bot):
         # it) and again just before filing.
         if target is None:
             target = await self._report_target(guild.id, repo_config[1], row=repo_config)
+        resolve = self._report_target_resolver(
+            guild.id, repo_config[1], started_repo=repo_config[2],
+        )
+        if confirmed_destination is not None:
+            # The requester agreed to one destination at Confirm (#18). The
+            # final read, under the report target lock, treats any other
+            # destination as no target: the report stays saved and nothing
+            # is filed on GitHub.
+            read_target = resolve
+
+            async def resolve() -> ReportTarget | None:
+                current = await read_target()
+                destination = full_report_destination(current)
+                if destination is not None and destination != confirmed_destination:
+                    log.warning(
+                        "Chat report #%s for %s: destination changed after Confirm; "
+                        "not filed on GitHub", report_id, repo_config[1],
+                    )
+                    return None
+                return current
+
         filing, note, show_link = await self._decide_and_file_report(
             None,
             target=target,
@@ -21174,9 +21210,7 @@ class BBSBot(commands.Bot):
             reporter_choice=None,
             has_attachment=has_attachment,
             private_issue_kwargs=private_issue_kwargs,
-            resolve=self._report_target_resolver(
-                guild.id, repo_config[1], started_repo=repo_config[2],
-            ),
+            resolve=resolve,
             guild_id=guild.id,
             user_id=user.id,
         )

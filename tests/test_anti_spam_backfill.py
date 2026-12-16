@@ -45,7 +45,11 @@ class _Channel:
 
 
 def _bot(storage):
-    return SimpleNamespace(storage=storage, _spam_backfill_locks={})
+    from app.discord_client import BBSBot
+
+    bot = SimpleNamespace(storage=storage, _spam_backfill_locks={})
+    bot._spam_backfill_lock = lambda guild_id: BBSBot._spam_backfill_lock(bot, guild_id)
+    return bot
 
 
 async def _post(storage, channel, guild_id=1, limit=10):
@@ -137,3 +141,18 @@ def test_payload_is_built_from_the_stored_row_only():
     assert "…and 2 more" in text
     assert "`buy 'now'`" in text  # backticks cannot break out of the code span
     assert "\ud83d" not in text
+
+
+def test_live_alert_and_backfill_share_one_lock_per_guild():
+    """The live alert send holds the lock the backfill takes, so an incident
+    whose alert is being sent is not posted a second time."""
+    import inspect
+
+    from app.discord_client import BBSBot
+
+    bot = BBSBot.__new__(BBSBot)
+    assert bot._spam_backfill_lock(1) is bot._spam_backfill_lock(1)
+    assert bot._spam_backfill_lock(1) is not bot._spam_backfill_lock(2)
+    live = inspect.getsource(BBSBot._handle_spam_detection)
+    held = live.index("self._spam_backfill_lock(guild.id)")
+    assert held < live.index("create_spam_incident") < live.index("set_spam_incident_alert_message")

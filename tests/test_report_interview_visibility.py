@@ -1195,6 +1195,34 @@ async def test_chat_confirm_asks_again_when_the_destination_changed(env):
     assert interaction.edit_original_response.await_count == 1
 
 
+async def test_chat_confirm_never_files_to_a_destination_set_after_confirm(env, monkeypatch):
+    """The destination agreed at Confirm is enforced at the final read under
+    the report target lock: a move after the last check files nothing."""
+    await add_target(env.store, public=True)
+    real = env.bot._report_target_resolver
+
+    def moving_resolver(*args, **kwargs):
+        read = real(*args, **kwargs)
+
+        async def resolve():
+            await env.store.update_report_repo(
+                GUILD, PROJECT, repo=LEGACY_REPO, public=False, clear_private_repo=True,
+            )
+            return await read()
+
+        return resolve
+
+    monkeypatch.setattr(env.bot, "_report_target_resolver", moving_resolver)
+
+    async def nothing():
+        return None
+
+    interaction = await chat_confirmed_after(env, nothing)
+    assert env.issue_calls == [] and env.session.posts == []
+    assert "posted to GitHub" in reply(interaction)
+    assert await report_rows(env.store) == [(1, None, "private", "target_changed")]
+
+
 async def test_chat_confirm_does_not_ask_again_when_the_destination_is_the_same(env):
     await add_target(env.store, public=True)
 
