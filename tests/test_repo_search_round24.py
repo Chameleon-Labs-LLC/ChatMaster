@@ -483,3 +483,17 @@ class TestOriginCheckEnv:
         # with the same global config in the bot's own environment.
         monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(gitconfig))
         assert await RepoSearchManager(MagicMock())._verify_clone_origin(repo, OWNER, NAME)
+
+
+@pytest.mark.skipif(shutil.which("rg") is None, reason="needs ripgrep")
+async def test_query_that_is_not_a_regex_is_searched_as_plain_text(tmp_path):
+    """A query such as "def check_access(" is no regular expression (an
+    unclosed group): it is searched again as plain text instead of failing."""
+    (tmp_path / "a.py").write_text("def check_access(user):\n    return True\n")
+    mgr = rs.RepoSearchManager(MagicMock())
+    out = await mgr._search_checkout(tmp_path, OWNER, NAME, "def check_access(", "*", 5, 0)
+    assert [r.file_path for r in out.results] == ["a.py"]
+    assert out.notes[0] == rs.RG_LITERAL_RETRY_NOTE
+    # A valid regular expression is still run as one, with no note.
+    out = await mgr._search_checkout(tmp_path, OWNER, NAME, r"check_\w+\(", "*", 5, 0)
+    assert [r.file_path for r in out.results] == ["a.py"] and rs.RG_LITERAL_RETRY_NOTE not in out.notes

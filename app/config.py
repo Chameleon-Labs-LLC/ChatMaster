@@ -12,8 +12,8 @@ from app.model_registry import resolve
 def _optional_id(value: Any) -> int:
     """A Discord id from config, or 0 for none. Unset, null, 0, "0", "" and a
     whitespace-only string all mean none; a string is stripped first, so a
-    blank value cannot stop startup (ops #147). Anything else that is not a
-    whole number still raises, naming the value."""
+    blank value cannot stop startup (ops #147). Text that is not a whole
+    number still raises, naming the value."""
     if value is None or isinstance(value, bool):
         return 0
     if isinstance(value, str):
@@ -479,7 +479,7 @@ class AppConfig:
         if cl and cl.get("database_url"):
             chameleon_labs = ChameleonLabsSettings(
                 database_url=os.environ.get("CHAMELEON_DATABASE_URL", cl.get("database_url")),
-                customer_channel_id=int(cl.get("customer_channel_id", 0)),
+                customer_channel_id=_optional_id(cl.get("customer_channel_id")),
                 customer_key=str(cl.get("customer_key", "customer")),
                 registration_url=str(cl.get("registration_url", "https://chameleonlabs.ai/auth/signin")),
                 help_docs_url=str(cl.get("help_docs_url", "https://docs.chameleonlabs.ai")),
@@ -525,7 +525,7 @@ class AppConfig:
         if ra and ra.get("enabled", False):
             report_automation = ReportAutomationSettings(
                 enabled=True,
-                relay_channel_id=int(ra.get("relay_channel_id", 0)),
+                relay_channel_id=_optional_id(ra.get("relay_channel_id")),
                 relay_thread_id=int(ra["relay_thread_id"]) if ra.get("relay_thread_id") not in (None, "", 0) else None,
                 hermes_user_id=int(ra["hermes_user_id"]) if ra.get("hermes_user_id") not in (None, "", 0) else None,
                 timezone=str(ra.get("timezone", "America/Chicago")),
@@ -620,14 +620,14 @@ class AppConfig:
         return AppConfig(
             discord=DiscordSettings(
                 token=os.environ.get("DISCORD_TOKEN", d.get("token", "")),
-                guild_id=int(d.get("guild_id", 0)),
+                guild_id=_optional_id(d.get("guild_id")),
                 presence_role_filter=[int(x) for x in d.get("presence_role_filter", [])],
                 board_channel_ids=[int(x) for x in d.get("board_channel_ids", [])],
-                access_role_id=int(d.get("access_role_id", 0)),
+                access_role_id=_optional_id(d.get("access_role_id")),
                 chatting_role_id=int(d["chatting_role_id"]) if d.get("chatting_role_id") is not None else None,
                 help_moderator_role_id=help_moderator_role_id,
-                private_category_id=int(d.get("private_category_id", 0)),
-                welcome_channel_id=int(d.get("welcome_channel_id", 0)),
+                private_category_id=_optional_id(d.get("private_category_id")),
+                welcome_channel_id=_optional_id(d.get("welcome_channel_id")),
                 command_scope=str(d.get("command_scope", "guild")),
                 ansi_key_name=str(d.get("ansi_key_name", "ansi")),
                 bot_command_bridge=BotCommandBridgeSettings(
