@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.26.9] - 2026-12-16
+
+- The bot now understands the acronym of every indexed repository: "IAI" means ImageAI, "CM" means ChatMaster, "SB" means synth-blaster (ops #138). The acronym comes from the repository's name (its initials), so a newly indexed repository gets one without setup. It is shown to the model next to the repository, and a message that writes it in capitals is treated as a question about that repository's code. An acronym shared by two repositories in a server, or equal to an ordinary word such as "OK" or "IT", is not used. Only the repositories of the current server that the requester may use are considered.
+
 ## [0.26.8] - 2026-12-16
 
 - `/repo index` now extracts symbols from C, C++ and assembly files, and indexes `.mjs`, `.cjs`, `.mts`, `.cts`, `.cc`, `.cxx`, `.hh`, `.hxx`, `.asm`, `.s`, `.inc`, `.nasm` and `.masm` files, which it used to skip. A DOS-era C repository had reported 13 symbols, all from its one `.js` file (ops #152). C and C++ give functions (including K&R definitions and `far`/`interrupt` qualifiers), structs, unions, enums, typedefs, classes with their methods, `#define` macros that have a value, and prototypes in header files. Assembly gives `PROC` blocks, top-level labels, macros, `EQU` constants and `STRUC` blocks. The symbol list tool accepts a new `macro` type. A repository indexed before this version needs `/repo index` with `rebuild:True` to pick up the new symbols.
