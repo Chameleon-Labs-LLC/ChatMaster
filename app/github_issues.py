@@ -15,6 +15,7 @@ import re
 import aiohttp
 import logging
 from typing import Literal, Optional
+from urllib.parse import urlsplit
 
 logger = logging.getLogger(__name__)
 
@@ -186,6 +187,21 @@ def with_skip_agent_marker(body: str) -> str:
     return body + f"\n{SKIP_AGENT_MARKER}\n"
 
 
+def _usable_link(value) -> str | None:
+    """Return ``value`` stripped when it is an http(s) URL with a host, else None."""
+    if not isinstance(value, str):
+        return None
+    link = value.strip()
+    try:
+        parts = urlsplit(link)
+        host = parts.hostname
+    except ValueError:
+        return None
+    if parts.scheme not in ("http", "https") or not host:
+        return None
+    return link
+
+
 class GitHubIssueClient:
     """Async client for creating GitHub issues."""
 
@@ -203,8 +219,10 @@ class GitHubIssueClient:
         self.api_base = "https://api.github.com"
         # Outcome of the last create_issue call: "not_sent", "created",
         # "rejected" (GitHub answered 4xx, so no issue exists) or "uncertain"
-        # (network error, 5xx, or an unreadable 201 body: the issue may exist)
-        # or "timeout" (no answer within GITHUB_REQUEST_TIMEOUT_S: it may exist).
+        # (network error or 5xx: the issue may exist), "timeout" (no answer
+        # within GITHUB_REQUEST_TIMEOUT_S: it may exist) or "created_no_link"
+        # (GitHub answered 201, so the issue exists, but its body with the
+        # link could not be read).
         self.last_create_outcome = "not_sent"
 
     @property
@@ -299,12 +317,24 @@ class GitHubIssueClient:
             ) as session:
                 async with session.post(url, json=payload, headers=headers) as resp:
                     if resp.status == 201:
+                        # The issue exists from here, whatever happens to the
+                        # body that carries its link.
+                        self.last_create_outcome = "created_no_link"
                         data = await resp.json()
                         issue_url = data.get("html_url")
                         issue_number = data.get("number")
+                        # Only an http(s) link with a host counts: anything
+                        # else (missing, blank, not a string, no host) is
+                        # "created, no link".
+                        issue_url = _usable_link(issue_url)
                         logger.info(f"Created GitHub issue #{issue_number}: {issue_url}")
                         if issue_url:
                             self.last_create_outcome = "created"
+                        else:
+                            logger.error(
+                                "GitHub created an issue in %s, but its answer held no link",
+                                self.repo,
+                            )
                         return issue_url
                     else:
                         if 400 <= resp.status < 500:
@@ -319,6 +349,13 @@ class GitHubIssueClient:
                 # GitHub already answered 4xx; only its error body timed out.
                 logger.error("GitHub rejected the issue in %s (its error body timed out)", self.repo)
                 return None
+            if self.last_create_outcome == "created_no_link":
+                # GitHub already answered 201; only the body with the link timed out.
+                logger.error(
+                    "GitHub created an issue in %s, but its answer with the link timed out",
+                    self.repo,
+                )
+                return None
             self.last_create_outcome = "timeout"
             logger.error(
                 "Creating a GitHub issue in %s got no answer within %.0f seconds; "
@@ -326,7 +363,13 @@ class GitHubIssueClient:
             )
             return None
         except Exception as e:
-            logger.error(f"Error creating GitHub issue: {e}")
+            if self.last_create_outcome == "created_no_link":
+                logger.error(
+                    "GitHub created an issue in %s, but its answer with the link "
+                    "could not be read: %s", self.repo, e,
+                )
+            else:
+                logger.error(f"Error creating GitHub issue: {e}")
             return None
 
     async def add_comment(self, issue_number: int, comment: str) -> bool:

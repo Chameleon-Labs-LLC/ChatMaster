@@ -253,6 +253,19 @@ def contest_choice_label(contest_id: int, title: str) -> str:
     return f"{shown}{suffix}"
 
 
+# GitHub answered 201 (the issue exists) but the answer's body, which holds
+# the link, could not be read.
+_ISSUE_CREATED_LINK_UNKNOWN_NOTE = (
+    "was saved here and the issue was created on GitHub, but GitHub's reply with its "
+    "link could not be read; please do not submit it again."
+)
+
+
+def _filing_created_without_link(progress: dict) -> bool:
+    """Whether GitHub confirmed the issue of a filing that ended without a URL."""
+    return bool(progress.get("sending")) and progress.get("outcome") == "created_no_link"
+
+
 def _filing_may_have_posted(progress: dict) -> bool:
     """Whether GitHub may hold the issue of a filing that ended without a
     URL: its POST was sent and GitHub did not say it created nothing."""
@@ -5603,9 +5616,30 @@ class BBSBot(commands.Bot):
                 )
             else:
                 # Support existing and add optional comment
-                await self.storage.add_report_support(rid, interaction.user.id)
-                if comment_val:
-                    await self.storage.add_report_comment(rid, interaction.user.id, comment_val[:500])
+                # Either write is refused when the picked report is gone, and
+                # nothing that was not stored is confirmed. A stored comment
+                # or support keeps the row from a failed submit's clean-up.
+                if comment_val and await self.storage.add_report_comment(
+                    rid, interaction.user.id, comment_val[:500],
+                ) is None:
+                    await interaction.followup.send(
+                        f"Report #{rid} is no longer available, so your support and comment "
+                        "were not added. Please run `/report project` again.",
+                        ephemeral=True,
+                    )
+                    return
+                if not await self.storage.add_report_support(rid, interaction.user.id):
+                    await interaction.followup.send(
+                        (
+                            f"Your comment on report #{rid} was saved, but your support could "
+                            "not be recorded. Please try again later, without the comment."
+                            if comment_val else
+                            f"Report #{rid} is no longer available, so your support was not "
+                            "added. Please run `/report project` again."
+                        ),
+                        ephemeral=True,
+                    )
+                    return
 
                 # Edit the view message to show success and remove dropdown, or send followup
                 support_msg = f"✅ Added your support to report #{rid}."
@@ -5814,28 +5848,37 @@ class BBSBot(commands.Bot):
                 )
                 return
 
+            # The text is read before the draft exists, and the draft is
+            # created already holding it: there is no moment when the draft is
+            # active and empty, so a Submit can never get in ahead of the seed.
+            extracted = await extract_from_message(
+                _sanitize(text.strip()),
+                {"category": "suggestion", "title": None, "description": None, "fields": {}},
+                self.llm_client,
+            ) or {}
+            # The reading takes a while: check again that no other draft was
+            # started meanwhile, so this one cannot shadow it.
+            existing = await self.storage.get_active_draft_for_user(guild_id, interaction.user.id)
+            if existing:
+                await interaction.followup.send(
+                    f"You already have an active report draft: **{existing.get('title') or '(untitled)'}** "
+                    f"(#{existing['id']}). Continue it with `/report resume` or `/report preview`, "
+                    f"or drop it with `/report abandon` — then send your suggestion again.",
+                    ephemeral=True,
+                )
+                return
+            structured_fields = {
+                key: value for key, value in extracted.items()
+                if key not in ("title", "description")
+            }
             draft_id = await self.storage.create_report_draft(
                 guild_id=guild_id, user_id=interaction.user.id,
                 channel_id=interaction.channel_id, project=project, category="suggestion",
+                title=extracted.get("title"),
+                description=extracted.get("description"),
+                fields=structured_fields,
+                messages_count=1 if extracted else 0,
             )
-            draft = await self.storage.get_report_draft(draft_id)
-            extracted = await extract_from_message(_sanitize(text.strip()), draft, self.llm_client)
-            if extracted:
-                core_fields = {}
-                structured_fields = {}
-                for key, value in extracted.items():
-                    if key in ("title", "description"):
-                        core_fields[key] = value
-                    else:
-                        structured_fields[key] = value
-
-                extra = {"fields": structured_fields} if structured_fields else {}
-                await self.storage.update_report_draft(
-                    draft_id,
-                    **core_fields,
-                    **extra,
-                    increment_messages=True,
-                )
             draft = await self.storage.get_report_draft(draft_id)
 
             missing = get_missing_fields(draft)
@@ -5953,7 +5996,7 @@ class BBSBot(commands.Bot):
             preview = format_draft_preview(draft)
             missing = get_missing_fields(draft)
 
-            msg = f"**Resuming your draft:**\n\n{preview}\n\n"
+            msg = f"**Resuming your draft #{draft['id']}:**\n\n{preview}\n\n"
             home = draft.get("thread_id") or draft.get("channel_id")
             if home and str(home) != str(getattr(interaction.channel, "id", "")):
                 msg += f"Continue in <#{home}>: mention me there to add details.\n\n"
@@ -6193,6 +6236,11 @@ class BBSBot(commands.Bot):
             synthesis = await synthesize_thread(messages, self.llm_client)
 
             # Create draft from synthesis
+            # The synthesis summarises other people's messages, so this draft
+            # is never filed publicly. The marker, the thread text and the
+            # contributors are stored by the insert that creates the draft:
+            # the text is never stored without the marker, and the draft is
+            # never active and empty, so no Submit can claim it half made.
             draft_id = await self.storage.create_report_draft(
                 guild_id=guild_id,
                 user_id=interaction.user.id,
@@ -6200,30 +6248,12 @@ class BBSBot(commands.Bot):
                 thread_id=target_thread.id,
                 project=project,
                 category=report_category(synthesis.get("category")),
-            )
-            # The synthesis summarises other people's messages, so this draft
-            # is never filed publicly. Mark it before any thread text is
-            # written to it: if this fails, the draft holds nothing from the
-            # thread.
-            await self.storage.update_report_draft(draft_id, from_thread=True)
-
-            # Update with synthesized data
-            await self.storage.update_report_draft(
-                draft_id,
                 title=synthesis.get("title"),
                 description=synthesis.get("description"),
-                fields=synthesis.get("fields", {}),
+                fields=synthesis.get("fields") or {},
+                contributors=synthesis.get("contributors") or [],
+                from_thread=True,
             )
-
-            # Add contributors
-            if synthesis.get("contributors"):
-                import json as json_lib
-                async with self.storage.get_connection() as db:
-                    await db.execute(
-                        "UPDATE report_drafts SET contributors = ? WHERE id = ?",
-                        (json_lib.dumps(synthesis["contributors"]), draft_id)
-                    )
-                    await db.commit()
 
             # Show preview
             draft = await self.storage.get_report_draft(draft_id)
@@ -8029,14 +8059,18 @@ class BBSBot(commands.Bot):
                         )
                         view.stop()
                         return
+                    # Created already holding the feedback text, so the draft
+                    # is never active and empty.
                     draft_id = await _self.storage.create_report_draft(
                         guild_id=guild_id, user_id=user_id, channel_id=inter.channel_id,
                         project=cls.matched_project, category="error",
+                        title=cls.title, description=text,
                     )
-                    await _self.storage.update_report_draft(draft_id, title=cls.title, description=text)
                     await bitx.response.edit_message(
-                        content=(f"📋 Started bug-report draft **#{draft_id}** for **{cls.matched_project}** — "
-                                 f"@mention me in a channel to add details, or use `/report resume` / `/report preview`."),
+                        content=(
+                            f"📋 Started bug-report draft **#{draft_id}** for **{cls.matched_project}** — "
+                            f"@mention me in a channel to add details, or use `/report resume` / `/report preview`."
+                        ),
                         embed=None, view=None,
                     )
                     view.stop()
@@ -20443,13 +20477,20 @@ class BBSBot(commands.Bot):
                     report_id, _REPORT_FILING_LOCK_TIMEOUT,
                 )
                 await self._set_report_visibility_safely(report_id, visibility, "filing_timeout")
+                # GitHub may have answered 201 just before the deadline, with
+                # only the body (the link) cut off: the issue then exists, and
+                # the reporter must not be told it "may or may not".
+                created = _filing_created_without_link(progress)
                 return (
                     FilingResult(
                         url=None, cap_notice=None, filed_in="none", client=None, timed_out=True,
                         # Decided public: a public issue may exist.
                         may_be_public=visibility == "public",
+                        created_without_link=created,
                     ),
-                    timed_out_note, False,
+                    f"Report #{report_id} {_ISSUE_CREATED_LINK_UNKNOWN_NOTE}" if created
+                    else timed_out_note,
+                    False,
                 )
             # GitHub has answered (or nothing was posted): the bookkeeping is
             # let finish, so an accepted issue keeps its URL.
@@ -20465,6 +20506,10 @@ class BBSBot(commands.Bot):
         filing, target, reason = filed
         if filing.timed_out:
             return filing, timed_out_note, False
+        if filing.created_without_link:
+            # Confirmed by GitHub, on any kind of target: never "not posted",
+            # and never "may or may not" either.
+            return filing, f"Report #{report_id} {_ISSUE_CREATED_LINK_UNKNOWN_NOTE}", False
         if filing.filed_in == "none" and filing.client is None:
             # The private repository is missing or not verified private.
             return filing, not_posted, False
@@ -20766,6 +20811,9 @@ class BBSBot(commands.Bot):
 
         thread_id = getattr(message.channel, "id", None) if isinstance(message.channel, discord.Thread) else None
         channel_id = getattr(message.channel, "id", None)
+        # The record is created already filled and closed ("submitted"). It is
+        # never active, so it cannot capture the user's later messages as
+        # interview answers (#115), and nobody can abandon it half written.
         draft_id = await self.storage.create_report_draft(
             guild_id=guild.id,
             user_id=user.id,
@@ -20773,28 +20821,20 @@ class BBSBot(commands.Bot):
             thread_id=thread_id,
             project=report_request.project,
             category=report_request.category,
+            title=report_request.title,
+            description=report_request.details,
+            closed=True,
         )
-        # The draft starts "active". Close it however this ends: a draft left
-        # active captures the user's later messages as interview answers (#115).
-        try:
-            await self.storage.update_report_draft(
-                draft_id,
-                title=report_request.title,
-                description=report_request.details,
-                increment_messages=True,
-            )
-            draft = await self.storage.get_report_draft(draft_id)
-            if draft is None:
-                return
+        draft = await self.storage.get_report_draft(draft_id)
+        if draft is None:
+            return
 
-            await self._maybe_log_and_notify_report_start(
-                message,
-                draft,
-                heading="Software report filed from chat",
-                source_label="chat report mode",
-            )
-        finally:
-            await self.storage.update_draft_status(draft_id, "submitted")
+        await self._maybe_log_and_notify_report_start(
+            message,
+            draft,
+            heading="Software report filed from chat",
+            source_label="chat report mode",
+        )
 
     async def _adopt_interview_thread(self, message, draft: dict) -> None:
         """Store the thread that thread-on-address opened for a draft's mention.
@@ -20806,10 +20846,60 @@ class BBSBot(commands.Bot):
             return
         thread_id = message.channel.id
         try:
-            if await self.storage.update_report_draft(draft["id"], thread_id=thread_id):
+            if await self.storage.bind_draft_thread(draft["id"], thread_id):
                 draft["thread_id"] = thread_id
         except Exception:
             log.exception("Could not store interview thread %s on draft %s", thread_id, draft.get("id"))
+
+    async def _draft_refused_reply(self, draft_id, lost: str) -> str:
+        """Word the reply for a draft write that was refused (issue #14).
+
+        ``lost`` says what was not added. The reply states the draft's state
+        and nothing more. It gives no recovery steps on purpose: what is safe
+        to do next depends on things this reply cannot know (whether the
+        submit files, which draft is open afterwards, what the draft holds,
+        whether the text was entered privately), and wrong advice is worse
+        than none. A draft that Submit still holds may come back to active,
+        so it is not called filed or closed.
+        """
+        status = None
+        try:
+            current = await self.storage.get_report_draft(draft_id)
+            status = (current or {}).get("status")
+        except Exception:
+            log.exception("Could not read the status of draft %s", draft_id)
+        if status == "submitted":
+            return f"⚠️ Draft #{draft_id} was already submitted, {lost}"
+        if status == "abandoned":
+            return f"⚠️ Draft #{draft_id} was already closed, {lost}"
+        if status == "active":
+            # The submit already ended without filing and handed the draft back.
+            return (
+                f"⚠️ Draft #{draft_id} was being submitted when this arrived, {lost} "
+                "The draft is open again."
+            )
+        return f"⚠️ Draft #{draft_id} is being submitted right now, {lost}"
+
+    async def _reply_draft_edit_not_saved(
+        self, message: discord.Message, draft: dict, *, attachments_saved: int = 0,
+    ) -> None:
+        """Tell the user a message did not reach their draft (issue #14).
+
+        The draft left "active" while the message was being read: Submit
+        claimed it, or it was filed or abandoned. The write was refused, so
+        say so instead of acting as if the detail was added.
+        """
+        lost = (
+            f"so only {attachments_saved} attachment(s) of this message "
+            "reached it; the rest of the message was **not** added."
+            if attachments_saved
+            else "so this message was **not** added to it."
+        )
+        text = await self._draft_refused_reply(draft.get("id"), lost)
+        try:
+            await message.reply(_sanitize(text), mention_author=False)
+        except Exception:
+            log.exception("Could not tell the user draft %s refused an edit", draft.get("id"))
 
     async def _handle_interview_message(
         self,
@@ -20864,6 +20954,7 @@ class BBSBot(commands.Bot):
             await self._show_interview_submit_preview(message, draft)
             return
 
+        attachments_saved = 0
         # Handle file attachments
         if message.attachments:
             from app.image_utils import is_supported_image, MAX_IMAGE_SIZE
@@ -20888,13 +20979,18 @@ class BBSBot(commands.Bot):
                     except Exception as e:
                         log.warning(f"Failed to describe attachment: {e}")
 
-                await self.storage.add_draft_attachment(
+                if not await self.storage.add_draft_attachment(
                     draft["id"],
                     filename=att.filename,
                     url=att.url,
                     discord_url=att.url,
                     ai_description=ai_desc,
-                )
+                ):
+                    await self._reply_draft_edit_not_saved(
+                        message, draft, attachments_saved=attachments_saved,
+                    )
+                    return
+                attachments_saved += 1
 
             # React to acknowledge attachment
             try:
@@ -20920,12 +21016,16 @@ class BBSBot(commands.Bot):
                 else:
                     structured_fields[key] = value
 
-            await self.storage.update_report_draft(
+            if not await self.storage.update_report_draft(
                 draft["id"],
                 **core_fields,
                 fields=structured_fields if structured_fields else None,
                 increment_messages=True,
-            )
+            ):
+                await self._reply_draft_edit_not_saved(
+                    message, draft, attachments_saved=attachments_saved,
+                )
+                return
 
             # Refresh draft
             draft = await self.storage.get_report_draft(draft["id"])
@@ -21355,6 +21455,7 @@ class BBSBot(commands.Bot):
             # active drafts would confuse which one their messages go to).
             github_url = github_url or filing_progress.get("url")
             uncertain = not github_url and _filing_may_have_posted(filing_progress)
+            released = False
             for attempt in range(3):
                 try:
                     if github_url or uncertain:
@@ -21362,7 +21463,7 @@ class BBSBot(commands.Bot):
                             draft["id"], "submitting", "submitted",
                         )
                     else:
-                        await self.storage.release_submitting_draft(draft["id"])
+                        released = await self.storage.release_submitting_draft(draft["id"])
                     break
                 except Exception:
                     if attempt == 2:
@@ -21371,6 +21472,25 @@ class BBSBot(commands.Bot):
                         )
                     else:
                         await asyncio.sleep(0.5 * (attempt + 1))
+            if (
+                released and report_id is not None and not github_url and not uncertain
+                # A cap hit posts nothing but still saves the full report on
+                # this row, possibly after this point: that row is the
+                # report, not a leftover of a failed attempt.
+                and not filing_progress.get("capped")
+            ):
+                # Nothing reached GitHub and the draft went back to its owner:
+                # the row made for this attempt would otherwise stay beside
+                # the one the next Submit creates. The delete itself checks
+                # that the draft is active again and the row has no support
+                # or comment.
+                try:
+                    await self.storage.delete_unfiled_report(report_id, draft["id"])
+                except Exception:
+                    log.exception(
+                        "Could not remove unfiled report #%s after a failed submit of draft %s",
+                        report_id, draft["id"],
+                    )
             if github_url and report_id is not None and isinstance(exc, Exception):
                 # GitHub created the issue; only the bookkeeping failed. The
                 # link is shown only where the normal reply would show it
@@ -21390,14 +21510,19 @@ class BBSBot(commands.Bot):
             if uncertain and report_id is not None and isinstance(exc, Exception):
                 # The report is saved and GitHub may hold it: say so rather
                 # than invite a second submit.
+                created = _filing_created_without_link(filing_progress)
                 log.error(
                     "Report #%s from draft %s: the filing failed after GitHub was asked; "
-                    "it may or may not have reached GitHub (draft kept submitted)",
-                    report_id, draft["id"], exc_info=True,
+                    "%s (draft kept submitted)",
+                    report_id, draft["id"],
+                    "GitHub created the issue, its link is unknown" if created
+                    else "it may or may not have reached GitHub",
+                    exc_info=True,
                 )
+                note = _ISSUE_CREATED_LINK_UNKNOWN_NOTE if created else _FILING_UNCERTAIN_NOTE
                 return (
                     f"✅ Created report **#{report_id}** for **{repo_name}**\n"
-                    f"Report #{report_id} {_FILING_UNCERTAIN_NOTE}"
+                    f"Report #{report_id} {note}"
                 )
             raise
 

@@ -400,10 +400,56 @@ class _SessionBadBody(_Session):
         return R()
 
 
+class _SessionBodyTimeout(_Session):
+    def post(self, url, json=None, headers=None):
+        class R(_Resp):
+            async def json(self):
+                raise asyncio.TimeoutError()
+        return R()
+
+
+class _SessionNoLink(_Session):
+    def post(self, url, json=None, headers=None):
+        class R(_Resp):
+            async def json(self):
+                return {"number": 7}
+        return R()
+
+
+def _session_with_link(link):
+    class _SessionLink(_Session):
+        def post(self, url, json=None, headers=None):
+            class R(_Resp):
+                async def json(self):
+                    return {"html_url": link, "number": 7}
+            return R()
+    return _SessionLink
+
+
+class _Session5xx(_Session):
+    def post(self, url, json=None, headers=None):
+        class R(_Resp):
+            status = 502
+        return R()
+
+
 @pytest.mark.parametrize("session,outcome,url", [
     (_Session, "created", "https://github.com/o/r/issues/7"),
     (_Session4xx, "rejected", None),
-    (_SessionBadBody, "uncertain", None),
+    # A 201 means the issue exists, whatever happens to the body (issue 15).
+    (_SessionBadBody, "created_no_link", None),
+    (_SessionBodyTimeout, "created_no_link", None),
+    (_SessionNoLink, "created_no_link", None),
+    # A link nobody can use is no link: blank, not a web address, not text.
+    (_session_with_link("   "), "created_no_link", None),
+    (_session_with_link("issues/7"), "created_no_link", None),
+    (_session_with_link(7), "created_no_link", None),
+    (_session_with_link("https://"), "created_no_link", None),
+    (_session_with_link("https:///o/r/issues/7"), "created_no_link", None),
+    (_session_with_link("ftp://github.com/o/r/issues/7"), "created_no_link", None),
+    (_session_with_link("https://[bad"), "created_no_link", None),
+    (_session_with_link(" https://github.com/o/r/issues/7 "), "created", "https://github.com/o/r/issues/7"),
+    (_Session5xx, "uncertain", None),
 ])
 async def test_client_records_create_outcome(monkeypatch, session, outcome, url):
     monkeypatch.setattr(github_issues.aiohttp, "ClientSession", session)

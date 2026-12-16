@@ -2082,28 +2082,47 @@ class Storage:
             await db.commit()
             return int(cur.lastrowid)
 
-    async def add_report_comment(self, report_id: int, user_id: int, comment: str) -> int:
+    async def add_report_comment(self, report_id: int, user_id: int, comment: str) -> int | None:
+        """Store a comment on a report. Returns its id, or None when the
+        report no longer exists (nothing is stored then)."""
         async with self.get_connection() as db:
             now = now_iso()
             cur = await db.execute(
-                "INSERT INTO report_comments(report_id, user_id, comment, created_at) VALUES (?, ?, ?, ?)",
-                (int(report_id), str(user_id), comment, now),
+                "INSERT INTO report_comments(report_id, user_id, comment, created_at) "
+                "SELECT ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM reports WHERE id = ?)",
+                (int(report_id), str(user_id), comment, now, int(report_id)),
             )
-            await db.execute("UPDATE reports SET updated_at = ? WHERE id = ?", (now, int(report_id)))
+            stored = cur.rowcount > 0
+            comment_id = int(cur.lastrowid) if stored else None
+            if stored:
+                await db.execute("UPDATE reports SET updated_at = ? WHERE id = ?", (now, int(report_id)))
             await db.commit()
-            return int(cur.lastrowid)
+            return comment_id
 
-    async def add_report_support(self, report_id: int, user_id: int) -> None:
+    async def add_report_support(self, report_id: int, user_id: int) -> bool:
+        """Record ``user_id``'s support of a report.
+
+        Returns True when the support is stored (now or already), False when
+        it is not, as when the report no longer exists. The caller must not
+        tell the user it worked on False.
+        """
         async with self.get_connection() as db:
             now = now_iso()
             try:
                 await db.execute(
-                    "INSERT OR IGNORE INTO report_supports(report_id, user_id, created_at) VALUES (?, ?, ?)",
-                    (int(report_id), str(user_id), now),
+                    "INSERT OR IGNORE INTO report_supports(report_id, user_id, created_at) "
+                    "SELECT ?, ?, ? WHERE EXISTS (SELECT 1 FROM reports WHERE id = ?)",
+                    (int(report_id), str(user_id), now, int(report_id)),
                 )
                 await db.commit()
+                cur = await db.execute(
+                    "SELECT 1 FROM report_supports WHERE report_id = ? AND user_id = ?",
+                    (int(report_id), str(user_id)),
+                )
+                return await cur.fetchone() is not None
             except Exception:
-                pass
+                log.exception("Could not store support for report %s", report_id)
+                return False
 
     async def update_report_status(self, report_id: int, status: str, duplicate_of: int | None = None) -> None:
         async with self.get_connection() as db:
@@ -2113,6 +2132,34 @@ class Storage:
                 (status, int(duplicate_of) if duplicate_of is not None else None, now, int(report_id)),
             )
             await db.commit()
+
+    async def delete_unfiled_report(self, report_id: int, draft_id: int) -> bool:
+        """Remove the report row of a submit that filed nothing, so a retry
+        of the same draft does not leave two rows (issue 17).
+
+        Everything is checked in the one DELETE, so nothing can change
+        between the checks and the removal. The row goes only when:
+
+        - it has no GitHub issue link;
+        - draft ``draft_id`` is ``active`` again, so its owner can retry it
+          (a draft abandoned instead keeps its report row);
+        - it has no comment and no support, anyone's: those were confirmed
+          to a user and a retry would not bring them back.
+
+        Its attachments go with it. Returns True if a row was deleted.
+        """
+        async with self.get_connection() as db:
+            cur = await db.execute(
+                """DELETE FROM reports
+                   WHERE id = ? AND github_issue_url IS NULL
+                     AND EXISTS (SELECT 1 FROM report_drafts d
+                                 WHERE d.id = ? AND d.status = 'active')
+                     AND NOT EXISTS (SELECT 1 FROM report_supports s WHERE s.report_id = reports.id)
+                     AND NOT EXISTS (SELECT 1 FROM report_comments c WHERE c.report_id = reports.id)""",
+                (report_id, draft_id),
+            )
+            await db.commit()
+            return cur.rowcount > 0
 
     async def update_report_github_url(self, report_id: int, github_url: str) -> None:
         """Update the GitHub issue URL for a report."""
@@ -3022,8 +3069,27 @@ class Storage:
         thread_id: int | None = None,
         project: str | None = None,
         category: str | None = None,
+        *,
+        title: str | None = None,
+        description: str | None = None,
+        fields: dict | None = None,
+        contributors: list | None = None,
+        from_thread: bool = False,
+        messages_count: int | None = None,
+        closed: bool = False,
     ) -> int:
         """Create a new report draft for the interview system.
+
+        ``title``, ``description``, ``fields``, ``contributors`` and
+        ``from_thread`` are stored by the same insert that creates the draft,
+        so a draft made from known content (a seed text, a thread synthesis)
+        is never active and empty: no Submit can claim it before its content
+        is there, and the privacy marker is never written after the text.
+
+        ``closed`` creates the draft already ``submitted``, with its title and
+        description, for a record that never takes part in an interview (the
+        audit record of a report filed from chat). Such a draft is never
+        active, so nobody can abandon or claim it before it is filled.
 
         Returns the draft ID.
         """
@@ -3032,9 +3098,10 @@ class Storage:
             now = _draft_stamp()
             cur = await db.execute(
                 """INSERT INTO report_drafts
-                   (guild_id, user_id, channel_id, thread_id, project, category, fields, attachments,
+                   (guild_id, user_id, channel_id, thread_id, project, category, title, description,
+                    fields, attachments,
                     contributors, status, messages_count, created_at, updated_at, from_thread)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     str(guild_id),
                     str(user_id),
@@ -3042,14 +3109,16 @@ class Storage:
                     str(thread_id) if thread_id else None,
                     project,
                     category,
-                    json.dumps({}),  # fields
+                    title,
+                    description,
+                    json.dumps(fields or {}),
                     json.dumps([]),  # attachments
-                    json.dumps([]),  # contributors
-                    "active",
-                    0,  # messages_count
+                    json.dumps(contributors or []),
+                    "submitted" if closed else "active",
+                    messages_count if messages_count is not None else (1 if closed else 0),
                     now,
                     now,
-                    0,  # from_thread: not from a thread (NULL means unknown)
+                    1 if from_thread else 0,  # 0: not from a thread (NULL means unknown)
                 ),
             )
             await db.commit()
@@ -3099,9 +3168,11 @@ class Storage:
         """Update a report draft with provided fields.
 
         Supported fields: project, category, title, description, fields,
-                         messages_count, last_extraction, missing_fields, thread_id, from_thread
+                         messages_count, last_extraction, missing_fields, thread_id, from_thread,
+                         contributors
 
         The 'fields' parameter is MERGED with existing fields, not replaced.
+        Only an active draft is written; returns False when nothing was saved.
         A falsy 'fields' value (None or {}) is a no-op: it is dropped so it can
         neither raise on the merge nor wipe the stored fields.
         """
@@ -3137,7 +3208,8 @@ class Storage:
             # Build update query dynamically
             allowed_fields = {
                 "project", "category", "title", "description", "fields",
-                "messages_count", "last_extraction", "missing_fields", "thread_id", "from_thread"
+                "messages_count", "last_extraction", "missing_fields", "thread_id", "from_thread",
+                "contributors",
             }
             updates = []
             values = []
@@ -3146,7 +3218,7 @@ class Storage:
                 if key in allowed_fields:
                     updates.append(f"{key} = ?")
                     # JSON serialize dict/list fields
-                    if key in ("fields", "last_extraction", "missing_fields"):
+                    if key in ("fields", "last_extraction", "missing_fields", "contributors"):
                         values.append(json.dumps(value) if value is not None else None)
                     elif key == "thread_id":
                         values.append(str(value) if value else None)
@@ -3163,10 +3235,36 @@ class Storage:
             values.append(now)
             values.append(draft_id)
 
-            query = f"UPDATE report_drafts SET {', '.join(updates)} WHERE id = ?"
-            await db.execute(query, tuple(values))
+            # Only an active draft takes a write. Once Submit has claimed the
+            # draft (or it was filed or abandoned) a late edit would be saved
+            # but never filed, so it is refused and the caller tells the user.
+            query = (
+                f"UPDATE report_drafts SET {', '.join(updates)} "
+                "WHERE id = ? AND status = 'active'"
+            )
+            cur = await db.execute(query, tuple(values))
             await db.commit()
-            return True
+            return cur.rowcount > 0
+
+    async def bind_draft_thread(self, draft_id: int, thread_id: int) -> bool:
+        """Record the Discord thread a draft's interview continues in.
+
+        The thread is where messages are routed, not report content, so it is
+        also stored while Submit holds the draft (``submitting``): a submit
+        that files nothing hands the draft back, and replies in that thread
+        must still reach it. A filed or abandoned draft is left alone. The last
+        write wins, as before: when two addressed messages open two threads for
+        one draft, the later thread is the one that keeps working. Returns
+        True if it was stored.
+        """
+        async with self.get_connection() as db:
+            cur = await db.execute(
+                """UPDATE report_drafts SET thread_id = ?, updated_at = ?
+                   WHERE id = ? AND status IN ('active', 'submitting')""",
+                (str(thread_id), _draft_stamp(), draft_id),
+            )
+            await db.commit()
+            return cur.rowcount > 0
 
     async def get_active_draft_for_user(
         self, guild_id: int, user_id: int, project: str | None = None
@@ -3231,8 +3329,12 @@ class Storage:
         url: str,
         discord_url: str,
         ai_description: str | None = None,
-    ) -> None:
-        """Add an attachment to a report draft."""
+    ) -> bool:
+        """Add an attachment to an active report draft.
+
+        Returns False when nothing was saved: the draft is gone or is no
+        longer active (it is being submitted, was filed, or was abandoned).
+        """
         import json
         async with self.get_connection() as db:
             now = _draft_stamp()
@@ -3243,7 +3345,7 @@ class Storage:
             )
             row = await cur.fetchone()
             if not row:
-                return
+                return False
 
             attachments = json.loads(row[0]) if row[0] else []
             attachments.append({
@@ -3254,11 +3356,13 @@ class Storage:
                 "added_at": now,
             })
 
-            await db.execute(
-                "UPDATE report_drafts SET attachments = ?, updated_at = ? WHERE id = ?",
+            cur = await db.execute(
+                "UPDATE report_drafts SET attachments = ?, updated_at = ? "
+                "WHERE id = ? AND status = 'active'",
                 (json.dumps(attachments), now, draft_id),
             )
             await db.commit()
+            return cur.rowcount > 0
 
     async def list_user_drafts(
         self,

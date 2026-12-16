@@ -1630,3 +1630,170 @@ async def test_failure_after_filing_does_not_say_nothing_was_posted(env):
     assert text == dc.INTERVIEW_FILING_STOPPED_NOTE and "Nothing was posted" not in text
     assert len(env.session.posts) == 1
     assert (await env.store.get_report_draft(draft["id"]))["status"] == "submitted"
+
+
+async def test_interview_report_created_without_a_link_says_created(env):
+    # Issue 15: GitHub answered 201; only the body with the link was lost.
+    await add_target(env.store, public=True)
+    env.bot.decision_model = FakeModel()
+    draft = await make_draft(env.store)
+    view = await show_preview(env, draft)
+    interaction = make_interaction(consent="public")
+
+    async def created_no_link(self, **kwargs):
+        self.last_create_outcome = "created_no_link"
+        return None
+
+    env.monkeypatch.setattr(github_issues.GitHubIssueClient, "create_issue", created_no_link)
+    await press_submit(view, interaction)
+
+    text = reply(interaction)
+    assert "the issue was created on GitHub" in text and "do not submit it again" in text
+    assert "may or may not" not in text and "could not be posted" not in text
+    # Never offered for a second submit.
+    assert (await env.store.get_report_draft(draft["id"]))["status"] == "submitted"
+
+
+async def test_retry_after_a_pre_post_stall_leaves_one_report_row(env):
+    # Issue 17: the row of the attempt that filed nothing must not stay
+    # beside the row of the retry.
+    import asyncio
+
+    from app import report_filing
+
+    await add_target(env.store, public=False)
+    draft = await make_draft(env.store)
+    view = await show_preview(env, draft)
+    env.monkeypatch.setattr(dc, "_REPORT_FILING_LOCK_TIMEOUT", 0.01)
+    never = asyncio.Event()
+    real_create = report_filing.create_capped_issue
+
+    async def stuck(*args, **kwargs):
+        await never.wait()
+
+    env.monkeypatch.setattr(report_filing, "create_capped_issue", stuck)
+    await press_submit(view, make_interaction())
+    assert (await env.store.get_report_draft(draft["id"]))["status"] == "active"
+    assert await report_rows(env.store) == []
+
+    env.monkeypatch.setattr(report_filing, "create_capped_issue", real_create)
+    env.monkeypatch.setattr(dc, "_REPORT_FILING_LOCK_TIMEOUT", 60.0)
+    await press_submit(view, make_interaction())
+    rows = await report_rows(env.store)
+    assert len(rows) == 1 and rows[0][1]  # one row, with its issue link
+    assert (await env.store.get_report_draft(draft["id"]))["status"] == "submitted"
+
+
+async def _active_draft(env) -> int:
+    return (await make_draft(env.store))["id"]
+
+
+async def _unfiled(env, title="T") -> int:
+    return await env.store.create_report(guild_id=GUILD, user_id=1, category="error", title=title, details="d")
+
+
+async def test_delete_unfiled_report_keeps_a_filed_one(env):
+    draft_id = await _active_draft(env)
+    filed = await _unfiled(env, "Filed")
+    await env.store.update_report_github_url(filed, "https://github.com/o/r/issues/1")
+    unfiled = await _unfiled(env, "Unfiled")
+
+    assert await env.store.delete_unfiled_report(filed, draft_id) is False
+    assert await env.store.delete_unfiled_report(unfiled, draft_id) is True
+    assert await env.store.delete_unfiled_report(unfiled, draft_id) is False
+    assert [r[0] for r in await report_rows(env.store)] == [filed]
+
+
+# --- CodeRabbit rounds on the 0.26.6 PR -----------------------------------------
+
+
+@pytest.mark.parametrize("kind", ["support", "own support", "comment", "own comment"])
+async def test_delete_unfiled_report_keeps_a_row_with_a_contribution(env, kind):
+    # A stored support or comment was confirmed to a user, the owner
+    # included: it is never deleted with the row.
+    draft_id = await _active_draft(env)
+    rid = await _unfiled(env)
+    who = 1 if kind.startswith("own") else 2
+    if kind.endswith("support"):
+        assert await env.store.add_report_support(rid, who) is True
+    else:
+        await env.store.add_report_comment(rid, who, "me too")
+    assert await env.store.delete_unfiled_report(rid, draft_id) is False
+    assert [r[0] for r in await report_rows(env.store)] == [rid]
+
+
+@pytest.mark.parametrize("status", ["submitting", "submitted", "abandoned"])
+async def test_delete_unfiled_report_needs_the_draft_active_again(env, status):
+    # Checked inside the DELETE: a draft that cannot be retried keeps its row.
+    draft_id = await _active_draft(env)
+    rid = await _unfiled(env)
+    await env.store.update_draft_status(draft_id, status)
+    assert await env.store.delete_unfiled_report(rid, draft_id) is False
+    assert await env.store.delete_unfiled_report(rid, draft_id + 999) is False
+    await env.store.update_draft_status(draft_id, "active")
+    assert await env.store.delete_unfiled_report(rid, draft_id) is True
+
+
+async def test_support_of_a_missing_report_is_not_confirmed(env):
+    rid = await env.store.create_report(guild_id=GUILD, user_id=1, category="error", title="T", details="d")
+    assert await env.store.add_report_support(rid, 2) is True
+    assert await env.store.add_report_support(rid, 2) is True  # already stored
+    assert await env.store.add_report_support(rid + 999, 2) is False
+
+
+async def test_failed_submit_keeps_the_row_when_the_draft_cannot_be_retried(env):
+    # The owner opened another draft while Submit ran: the original is
+    # abandoned, not handed back, so there is no retry to recreate its row.
+    import asyncio
+
+    from app import report_filing
+
+    await add_target(env.store, public=False)
+    draft = await make_draft(env.store)
+    view = await show_preview(env, draft)
+    env.monkeypatch.setattr(dc, "_REPORT_FILING_LOCK_TIMEOUT", 0.01)
+    never = asyncio.Event()
+
+    async def stuck(*args, **kwargs):
+        await env.store.create_report_draft(
+            guild_id=draft["guild_id"], user_id=draft["user_id"],
+            channel_id=draft["channel_id"], project=draft["project"], category="error",
+        )
+        await never.wait()
+
+    env.monkeypatch.setattr(report_filing, "create_capped_issue", stuck)
+    await press_submit(view, make_interaction())
+    assert (await env.store.get_report_draft(draft["id"]))["status"] == "abandoned"
+    assert len(await report_rows(env.store)) == 1
+
+
+async def test_comment_on_a_missing_report_is_refused(env):
+    rid = await env.store.create_report(guild_id=GUILD, user_id=1, category="error", title="T", details="d")
+    assert isinstance(await env.store.add_report_comment(rid, 1, "detail"), int)
+    assert await env.store.add_report_comment(rid + 999, 1, "lost") is None
+    async with env.store.get_connection() as db:
+        cur = await db.execute("SELECT report_id, comment FROM report_comments")
+        assert [tuple(r) for r in await cur.fetchall()] == [(rid, "detail")]
+
+
+async def test_failed_submit_keeps_the_row_of_a_capped_report(env):
+    # A cap hit posts nothing but saves the full report on this row, possibly
+    # late: the row is the report, not a leftover to clean up.
+    import asyncio
+
+    from app import report_filing
+
+    await add_target(env.store, public=False)
+    draft = await make_draft(env.store)
+    view = await show_preview(env, draft)
+    env.monkeypatch.setattr(dc, "_REPORT_FILING_LOCK_TIMEOUT", 0.01)
+    never = asyncio.Event()
+
+    async def capped_then_stuck(*args, outcome=None, **kwargs):
+        outcome["capped"] = True
+        await never.wait()
+
+    env.monkeypatch.setattr(report_filing, "create_capped_issue", capped_then_stuck)
+    await press_submit(view, make_interaction())
+    assert (await env.store.get_report_draft(draft["id"]))["status"] == "active"
+    assert len(await report_rows(env.store)) == 1
