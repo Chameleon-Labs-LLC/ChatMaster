@@ -365,6 +365,40 @@ def _report_target_fileable(target: ReportTarget | None) -> bool:
     return github_issues.GitHubIssueClient(repo=target.repo).is_configured
 
 
+def _report_gone_reply(rid: int, comment: str | None) -> str:
+    """Reply for a support whose picked report was removed before the typed
+    comment could be stored: says so and hands the comment back, fenced (#33)."""
+    text = (
+        f"Report #{rid} is no longer available, so your support and comment "
+        "were not added. Please run `/report project` again."
+    )
+    if not comment:
+        return text
+    # Keep the fence intact when the comment itself contains one.
+    safe = comment[:500].replace("```", "`\u200b``")
+    return _sanitize(f"{text}\nYour comment, to copy:\n```\n{safe}\n```")
+
+
+def _full_report_destination(target: ReportTarget | None) -> str | None:
+    """Where a full (private) report for ``target`` would be filed, lowercased,
+    or None when nothing would be filed (no target, blocked, or public with
+    no private repository). Compared between a chat report's preview and its
+    Confirm press (#18)."""
+    if target is None or target.blocked or (target.public and not target.private_repo):
+        return None
+    return ((target.private_repo or target.repo) or "").strip().lower() or None
+
+
+# Shown when a chat report's destination changed between its preview and
+# Confirm (#18). It names no repository: a public target's private one is
+# never shown to reporters.
+CHAT_REPORT_DESTINATION_CHANGED_NOTE = (
+    "⚠️ Where this project's reports are filed changed after this preview was "
+    "shown, so nothing was filed yet. Press **Confirm** again to file it there, "
+    "or **Cancel**."
+)
+
+
 # Replies to an interview Submit press that left the draft open. The Submit
 # button expires after 5 minutes, and the consent question can outlast it.
 # `/report preview` shows the draft without a button; `/report resume` says
@@ -3693,8 +3727,13 @@ class BBSBot(commands.Bot):
         skip_confirmation: bool = False,
         potential_duplicates: list[dict] | None = None,
         session_attachments: list | None = None,
+        session: "_Session | None" = None,
     ) -> str:
         """Execute a report creation request with user confirmation.
+
+        ``session`` is the session whose turn produced this report: the
+        confirmation dialog is bound to it, never to one looked up now (a
+        lookup could return a session registered after /llm reset, #26).
 
         Args:
             report_request: ReportCreationRequest with project, category, title, details
@@ -3815,6 +3854,17 @@ class BBSBot(commands.Bot):
 
             embed.set_footer(text="Would you like to file this report?")
 
+            # Where a full report would go now, compared at Confirm (#18).
+            _preview_destination = None
+            if category in categories:
+                try:
+                    _preview_destination = _full_report_destination(
+                        await self._report_target(guild_id, repo_name, row=repo_config)
+                    )
+                except Exception:
+                    # Unknown: any destination at Confirm then asks again.
+                    log.exception("Could not read the report target for the preview")
+
             # Create confirmation view - handles report creation in callbacks (non-blocking)
             # We need to capture these for the callbacks
             _self = self
@@ -3838,15 +3888,28 @@ class BBSBot(commands.Bot):
             # later message stayed in report mode.
             _session_key = self.conversation_router.get_key(message)
             # The report this confirmation belongs to, so its timeout cannot
-            # end a newer report started in the same session meanwhile.
-            _origin_session = self._sessions.get(_session_key)
+            # end a newer report started in the same session meanwhile. The
+            # caller's own session (#26); the lookup is only a fallback for
+            # callers that pass none.
+            _origin_session = session if session is not None else self._sessions.get(_session_key)
             _origin_report_start = _origin_session.report_start_turn if _origin_session else None
+
+            def _live_origin_session():
+                """The draft's own session, only while it is still the
+                registered one and still on this report; else None."""
+                current = _self._sessions.get(_session_key)
+                if (current is not None and current is _origin_session
+                        and current.report_start_turn is _origin_report_start):
+                    return current
+                return None
 
             class _ReportConfirmView(discord.ui.View):
                 def __init__(self, author_id: int):
                     super().__init__(timeout=120)
                     self.author_id = author_id
                     self.message: discord.Message | None = None
+                    # Updated when the reporter is asked again (#18).
+                    self.expected_destination = _preview_destination
 
                 async def interaction_check(self, interaction: discord.Interaction) -> bool:
                     if interaction.user.id != self.author_id:
@@ -3867,9 +3930,8 @@ class BBSBot(commands.Bot):
                     # End report mode, or the user stays stuck in it after
                     # ignoring the embed (isolated context, report model).
                     # Only if this is still the same session and report.
-                    session = _self._sessions.get(_session_key)
-                    if (session is not None and session is _origin_session
-                            and session.report_start_turn is _origin_report_start):
+                    session = _live_origin_session()
+                    if session is not None:
                         session.in_report = False
 
                 @discord.ui.button(label="Confirm", style=discord.ButtonStyle.green, emoji="✅")
@@ -3878,6 +3940,44 @@ class BBSBot(commands.Bot):
                     for item in self.children:
                         item.disabled = True  # type: ignore
                     await interaction.response.edit_message(view=self)
+
+                    # Read the target fresh before anything is saved. When a
+                    # full report would now go somewhere other than what was
+                    # previewed, ask again instead of filing (#18).
+                    confirm_target = None
+                    if _category in _categories:
+                        try:
+                            confirm_target = await _self._report_target(
+                                _guild.id, _repo_name, row=_repo_config,
+                            )
+                        except Exception:
+                            log.exception("Could not read the report target at Confirm")
+                            confirm_target = None
+                        destination = _full_report_destination(confirm_target)
+                        if destination is not None and destination != self.expected_destination:
+                            self.expected_destination = destination
+                            for item in self.children:
+                                item.disabled = False  # type: ignore
+                            try:
+                                await interaction.edit_original_response(view=self)
+                            except Exception:
+                                log.warning("Could not re-enable the report confirmation buttons")
+                            try:
+                                await interaction.followup.send(
+                                    CHAT_REPORT_DESTINATION_CHANGED_NOTE, ephemeral=True,
+                                )
+                            except Exception:
+                                log.warning("Could not tell the reporter the destination changed")
+                            log.info(
+                                "Chat report for %s: destination changed before Confirm; asked again",
+                                _repo_name,
+                            )
+                            return
+
+                    # Stop the view's 120 s timer: the consent prompt for a
+                    # public target can wait up to 5 minutes, and on_timeout
+                    # would delete this preview and end report mode meanwhile.
+                    self.stop()
 
                     # Create the report
                     try:
@@ -3923,7 +4023,8 @@ class BBSBot(commands.Bot):
                                     try:
                                         att_bytes = await att.read()
                                         s3_uri, upload_err = await upload_report_asset(
-                                            att_bytes, att.filename, repo=_repo_url,
+                                            att_bytes, att.filename,
+                                            repo=(confirm_target.repo if confirm_target else None) or _repo_url,
                                         )
                                         if upload_err:
                                             log.warning(f"Failed to upload {att.filename} to S3: {upload_err}")
@@ -3931,16 +4032,16 @@ class BBSBot(commands.Bot):
                                         log.warning(f"Error uploading {att.filename}: {upload_ex}")
                                     issue_details += _format_attachment_line(att.filename, att.url, s3_uri)
 
-                            # The target is read fresh at Confirm (the row
-                            # may have changed during the wait), before any
-                            # token check or note depends on it.
-                            confirm_target = await _self._report_target(
-                                _guild.id, _repo_name, row=_repo_config,
-                            )
+                            # The target read fresh at Confirm (above),
+                            # before any token check or note depends on it.
                             fileable = _report_target_fileable(confirm_target)
                             if fileable:
                                 filing, target_public, chat_note, show_link = await _self._file_chat_report_issue(
                                     target=confirm_target,
+                                    # The reporter's own press: lets a report to a
+                                    # public target be screened and offered publicly.
+                                    interaction=interaction,
+                                    expected_destination=self.expected_destination,
                                     guild=_guild,
                                     user=_user,
                                     report_id=report_id,
@@ -3995,9 +4096,8 @@ class BBSBot(commands.Bot):
                         # failed or slow success message or DM can't leave it on.
                         # Only if the session is still on this report: a newer
                         # report started meanwhile keeps its context.
-                        session = _self._sessions.get(_session_key)
-                        if (session is not None and session is _origin_session
-                                and session.report_start_turn is _origin_report_start):
+                        session = _live_origin_session()
+                        if session is not None:
                             session.history.clear()
                             session.end_report(_user.id)
                             log.info(f"Cleared session history and ended report mode after confirmation for user {_user.id}")
@@ -4006,7 +4106,13 @@ class BBSBot(commands.Bot):
                         # channel gets a public note, with the link only for a
                         # public repo (issues #90, #48): the repository the
                         # issue was filed in, never the target's main one.
-                        is_public = (
+                        # As /report project: a public filing (or one that may
+                        # be public) shows its link; a private filing on a
+                        # public target never does.
+                        filed_publicly = filing is not None and (
+                            filing.filed_in == "public" or filing.may_be_public
+                        )
+                        is_public = filed_publicly or (
                             not target_public and bool(github_url)
                             and await repo_is_public(filing.client if filing else None)
                         )
@@ -4025,11 +4131,8 @@ class BBSBot(commands.Bot):
                             report_id=report_id,
                             github_url=github_url,
                             is_public=is_public,
-                            # Chat reports are never public (no one to ask);
-                            # kept anonymous should that change.
-                            name_reporter=not (filing is not None and (
-                                filing.filed_in == "public" or filing.may_be_public
-                            )),
+                            # A public filing never names the reporter.
+                            name_reporter=not filed_publicly,
                         )
 
                         # DM the reporter and subscribed admins, as /report does (issue #57)
@@ -4070,9 +4173,8 @@ class BBSBot(commands.Bot):
                             pass
 
                     # Clear session history and end report mode to prevent old reports from polluting future context
-                    session = _self._sessions.get(_session_key)
-                    if (session is not None and session is _origin_session
-                            and session.report_start_turn is _origin_report_start):
+                    session = _live_origin_session()
+                    if session is not None:
                         session.history.clear()
                         session.end_report(_user.id)
                         log.info(f"Cleared session history and ended report mode after cancellation for user {_user.id}")
@@ -5726,10 +5828,12 @@ class BBSBot(commands.Bot):
                 if comment_val and await self.storage.add_report_comment(
                     rid, interaction.user.id, comment_val[:500],
                 ) is None:
+                    # The modal is closed: this is the only copy of what
+                    # they typed, so hand it back (#33). Never logged.
                     await interaction.followup.send(
-                        f"Report #{rid} is no longer available, so your support and comment "
-                        "were not added. Please run `/report project` again.",
+                        _report_gone_reply(rid, comment_val),
                         ephemeral=True,
+                        allowed_mentions=discord.AllowedMentions.none(),
                     )
                     return
                 if not await self.storage.add_report_support(rid, interaction.user.id):
@@ -5955,11 +6059,28 @@ class BBSBot(commands.Bot):
             # The text is read before the draft exists, and the draft is
             # created already holding it: there is no moment when the draft is
             # active and empty, so a Submit can never get in ahead of the seed.
+            # While it is read, /report abandon can stop it (#34).
+            seed_key = (guild_id, interaction.user.id)
+            seed = {"cancelled": False}
+            seeds = self._pending_suggestion_seeds_map().setdefault(seed_key, [])
+            seeds.append(seed)
+            try:
+                await _seed_suggestion(interaction, text, project, guild_id, seed)
+            finally:
+                seeds.remove(seed)
+                if not seeds:
+                    self._pending_suggestion_seeds_map().pop(seed_key, None)
+
+        async def _seed_suggestion(interaction, text, project, guild_id, seed):
+            stopped_note = "🗑️ Your suggestion was abandoned while it was being read; no draft was created."
             extracted = await extract_from_message(
                 _sanitize(text.strip()),
                 {"category": "suggestion", "title": None, "description": None, "fields": {}},
                 self.llm_client,
             ) or {}
+            if seed["cancelled"]:
+                await interaction.followup.send(stopped_note, ephemeral=True)
+                return
             # The reading takes a while: check again that no other draft was
             # started meanwhile, so this one cannot shadow it.
             existing = await self.storage.get_active_draft_for_user(guild_id, interaction.user.id)
@@ -5983,6 +6104,11 @@ class BBSBot(commands.Bot):
                 fields=structured_fields,
                 messages_count=1 if extracted else 0,
             )
+            if seed["cancelled"]:
+                # Abandoned while the draft was being saved.
+                await self.storage.transition_draft_status(draft_id, "active", "abandoned")
+                await interaction.followup.send(stopped_note, ephemeral=True)
+                return
             draft = await self.storage.get_report_draft(draft_id)
 
             missing = get_missing_fields(draft)
@@ -6250,6 +6376,17 @@ class BBSBot(commands.Bot):
                 # Get active draft
                 draft = await self.storage.get_active_draft_for_user(guild_id, user_id)
                 if not draft:
+                    # A suggestion still being read has no draft yet (#34).
+                    pending = self._pending_suggestion_seeds_map().get((guild_id, user_id), [])
+                    if pending:
+                        for seed in pending:
+                            seed["cancelled"] = True
+                        await interaction.followup.send(
+                            "Your suggestion that was still being read is abandoned; "
+                            "no draft will be created.",
+                            ephemeral=True,
+                        )
+                        return
                     await interaction.followup.send("No active draft to abandon.", ephemeral=True)
                     return
                 draft_id = draft["id"]
@@ -20076,6 +20213,13 @@ class BBSBot(commands.Bot):
             return _enabled_report_target(target, enabled)
         return resolve
 
+    def _pending_suggestion_seeds_map(self) -> dict:
+        """``(guild_id, user_id)`` -> the suggestions of that user still being
+        read (each ``{"cancelled": bool}``), so /report abandon can stop one
+        before its draft exists (#34). Made here for a bot built without
+        ``__init__``."""
+        return self.__dict__.setdefault("_pending_suggestion_seeds", {})
+
     def _report_target_guard(self) -> asyncio.Lock:
         """The lock serialising report target writes with report filing (see
         ``__init__``). Made here for a bot built without ``__init__``."""
@@ -20988,22 +21132,45 @@ class BBSBot(commands.Bot):
         has_attachment: bool,
         private_issue_kwargs: dict,
         target: ReportTarget | None = None,
+        interaction: discord.Interaction | None = None,
+        expected_destination: str | None = None,
     ) -> tuple[FilingResult | None, bool, str | None, bool]:
         """File the GitHub issue for a report from the AI chat tool.
 
-        The tool has no reporter interaction to ask through, so nothing it
-        files is public (``no_consent``). Both of its branches call this.
-        Returns the filing, whether the target is marked public, a line for
-        the reply (None when it needs nothing extra), and whether the reply
-        and the reporter's DM may show the issue link.
+        ``interaction`` is the reporter's own Confirm press. With it, a report
+        to a target marked public is screened like /report project (patterns,
+        then the decision model) and, when eligible, the reporter is asked
+        before anything is posted publicly (issue #44). Without it (the quick
+        path, which has no Confirm) there is no one to ask, so nothing is
+        filed publicly (``no_consent``). Both of the tool's branches call this.
+        ``expected_destination`` (the Confirmed branch) is where the reporter
+        agreed a full report goes: a target that resolves elsewhere at filing
+        time files nothing (``target_changed``, #18).
+        Returns the filing (None when the reporter declined), whether the
+        target is marked public, a line for the reply (None when it needs
+        nothing extra), and whether the reply and the reporter's DM may show
+        the issue link.
         """
         # ``repo_config`` can be minutes old (the confirmation wait): the
         # target is read fresh now (``target``, when the caller has just read
         # it) and again just before filing.
         if target is None:
             target = await self._report_target(guild.id, repo_config[1], row=repo_config)
+        base_resolve = self._report_target_resolver(
+            guild.id, repo_config[1], started_repo=repo_config[2],
+        )
+        if expected_destination is None:
+            resolve = base_resolve
+        else:
+            async def resolve() -> ReportTarget | None:
+                resolved = await base_resolve()
+                if resolved is not None and _full_report_destination(resolved) not in (
+                    None, expected_destination,
+                ):
+                    return None  # moved since Confirm: file nothing (target_changed)
+                return resolved
         filing, note, show_link = await self._decide_and_file_report(
-            None,
+            interaction,
             target=target,
             report_id=report_id,
             title=title,
@@ -21013,9 +21180,7 @@ class BBSBot(commands.Bot):
             reporter_choice=None,
             has_attachment=has_attachment,
             private_issue_kwargs=private_issue_kwargs,
-            resolve=self._report_target_resolver(
-                guild.id, repo_config[1], started_repo=repo_config[2],
-            ),
+            resolve=resolve,
             guild_id=guild.id,
             user_id=user.id,
         )
@@ -24412,6 +24577,7 @@ class BBSBot(commands.Bot):
                                         user=message.author,
                                         message=message,
                                         session_attachments=s.staged_report_attachments(message.author.id),
+                                        session=s,
                                         skip_confirmation=is_quick_report,
                                         potential_duplicates=potential_duplicates if potential_duplicates else None,
                                     )
@@ -24629,6 +24795,7 @@ class BBSBot(commands.Bot):
                                             user=message.author,
                                             message=message,
                                             session_attachments=s.staged_report_attachments(message.author.id),
+                                            session=s,
                                             skip_confirmation=is_quick_report,
                                             potential_duplicates=potential_duplicates if potential_duplicates else None,
                                         )
@@ -24807,6 +24974,7 @@ class BBSBot(commands.Bot):
                                             user=message.author,
                                             message=message,
                                             session_attachments=s.staged_report_attachments(message.author.id),
+                                            session=s,
                                         )
                                         # Remove the JSON from reply
                                         reply = reply.replace(json_str, '').strip()

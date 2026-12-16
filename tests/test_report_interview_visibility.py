@@ -299,7 +299,7 @@ async def chat_direct(env, attachments=()):
     )
 
 
-async def chat_confirmed(env, attachments=()):
+async def chat_confirmed(env, attachments=(), consent=None):
     user = chat_user()
     message = chat_message(user, attachments)
     result = await env.bot._execute_report_creation(
@@ -308,7 +308,7 @@ async def chat_confirmed(env, attachments=()):
     assert result == ""
     view = message.reply.await_args.kwargs["view"]
     confirm = next(item for item in view.children if getattr(item, "label", None) == "Confirm")
-    interaction = make_interaction()
+    interaction = make_interaction(consent=consent)
     interaction.response.edit_message = AsyncMock()
     await confirm.callback(interaction)
     return interaction
@@ -743,20 +743,22 @@ async def test_thread_flag_is_read_from_storage(env):
 # --- AI chat tool ------------------------------------------------------------
 
 
-async def test_chat_tool_confirmed_branch_is_private_on_public_target(env):
+async def test_chat_tool_confirmed_branch_reporter_files_privately_on_public_target(env):
+    """Issue #44: Confirm is the reporter's own press, so the model screens
+    the report and the reporter is asked; choosing private files it there."""
     await add_target(env.store, public=True)
     model = FakeModel()
     env.bot.decision_model = model
-    interaction = await chat_confirmed(env)
+    interaction = await chat_confirmed(env, consent="private")
 
-    assert model.calls == []
-    assert consent_messages(interaction) == []
+    assert len(model.calls) == 1
+    assert len(consent_messages(interaction)) == 1
     assert env.issue_calls == [(PRIVATE_REPO, chat_issue_kwargs())]
     text = reply(interaction)
     assert text.startswith(f"✅ Created report **#1** for **{PROJECT}**")
     assert text.endswith(f"\n{CHOSE_PRIVATE_SENTENCE}")
     assert_no_private_repo(text)
-    assert await report_rows(env.store) == [(1, PRIVATE_URL, "private", "no_consent")]
+    assert await report_rows(env.store) == [(1, PRIVATE_URL, "private", "reporter_choice")]
     kwargs = notified(env)
     assert kwargs["github_url"] == PRIVATE_URL and kwargs["reporter_sees_link"] is False
     note = channel_note(interaction)
@@ -805,11 +807,34 @@ async def test_chat_tool_private_sentence_is_the_last_line(env, branch):
         text = await chat_direct(env, attachments=[image_attachment()])
 
     assert "\n📎 1 attachment(s) included\n" in text
-    assert text.endswith(f"\n{CHOSE_PRIVATE_SENTENCE}")
+    # The confirmed branch is screened (#44): an attachment is a content
+    # reason, so its sentence says the report may hold sensitive details.
+    expected = FLAGGED_SENTENCE if branch == "confirmed" else CHOSE_PRIVATE_SENTENCE
+    assert text.endswith(f"\n{expected}")
     assert_no_private_repo(text)
     (url, _), = [p for p in env.session.posts if "/issues" in p[0]]
     assert url == f"https://api.github.com/repos/{PRIVATE_REPO}/issues"
-    assert await report_rows(env.store) == [(1, PRIVATE_URL, "private", "no_consent")]
+    reason = "has_attachment" if branch == "confirmed" else "no_consent"
+    assert await report_rows(env.store) == [(1, PRIVATE_URL, "private", reason)]
+
+
+async def test_chat_tool_confirmed_branch_can_post_publicly_with_consent(env):
+    """Issue #44: an eligible confirmed chat report is posted publicly in
+    redacted form once the reporter agrees; the channel note does not name them."""
+    await add_target(env.store, public=True)
+    model = FakeModel()
+    env.bot.decision_model = model
+    interaction = await chat_confirmed(env, consent="public")
+
+    assert len(model.calls) == 1
+    assert len(consent_messages(interaction)) == 1
+    (url, payload), = [p for p in env.session.posts if "/issues" in p[0]]
+    assert url == f"https://api.github.com/repos/{PUBLIC_REPO}/issues"
+    for private in ("Alice Full", "alice_the_reporter", str(USER_ID)):
+        assert private not in payload["body"] and private not in payload["title"]
+    rows = await report_rows(env.store)
+    assert [r[2:] for r in rows] == [("public", "consented")]
+    assert f"<@{USER_ID}>" not in channel_note(interaction)
 
 
 # --- review round 1: the stored draft is what a public target files ----------
@@ -954,9 +979,11 @@ async def test_kept_open_notes_name_the_reopen_command():
 LEGACY_REPO = "Org/LegacyRepo"
 
 
-async def chat_confirmed_after(env, change):
+async def chat_confirmed_after(env, change, *, presses=1):
     """The AI chat tool's confirmation flow, with ``change`` (an async callable)
-    run after the preview was shown and before Confirm is pressed."""
+    run after the preview was shown and before Confirm is pressed. With
+    ``presses=2`` Confirm is pressed again (after a re-ask, #18); the second
+    press's interaction is returned, the first one as ``.first``."""
     user = chat_user()
     message = chat_message(user)
     result = await env.bot._execute_report_creation(
@@ -966,10 +993,28 @@ async def chat_confirmed_after(env, change):
     await change()
     view = message.reply.await_args.kwargs["view"]
     confirm = next(item for item in view.children if getattr(item, "label", None) == "Confirm")
-    interaction = make_interaction()
-    interaction.response.edit_message = AsyncMock()
-    await confirm.callback(interaction)
+    first = None
+    for _ in range(presses):
+        interaction = make_interaction()
+        interaction.response.edit_message = AsyncMock()
+        interaction.edit_original_response = AsyncMock()
+        await confirm.callback(interaction)
+        interaction.buttons_disabled_after = [item.disabled for item in view.children]
+        if first is None:
+            first = interaction
+    interaction.first = first
     return interaction
+
+
+def assert_asked_again(env, interaction):
+    """The first Confirm after a destination change files and saves nothing,
+    re-enables the buttons and says so without naming a repository (#18)."""
+    texts = [s.content for s in interaction.sent]
+    assert texts == [dc.CHAT_REPORT_DESTINATION_CHANGED_NOTE]
+    for repo in (PUBLIC_REPO, PRIVATE_REPO, LEGACY_REPO):
+        assert repo not in texts[0] and repo.split("/")[1] not in texts[0]
+    interaction.edit_original_response.assert_awaited()
+    assert not any(interaction.buttons_disabled_after)
 
 
 def posted_repos(env):
@@ -984,10 +1029,50 @@ async def test_chat_confirm_after_row_moved_never_files_to_the_old_repo(env):
             GUILD, PROJECT, repo=LEGACY_REPO, public=False, clear_private_repo=True,
         )
 
-    interaction = await chat_confirmed_after(env, move)
+    interaction = await chat_confirmed_after(env, move, presses=2)
+    # #18: the first press saw the move and asked again, filing nothing.
+    assert_asked_again(env, interaction.first)
     assert posted_repos(env) == [LEGACY_REPO]
     assert env.issue_calls[0][1]["body"] == chat_issue_kwargs()["body"]
     assert f"https://github.com/{LEGACY_REPO}/issues/9" in reply(interaction)
+    assert [r[0] for r in await report_rows(env.store)] == [1]  # one row, from the second press
+
+
+async def test_chat_confirm_first_press_after_move_saves_nothing(env):
+    await add_target(env.store, public=False)
+
+    async def move():
+        await env.store.update_report_repo(GUILD, PROJECT, repo=LEGACY_REPO)
+
+    tokens_for(env, LEGACY_REPO)
+    interaction = await chat_confirmed_after(env, move)
+    assert_asked_again(env, interaction)
+    assert env.issue_calls == [] and await report_rows(env.store) == []
+
+
+async def test_chat_confirm_private_repo_replaced_asks_again_without_naming_it(env):
+    await add_target(env.store, public=True)
+    other = "Org/OtherPrivate"
+    tokens_for(env, other)
+
+    async def replace():
+        await env.store.update_report_repo(GUILD, PROJECT, private_repo=other)
+
+    interaction = await chat_confirmed_after(env, replace)
+    assert_asked_again(env, interaction)
+    assert other not in interaction.sent[0].content
+    assert env.issue_calls == [] and await report_rows(env.store) == []
+
+
+async def test_chat_confirm_unchanged_destination_files_on_first_press(env):
+    await add_target(env.store, public=False)
+
+    async def nothing():
+        return None
+
+    interaction = await chat_confirmed_after(env, nothing)
+    assert dc.CHAT_REPORT_DESTINATION_CHANGED_NOTE not in [s.content for s in interaction.sent]
+    assert posted_repos(env) == [PRIVATE_REPO]
 
 
 async def test_chat_confirm_after_row_deleted_files_nothing(env, caplog):
@@ -1154,7 +1239,8 @@ async def test_chat_confirm_checks_the_target_read_at_confirm_time(env):
     async def add_private_repo():
         await env.store.update_report_repo(GUILD, PROJECT, private_repo=PRIVATE_REPO)
 
-    interaction = await chat_confirmed_after(env, add_private_repo)
+    interaction = await chat_confirmed_after(env, add_private_repo, presses=2)
+    assert_asked_again(env, interaction.first)  # #18: the destination changed
     assert posted_repos(env) == [PRIVATE_REPO]
     assert "not set up" not in reply(interaction)
 
@@ -1797,3 +1883,69 @@ async def test_failed_submit_keeps_the_row_of_a_capped_report(env):
     await press_submit(view, make_interaction())
     assert (await env.store.get_report_draft(draft["id"]))["status"] == "active"
     assert len(await report_rows(env.store)) == 1
+
+
+# --- issue #26: the dialog belongs to the turn's own session ------------------
+
+
+async def test_chat_cancel_after_llm_reset_leaves_the_new_session_alone(env):
+    """A draft from a turn that outlived /llm reset must not clear the
+    replacement session's history when its dialog is cancelled."""
+    from app.discord_client import _Session
+
+    await add_target(env.store, public=False)
+    user = chat_user()
+    message = chat_message(user)
+    key = env.bot.conversation_router.get_key(message)
+    old = _Session(channel_id=100)
+    old.in_report = True
+    old.report_start_turn = {"role": "user", "content": "file a bug"}
+    # /llm reset replaced the session while the old turn was still running.
+    new = _Session(channel_id=100)
+    new.history.append({"role": "user", "content": "hello after reset"})
+    env.bot._sessions[key] = new
+
+    result = await env.bot._execute_report_creation(
+        ReportCreationRequest(PROJECT, "error", TITLE, DETAILS), GUILD_OBJ, user,
+        message=message, session=old,
+    )
+    assert result == ""
+    view = message.reply.await_args.kwargs["view"]
+    cancel = next(item for item in view.children if getattr(item, "label", None) == "Cancel")
+    interaction = make_interaction()
+    await cancel.callback(interaction)
+
+    assert new.history == [{"role": "user", "content": "hello after reset"}]
+    assert env.bot._sessions[key] is new
+
+
+
+# --- issue #34: /report abandon stops a suggestion still being read ----------
+
+
+async def test_abandon_while_suggestion_is_read_creates_no_draft(env):
+    abandoner = make_interaction()
+
+    async def extract(text, draft, llm):
+        # /report abandon arrives while the text is being read.
+        await _command(env.group, "abandon").callback(abandoner)
+        return {"title": TITLE, "description": DETAILS}
+
+    env.monkeypatch.setattr(dc, "extract_from_message", extract)
+    starter = make_interaction()
+    starter.channel_id = 100
+    await _command(env.group, "suggest").callback(starter, text="please add this", project=PROJECT)
+
+    assert "abandoned" in abandoner.sent[0].content
+    assert "No active draft" not in abandoner.sent[0].content
+    assert [s.content for s in starter.sent] == [
+        "🗑️ Your suggestion was abandoned while it was being read; no draft was created."
+    ]
+    assert await env.store.get_active_draft_for_user(GUILD, USER_ID) is None
+    assert env.bot._pending_suggestion_seeds_map() == {}
+
+
+async def test_abandon_with_nothing_pending_still_says_no_draft(env):
+    abandoner = make_interaction()
+    await _command(env.group, "abandon").callback(abandoner)
+    assert abandoner.sent[0].content == "No active draft to abandon."
