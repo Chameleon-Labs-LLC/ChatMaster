@@ -6155,11 +6155,24 @@ class BBSBot(commands.Bot):
             # The text is read before the draft exists, and the draft is
             # created already holding it: there is no moment when the draft is
             # active and empty, so a Submit can never get in ahead of the seed.
-            extracted = await extract_from_message(
-                _sanitize(text.strip()),
-                {"category": "suggestion", "title": None, "description": None, "fields": {}},
-                self.llm_client,
-            ) or {}
+            # No draft exists while the text is read, so `/report abandon`
+            # drops this pending read instead (#34).
+            seed = self._begin_suggestion_seed(guild_id, interaction.user.id)
+            wanted = False
+            try:
+                extracted = await extract_from_message(
+                    _sanitize(text.strip()),
+                    {"category": "suggestion", "title": None, "description": None, "fields": {}},
+                    self.llm_client,
+                ) or {}
+            finally:
+                wanted = self._finish_suggestion_seed(guild_id, interaction.user.id, seed)
+            if not wanted:
+                await interaction.followup.send(
+                    "Your suggestion was dropped before its draft was created. Nothing was saved.",
+                    ephemeral=True,
+                )
+                return
             # The reading takes a while: check again that no other draft was
             # started meanwhile, so this one cannot shadow it.
             existing = await self.storage.get_active_draft_for_user(guild_id, interaction.user.id)
@@ -6450,7 +6463,11 @@ class BBSBot(commands.Bot):
                 # Get active draft
                 draft = await self.storage.get_active_draft_for_user(guild_id, user_id)
                 if not draft:
-                    await interaction.followup.send("No active draft to abandon.", ephemeral=True)
+                    if self._cancel_suggestion_seed(guild_id, user_id):
+                        text = "Your suggestion was still being read. It was dropped; no draft will be created."
+                    else:
+                        text = "No active draft to abandon."
+                    await interaction.followup.send(text, ephemeral=True)
                     return
                 draft_id = draft["id"]
 
@@ -21784,6 +21801,33 @@ class BBSBot(commands.Bot):
             pending.discard(draft["id"])
             self._interview_submit_events().pop(draft["id"], None)
             submit_done.set()
+
+    # A suggestion typed with its text is read before its draft exists. These
+    # three track that read per (guild, user), so `/report abandon` can drop
+    # it (#34). Kept in memory: a restart ends the read as well.
+    def _suggestion_seeds(self) -> dict:
+        seeds = getattr(self, "_pending_suggestion_seeds", None)
+        if seeds is None:
+            seeds = self._pending_suggestion_seeds = {}
+        return seeds
+
+    def _begin_suggestion_seed(self, guild_id: int, user_id: int) -> object:
+        token = object()
+        self._suggestion_seeds()[(guild_id, user_id)] = token
+        return token
+
+    def _finish_suggestion_seed(self, guild_id: int, user_id: int, token: object) -> bool:
+        """End a read. True if its draft should still be created: the read
+        was not abandoned, and no newer read replaced it."""
+        seeds = self._suggestion_seeds()
+        if seeds.get((guild_id, user_id)) is token:
+            del seeds[(guild_id, user_id)]
+            return True
+        return False
+
+    def _cancel_suggestion_seed(self, guild_id: int, user_id: int) -> bool:
+        """Drop the user's pending read in this guild. True if there was one."""
+        return self._suggestion_seeds().pop((guild_id, user_id), None) is not None
 
     def _interview_submit_events(self) -> dict:
         events = getattr(self, "_interview_submit_done", None)

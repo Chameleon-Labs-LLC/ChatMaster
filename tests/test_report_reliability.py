@@ -564,3 +564,29 @@ async def test_refused_edit_with_no_submit_running_is_not_retried():
     write = AsyncMock(return_value=False)
     assert await bot._draft_write_after_submit(5, write) is False
     assert write.await_count == 1
+
+
+# ------------------------- #34: /report abandon while a suggestion is read
+def test_abandon_drops_a_suggestion_that_is_still_being_read():
+    bot = object.__new__(BBSBot)
+    token = bot._begin_suggestion_seed(1, 7)
+    assert bot._cancel_suggestion_seed(1, 7) is True
+    assert bot._finish_suggestion_seed(1, 7, token) is False  # no draft is created
+    assert bot._cancel_suggestion_seed(1, 7) is False  # nothing left to drop
+
+
+def test_suggestion_read_that_was_not_abandoned_creates_its_draft():
+    bot = object.__new__(BBSBot)
+    token = bot._begin_suggestion_seed(1, 7)
+    assert bot._cancel_suggestion_seed(2, 7) is False  # another guild's abandon
+    assert bot._cancel_suggestion_seed(1, 8) is False  # another user's abandon
+    assert bot._finish_suggestion_seed(1, 7, token) is True
+    assert bot._suggestion_seeds() == {}
+
+
+def test_a_second_suggestion_read_replaces_the_first():
+    bot = object.__new__(BBSBot)
+    first = bot._begin_suggestion_seed(1, 7)
+    second = bot._begin_suggestion_seed(1, 7)
+    assert bot._finish_suggestion_seed(1, 7, first) is False
+    assert bot._finish_suggestion_seed(1, 7, second) is True
