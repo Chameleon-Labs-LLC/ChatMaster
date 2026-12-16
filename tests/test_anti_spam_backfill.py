@@ -1,0 +1,139 @@
+"""ChatMaster-ops issue 146: a spam incident saved while no alert channel was
+usable is posted for review once a channel is set."""
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+
+from app.anti_spam import build_backfill_payload
+from app.discord_client import BBSBot, SpamBanProposalView
+from app.storage import Storage
+
+
+@pytest.fixture
+async def db(tmp_path, monkeypatch):
+    path = str(tmp_path / "backfill.sqlite3")
+    monkeypatch.setenv("DB_PATH", path)
+    storage = Storage(path)
+    await storage.init()
+    yield storage
+    await storage.close_all_connections()
+
+
+async def _incident(storage, guild_id=1, accounts=(7,), **kw) -> int:
+    return await storage.create_spam_incident(
+        guild_id=guild_id, fingerprint="free nitro", trigger_type="cross_channel",
+        account_ids=list(accounts), sample_content="free `nitro`", channels_hit=[100, 101],
+        deleted_message_count=4,
+        other_messages={"7": [{"channel_name": "general", "jump_url": "u", "snippet": "hi"}]},
+        timeout_expires_at="2026-06-27T12:00:00Z", alert_channel_id=0, **kw,
+    )
+
+
+class _Channel:
+    def __init__(self, cid=555, fail_after=None):
+        self.id = cid
+        self.sent = []
+        self.fail_after = fail_after
+
+    async def send(self, **kwargs):
+        if self.fail_after is not None and len(self.sent) >= self.fail_after:
+            raise RuntimeError("Missing Permissions")
+        self.sent.append(kwargs)
+        return SimpleNamespace(id=9000 + len(self.sent))
+
+
+def _bot(storage):
+    return SimpleNamespace(storage=storage, _spam_backfill_locks={})
+
+
+async def _post(storage, channel, guild_id=1, limit=10):
+    return await BBSBot._post_unreported_spam_incidents(
+        _bot(storage), SimpleNamespace(id=guild_id), channel, limit=limit)
+
+
+async def test_unreported_incident_is_posted_and_becomes_reviewable(db):
+    iid = await _incident(db)
+    assert await db.get_pending_spam_incidents() == []  # the bug: nothing to act on
+    channel = _Channel()
+
+    assert await _post(db, channel) == (1, 0)
+
+    sent = channel.sent[0]
+    assert isinstance(sent["view"], SpamBanProposalView)
+    assert sent["view"].incident_id == iid
+    assert "<@7>" in sent["embed"].description
+    inc = await db.get_spam_incident(iid)
+    assert inc["alert_channel_id"] == 555 and inc["alert_message_id"] == 9001
+    # Now picked up by the startup re-registration of the buttons.
+    assert [p["id"] for p in await db.get_pending_spam_incidents()] == [iid]
+
+
+async def test_second_run_posts_nothing(db):
+    await _incident(db)
+    channel = _Channel()
+    await _post(db, channel)
+    assert await _post(db, channel) == (0, 0)
+    assert len(channel.sent) == 1
+
+
+async def test_other_guild_and_resolved_incidents_are_left_alone(db):
+    mine = await _incident(db, guild_id=1)
+    other = await _incident(db, guild_id=2)
+    done = await _incident(db, guild_id=1)
+    await db.resolve_spam_incident(done, "dismissed", 42)
+    channel = _Channel()
+
+    assert await _post(db, channel, guild_id=1) == (1, 0)
+
+    assert channel.sent[0]["view"].incident_id == mine
+    assert (await db.get_spam_incident(other))["alert_message_id"] is None
+    assert (await db.get_spam_incident(done))["alert_message_id"] is None
+    assert await db.count_unreported_spam_incidents(2) == 1
+
+
+async def test_limit_leaves_the_rest_waiting_oldest_first(db):
+    ids = [await _incident(db) for _ in range(3)]
+    channel = _Channel()
+    assert await _post(db, channel, limit=2) == (2, 1)
+    assert [s["view"].incident_id for s in channel.sent] == ids[:2]
+    assert await _post(db, channel, limit=2) == (1, 0)
+
+
+async def test_send_failure_keeps_the_incident_waiting(db):
+    first = await _incident(db)
+    second = await _incident(db)
+    channel = _Channel(fail_after=1)
+
+    assert await _post(db, channel) == (1, 1)
+
+    assert (await db.get_spam_incident(first))["alert_message_id"] is not None
+    assert (await db.get_spam_incident(second))["alert_message_id"] is None
+
+
+async def test_bad_stored_expiry_still_posts(db):
+    iid = await _incident(db)
+    async with db.get_connection() as conn:
+        await conn.execute("UPDATE spam_incidents SET timeout_expires_at='nonsense' WHERE id=?", (iid,))
+        await conn.commit()
+    channel = _Channel()
+    assert await _post(db, channel) == (1, 0)
+    assert "expires automatically" in channel.sent[0]["embed"].description
+
+
+def test_payload_is_built_from_the_stored_row_only():
+    inc = {
+        "account_ids": [7, 8], "trigger_type": "single_channel", "channels_hit": [100],
+        "deleted_message_count": 5, "sample_content": "buy `now` \ud83d",
+        "other_messages": {"7": [{"channel_name": "general", "jump_url": "u", "snippet": "x"}] * 12},
+    }
+    strip = lambda t: "".join(c for c in t if not 0xD800 <= ord(c) <= 0xDFFF)
+    payload = build_backfill_payload(inc, strip)
+    text = "\n".join(payload["lines"])
+    assert "2 accounts" in payload["title"]
+    assert "Single-channel flood: 5 message(s)" in text
+    assert "<@7>" in text and "<@8>" in text and "<#100>" in text
+    assert "…and 2 more" in text
+    assert "`buy 'now'`" in text  # backticks cannot break out of the code span
+    assert "\ud83d" not in text

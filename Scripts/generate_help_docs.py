@@ -1447,7 +1447,9 @@ def build_help_entries() -> tuple[dict, set]:
               usages=["/antispam enabled state:on", "/antispam enabled state:off"],
               category="Moderation", requires_moderator=True, ephemeral=True)
     _add_help("antispam channel", "Set the anti-spam alert channel",
-              "Sets the channel where ban proposals are posted when a spam burst is detected.",
+              "Sets the channel where ban proposals are posted when a spam burst is detected. "
+              "Spam incidents that happened while no usable alert channel was set are posted "
+              "there too (up to 10 per run), so they can be banned or dismissed.",
               usages=["/antispam channel channel:#mod-alerts"],
               category="Moderation", requires_moderator=True, ephemeral=True)
 

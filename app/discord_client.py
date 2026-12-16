@@ -926,6 +926,9 @@ class BBSBot(commands.Bot):
         self.storage = storage
         asp = self.cfg.anti_spam
         self._spam_buffer = MessageBuffer(retention_minutes=asp.buffer_retention_minutes)
+        # One at a time per guild, so two moderators cannot post the same
+        # unreported incident twice.
+        self._spam_backfill_locks: dict[int, asyncio.Lock] = {}
         self._spam_detector = SpamDetector(
             self._spam_buffer,
             DetectorConfig(
@@ -1466,6 +1469,50 @@ class BBSBot(commands.Bot):
         except Exception:
             log.exception("anti-spam: failed to fetch channel %s", channel_id)
             return None
+
+    async def _post_unreported_spam_incidents(self, guild, channel, limit: int = 10) -> tuple[int, int]:
+        """Post this guild's pending incidents that never got a review message
+        to `channel`, with the Ban/Dismiss buttons (ChatMaster-ops issue 146).
+        Returns (posted, still_waiting). A send failure stops the run, so the
+        rest stay waiting for the next try."""
+        from datetime import datetime
+        from app.anti_spam import build_backfill_payload
+        lock = self._spam_backfill_locks.setdefault(guild.id, asyncio.Lock())
+        posted = 0
+        async with lock:
+            incidents = await self.storage.get_unreported_spam_incidents(guild.id, limit=limit)
+            for inc in incidents:
+                expires = None
+                try:
+                    raw = inc.get("timeout_expires_at")
+                    if raw:
+                        expires = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+                except ValueError:
+                    expires = None
+                payload = build_backfill_payload(inc, _sanitize, timeout_expires_at=expires)
+                footer = payload["footer"]
+                body = "\n".join(payload["lines"])
+                max_body = 4096 - len(footer) - 2
+                embed = discord.Embed(
+                    title=payload["title"],
+                    description=body[:max_body] + "\n\n" + footer,
+                    color=discord.Color.red(),
+                )
+                try:
+                    sent = await channel.send(
+                        embed=embed, view=SpamBanProposalView(self, inc["id"]),
+                        allowed_mentions=discord.AllowedMentions.none())
+                except Exception:
+                    log.exception("anti-spam: could not post unreported incident %s to channel %s",
+                                  inc["id"], getattr(channel, "id", "?"))
+                    break
+                await self.storage.set_spam_incident_alert_message(inc["id"], channel.id, sent.id)
+                posted += 1
+            remaining = await self.storage.count_unreported_spam_incidents(guild.id)
+        if posted:
+            log.info("anti-spam: posted %d unreported incident(s) for guild %s; %d still waiting",
+                     posted, guild.id, remaining)
+        return posted, remaining
 
     async def _register_pending_spam_views(self) -> None:
         try:
@@ -18690,6 +18737,11 @@ class BBSBot(commands.Bot):
             ]
             if missing:
                 lines.append(f"⚠ **Missing permissions:** {', '.join(missing)}")
+            waiting = await self.storage.count_unreported_spam_incidents(interaction.guild_id)
+            if waiting:
+                lines.append(
+                    f"⚠ **Unreviewed incidents:** {waiting} happened with no usable alert channel. "
+                    f"Run `/antispam channel` to post them for review.")
             await interaction.response.send_message("\n".join(lines), ephemeral=True)
 
         @antispam_group.command(name="enabled", description="Enable/disable anti-spam here")
@@ -18710,7 +18762,26 @@ class BBSBot(commands.Bot):
                 await interaction.response.send_message("Moderators only.", ephemeral=True)
                 return
             await self.storage.set_setting(interaction.guild_id, "anti_spam_alert_channel", str(channel.id))
-            await interaction.response.send_message(f"Alert channel set to {channel.mention}.", ephemeral=True)
+            waiting = await self.storage.count_unreported_spam_incidents(interaction.guild_id)
+            if not waiting:
+                await interaction.response.send_message(
+                    f"Alert channel set to {channel.mention}.", ephemeral=True)
+                return
+            # Incidents from before a usable channel existed have no review
+            # message; post them now so they can be banned or dismissed.
+            await interaction.response.defer(ephemeral=True)
+            posted, remaining = await self._post_unreported_spam_incidents(interaction.guild, channel)
+            msg = f"Alert channel set to {channel.mention}."
+            if posted:
+                msg += (f" Posted {posted} earlier spam incident(s) there that had no alert "
+                        f"channel when they happened.")
+            if remaining and posted:
+                msg += f" {remaining} more are waiting; run this command again to post them."
+            elif remaining:
+                msg += (f" {remaining} earlier spam incident(s) are waiting for review, but I could "
+                        f"not post there. Check that I can send messages and embeds in that "
+                        f"channel, then run this command again.")
+            await interaction.followup.send(msg, ephemeral=True)
 
         _add_help("antispam status", "Show anti-spam status for this server",
                   "Displays whether anti-spam is enabled, the alert channel, the trigger "
@@ -18721,7 +18792,9 @@ class BBSBot(commands.Bot):
                   usages=["/antispam enabled state:on", "/antispam enabled state:off"],
                   category="Moderation", requires_moderator=True, ephemeral=True)
         _add_help("antispam channel", "Set the anti-spam alert channel",
-                  "Sets the channel where ban proposals are posted when a spam burst is detected.",
+                  "Sets the channel where ban proposals are posted when a spam burst is detected. "
+                  "Spam incidents that happened while no usable alert channel was set are posted "
+                  "there too (up to 10 per run), so they can be banned or dismissed.",
                   usages=["/antispam channel channel:#mod-alerts"],
                   category="Moderation", requires_moderator=True, ephemeral=True)
 
