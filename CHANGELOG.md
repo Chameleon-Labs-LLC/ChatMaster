@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An AI chat report whose project was moved to another repository while its preview was open is no longer filed there on the first Confirm (#18). The bot says the destination changed, files nothing, and asks again; a second Confirm files it to the new destination, and Cancel drops it. The new repository is not named, since it may be a private one. If the destination moves again in the moments between that check and the filing, the report is saved and no GitHub issue is filed.
 - The preview of an uploaded ODT or DOCX that cannot be read no longer tells the model to "read full file", which fails the same way (ops #136). It now says the file cannot be read, gives the reason when the file was refused (a part declares a DTD, or is over the size cap), and asks for a different copy: re-saved, or exported as PDF or plain text.
 - A blank or whitespace-only `anti_spam.alert_channel_id` or `discord.help_moderator_role_id` in `config.yaml` no longer stops the bot at startup, and a quoted `"0"` role id now means "none" like `0` does (ops #147).
+- `/report project`: when the report picked was removed before the comment was sent, the reply now gives the typed comment back, quoted, so it can be copied instead of retyped (#33).
 
 ## [0.26.10] - 2026-12-16
 

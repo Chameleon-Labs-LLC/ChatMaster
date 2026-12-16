@@ -531,6 +531,14 @@ def _format_discord_markdown(text: str) -> str:
 
     return text
 
+def _quoted_for_copy(text: str) -> str:
+    """``text`` as a Discord block quote, each line prefixed with ``> ``, so
+    it shows as the user typed it and can be copied back. Markdown that would
+    end the quote or render as something else is escaped."""
+    escaped = discord.utils.escape_markdown(text or "")
+    return "\n".join(f"> {line}" for line in escaped.splitlines() or [""])
+
+
 def _ephemeral_msg(content: str) -> str:
     """Prepend dash emoji to indicate ephemeral (user-only) message.
 
@@ -5845,10 +5853,16 @@ class BBSBot(commands.Bot):
                 if comment_val and await self.storage.add_report_comment(
                     rid, interaction.user.id, comment_val[:500],
                 ) is None:
+                    # Give the typed comment back so it need not be retyped (#33).
                     await interaction.followup.send(
-                        f"Report #{rid} is no longer available, so your support and comment "
-                        "were not added. Please run `/report project` again.",
+                        _sanitize(
+                            f"Report #{rid} is no longer available, so your support and comment "
+                            "were not added. Please run `/report project` again.\n"
+                            "Your comment, to copy:\n"
+                            + _quoted_for_copy(comment_val[:500])
+                        ),
                         ephemeral=True,
+                        allowed_mentions=discord.AllowedMentions.none(),
                     )
                     return
                 if not await self.storage.add_report_support(rid, interaction.user.id):
