@@ -159,6 +159,8 @@ def gh_issue(number, repo=PUBLIC_REPO, title="t", body_user="bot"):
     return {
         "number": number, "title": title, "state": "open", "state_reason": None,
         "html_url": f"https://github.com/{repo}/issues/{number}",
+        # GitHub sends this on every issue; search results are kept by it.
+        "repository_url": f"https://api.github.com/repos/{repo}",
         "user": {"login": body_user}, "created_at": "2026-12-01T00:00:00Z",
         "updated_at": "2026-12-02T00:00:00Z", "labels": [{"name": "bug"}],
     }

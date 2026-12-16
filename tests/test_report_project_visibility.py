@@ -2315,7 +2315,7 @@ async def test_private_report_created_without_a_readable_link_says_created(env, 
 
 
 async def test_filing_deadline_after_a_201_says_the_issue_was_created(env):
-    # CodeRabbit on the 0.26.5 PR: GitHub answered 201 and only the body was
+    # CodeRabbit on the 0.26.6 PR: GitHub answered 201 and only the body was
     # cut off by the filing deadline. The issue exists, so the reply must not
     # say it "may or may not" have reached GitHub.
     from app import report_filing

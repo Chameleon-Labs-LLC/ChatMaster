@@ -27,6 +27,9 @@ from app.repo_knowledge import SEARCH_CLONE_DIR, validate_repo_components
 
 log = logging.getLogger(__name__)
 
+# Hashed into every search cache key (see _get_search_cache_key).
+_SEARCH_CACHE_KEY_VERSION = "search-identity-v2"
+
 
 @dataclass
 class SearchResult:
@@ -590,16 +593,46 @@ _API_QUALIFIER_RE = re.compile(
     re.IGNORECASE,
 )
 _API_OPERATORS = ("AND", "OR", "NOT")
+# A qualifier with a quoted value (path:"a b"), a quoted phrase, or a word.
+_API_TOKEN_RE = re.compile(r'-?[A-Za-z]+:"[^"]*"|"[^"]*"|\S+')
+# Characters GitHub's code search ignores in a query: a fragment it returns
+# for "needle()" may hold only "needle(value)".
+_API_IGNORED_PUNCT_RE = re.compile(r"""[.,:;/\\`'"=*!?#$&+^|~<>(){}\[\]@]+""")
 
 
 def _query_terms(query: str) -> List[str]:
     """The query with qualifiers and operators stripped: the remaining text
-    as one phrase first, then each of its words."""
-    words = [w.strip('"()') for w in query.split()
-             if not _API_QUALIFIER_RE.fullmatch(w) and w not in _API_OPERATORS]
-    words = [w for w in words if w]
-    phrase = " ".join(words)
-    return ([phrase] if phrase else []) + [w for w in words if w != phrase]
+    as one phrase first, then each quoted phrase or word, then the words
+    inside those phrases. A quoted phrase is one term, so an operator word
+    inside it ("foo NOT bar") stays literal text (#144 review). Last come
+    those terms with the punctuation GitHub ignores taken out, so a
+    fragment matched without it still finds its line (#144 review)."""
+    units: List[str] = []
+    phrase_words: List[str] = []
+    for token in _API_TOKEN_RE.findall(query):
+        if token.startswith('"'):
+            text = " ".join(token.strip('"').split())
+            if text:
+                units.append(text)
+                phrase_words.extend(text.split())
+            continue
+        if _API_QUALIFIER_RE.match(token) or token in _API_OPERATORS:
+            continue
+        word = token.strip('"()')
+        if word:
+            units.append(word)
+    literal = [" ".join(units)] + units + phrase_words
+    normalized: List[str] = []
+    for term in literal:
+        text = " ".join(_API_IGNORED_PUNCT_RE.sub(" ", term).split())
+        if text != term:
+            normalized.append(text)
+            normalized.extend(text.split())
+    terms: List[str] = []
+    for term in literal + normalized:
+        if term and term not in terms:
+            terms.append(term)
+    return terms
 
 
 def _fragment_match_line(fragment: str, matches, terms: List[str]) -> Optional[int]:
@@ -897,7 +930,10 @@ class RepoSearchManager:
         # Build GitHub search query. The pattern becomes path:/filename:
         # qualifiers below, so it must not carry terms of its own.
         validate_file_pattern(file_pattern)
-        search_query = f"{query} repo:{repo_owner}/{repo_name}"
+        from app.github_issues import NARROWING_CODE_QUALIFIERS, literal_search_terms
+
+        literal = literal_search_terms(query, NARROWING_CODE_QUALIFIERS)
+        search_query = f"{literal} repo:{repo_owner}/{repo_name}"
         # The qualifiers narrow the API's results as far as GitHub's syntax
         # allows; the glob itself is applied to every result below.
         filtered = file_pattern != "*"
@@ -943,6 +979,19 @@ class RepoSearchManager:
                                 f"a result came from GitHub repository id {found}, "
                                 f"not {expected_repo_id}"
                             )
+                else:
+                    # No recorded id: the result must name this repository.
+                    # A mismatch fails the search (search_codebase re-raises
+                    # RepositoryIdentityError rather than falling back).
+                    own_name = f"{repo_owner}/{repo_name}".lower()
+                    for item in items:
+                        found_name = (item.get("repository") or {}).get("full_name") if isinstance(
+                            item, dict) else None
+                        if str(found_name or "").lower() != own_name:
+                            raise RepositoryIdentityError(
+                                f"a result came from GitHub repository {found_name!r}, "
+                                f"not {own_name}"
+                            )
                 notes: List[str] = []
                 # GitHub stopped searching early (a timeout): its total_count
                 # and items are whatever it found by then, so the count is a
@@ -984,7 +1033,10 @@ class RepoSearchManager:
                 results: List[SearchResult] = []
                 cap = max(max_results, 0)
                 omitted = False
-                terms = _query_terms(query)
+                # The terms GitHub searched for, not the raw request: a
+                # user's NOT is a literal term there, so the snippet
+                # fallback must look for it too (#144 review).
+                terms = _query_terms(literal)
                 for item in items:
                     if not isinstance(item, dict):
                         continue
@@ -1888,8 +1940,13 @@ class RepoSearchManager:
         ``backend`` ("api" for a GitHub API result; None for a local one)."""
         import hashlib
         # JSON, so no value can run into the next (a ':' in the query).
+        # The leading version retires every entry written before the result
+        # identity check: one of those could hold another repository's
+        # snippets, and the cache is read before that check runs. Bump it
+        # whenever a change makes old cached results unsafe to serve.
         parts = json.dumps(
-            [f"{repo_owner}/{repo_name}", search_type, file_pattern,
+            [_SEARCH_CACHE_KEY_VERSION,
+             f"{repo_owner}/{repo_name}", search_type, file_pattern,
              max_results, context_lines, query,
              bool(require_public), expected_repo_id]
             # Appended only when given, so an unbound key is unchanged.

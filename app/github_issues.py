@@ -11,6 +11,7 @@ selected by repository owner:
 
 import asyncio
 import os
+import re
 import aiohttp
 import logging
 from typing import Literal, Optional
@@ -25,6 +26,69 @@ GITHUB_REQUEST_TIMEOUT_S = 25.0
 
 # Repo owners served by the org token; every other owner uses the personal token
 ORG_OWNERS = {"chameleon-labs-llc"}
+
+
+# GitHub code-search qualifiers that only narrow a search within the
+# repository it is scoped to, so a user may type them (see
+# literal_search_terms). Scope qualifiers (repo:, org:, user:, ...) are not
+# here: several of them widen a search instead of narrowing it.
+NARROWING_CODE_QUALIFIERS = frozenset(
+    {"in", "path", "language", "filename", "extension", "size", "fork"}
+)
+
+# One search token: a qualifier with a quoted value, a quoted phrase, or a
+# bare word (which may hold a stray quote: it is cleaned below).
+_SEARCH_TOKEN = re.compile(r'(-?[A-Za-z_]+):"([^"]*)"|"([^"]*)"|(\S+)')
+# An allowed qualifier is kept only when its whole value is plain: no
+# second qualifier, group, quote or escape can ride behind it.
+_PLAIN_QUALIFIER = re.compile(r'^(-?)([A-Za-z_]+):([^\s"():\\]+)$')
+_SEARCH_OPERATORS = {"AND", "OR", "NOT"}
+
+
+def _plain_search_text(text: str) -> str:
+    """``text`` without the characters that end or escape a quoted term."""
+    return " ".join(text.replace('"', " ").replace("\\", " ").split())
+
+
+def literal_search_terms(query: str, allowed: frozenset = frozenset()) -> str:
+    """A user's search text, safe to put before the bot's own ``repo:``
+    qualifier in a GitHub search ``q``.
+
+    GitHub reads ``key:value`` words as qualifiers, and AND/OR/NOT and
+    parentheses as operators. Several ``repo:`` (or ``org:``/``user:``)
+    qualifiers widen a search, and an operator can join or negate the bot's
+    own ``repo:``, so raw user text could search other repositories with the
+    bot's token. Here every token becomes literal quoted text except plain
+    words and a qualifier whose key is in ``allowed`` and whose value is
+    plain. Quoted phrases stay phrases, with quotes and backslashes removed
+    from inside them so none can end a quote early.
+    """
+    terms = []
+    for match in _SEARCH_TOKEN.finditer(query or ""):
+        key, key_value, phrase, word = match.groups()
+        if key is not None:
+            value = _plain_search_text(key_value)
+            if key.lstrip("-").lower() in allowed and value:
+                terms.append(f'{key}:"{value}"')
+            elif value or key:
+                terms.append(f'"{_plain_search_text(f"{key}:{value}")}"')
+            continue
+        if phrase is not None:
+            text = _plain_search_text(phrase)
+            if text:
+                terms.append(f'"{text}"')
+            continue
+        plain = _PLAIN_QUALIFIER.match(word)
+        if plain and plain.group(2).lower() in allowed:
+            terms.append(word)
+            continue
+        # Removing a quote or backslash can split one token into several
+        # words (needle\NOT -> needle NOT): each is checked on its own.
+        for part in _plain_search_text(word).split():
+            if part.upper() in _SEARCH_OPERATORS or any(c in part for c in ":()"):
+                part = f'"{part}"'
+            terms.append(part)
+    return " ".join(terms)
 
 
 def resolve_github_token(repo: Optional[str]) -> Optional[str]:
@@ -378,7 +442,7 @@ class GitHubIssueClient:
         }
 
         # Build search query for issues in this repo
-        search_q = f"{query} repo:{self.repo} is:issue"
+        search_q = f"{literal_search_terms(query)} repo:{self.repo} is:issue"
         if state in ("open", "closed"):
             search_q += f" state:{state}"
         if labels:
@@ -400,6 +464,14 @@ class GitHubIssueClient:
                     if resp.status == 200:
                         data = await resp.json()
                         items = data.get("items", [])
+                        # Only this repository's issues, whatever the query
+                        # matched (see literal_search_terms).
+                        own_repo = f"/repos/{self.repo}".lower()
+                        items = [
+                            item for item in items
+                            if isinstance(item, dict)
+                            and str(item.get("repository_url") or "").lower().endswith(own_repo)
+                        ]
                         results = []
                         for item in items[:limit]:
                             results.append({

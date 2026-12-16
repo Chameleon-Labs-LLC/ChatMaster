@@ -1704,7 +1704,7 @@ async def test_delete_unfiled_report_keeps_a_filed_one(env):
     assert [r[0] for r in await report_rows(env.store)] == [filed]
 
 
-# --- CodeRabbit rounds on the 0.26.5 PR -----------------------------------------
+# --- CodeRabbit rounds on the 0.26.6 PR -----------------------------------------
 
 
 @pytest.mark.parametrize("kind", ["support", "own support", "comment", "own comment"])
