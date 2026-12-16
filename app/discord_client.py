@@ -9,7 +9,7 @@ import time
 import hashlib
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable, Dict, Tuple, List, NamedTuple, Optional
+from typing import Any, Awaitable, Callable, Dict, Tuple, List, NamedTuple, Optional, Union
 from datetime import datetime, timezone
 from types import SimpleNamespace
 import random
@@ -2889,8 +2889,12 @@ class BBSBot(commands.Bot):
         code_search: bool = True,
         tool_personalities: Optional[list[str]] = None,
         user_id: str | None = None,
+        channel=None,
     ) -> tuple[str, list[dict]]:
         """Get context string listing the indexed repositories the requester can use.
+
+        ``channel`` is the Discord channel the message came from; with it,
+        grants to the requester's roles and to the channel count (ops #140).
 
         Issue #128: repos that need a per-user grant the requester lacks are
         left out, so the model is not told to search something it will be
@@ -2907,7 +2911,11 @@ class BBSBot(commands.Bot):
             from app.tools import usable_indexed_repos
 
             repos = await self.storage.list_indexed_repositories(guild_id)
-            repos = await usable_indexed_repos(self.storage, repos, user_id)
+            requester = None
+            if channel is not None and user_id is not None:
+                from app.repo_access import requester_from_channel
+                requester = await requester_from_channel(channel, user_id)
+            repos = await usable_indexed_repos(self.storage, repos, user_id, requester=requester)
             if not repos:
                 return "", []
 
@@ -2977,7 +2985,7 @@ class BBSBot(commands.Bot):
         if existing:
             return (
                 f"Your existing `{existing.get('access_level')}` access grant is unchanged. "
-                "Others need their own grant from `/repo access`."
+                "Others need a grant from `/repo access` (a member, a role or a channel)."
             )
         try:
             metadata = repo_info.metadata if isinstance(repo_info.metadata, dict) else {}
@@ -2998,7 +3006,7 @@ class BBSBot(commands.Bot):
             )
             return (
                 "You now have full access, as the bot administrator who indexed it. "
-                "Others need their own grant from `/repo access`."
+                "Others need a grant from `/repo access` (a member, a role or a channel)."
             )
         return (
             "Your own access could not be granted automatically (the repository "
@@ -14690,16 +14698,47 @@ class BBSBot(commands.Bot):
                 meta_text = "\n".join([f"**{k}:** {v}" for k, v in list(metadata.items())[:5]])
                 embed.add_field(name="Metadata", value=meta_text or "None", inline=False)
 
+            # Who holds a grant (ops #140): counts for everyone, the list
+            # itself only to a bot administrator, privately.
+            grant_lines: list[str] = []
+            if repo_info['access_level'] != 'public':
+                from app.repo_access import entry_current, parse_principal, principal_mention
+
+                grants = [
+                    g for g in await self.storage.list_repo_access(repo_info['id'])
+                    if (g.get('access_level') or 'none') != 'none'
+                ]
+                counts = {"user": 0, "role": 0, "channel": 0}
+                for g in grants:
+                    kind = parse_principal(g['user_id'])[0]
+                    counts[kind] += 1
+                    expired = "" if entry_current(g) else " (expired)"
+                    grant_lines.append(
+                        f"{kind}: {principal_mention(g['user_id'])} · {g['access_level']}{expired}")
+                embed.add_field(
+                    name="Access grants",
+                    value=(f"{counts['user']} user(s), {counts['role']} role(s), "
+                           f"{counts['channel']} channel(s)" if grants
+                           else "None. A bot administrator grants access with `/repo access`."),
+                    inline=False,
+                )
+
             await interaction.response.send_message(embed=embed)
+            if grant_lines and _is_admin_user(interaction.user):
+                await interaction.followup.send(
+                    _sanitize("**Access grants**\n" + "\n".join(sorted(grant_lines)[:40])),
+                    ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
 
         # Help entry moved to consolidated repo group help below
 
         # /repo access command - Grant/revoke user access to private repositories
-        @repo_group.command(name="access", description="Grant or revoke user access to a private repository")
+        @repo_group.command(name="access", description="Grant or revoke access to a private repository for a user, role or channel")
         @app_commands.describe(
-            user="User to grant/revoke access",
             repo_url="GitHub repository URL",
-            access_level="Access level: none, filtered, or full"
+            access_level="Access level: none, filtered, or full",
+            user="A member to grant or revoke",
+            role="A role: every member who holds it",
+            channel="A channel: everyone who can post in it or its threads",
         )
         @app_commands.choices(access_level=[
             app_commands.Choice(name="None (revoke)", value="none"),
@@ -14708,15 +14747,25 @@ class BBSBot(commands.Bot):
         ])
         async def repo_access_cmd(
             interaction: discord.Interaction,
-            user: discord.User,
             repo_url: str,
-            access_level: str
+            access_level: str,
+            user: Optional[discord.User] = None,
+            role: Optional[discord.Role] = None,
+            channel: Optional[Union[discord.TextChannel, discord.ForumChannel]] = None,
         ):
             if not _is_admin_user(interaction.user):
                 await interaction.response.send_message("❌ Only administrators can manage repository access.", ephemeral=True)
                 return
 
             await interaction.response.defer(ephemeral=True)
+
+            from app.repo_access import channel_key, role_key
+
+            targets = [t for t in (user, role, channel) if t is not None]
+            if len(targets) != 1:
+                await interaction.followup.send(
+                    "❌ Choose exactly one of `user`, `role` or `channel`.", ephemeral=True)
+                return
 
             guild_id = str(interaction.guild.id) if interaction.guild else None
             repo_info = await self.storage.get_repository_by_url(repo_url, guild_id)
@@ -14729,7 +14778,42 @@ class BBSBot(commands.Bot):
                 await interaction.followup.send("ℹ️ This is a public repository. Access control is not required.", ephemeral=True)
                 return
 
-            user_id = str(user.id)
+            note = ""
+            if user is not None:
+                principal_key = str(user.id)
+            else:
+                # A role or channel grant is read against the live roles and
+                # channel of a request in the server that owns the row.
+                target = role if role is not None else channel
+                target_guild = getattr(getattr(target, "guild", None), "id", None)
+                if (
+                    interaction.guild is None
+                    or repo_info.get('guild_id') is None
+                    or str(repo_info.get('guild_id')) != str(interaction.guild.id)
+                    or target_guild != interaction.guild.id
+                ):
+                    await interaction.followup.send(
+                        "❌ A role or channel can be granted only in the server that indexed "
+                        "the repository, for a role or channel of that server.",
+                        ephemeral=True)
+                    return
+                if role is not None:
+                    if role.is_default():
+                        await interaction.followup.send(
+                            "❌ `@everyone` cannot be granted: it would open the repository to "
+                            "the whole server. Grant a narrower role, or a channel.",
+                            ephemeral=True)
+                        return
+                    principal_key = role_key(role.id)
+                    note = (" Every member who holds the role can query it through the bot, "
+                            "for as long as they hold it.")
+                else:
+                    principal_key = channel_key(channel.id)
+                    note = (" Anyone who can post in that channel or its threads can query "
+                            "the repository through the bot, and the answers stay visible there.")
+            mention = _sanitize(targets[0].mention)
+
+            user_id = principal_key
             granted_by = str(interaction.user.id)
 
             if access_level == "none":
@@ -14748,7 +14832,7 @@ class BBSBot(commands.Bot):
                     )
                     return
                 await interaction.followup.send(
-                    f"✅ Revoked {user.mention}'s access to `{repo_url}`",
+                    f"✅ Revoked {mention}'s access grant to `{repo_url}`",
                     ephemeral=True
                 )
             else:
@@ -14772,7 +14856,7 @@ class BBSBot(commands.Bot):
                     )
                     return
                 await interaction.followup.send(
-                    f"✅ Granted {user.mention} **{access_level}** access to `{repo_url}`",
+                    f"✅ Granted {mention} **{access_level}** access to `{repo_url}`.{note}",
                     ephemeral=True
                 )
 
@@ -14872,7 +14956,7 @@ class BBSBot(commands.Bot):
                 "• `/repo list` - Show all indexed repositories\n"
                 "• `/repo status <repo_url>` - Show detailed status for a repository\n"
                 "• `/repo remove <repo_url> [delete_clone]` - Remove a repository from index (admin)\n"
-                "• `/repo access <user> <repo_url> <level>` - Grant/revoke user access to private repo (admin)\n"
+                "• `/repo access <repo_url> <level> user|role|channel` - Grant/revoke access to a private repo for a member, a role or a channel (admin)\n"
                 "• `/repo audit [repo_url] [user] [limit]` - View repository access audit logs (admin)\n\n"
                 "**Indexing Modes:**\n"
                 "• `full` - Index all code, documentation, and symbols (default for a new repository; a re-index keeps the current mode unless you name another, which rebuilds the index in that mode)\n"
@@ -14881,7 +14965,7 @@ class BBSBot(commands.Bot):
                 "**Access Levels (for private repos):**\n"
                 "• `none` - Revoke access\n"
                 "• `filtered` - Access with trade secret filtering\n"
-                "• `full` - Unrestricted access\n\n**Private repositories:** nobody can search one until access is granted. A bot administrator who indexes it gets `full` access automatically, unless they already have a grant, which is kept; a moderator does not, and a bot administrator grants access with `/repo access`."
+                "• `full` - Unrestricted access\n\n**Private repositories:** nobody can search one until access is granted. A bot administrator who indexes it gets `full` access automatically, unless they already have a grant, which is kept; a moderator does not, and a bot administrator grants access with `/repo access` to a member, a role or a channel."
             ),
             usages=[
                 "/repo index repo_url:owner/repo",
@@ -14890,7 +14974,8 @@ class BBSBot(commands.Bot):
                 "/repo list",
                 "/repo status repo_url:owner/repo",
                 "/repo remove repo_url:owner/repo",
-                "/repo access user:@User repo_url:owner/repo access_level:filtered",
+                "/repo access repo_url:owner/repo access_level:filtered user:@User",
+                "/repo access repo_url:owner/repo access_level:full role:@Developers",
                 "/repo audit",
                 "/repo audit repo_url:owner/repo user:@User limit:50"
             ],
@@ -14947,8 +15032,11 @@ class BBSBot(commands.Bot):
         _add_help(
             name="repo access",
             description="[Admin] Manage repository access.",
-            long="Grant or revoke user access to indexed repositories.",
-            usages=["/repo access user:@someone repo:user/repo grant", "/repo access user:@someone repo:user/repo revoke"],
+            long="Grant or revoke access to an indexed private repository for one target: a member (`user`), a role (`role`: every member who holds it, checked each time they ask) or a channel (`channel`: everyone who can post in it or in its threads). `access_level:none` removes that target's grant. `@everyone` cannot be granted. A role or channel can be granted only in the server that indexed the repository. When several grants apply to a request, the highest level wins.",
+            usages=["/repo access repo_url:owner/repo access_level:filtered user:@someone",
+                "/repo access repo_url:owner/repo access_level:full role:@Developers",
+                "/repo access repo_url:owner/repo access_level:filtered channel:#dev",
+                "/repo access repo_url:owner/repo access_level:none role:@Developers"],
             category="Repository",
             requires_administrator=True,
             ephemeral=True,
@@ -23829,6 +23917,7 @@ class BBSBot(commands.Bot):
                                     personality_roster, personality_name, personality_enable_tools
                                 ),
                                 user_id=str(message.author.id),
+                                channel=message.channel,
                             )
                             if repos_context:
                                 extras.append(repos_context)

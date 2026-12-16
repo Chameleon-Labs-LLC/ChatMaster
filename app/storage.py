@@ -8354,6 +8354,42 @@ class Storage:
                     'expires_at': row[6]
                 }
 
+    async def get_repo_access_entries(
+        self, repo_id: int, principal_keys: List[str], expected_github_id: Any = _UNSET
+    ) -> List[dict]:
+        """Every access entry of one repository row held by any of the given
+        principals (a user id, ``role:<id>`` or ``channel:<id>``; see
+        app/repo_access.py). ``expected_github_id`` works as in
+        get_repo_access: entries are returned only while the row still holds
+        that numeric GitHub id."""
+        keys = [str(k) for k in principal_keys]
+        if not keys:
+            return []
+        marks = ",".join("?" for _ in keys)
+        sql = (
+            "SELECT id, repo_id, user_id, access_level, granted_by, granted_at, expires_at "
+            f"FROM repo_access_control WHERE repo_id = ? AND user_id IN ({marks})"
+        )
+        params: List[Any] = [repo_id, *keys]
+        if expected_github_id is not _UNSET:
+            if not _valid_github_id(expected_github_id):
+                return []
+            sql += (
+                " AND EXISTS (SELECT 1 FROM repo_index WHERE id = ? AND "
+                f"{_STORED_GITHUB_ID_SQL} = ?)"
+            )
+            params += [repo_id, expected_github_id]
+        async with self.get_connection() as db:
+            async with db.execute(sql, params) as cur:
+                rows = await cur.fetchall()
+        return [
+            {
+                'id': row[0], 'repo_id': row[1], 'user_id': row[2], 'access_level': row[3],
+                'granted_by': row[4], 'granted_at': row[5], 'expires_at': row[6],
+            }
+            for row in rows
+        ]
+
     async def revoke_repo_access(
         self, repo_id: int, user_id: str, expected_github_id: Any = _UNSET
     ) -> bool:

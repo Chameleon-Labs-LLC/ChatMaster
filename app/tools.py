@@ -79,6 +79,19 @@ async def _resolve_member(guild, user_id):
         return None
 
 
+async def _ctx_requester(ctx: Any):
+    """The requester's roles and channel for a repository tool call, read
+    live from Discord, so role and channel grants can match (ops #140).
+    None when the call has no Discord channel: only a user grant applies."""
+    channel = getattr(ctx, "discord_channel", None)
+    user_id = getattr(ctx, "user_id", None)
+    if channel is None or user_id is None:
+        return None
+    from app.repo_access import requester_from_channel
+
+    return await requester_from_channel(channel, user_id)
+
+
 # Shared security filter for repository tool output (redaction + query policy)
 _repo_security_filter = RepoSecurityFilter()
 
@@ -697,14 +710,38 @@ def _recorded_github_id(repo_info: Dict[str, Any]) -> Optional[int]:
     return gh_id
 
 
+async def _effective_grant(
+    storage: Any, repo_info: Dict[str, Any], gh_id: int,
+    user_id: Any, requester: Optional[Any],
+) -> Tuple[Optional[str], str]:
+    """The requester's best current grant on a restricted row: ``(level,
+    reason)`` from app.repo_access.best_grant. Looks at the user's own grant
+    and, when ``requester`` carries live Discord facts for the guild that
+    owns the row, at grants to their roles and to the channel (ops #140).
+    Entries are read for the GitHub id the row named when it was read
+    (#132 review)."""
+    from app.repo_access import RepoRequester, best_grant
+
+    who = requester
+    if who is None or str(who.user_id) != str(user_id):
+        # No live facts, or facts about someone else: the user grant only.
+        who = RepoRequester(user_id=str(user_id))
+    keys = who.principal_keys(repo_info.get("guild_id"))
+    entries = await storage.get_repo_access_entries(
+        repo_info["id"], keys, expected_github_id=gh_id
+    )
+    return best_grant(entries)
+
+
 async def usable_indexed_repos(
-    storage: Any, repos: List[Dict[str, Any]], user_id: Optional[Any]
+    storage: Any, repos: List[Dict[str, Any]], user_id: Optional[Any],
+    requester: Optional[Any] = None,
 ) -> List[Dict[str, Any]]:
     """Filter indexed repo rows to the ones ``user_id`` may use (#128).
 
     Mirrors authorize_indexed_repo: public rows always pass; restricted rows
     need a confirmed GitHub id and a current, non-'none' ACL entry for the
-    user.
+    user, one of their roles or the channel (``requester``, ops #140).
     """
     usable: List[Dict[str, Any]] = []
     for repo in repos:
@@ -715,14 +752,8 @@ async def usable_indexed_repos(
         if user_id is None or gh_id is None:
             continue
         # Only a grant issued while the row names this GitHub id (#132 review).
-        access = await storage.get_repo_access(
-            repo["id"], str(user_id), expected_github_id=gh_id
-        )
-        if (
-            access
-            and (access.get("access_level") or "none") != "none"
-            and _acl_entry_current(access)
-        ):
+        level, _why = await _effective_grant(storage, repo, gh_id, user_id, requester)
+        if level is not None:
             usable.append(repo)
     return usable
 
@@ -731,19 +762,23 @@ async def authorize_indexed_repo(
     repo_url: str,
     guild_id: Optional[Any] = None,
     user_id: Optional[Any] = None,
+    requester: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Authorize a repository tool call against the indexed-repo registry.
 
     Only repositories indexed for the current guild (or indexed globally)
     may be accessed with the server's GitHub credentials. Private or
     non-public repositories additionally require an explicit, unexpired
-    ACL entry for the requesting user; absent or expired entries are
-    denied.
+    ACL entry for the requesting user, one of their roles or the channel
+    the request came from; absent or expired entries are denied.
 
     Args:
         repo_url: Repository URL or 'owner/repo' as supplied by the LLM
         guild_id: Guild the request originates from (None for DMs)
         user_id: Discord user ID of the requester (None if unknown)
+        requester: Optional app.repo_access.RepoRequester holding the
+            requester's roles and channel, read live from Discord. Without
+            it only a grant to the user can match (ops #140)
 
     Returns:
         The repo_index row dict for the authorized repository, with a
@@ -829,15 +864,19 @@ async def authorize_indexed_repo(
             # read, which is the id the content read uses: a grant issued
             # for a replacement repository after the row was rebound does
             # not match it (#132 review).
-            access = await storage.get_repo_access(
-                repo_info["id"], str(user_id), expected_github_id=gh_id
+            level, why = await _effective_grant(
+                storage, repo_info, gh_id, user_id, requester
             )
-            if not access or (access.get("access_level") or "none") == "none":
+            if level is None:
+                log.info(
+                    "repo access denied: %s/%s (row %s) user %s guild %s: %s",
+                    owner, repo, repo_info.get("id"), user_id, guild_id, why,
+                )
+                if why == "expired":
+                    raise ToolExecutionError(f"Your access to {subject} has expired.{hint}")
                 raise ToolExecutionError(f"You do not have access to {subject}.{hint}")
-            if not _acl_entry_current(access):
-                raise ToolExecutionError(f"Your access to {subject} has expired.{hint}")
             repo_info["github_id"] = gh_id
-            repo_info["user_access"] = access.get("access_level") or "filtered"
+            repo_info["user_access"] = level
         else:
             repo_info["user_access"] = "full"
         return repo_info
@@ -1000,6 +1039,7 @@ async def fetch_github_info(
     repo_url: str,
     guild_id: Optional[Any] = None,
     user_id: Optional[Any] = None,
+    requester: Optional[Any] = None,
 ) -> str:
     """Fetch information about a GitHub repository with caching.
 
@@ -1017,7 +1057,9 @@ async def fetch_github_info(
     import aiohttp
 
     # Authorize against the indexed-repo registry before touching GitHub
-    repo_info = await authorize_indexed_repo(repo_url, guild_id=guild_id, user_id=user_id)
+    repo_info = await authorize_indexed_repo(
+        repo_url, guild_id=guild_id, user_id=user_id, requester=requester
+    )
 
     # Validate and parse repository URL
     owner, repo = validate_repo_url(repo_url)
@@ -1191,6 +1233,7 @@ async def get_github_file_content(
     line_end: Optional[int] = None,
     guild_id: Optional[Any] = None,
     user_id: Optional[Any] = None,
+    requester: Optional[Any] = None,
 ) -> str:
     """Fetch specific file content from a GitHub repository with caching.
 
@@ -1212,7 +1255,9 @@ async def get_github_file_content(
     import base64
 
     # Authorize against the indexed-repo registry before touching GitHub
-    repo_info = await authorize_indexed_repo(repo_url, guild_id=guild_id, user_id=user_id)
+    repo_info = await authorize_indexed_repo(
+        repo_url, guild_id=guild_id, user_id=user_id, requester=requester
+    )
 
     # Validate and parse repository URL
     owner, repo = validate_repo_url(repo_url)
@@ -1361,6 +1406,7 @@ async def search_repository(
     max_results: int = 5,
     guild_id: Optional[Any] = None,
     user_id: Optional[Any] = None,
+    requester: Optional[Any] = None,
 ) -> str:
     """Search code in a GitHub repository with caching.
 
@@ -1382,7 +1428,9 @@ async def search_repository(
     from app.repo_search import LOWER_BOUND_NOTES, RepoSearchManager, RepositoryIdentityError
 
     # Authorize against the indexed-repo registry before touching GitHub
-    repo_info = await authorize_indexed_repo(repo_url, guild_id=guild_id, user_id=user_id)
+    repo_info = await authorize_indexed_repo(
+        repo_url, guild_id=guild_id, user_id=user_id, requester=requester
+    )
     _enforce_repo_query_policy(query, repo_info)
     from app.repo_search import validate_file_pattern
     try:
@@ -2253,7 +2301,8 @@ def get_pipeline_registry() -> ToolRegistry:
     ) -> ToolResult:
         try:
             result = await fetch_github_info(
-                repo_url, guild_id=ctx.guild_id, user_id=ctx.user_id
+                repo_url, guild_id=ctx.guild_id, user_id=ctx.user_id,
+                requester=await _ctx_requester(ctx),
             )
             return ToolResult(content=result, status="success")
         except ToolExecutionError as exc:
@@ -2280,6 +2329,7 @@ def get_pipeline_registry() -> ToolRegistry:
             result = await get_github_file_content(
                 repo_url, file_path, line_start, line_end,
                 guild_id=ctx.guild_id, user_id=ctx.user_id,
+                requester=await _ctx_requester(ctx),
             )
             return ToolResult(content=result, status="success")
         except ToolExecutionError as exc:
@@ -2308,6 +2358,7 @@ def get_pipeline_registry() -> ToolRegistry:
             result = await search_repository(
                 repo_url, query, file_pattern, search_type, max_results,
                 guild_id=ctx.guild_id, user_id=ctx.user_id,
+                requester=await _ctx_requester(ctx),
             )
             return ToolResult(content=result, status="success")
         except ToolExecutionError as exc:
@@ -2335,6 +2386,7 @@ def get_pipeline_registry() -> ToolRegistry:
             result = await list_repository_symbols(
                 repo_url, symbol_type, symbol_name, limit,
                 guild_id=ctx.guild_id, user_id=ctx.user_id,
+                requester=await _ctx_requester(ctx),
             )
             return ToolResult(content=result, status="success")
         except ToolExecutionError as exc:
@@ -2626,6 +2678,7 @@ async def list_repository_symbols(
     limit: int = 50,
     guild_id: Optional[Any] = None,
     user_id: Optional[Any] = None,
+    requester: Optional[Any] = None,
 ) -> str:
     """List symbols from an indexed repository.
 
@@ -2649,7 +2702,7 @@ async def list_repository_symbols(
     try:
         # Authorize against the indexed-repo registry
         repo_info = await authorize_indexed_repo(
-            repo_url, guild_id=guild_id, user_id=user_id
+            repo_url, guild_id=guild_id, user_id=user_id, requester=requester
         )
         owner, repo = repo_info["repo_owner"], repo_info["repo_name"]
 

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- `/repo access` can now grant a private repository to a role or a channel, not only to one member (ops #140, second part). Choose one of `user`, `role` or `channel`. A role grant covers every member who holds the role, checked against Discord each time they ask, so losing the role ends the access. A channel grant covers everyone who can post in that channel or its threads. `@everyone` cannot be granted, a role or channel can be granted only in the server that indexed the repository, and when several grants apply the highest level wins. `access_level:none` removes that target's grant. The option order changed: `repo_url` and `access_level` now come first. (Bot administrator command.)
+- `/repo status` shows how many users, roles and channels hold a grant on a private repository, and sends a bot administrator the list privately.
+- A refused repository request is now logged with the repository, the requester and the reason.
+
 ## [0.26.10] - 2026-12-16
 
 - `/repo index` now says who can use a private repository, under "Who can use it". A bot administrator who indexes one gets `full` access at once; before, even the administrator who indexed it was refused until they ran `/repo access` for themselves (ops #140, first part). A grant the administrator already has is never replaced. A moderator who is not a bot administrator gets no access and is told a bot administrator must grant it. The grant follows the same rules as `/repo access`: it is tied to the confirmed GitHub repository and to that server's copy only.

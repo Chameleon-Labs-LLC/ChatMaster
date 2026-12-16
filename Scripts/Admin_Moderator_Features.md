@@ -79,6 +79,20 @@
 - A bot administrator who indexes it gets `full` access automatically; a grant they already have (for example `filtered`) is kept as it is
 - A moderator who is not a bot administrator gets no access; a bot administrator grants it with `/repo access`
 
+### 1.2b Granting Access to a Private Repository (bot administrator)
+```
+/repo access repo_url:owner/private-repo access_level:filtered user:@someone
+/repo access repo_url:owner/private-repo access_level:full role:@Developers
+/repo access repo_url:owner/private-repo access_level:filtered channel:#dev
+/repo access repo_url:owner/private-repo access_level:none role:@Developers
+```
+- Choose exactly one target: `user`, `role` or `channel`
+- A role grant covers every member who holds the role, checked each time they ask; a member who loses the role loses access
+- A channel grant covers everyone who can post in that channel or its threads, and the bot's answers stay visible there
+- `@everyone` cannot be granted; a role or channel is granted only in the server that indexed the repository
+- When several grants apply, the highest level wins (`full` over `filtered`)
+- `/repo status` shows how many users, roles and channels hold a grant, and sends a bot administrator the list privately
+
 ### 1.3 Rebuilding a Repository Index (moderator)
 ```
 /repo index repo_url:owner/repo rebuild:True

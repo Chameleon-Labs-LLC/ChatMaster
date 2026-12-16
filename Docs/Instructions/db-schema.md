@@ -69,6 +69,14 @@ Most tables include a `guild_id` column to separate data:
   `report_repo_protected_anywhere` and `report_repo_named_elsewhere`, described
   above; neither returns a server, name or setting)
 
+### Isolated through repo_index
+- `repo_access_control` has no `guild_id`: each row belongs to one
+  `repo_index` row (`repo_id`), which carries the guild. Its `user_id` column
+  holds the principal the grant is for: a Discord user id, `role:<id>` or
+  `channel:<id>` (`app/repo_access.py`). A role or channel grant is written
+  only in the guild that owns the repository row and is matched only for a
+  request from that guild, against the requester's live roles and channel.
+
 ### Isolated by scope_id
 Tables using `scope_id` (equivalent to guild_id):
 - `llm_sessions`, `llm_messages`, `bot_interactions`

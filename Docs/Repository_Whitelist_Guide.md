@@ -156,11 +156,15 @@ llm:
    /repo index repo_url:YourUsername/InternalTool indexing_mode:docs_only
    ```
 
-4. **Give each user who will ask about it access** (an administrator runs
-   this once per user; until then the bot refuses their queries):
+4. **Give access to whoever will ask about it** (an administrator runs this
+   for a member, a role or a channel; until then the bot refuses queries):
    ```
-   /repo access user:@someone repo_url:YourUsername/InternalTool access_level:filtered
+   /repo access repo_url:YourUsername/InternalTool access_level:filtered user:@someone
+   /repo access repo_url:YourUsername/InternalTool access_level:filtered role:@Developers
+   /repo access repo_url:YourUsername/InternalTool access_level:filtered channel:#dev
    ```
+   A channel grant covers everyone who can post in that channel or its
+   threads, and the answers stay visible there. `@everyone` cannot be granted.
 
 5. **Test it** (as a user who has access):
    ```
@@ -191,7 +195,7 @@ llm:
 4. **Give each user who will ask about it access** (an administrator runs
    this once per user; until then the bot refuses their queries):
    ```
-   /repo access user:@someone repo_url:YourUsername/ChatMaster access_level:full
+   /repo access repo_url:YourUsername/ChatMaster access_level:full user:@someone
    ```
 
 5. **Test it** (as a user who has access):
@@ -225,7 +229,7 @@ unrestricted: their reads are not filtered for trade secrets. Grant
 4. **Give each user who will ask about it access** (an administrator runs
    this once per user; until then the bot refuses their queries):
    ```
-   /repo access user:@someone repo_url:YourUsername/Library access_level:filtered
+   /repo access repo_url:YourUsername/Library access_level:filtered user:@someone
    ```
 
 5. **Test it** (as a user who has access):
@@ -326,7 +330,7 @@ this information.
 | Set full / docs-only / structure-only | Choose `indexing_mode` in `/repo index`; run it again with another `indexing_mode` to rebuild the index in that mode |
 | Disable repo | `/repo remove <owner/repo>` (`/repo_set_mode ... disabled` is planned) |
 | Allow / block in this server | Planned, not implemented (`/repo_allow`, `/repo_deny`) |
-| Give a user access to a private repo | `/repo access <user> <owner/repo> <level>` |
+| Give a member, role or channel access to a private repo | `/repo access <owner/repo> <level> user:… \| role:… \| channel:…` |
 | List indexed repos | `/repo list` |
 | Check repo status | `/repo status <owner/repo>` |
 | Remove repo | `/repo remove <owner/repo>` |

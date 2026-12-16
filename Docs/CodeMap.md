@@ -764,7 +764,7 @@ Async SQLite persistence layer (aiosqlite) — a single `Storage` class exposing
 | `get_repo_knowledge` | 6785 | Returns a `RepositoryKnowledge` instance for repo operations |
 | `list_indexed_repositories` / `get_repository_by_url` | 6807 / 6860 | Indexed-repo reads per guild |
 | `log_repo_access` / `get_repo_audit_log` | 6905 / 6941 | Repo query audit trail (incl. blocked queries) |
-| `set_repo_access` / `get_repo_access` / `revoke_repo_access` / `list_repo_access` | 7005 / 7039 / 7072 / 7086 | Per-user repo access grants with expiry |
+| `set_repo_access` / `get_repo_access` / `revoke_repo_access` / `list_repo_access` | 7005 / 7039 / 7072 / 7086 | Repo access grants with expiry. The `user_id` column holds the principal: a user id, `role:<id>` or `channel:<id>` (`app/repo_access.py`); `get_repo_access_entries` reads every entry a requester's principals hold |
 | `store_github_token` / `get_github_token` / `delete_github_token` | 7123 / 7145 / 7162 | Encrypted per-user GitHub tokens |
 
 #### Guild Export, Roles & Polls (7861–8565)
@@ -1648,6 +1648,10 @@ Feature modules, compliance subsystem, configuration, and utility helpers under 
 | RepoConfigParser.load (classmethod) | 39 | Finds and parses `.chatmaster.yaml` in a repo root; returns RepoConfig (defaults if absent) |
 | RepoConfigParser._find_config_file | 61 | Locates the config file among accepted names |
 | RepoConfigParser._parse_config_data | 70 | Validates YAML data into RepoConfig |
+
+#### repo_access
+**Path**: `app/repo_access.py`
+**Purpose**: Who a repository access grant is for (user, `role:<id>`, `channel:<id>` principal keys) and which grant applies. `RepoRequester` holds a requester's live roles and channel lineage (`requester_from_channel`); `best_grant` picks the highest current level. Used by `authorize_indexed_repo` and `usable_indexed_repos` in `tools.py`, `RepositoryKnowledge.check_access`, and `/repo access` and `/repo status` in `discord_client.py`.
 
 #### repo_aliases
 **Path**: `app/repo_aliases.py`
