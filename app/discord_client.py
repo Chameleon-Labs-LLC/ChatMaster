@@ -3790,6 +3790,7 @@ class BBSBot(commands.Bot):
         skip_confirmation: bool = False,
         potential_duplicates: list[dict] | None = None,
         session_attachments: list | None = None,
+        origin_session: "_Session | None" = None,
     ) -> str:
         """Execute a report creation request with user confirmation.
 
@@ -3936,7 +3937,13 @@ class BBSBot(commands.Bot):
             _session_key = self.conversation_router.get_key(message)
             # The report this confirmation belongs to, so its timeout cannot
             # end a newer report started in the same session meanwhile.
-            _origin_session = self._sessions.get(_session_key)
+            # The caller's session when it gives one: a turn that outlived
+            # /llm reset must not bind its dialog to the session that replaced
+            # it, whose history Confirm or Cancel would then clear (#26).
+            _origin_session = (
+                origin_session if origin_session is not None
+                else self._sessions.get(_session_key)
+            )
             _origin_report_start = _origin_session.report_start_turn if _origin_session else None
 
             # Where the full report would go now, so Confirm can tell when an
@@ -24653,6 +24660,7 @@ class BBSBot(commands.Bot):
                                         user=message.author,
                                         message=message,
                                         session_attachments=s.staged_report_attachments(message.author.id),
+                                        origin_session=s,
                                         skip_confirmation=is_quick_report,
                                         potential_duplicates=potential_duplicates if potential_duplicates else None,
                                     )
@@ -24870,6 +24878,7 @@ class BBSBot(commands.Bot):
                                             user=message.author,
                                             message=message,
                                             session_attachments=s.staged_report_attachments(message.author.id),
+                                            origin_session=s,
                                             skip_confirmation=is_quick_report,
                                             potential_duplicates=potential_duplicates if potential_duplicates else None,
                                         )
@@ -25048,6 +25057,7 @@ class BBSBot(commands.Bot):
                                             user=message.author,
                                             message=message,
                                             session_attachments=s.staged_report_attachments(message.author.id),
+                                            origin_session=s,
                                         )
                                         # Remove the JSON from reply
                                         reply = reply.replace(json_str, '').strip()
