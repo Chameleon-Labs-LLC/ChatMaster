@@ -2987,8 +2987,9 @@ class RepositoryKnowledge:
                 f"Existing clone at {clone_path} does not match "
                 f"{owner}/{repo}; recloning"
             )
-            import shutil
-            shutil.rmtree(clone_path)
+            # In a worker thread: a large checkout takes seconds to delete,
+            # and the loop serves every guild (ChatMaster-ops issue 139).
+            await _rmtree_strict(clone_path)
 
         repo_url = f"https://github.com/{owner}/{repo}.git"
         log.info(f"Cloning repository: {repo_url} (token: {'yes' if token else 'no'})")
@@ -3084,14 +3085,14 @@ class RepositoryKnowledge:
                 **({"anonymous": True} if anonymous else {}),
             )
         except asyncio.TimeoutError:
-            _remove_partial_clone(clone_path)
+            await _to_thread_drained(_remove_partial_clone, clone_path)
             log.error(f"Git clone of {owner}/{repo} timed out (300s)")
             raise RuntimeError("Git clone timed out (300s)")
         except BaseException:
-            _remove_partial_clone(clone_path)
+            await _to_thread_drained(_remove_partial_clone, clone_path)
             raise
         if rc != 0:
-            _remove_partial_clone(clone_path)
+            await _to_thread_drained(_remove_partial_clone, clone_path)
         return rc, err
 
     async def _scrub_origin(self, clone_path: Path, owner: str, repo: str) -> None:
