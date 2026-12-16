@@ -21,6 +21,8 @@ C_SOURCE = r'''
 #define CARD_H
 #endif
 #define OPL_PORT 0x388
+#define VERSION "1.2" /* text */
+#define MAGIC 'M'
 #define DSP_RESET(base) ((base) + 0x6)
 #define LONG_ONE(a, b) \
     do { foo(a); } while (0)
@@ -104,6 +106,8 @@ def test_c_types_and_macros():
         assert symbols[name]["type"] == "class", name
     assert symbols["OPL_PORT"]["type"] == "macro"
     assert symbols["OPL_PORT"]["signature"] == "OPL_PORT 0x388"
+    assert symbols["VERSION"]["signature"] == 'VERSION "1.2"'
+    assert symbols["MAGIC"]["signature"] == "MAGIC 'M'"
     assert symbols["DSP_RESET"]["signature"] == "DSP_RESET(base) ((base) + 0x6)"
     assert symbols["LONG_ONE"]["line_end"] == symbols["LONG_ONE"]["line_start"] + 1
 
@@ -147,8 +151,12 @@ class Voice : public Base {
 public:
     Voice(int n);
     void play(int note) const { on = true; }
+    virtual void tune() = 0;
+    void del() = delete;
 private:
     bool on;
+    int volume = 0;
+    static const int rate(48000);
 };
 void Voice::stop() {
 }
@@ -161,6 +169,37 @@ void Voice::stop() {
     assert symbols["Voice::Voice"]["type"] == "method"
     assert symbols["Voice::stop"]["type"] == "method"
     assert symbols["c_entry"]["type"] == "function"
+    assert symbols["Voice::tune"]["type"] == "method"
+    assert "Voice::del" in symbols
+    assert not {"Voice::volume", "Voice::rate"} & set(symbols)
+
+
+def test_c_alternative_preprocessor_branches_do_not_hide_later_code():
+    source = '''
+#ifdef WATCOM
+int f(void) {
+#define IN_FIRST 1
+#else
+int g(void) {
+#define IN_ELSE 2
+#endif
+    return 0;
+}
+
+int after(void) { return 1; }
+'''
+    symbols = _by_name(extract_c_symbols(source, "a.c"))
+    assert {"f", "after", "IN_FIRST", "IN_ELSE"} <= set(symbols)
+    assert "g" not in symbols
+    assert symbols["f"]["line_end"] == 10
+
+
+def test_c_long_statements_stay_fast():
+    source = "int " + "a ( b ) " * 40000 + ";\n" + "x " * 200000 + "{ }\nint tail(void) { return 0; }\n"
+    start = time.perf_counter()
+    symbols = extract_c_symbols(source, "big.h")
+    assert time.perf_counter() - start < 5
+    assert "tail" in _by_name(symbols)
 
 
 def test_c_survives_unbalanced_and_empty_input():
@@ -190,6 +229,9 @@ count = 0
 SETVEC MACRO num, handler
     mov ax, num
 start_inside_macro:
+INNER MACRO
+ENDM
+after_inner_macro:
 ENDM
 
 ; Writes one OPL register.
@@ -228,7 +270,10 @@ def test_asm_symbols():
     assert by_name["count"]["type"] == "macro"
     assert by_name["voice_t"]["type"] == "class"
     # Labels inside a PROC or a macro, local labels and segment prefixes.
-    assert not set(by_name) & {"inner_label", "start_inside_macro", "loop", "local", "es"}
+    assert not set(by_name) & {
+        "inner_label", "start_inside_macro", "after_inner_macro", "INNER",
+        "loop", "local", ".loop", ".local", "@@", "es",
+    }
 
 
 def test_js_control_flow_is_not_a_method():
@@ -246,10 +291,12 @@ export function real(a) {
 class K {
   method(a) {
   }
+  delete(id) {
+  }
 }
 '''
     names = [s["name"] for s in extract_js_symbols(source, "x.mjs")]
-    assert "real" in names and "method" in names and "K" in names
+    assert {"real", "method", "K", "delete"} <= set(names)
     assert not set(names) & {"if", "for", "while", "switch"}
 
 
@@ -259,6 +306,7 @@ def test_dispatch_and_file_classification():
     classify = RepositoryKnowledge._classify_file
     expected = {
         "a.c": "c", "A.H": "c", "a.cc": "cpp", "a.hxx": "cpp",
+        "api.h++": "cpp", "widget.inl": "cpp",
         "a.mjs": "javascript", "a.cjs": "javascript", "a.mts": "typescript",
         "DRIVER.ASM": "assembly", "macros.inc": "assembly", "boot.S": "assembly",
     }

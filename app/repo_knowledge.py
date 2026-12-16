@@ -3809,6 +3809,8 @@ class RepositoryKnowledge:
             ".hpp": "cpp",
             ".hh": "cpp",
             ".hxx": "cpp",
+            ".h++": "cpp",
+            ".inl": "cpp",
             ".asm": "assembly",
             ".s": "assembly",
             ".inc": "assembly",

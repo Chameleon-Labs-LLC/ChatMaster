@@ -161,10 +161,10 @@ def _extract_python_function(
 # =============================================================================
 
 
-_JS_CONTROL_KEYWORDS = frozenset({
-    "if", "for", "while", "switch", "catch", "with", "return", "function",
-    "do", "else", "try", "typeof", "await", "yield", "new", "delete", "void",
-})
+# Statement keywords that look like `name(...) {`. Words such as `delete` or
+# `return` are left out: `delete(x) {` is not a statement, so a match with
+# that name is a method.
+_JS_CONTROL_KEYWORDS = frozenset({"if", "for", "while", "switch", "catch", "with"})
 
 
 def extract_js_symbols(content: str, file_path: str) -> List[Dict[str, Any]]:
@@ -383,6 +383,13 @@ _C_NOISE = re.compile(
     r"//[^\n]*|/\*.*?\*/|\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'",
     re.DOTALL,
 )
+_C_COMMENT = re.compile(
+    r"//[^\n]*|/\*.*?\*/|(\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*')",
+    re.DOTALL,
+)
+_C_CONDITIONAL = re.compile(r"^\s*#\s*(if|ifdef|ifndef|elif|else|endif)\b")
+_C_PURE_OR_DEFAULTED = re.compile(r"\)[\w\s]*=\s*(?:0|default|delete)\s*$")
+_C_LOOKBACK = 256
 _C_DEFINE = re.compile(r"^\s*#\s*define\s+([A-Za-z_]\w*)(\([^)]*\))?(.*)$", re.DOTALL)
 _C_TYPE_HEADER = re.compile(
     r"\b(struct|union|enum(?:\s+(?:class|struct))?|class)\b\s*([A-Za-z_]\w*)?"
@@ -456,7 +463,12 @@ class _CScanner:
         self.is_header = is_header
         self.symbols: List[Dict[str, Any]] = []
         text = _C_NOISE.sub(_blank, content)
-        self.text = self._take_preprocessor(text)
+        # Same line layout, comments blanked, literals kept: macro values
+        # such as `#define VERSION "1.2"` are read from this view.
+        with_literals = _C_COMMENT.sub(
+            lambda m: m.group(0) if m.group(1) else _blank(m), content
+        ).split("\n")
+        self.text = self._take_preprocessor(text, with_literals)
         self._line_starts = [0]
         for i, ch in enumerate(self.text):
             if ch == "\n":
@@ -477,19 +489,40 @@ class _CScanner:
             "docstring": _c_comment_above(self.lines, line_start - 1),
         })
 
-    def _take_preprocessor(self, text: str) -> str:
-        """Record #define macros, then blank every preprocessor line."""
+    def _take_preprocessor(self, text: str, with_literals: List[str]) -> str:
+        """Record #define macros, then blank every preprocessor line.
+
+        Code in an `#else` or `#elif` branch is blanked as well (its macros
+        are still recorded): two branches that each open a brace for one
+        shared body would otherwise unbalance the scan and hide the rest of
+        the file.
+        """
         out = text.split("\n")
+        if len(with_literals) != len(out):
+            with_literals = out
+        alternative: List[bool] = []  # per open #if: inside #else/#elif?
         i = 0
         while i < len(out):
             if not out[i].lstrip().startswith("#"):
+                if any(alternative):
+                    out[i] = " " * len(out[i])
                 i += 1
                 continue
+            conditional = _C_CONDITIONAL.match(out[i])
+            if conditional:
+                word = conditional.group(1)
+                if word in ("if", "ifdef", "ifndef"):
+                    alternative.append(False)
+                elif word == "endif":
+                    if alternative:
+                        alternative.pop()
+                elif alternative:
+                    alternative[-1] = True
             start = i
-            parts = [out[i]]
+            parts = [with_literals[i]]
             while out[i].rstrip().endswith("\\") and i + 1 < len(out):
                 i += 1
-                parts.append(out[i])
+                parts.append(with_literals[i])
             directive = " ".join(part.rstrip().rstrip("\\") for part in parts)
             match = _C_DEFINE.match(directive)
             if match:
@@ -535,8 +568,8 @@ class _CScanner:
                 i += 1
                 continue
             close = min(self._pairs.get(i, end), end)
-            before = _C_IDENT_BEFORE.search(self.text, start, i)
-            inner = self.text[i + 1:close].lstrip()
+            before = _C_IDENT_BEFORE.search(self.text, max(start, i - _C_LOOKBACK), i)
+            inner = self.text[i + 1:min(close, i + 1 + _C_LOOKBACK)].lstrip()
             if inner[:1] in ("*", "^", "&") and not before:
                 # `void (*handler)(int)`: a function pointer, not a function.
                 return None
@@ -612,7 +645,7 @@ class _CScanner:
             return False, None
 
         if "(" not in header:
-            type_match = _C_TYPE_HEADER.search(stripped)
+            type_match = _C_TYPE_HEADER.search(stripped[-2 * _C_LOOKBACK:])
             if type_match:
                 keyword, name = type_match.group(1), type_match.group(2)
                 is_typedef = stripped.startswith("typedef")
@@ -636,9 +669,11 @@ class _CScanner:
             return False, None
 
         # K&R definition: `int f(a, b) int a; char *b; {`
-        if _C_SIMPLE_DECL.match(header):
+        if len(header) <= 4 * _C_LOOKBACK and _C_SIMPLE_DECL.match(header):
             for seg in reversed(segments[-_C_KNR_LOOKBACK:]):
                 seg_text = text[seg[0]:seg[1]]
+                if len(seg_text) > 4 * _C_LOOKBACK:
+                    break
                 knr = _C_KNR_HEAD.match(seg_text.strip())
                 if knr and knr.group(1) not in _C_NOT_A_NAME:
                     name_pos = seg[0] + seg_text.index(knr.group(1) + "(") \
@@ -669,10 +704,13 @@ class _CScanner:
                     f"typedef {name}",
                 )
             return
-        if assigned:
+        tail = stripped[-_C_LOOKBACK:]
+        if assigned and not (owner and _C_PURE_OR_DEFAULTED.search(tail)):
+            # An initialized variable. `virtual void f() = 0;` in a class is
+            # a method and goes on.
             return
         if stripped.startswith("typedef"):
-            match = _C_FUNC_PTR_TYPEDEF.search(stripped) or _C_LAST_IDENT.search(stripped)
+            match = _C_FUNC_PTR_TYPEDEF.search(stripped[:4 * _C_LOOKBACK]) or _C_LAST_IDENT.search(tail)
             if match and match.group(1) not in _C_NOT_A_NAME:
                 name = match.group(1)
                 line = self._line(start + len(stmt) - len(stmt.lstrip()))
@@ -687,9 +725,15 @@ class _CScanner:
         found = self._declarator(start, end)
         if not found:
             return
-        name, name_pos, _close = found
+        name, name_pos, close = found
+        if re.fullmatch(r"\s*[\d.][\w.+\-]*\s*", text[name_pos + len(name):close].lstrip(" \t\n(")):
+            # `static const int rate(48000);` is a variable, not a prototype.
+            return
         has_return_type = bool(
-            re.search(r"[A-Za-z_]\w*[\s\*&]+$", _C_ACCESS.sub("", text[start:name_pos].lstrip()))
+            re.search(
+                r"[A-Za-z_]\w*[\s\*&]+$",
+                _C_ACCESS.sub("", text[max(start, name_pos - _C_LOOKBACK):name_pos].lstrip()),
+            )
         )
         if not has_return_type and not owner:
             # `SOME_MACRO(args);` at file level is not a declaration.
@@ -697,6 +741,8 @@ class _CScanner:
         self._function(found, start + len(stmt) - len(stmt.lstrip()), self._line(name_pos), owner, end)
 
 
+# Every suffix here is routed to this extractor by
+# RepositoryKnowledge._classify_file.
 _C_HEADER_SUFFIXES = (".h", ".hh", ".hpp", ".hxx", ".h++", ".inl")
 
 
@@ -785,7 +831,7 @@ def extract_asm_symbols(content: str, file_path: str) -> List[Dict[str, Any]]:
     symbols: List[Dict[str, Any]] = []
     lines = content.split("\n")
     open_proc: Optional[Dict[str, Any]] = None
-    in_macro = False
+    macro_depth = 0
 
     def add(kind: str, name: str, idx: int, signature: Optional[str]) -> Dict[str, Any]:
         symbol = {
@@ -804,9 +850,13 @@ def extract_asm_symbols(content: str, file_path: str) -> List[Dict[str, Any]]:
         line = raw.split(";", 1)[0].rstrip()
         if not line.strip():
             continue
-        if in_macro:
-            if _ASM_ENDM.match(line):
-                in_macro = False
+        if macro_depth:
+            # A macro may define another macro: labels stay hidden until
+            # the outer one ends.
+            if _ASM_MACRO.match(line):
+                macro_depth += 1
+            elif _ASM_ENDM.match(line):
+                macro_depth -= 1
             continue
         if _ASM_ENDP.match(line):
             if open_proc is not None:
@@ -821,7 +871,7 @@ def extract_asm_symbols(content: str, file_path: str) -> List[Dict[str, Any]]:
         if match:
             name = match.group(1) or match.group(2) or match.group(3)
             add("macro", name, idx, _collapse(line, _C_SIGNATURE_MAX))
-            in_macro = True
+            macro_depth = 1
             continue
         match = _ASM_STRUC.match(line)
         if match:
