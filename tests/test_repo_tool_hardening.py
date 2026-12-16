@@ -151,7 +151,7 @@ class TestPipelineRepoTools:
         seen: dict = {}
 
         async def fake_search(repo_url, query, file_pattern, search_type, max_results,
-                              guild_id=None, user_id=None):
+                              guild_id=None, user_id=None, requester=None):
             seen.update(guild_id=guild_id, user_id=user_id, repo_url=repo_url)
             return "OK"
 

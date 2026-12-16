@@ -1,6 +1,6 @@
 # ChatMaster
 
-**Version 0.26.9**
+**Version 0.26.10**
 
 A Discord bot that combines retro BBS features, private channel management, and an AI chatbot with multiple personalities.
 
@@ -160,7 +160,7 @@ Commands are organized into groups for easier discovery. Use `/help` for complet
   - `/repo list`: List indexed repositories
   - `/repo status`: Show indexing status
   - `/repo remove <repo>`: Remove repository (admin)
-  - `/repo access <user> <repo> <grant|revoke>`: Manage access (admin)
+  - `/repo access <repo> <level> user|role|channel`: Manage access for a member, role or channel (admin)
   - `/repo audit <repo>`: View audit logs (admin)
 
 - **News** (`/news` group)
@@ -606,7 +606,7 @@ ChatMaster can index GitHub repositories to provide AI-powered code assistance, 
 2. **Private repositories only: grant access** (administrator). A private
    repository is readable only by users with a grant:
    ```bash
-   /repo access user:@Dev repo_url:owner/repo access_level:filtered
+   /repo access repo_url:owner/repo access_level:filtered user:@Dev
    ```
 
 3. **Ask questions about the code**:
@@ -631,9 +631,9 @@ ChatMaster can index GitHub repositories to provide AI-powered code assistance, 
 - `/repo remove repo_url [delete_clone]` - Remove repository from index
   - **delete_clone**: `True` (default) or `False` - whether to delete cloned files
   - Example: `/repo remove repo_url:owner/old-project delete_clone:True`
-- `/repo access user repo_url access_level` - Grant/revoke access to private repos
+- `/repo access repo_url access_level user|role|channel` - Grant/revoke access to private repos for a member, a role or a channel
   - **access_level**: `none` (revoke), `filtered` (safe), or `full` (unrestricted)
-  - Example: `/repo access user:@Dev repo_url:owner/private-repo access_level:filtered`
+  - Example: `/repo access repo_url:owner/private-repo access_level:filtered role:@Developers`
 - `/repo audit [repo_url] [user] [limit]` - View access audit logs
   - Shows all queries, blocked requests, and security events
   - Example: `/repo audit repo_url:owner/repo limit:50`

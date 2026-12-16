@@ -8242,8 +8242,13 @@ class Storage:
         granted_by: str,
         expires_at: Optional[str] = None,
         expected_github_id: Any = _UNSET,
+        only_if_absent: bool = False,
     ) -> bool:
         """Set user access level for a repository.
+
+        With ``only_if_absent`` an entry the principal already holds is left
+        as it is and False is returned: an automatic grant must never replace
+        an explicit one, even one saved a moment earlier.
 
         Args:
             repo_id: Repository database ID
@@ -8288,16 +8293,17 @@ class Storage:
             # numeric id, or the grant could not say which repository it
             # was for (#132 review).
             guard += f" AND {stored_id} IS NOT NULL"
+        on_conflict = "DO NOTHING" if only_if_absent else (
+            "DO UPDATE SET access_level = excluded.access_level, "
+            "granted_by = excluded.granted_by, granted_at = excluded.granted_at, "
+            "expires_at = excluded.expires_at"
+        )
         async with self.get_connection() as db:
             cur = await db.execute(
                 f"""
                 INSERT INTO repo_access_control (repo_id, user_id, access_level, granted_by, granted_at, expires_at)
                 SELECT ?, ?, ?, ?, ?, ? FROM repo_index WHERE id = ?{guard}
-                ON CONFLICT(repo_id, user_id) DO UPDATE SET
-                    access_level = excluded.access_level,
-                    granted_by = excluded.granted_by,
-                    granted_at = excluded.granted_at,
-                    expires_at = excluded.expires_at
+                ON CONFLICT(repo_id, user_id) {on_conflict}
                 """,
                 params,
             )
@@ -8353,6 +8359,42 @@ class Storage:
                     'granted_at': row[5],
                     'expires_at': row[6]
                 }
+
+    async def get_repo_access_entries(
+        self, repo_id: int, principal_keys: List[str], expected_github_id: Any = _UNSET
+    ) -> List[dict]:
+        """Every access entry of one repository row held by any of the given
+        principals (a user id, ``role:<id>`` or ``channel:<id>``; see
+        app/repo_access.py). ``expected_github_id`` works as in
+        get_repo_access: entries are returned only while the row still holds
+        that numeric GitHub id."""
+        keys = [str(k) for k in principal_keys]
+        if not keys:
+            return []
+        marks = ",".join("?" for _ in keys)
+        sql = (
+            "SELECT id, repo_id, user_id, access_level, granted_by, granted_at, expires_at "
+            f"FROM repo_access_control WHERE repo_id = ? AND user_id IN ({marks})"
+        )
+        params: List[Any] = [repo_id, *keys]
+        if expected_github_id is not _UNSET:
+            if not _valid_github_id(expected_github_id):
+                return []
+            sql += (
+                " AND EXISTS (SELECT 1 FROM repo_index WHERE id = ? AND "
+                f"{_STORED_GITHUB_ID_SQL} = ?)"
+            )
+            params += [repo_id, expected_github_id]
+        async with self.get_connection() as db:
+            async with db.execute(sql, params) as cur:
+                rows = await cur.fetchall()
+        return [
+            {
+                'id': row[0], 'repo_id': row[1], 'user_id': row[2], 'access_level': row[3],
+                'granted_by': row[4], 'granted_at': row[5], 'expires_at': row[6],
+            }
+            for row in rows
+        ]
 
     async def revoke_repo_access(
         self, repo_id: int, user_id: str, expected_github_id: Any = _UNSET

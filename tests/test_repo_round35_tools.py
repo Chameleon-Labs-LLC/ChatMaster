@@ -117,7 +117,7 @@ def _patch_session(monkeypatch, routes: Dict[str, _Resp],
 
 
 def _authorize_as(monkeypatch, row: Dict[str, Any]) -> None:
-    async def authorize(repo_url, guild_id=None, user_id=None):
+    async def authorize(repo_url, guild_id=None, user_id=None, requester=None):
         return dict(row)
 
     monkeypatch.setattr(tools_mod, "authorize_indexed_repo", authorize)

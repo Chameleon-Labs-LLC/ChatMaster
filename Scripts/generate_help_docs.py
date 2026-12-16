@@ -1366,8 +1366,11 @@ def build_help_entries() -> tuple[dict, set]:
     _add_help(
         name="repo access",
         description="[Admin] Manage repository access.",
-        long="Grant or revoke user access to indexed repositories.",
-        usages=["/repo access user:@someone repo:user/repo grant", "/repo access user:@someone repo:user/repo revoke"],
+        long="Grant or revoke access to an indexed private repository for one target: a member (`user`), a role (`role`: every member who holds it, checked each time they ask) or a channel (`channel`: everyone who can post in it or in its threads). `access_level:none` removes that target's grant. `@everyone` cannot be granted. A role or channel can be granted only in the server that indexed the repository. When several grants apply to a request, the highest level wins.",
+        usages=["/repo access repo_url:owner/repo access_level:filtered user:@someone",
+                "/repo access repo_url:owner/repo access_level:full role:@Developers",
+                "/repo access repo_url:owner/repo access_level:filtered channel:#dev",
+                "/repo access repo_url:owner/repo access_level:none role:@Developers"],
         category="Repository",
         requires_administrator=True,
         ephemeral=True,
@@ -1933,7 +1936,7 @@ def build_help_entries() -> tuple[dict, set]:
             "* `/repo list` - Show all indexed repositories\n"
             "* `/repo status <repo_url>` - Show detailed status for a repository\n"
             "* `/repo remove <repo_url> [delete_clone]` - Remove a repository from index (admin)\n"
-            "* `/repo access <user> <repo_url> <level>` - Grant/revoke user access to private repo (admin)\n"
+            "* `/repo access <repo_url> <level> user|role|channel` - Grant/revoke access to a private repo for a member, a role or a channel (admin)\n"
             "* `/repo audit [repo_url] [user] [limit]` - View repository access audit logs (admin)\n\n"
             "**Indexing Modes:**\n"
             "* `full` - Index all code, documentation, and symbols (default for a new repository; a re-index keeps the current mode unless you name another, which rebuilds the index in that mode)\n"
@@ -1942,7 +1945,7 @@ def build_help_entries() -> tuple[dict, set]:
             "**Access Levels (for private repos):**\n"
             "* `none` - Revoke access\n"
             "* `filtered` - Access with trade secret filtering\n"
-            "* `full` - Unrestricted access"
+            "* `full` - Unrestricted access\n\n**Private repositories:** nobody can search one until access is granted. A bot administrator who indexes it gets `full` access automatically, unless they already have a grant, which is kept; a moderator does not, and a bot administrator grants access with `/repo access` to a member, a role or a channel."
         ),
         usages=[
             "/repo index repo_url:owner/repo",
@@ -1951,7 +1954,8 @@ def build_help_entries() -> tuple[dict, set]:
             "/repo list",
             "/repo status repo_url:owner/repo",
             "/repo remove repo_url:owner/repo",
-            "/repo access user:@User repo_url:owner/repo access_level:filtered",
+            "/repo access repo_url:owner/repo access_level:filtered user:@User",
+                "/repo access repo_url:owner/repo access_level:full role:@Developers",
             "/repo audit",
             "/repo audit repo_url:owner/repo user:@User limit:50"
         ],

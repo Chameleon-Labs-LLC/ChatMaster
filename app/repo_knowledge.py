@@ -3893,7 +3893,8 @@ class RepositoryKnowledge:
         user_id: str,
         query_text: str,
         query_type: str,
-        guild_id: Optional[str] = None
+        guild_id: Optional[str] = None,
+        requester: Optional[Any] = None,
     ) -> Tuple[bool, Optional[str], str]:
         """Check if user has access to repository and query is allowed.
 
@@ -3908,6 +3909,9 @@ class RepositoryKnowledge:
             query_text: The query or request
             query_type: Type of query ('search', 'file_fetch', 'symbol_lookup')
             guild_id: Guild the request originates from (None for DMs)
+            requester: Optional app.repo_access.RepoRequester with the
+                requester's live roles and channel, so role and channel
+                grants can match; without it only a user grant does
 
         Returns:
             Tuple of (allowed, block_reason, user_access_level)
@@ -3936,13 +3940,22 @@ class RepositoryKnowledge:
 
         # Non-public repositories require an explicit, unexpired ACL entry.
         # Read on this instance's connection (see _user_github_token).
+        # The entries of every principal the requester matches: the user, and
+        # (given live Discord facts) their roles and the channel (ops #140).
+        from app.repo_access import RepoRequester, best_grant
+
+        who = requester if requester is not None else RepoRequester(user_id=str(user_id))
+        keys = who.principal_keys(repo_info.guild_id) or [str(user_id)]
+        marks = ",".join("?" for _ in keys)
         async with self.db.execute(
             "SELECT access_level, expires_at FROM repo_access_control "
-            "WHERE repo_id = ? AND user_id = ?",
-            (repo_info.id, str(user_id)),
+            f"WHERE repo_id = ? AND user_id IN ({marks})",
+            (repo_info.id, *keys),
         ) as cur:
-            row = await cur.fetchone()
-        access_entry = {"access_level": row[0], "expires_at": row[1]} if row else None
+            rows = await cur.fetchall()
+        user_access, why = best_grant(
+            {"access_level": r[0], "expires_at": r[1]} for r in rows
+        )
 
         # Issue #128: do not call a repo private when its visibility was
         # simply never confirmed.
@@ -3953,18 +3966,12 @@ class RepositoryKnowledge:
             f"with `/repo index {repo_info.repo_owner}/{repo_info.repo_name}`)"
         )
 
-        if not access_entry:
-            return False, f"No access granted for {subject}{unverified_hint}", 'none'
-
-        user_access = access_entry.get('access_level') or 'none'
-        if user_access == 'none':
-            return False, f"Access to {subject} has been revoked", 'none'
-
-        expires_at = access_entry.get('expires_at')
-        if expires_at:
-            expiry = parse_stored_timestamp(expires_at)
-            if expiry is None or expiry <= utcnow():
+        if user_access is None:
+            if why == "expired":
                 return False, f"Access to {subject} has expired", 'none'
+            if why == "revoked":
+                return False, f"Access to {subject} has been revoked", 'none'
+            return False, f"No access granted for {subject}{unverified_hint}", 'none'
 
         # Check if query should be blocked
         should_block, block_reason = self.security_filter.should_block_query(
