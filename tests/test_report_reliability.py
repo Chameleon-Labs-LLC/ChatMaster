@@ -524,3 +524,43 @@ async def test_refused_edit_reply_says_what_part_of_the_message_was_saved():
     text = message.reply.await_args.args[0]
     assert "only 1 attachment(s) of this message" in text and "rest of the message was **not** added" in text
     assert "first" not in text
+
+
+# ------------------------------- #35: an edit that arrives during a Submit
+@pytest.mark.asyncio
+async def test_edit_refused_during_submit_lands_when_the_draft_comes_back():
+    import asyncio
+
+    bot = object.__new__(BBSBot)
+    done = asyncio.Event()
+    bot._interview_submit_events()[5] = done
+    state = {"active": False}
+    write = AsyncMock(side_effect=lambda: state["active"])
+    task = asyncio.create_task(bot._draft_write_after_submit(5, write))
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    assert not task.done() and write.await_count == 1  # waiting for the Submit
+    state["active"] = True  # the Submit filed nothing and handed the draft back
+    done.set()
+    assert await task is True and write.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_edit_refused_during_submit_stays_refused_when_the_report_was_filed():
+    import asyncio
+
+    bot = object.__new__(BBSBot)
+    done = asyncio.Event()
+    bot._interview_submit_events()[5] = done
+    write = AsyncMock(return_value=False)
+    done.set()
+    assert await bot._draft_write_after_submit(5, write) is False
+    assert write.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_refused_edit_with_no_submit_running_is_not_retried():
+    bot = object.__new__(BBSBot)
+    write = AsyncMock(return_value=False)
+    assert await bot._draft_write_after_submit(5, write) is False
+    assert write.await_count == 1

@@ -21498,12 +21498,15 @@ class BBSBot(commands.Bot):
                     except Exception as e:
                         log.warning(f"Failed to describe attachment: {e}")
 
-                if not await self.storage.add_draft_attachment(
+                if not await self._draft_write_after_submit(
                     draft["id"],
-                    filename=att.filename,
-                    url=att.url,
-                    discord_url=att.url,
-                    ai_description=ai_desc,
+                    lambda att=att, ai_desc=ai_desc: self.storage.add_draft_attachment(
+                        draft["id"],
+                        filename=att.filename,
+                        url=att.url,
+                        discord_url=att.url,
+                        ai_description=ai_desc,
+                    ),
                 ):
                     await self._reply_draft_edit_not_saved(
                         message, draft, attachments_saved=attachments_saved,
@@ -21535,11 +21538,14 @@ class BBSBot(commands.Bot):
                 else:
                     structured_fields[key] = value
 
-            if not await self.storage.update_report_draft(
+            if not await self._draft_write_after_submit(
                 draft["id"],
-                **core_fields,
-                fields=structured_fields if structured_fields else None,
-                increment_messages=True,
+                lambda: self.storage.update_report_draft(
+                    draft["id"],
+                    **core_fields,
+                    fields=structured_fields if structured_fields else None,
+                    increment_messages=True,
+                ),
             ):
                 await self._reply_draft_edit_not_saved(
                     message, draft, attachments_saved=attachments_saved,
@@ -21680,6 +21686,9 @@ class BBSBot(commands.Bot):
         if draft["id"] in pending:
             return InterviewSubmitResult(INTERVIEW_SUBMIT_PENDING_NOTE, True)
         pending.add(draft["id"])
+        # Lets a message that arrives while Submit holds the draft wait for
+        # the outcome instead of being lost (#35).
+        submit_done = self._interview_submit_events().setdefault(draft["id"], asyncio.Event())
         try:
             decision = None
             expected_updated_at = _ANY_DRAFT_VERSION
@@ -21773,6 +21782,31 @@ class BBSBot(commands.Bot):
             return InterviewSubmitResult(message, message == INTERVIEW_DRAFT_CHANGED_NOTE)
         finally:
             pending.discard(draft["id"])
+            self._interview_submit_events().pop(draft["id"], None)
+            submit_done.set()
+
+    def _interview_submit_events(self) -> dict:
+        events = getattr(self, "_interview_submit_done", None)
+        if events is None:
+            events = self._interview_submit_done = {}
+        return events
+
+    async def _draft_write_after_submit(self, draft_id: int, write) -> bool:
+        """Run a draft write; if it is refused while Submit holds the draft,
+        wait for that Submit to end and try once more (#35).
+
+        The second try lands only if the Submit filed nothing and handed the
+        draft back: storage refuses a write to a draft that is not active, so
+        nothing is added to a report that was filed, and the Submit in flight
+        files what it had claimed.
+        """
+        if await write():
+            return True
+        submit_done = self._interview_submit_events().get(draft_id)
+        if submit_done is None:
+            return False
+        await submit_done.wait()
+        return await write()
 
     async def _submit_interview_draft(
         self,
