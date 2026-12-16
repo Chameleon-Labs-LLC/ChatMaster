@@ -131,3 +131,16 @@ async def test_note_never_claims_nobody_else_has_access(db):
     for user_id in (7, 8):
         assert "Nobody" not in await _note(db, repo, user_id)
     assert (await db.get_repo_access(repo.id, "99"))["access_level"] == "full"
+
+
+async def test_only_if_absent_never_replaces_an_existing_grant(db):
+    """CodeRabbit on PR 40: an explicit grant saved between the automatic
+    grant's read and its write must survive."""
+    repo = await _insert(db)
+    assert await db.set_repo_access(repo.id, "7", "filtered", granted_by="1", expected_github_id=4242)
+    assert not await db.set_repo_access(
+        repo.id, "7", "full", granted_by="7", expected_github_id=4242, only_if_absent=True)
+    assert (await db.get_repo_access(repo.id, "7"))["access_level"] == "filtered"
+    assert await db.set_repo_access(
+        repo.id, "8", "full", granted_by="8", expected_github_id=4242, only_if_absent=True)
+    assert (await db.get_repo_access(repo.id, "8"))["access_level"] == "full"

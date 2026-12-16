@@ -2995,7 +2995,16 @@ class BBSBot(commands.Bot):
                 access_level="full",
                 granted_by=user_id,
                 expected_github_id=metadata.get("id"),
+                # Never over an explicit grant saved since the read above.
+                only_if_absent=True,
             )
+            if not granted:
+                existing = await self.storage.get_repo_access(repo_info.id, user_id)
+                if existing:
+                    return (
+                        f"Your existing `{existing.get('access_level')}` access grant is unchanged. "
+                        "Others need a grant from `/repo access` (a member, a role or a channel)."
+                    )
         except Exception:
             log.exception("Automatic grant for the indexing admin failed (repo %s)", repo_info.id)
             granted = False
@@ -14725,8 +14734,22 @@ class BBSBot(commands.Bot):
 
             await interaction.response.send_message(embed=embed)
             if grant_lines and _is_admin_user(interaction.user):
+                # Capped by length (Discord allows 2,000 characters), saying
+                # how many entries did not fit.
+                shown: list[str] = []
+                used = 0
+                ordered = sorted(grant_lines)
+                for line in ordered:
+                    if used + len(line) + 1 > 1800:
+                        break
+                    shown.append(line)
+                    used += len(line) + 1
+                omitted = len(ordered) - len(shown)
+                text = "**Access grants**\n" + "\n".join(shown)
+                if omitted:
+                    text += f"\n…and {omitted} more not shown."
                 await interaction.followup.send(
-                    _sanitize("**Access grants**\n" + "\n".join(sorted(grant_lines)[:40])),
+                    _sanitize(text),
                     ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
 
         # Help entry moved to consolidated repo group help below
@@ -14806,7 +14829,9 @@ class BBSBot(commands.Bot):
                         return
                     principal_key = role_key(role.id)
                     note = (" Every member who holds the role can query it through the bot, "
-                            "for as long as they hold it.")
+                            "for as long as they hold it. The bot answers in the channel "
+                            "where it is asked, so everyone who can read that channel sees "
+                            "the answer, with or without the role.")
                 else:
                     principal_key = channel_key(channel.id)
                     note = (" Anyone who can post in that channel or its threads can query "

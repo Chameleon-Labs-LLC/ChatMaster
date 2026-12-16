@@ -8242,8 +8242,13 @@ class Storage:
         granted_by: str,
         expires_at: Optional[str] = None,
         expected_github_id: Any = _UNSET,
+        only_if_absent: bool = False,
     ) -> bool:
         """Set user access level for a repository.
+
+        With ``only_if_absent`` an entry the principal already holds is left
+        as it is and False is returned: an automatic grant must never replace
+        an explicit one, even one saved a moment earlier.
 
         Args:
             repo_id: Repository database ID
@@ -8288,16 +8293,17 @@ class Storage:
             # numeric id, or the grant could not say which repository it
             # was for (#132 review).
             guard += f" AND {stored_id} IS NOT NULL"
+        on_conflict = "DO NOTHING" if only_if_absent else (
+            "DO UPDATE SET access_level = excluded.access_level, "
+            "granted_by = excluded.granted_by, granted_at = excluded.granted_at, "
+            "expires_at = excluded.expires_at"
+        )
         async with self.get_connection() as db:
             cur = await db.execute(
                 f"""
                 INSERT INTO repo_access_control (repo_id, user_id, access_level, granted_by, granted_at, expires_at)
                 SELECT ?, ?, ?, ?, ?, ? FROM repo_index WHERE id = ?{guard}
-                ON CONFLICT(repo_id, user_id) DO UPDATE SET
-                    access_level = excluded.access_level,
-                    granted_by = excluded.granted_by,
-                    granted_at = excluded.granted_at,
-                    expires_at = excluded.expires_at
+                ON CONFLICT(repo_id, user_id) {on_conflict}
                 """,
                 params,
             )
