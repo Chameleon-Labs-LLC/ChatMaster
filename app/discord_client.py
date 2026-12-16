@@ -1528,8 +1528,15 @@ class BBSBot(commands.Bot):
                     log.exception("anti-spam: could not post unreported incident %s to channel %s",
                                   inc["id"], getattr(channel, "id", "?"))
                     break
-                await self.storage.set_spam_incident_alert_message(inc["id"], channel.id, sent.id)
                 posted += 1
+                try:
+                    await self.storage.set_spam_incident_alert_message(inc["id"], channel.id, sent.id)
+                except Exception:
+                    # Posted but not recorded: stop, so this run still answers
+                    # the moderator. The incident may be posted once more.
+                    log.exception("anti-spam: posted incident %s but could not record its message",
+                                  inc["id"])
+                    break
             remaining = await self.storage.count_unreported_spam_incidents(guild.id)
         if posted:
             log.info("anti-spam: posted %d unreported incident(s) for guild %s; %d still waiting",
@@ -3973,6 +3980,10 @@ class BBSBot(commands.Bot):
                             current = full_report_destination(
                                 await _self._report_target(_guild.id, _repo_name, row=_repo_config)
                             )
+                            if current is not None and self.destination is None:
+                                # The preview could not read a destination,
+                                # so nothing changed from what was shown.
+                                self.destination = current
                             if current is not None and current != self.destination:
                                 self.destination = current
                                 for item in self.children:

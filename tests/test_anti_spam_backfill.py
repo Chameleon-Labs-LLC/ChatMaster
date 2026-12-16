@@ -156,3 +156,20 @@ def test_live_alert_and_backfill_share_one_lock_per_guild():
     live = inspect.getsource(BBSBot._handle_spam_detection)
     held = live.index("self._spam_backfill_lock(guild.id)")
     assert held < live.index("create_spam_incident") < live.index("set_spam_incident_alert_message")
+
+
+def test_masked_link_label_cannot_be_broken_out_of():
+    from app.anti_spam import _link_text, build_backfill_payload
+
+    assert _link_text("x](https://evil.example) [y\nz") == "x⟧❨https://evil.example❩ ⟦y z"
+    payload = build_backfill_payload(
+        {"account_ids": [5], "trigger_type": "cross_channel", "channels_hit": [],
+         "deleted_message_count": 1, "created_at": "2026-12-01T10:00:00Z",
+         "other_messages": {"5": [{"snippet": "x](https://evil.example)", "channel_name": "a]b",
+                                   "jump_url": "https://discord.com/channels/1/2/3"}]}},
+        timeout_expires_at=None, sanitize=lambda s: s,
+    )
+    text = "\n".join(payload["lines"])
+    assert "](https://evil.example)" not in text
+    assert "](https://discord.com/channels/1/2/3)" in text
+    assert "Caught: <t:" in text

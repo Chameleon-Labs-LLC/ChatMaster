@@ -19,6 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A chat report is never filed to a destination set after Confirm was pressed: the destination agreed at Confirm is checked again at the final read before filing, and a different one files nothing (the report stays saved). An anti-spam alert that is being sent is no longer picked up by `/antispam channel` as unreviewed, which could post it twice.
 
+- Anti-spam review messages: text from a spammer's message can no longer break out of a link label and point the link somewhere else. A backfilled incident says when it was caught.
+
 ## [0.26.10] - 2026-12-16
 
 - `/repo index` now says who can use a private repository, under "Who can use it". A bot administrator who indexes one gets `full` access at once; before, even the administrator who indexed it was refused until they ran `/repo access` for themselves (ops #140, first part). A grant the administrator already has is never replaced. A moderator who is not a bot administrator gets no access and is told a bot administrator must grant it. The grant follows the same rules as `/repo access`: it is tied to the confirmed GitHub repository and to that server's copy only.
