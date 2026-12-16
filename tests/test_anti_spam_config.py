@@ -83,3 +83,14 @@ def test_a_non_numeric_id_still_fails_loudly(tmp_path):
     )
     with pytest.raises(ValueError):
         AppConfig.load(str(cfg_file))
+
+
+def test_blank_discord_ids_do_not_stop_startup(tmp_path):
+    """Every single Discord id in the discord section reads blank as none."""
+    from app.config import _optional_id
+
+    for blank in (None, "", "   ", 0, "0"):
+        assert _optional_id(blank) == 0
+    assert _optional_id(" 123 ") == 123
+    with pytest.raises(ValueError):
+        _optional_id("abc")

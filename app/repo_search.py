@@ -91,6 +91,16 @@ _RG_SKIPPED_NOTE = (
     "long lines may be missing."
 )
 RG_SKIPPED_NOTE = _RG_SKIPPED_NOTE
+# A query ripgrep cannot read as a regular expression (an unclosed
+# parenthesis, as in "def check_access(") is searched again as plain text.
+RG_LITERAL_RETRY_NOTE = (
+    "This query is not a valid regular expression, so it was matched as plain text."
+)
+
+
+class _RegexParseError(Exception):
+    """ripgrep refused the query as a regular expression."""
+
 # ripgrep reports a path or line that is not valid UTF-8 as base64 bytes; it
 # is shown decoded, with the undecodable bytes replaced (#132 review).
 RG_UNDECODABLE_NOTE = (
@@ -1197,7 +1207,34 @@ class RepoSearchManager:
         max_results: int,
         context_lines: int,
     ) -> SearchResponse:
-        """Search one checkout (the caller holds the search-clone lock)."""
+        """Search one checkout (the caller holds the search-clone lock). A
+        query ripgrep cannot parse as a regular expression is searched once
+        more as plain text, and the response says so."""
+        try:
+            return await self._search_checkout_once(
+                repo_path, repo_owner, repo_name, query, file_pattern,
+                max_results, context_lines)
+        except _RegexParseError:
+            log.info("ripgrep could not parse the query as a regex; retrying as plain text")
+            response = await self._search_checkout_once(
+                repo_path, repo_owner, repo_name, query, file_pattern,
+                max_results, context_lines, literal=True)
+            response.notes = [RG_LITERAL_RETRY_NOTE, *(response.notes or [])]
+            return response
+
+    async def _search_checkout_once(
+        self,
+        repo_path: Path,
+        repo_owner: str,
+        repo_name: str,
+        query: str,
+        file_pattern: str,
+        max_results: int,
+        context_lines: int,
+        literal: bool = False,
+    ) -> SearchResponse:
+        """One search of a checkout. ``literal`` matches the query as plain
+        text (ripgrep's --fixed-strings)."""
         rg = shutil.which("rg")
         if rg is None:
             log.warning("ripgrep (rg) is not installed; using the built-in repository search")
@@ -1258,6 +1295,7 @@ class RepoSearchManager:
             f"--context={context_lines}",
             "--ignore-case",
             "--no-heading",
+            *(["--fixed-strings"] if literal else []),
             f"--regexp={query}",
             # ripgrep's --glob is case-sensitive; the built-in matcher and
             # the API filter (_glob_matches) are not, so every backend
@@ -1319,6 +1357,8 @@ class RepoSearchManager:
                 await drain
                 if returncode not in (0, 1):  # 0 = matches found, 1 = no matches
                     error_msg = bytes(stderr_head).decode("utf-8", errors="replace")
+                    if not literal and "regex parse error" in error_msg:
+                        raise _RegexParseError()
                     log.error(f"ripgrep search failed: {error_msg}")
                     raise RuntimeError("Local repository search failed")
         finally:

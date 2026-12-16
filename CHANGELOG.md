@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.26.12] - 2026-12-16
+
+- Code search no longer fails on a query that is not a valid regular expression, such as `def check_access(` with its unclosed parenthesis (#46). The bot used to answer that it could not read the repository. Such a query is now searched once more as plain text, and the result says so.
+- A blank, whitespace-only or `0` value for `discord.guild_id`, `access_role_id`, `private_category_id`, `welcome_channel_id`, the relay channel id or the customer channel id in `config.yaml` now counts as not set and no longer stops startup, like the two ids fixed in 0.26.11.
+
 ## [0.26.11] - 2026-12-16
 
 - A spam burst caught while no usable anti-spam alert channel was set could never be reviewed: the accounts stayed timed out with no Ban or Dismiss buttons anywhere (ops #146). `/antispam channel` now posts a server's earlier unreviewed incidents to the channel it sets, up to 10 per run, with the usual buttons, and says how many it posted and how many are still waiting. `/antispam status` shows the number waiting. (Moderator commands.)
