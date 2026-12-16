@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.26.7] - 2026-12-16
+
+- `/report_admin add_repo` and `edit_repo` now refuse a `private_repo` that another project in the same server uses as its public repo, and refuse `public:True` on a repo that another project uses as its `private_repo`. Full reports could be filed into a repository where another project posts redacted ones (#16). Two projects may still share a private repo.
+
 ## [0.26.6] - 2026-12-16
 
 - When GitHub confirms a report's issue was created but its reply with the link cannot be read, the user is now told the issue exists and not to submit again. It used to be reported as uncertain (#15).
