@@ -80,10 +80,10 @@ reviews:
     # an ignored author. After a rate limit, wait, then `@coderabbitai review`.
     auto_pause_after_reviewed_commits: 0
 
-    # `!` is a negative match. This repo has no `.greptile/config.json`, so the
-    # label skips CodeRabbit only -- Codex is run by hand and is unaffected.
-    # (Where GrepTile IS configured, the same string goes in its
-    # `disabledLabels`.) The label must be on
+    # `!` is a negative match. This repo's `.greptile/config.json` lists the
+    # same label in its `disabledLabels`, so where GrepTile is installed the
+    # label skips it too -- Codex is run by hand and is unaffected.
+    # The label must be on
     # the PR when the review fires -- `gh pr create --label no-ai-review`, not
     # added afterwards, because the filter is read at review time.
     #
