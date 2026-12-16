@@ -2938,6 +2938,61 @@ class BBSBot(commands.Bot):
             # indexed repository is not answered from memory.
             return REPO_LIST_UNAVAILABLE_CONTEXT, []
 
+    async def _grant_indexing_admin(self, user: Any, repo_info: Any) -> str | None:
+        """After ``/repo index``: who can use a repository that needs a grant.
+
+        A bot administrator who indexed a restricted repository gets ``full``
+        access at once (ops #140). They could grant it to themselves with
+        ``/repo access`` anyway, so this adds no privilege; a moderator who
+        is not a bot administrator gets nothing. The grant goes through
+        ``set_repo_access`` with the GitHub id of the row just indexed, so it
+        is refused, like any grant, while that id is unconfirmed.
+
+        Returns the line for the success message, or None for a public
+        repository.
+        """
+        if not (bool(repo_info.is_private) or repo_info.access_level != "public"):
+            return None
+        needs_admin = (
+            "Nobody can search it yet. A bot administrator must grant access with "
+            "`/repo access` first."
+        )
+        try:
+            # Effective permissions: an administrator emulating a lower
+            # level gets what that level would get.
+            is_admin, _ = self.get_effective_permissions(user.id, None)
+        except Exception:
+            is_admin = False
+        if not is_admin:
+            return needs_admin
+        user_id = str(user.id)
+        try:
+            metadata = repo_info.metadata if isinstance(repo_info.metadata, dict) else {}
+            granted = await self.storage.set_repo_access(
+                repo_id=repo_info.id,
+                user_id=user_id,
+                access_level="full",
+                granted_by=user_id,
+                expected_github_id=metadata.get("id"),
+            )
+        except Exception:
+            log.exception("Automatic grant for the indexing admin failed (repo %s)", repo_info.id)
+            granted = False
+        if granted:
+            log.info(
+                "Granted full access to repo %s to the bot administrator %s who indexed it",
+                repo_info.id, user_id,
+            )
+            return (
+                "You have full access, as the bot administrator who indexed it. Nobody "
+                "else can search it until you grant them access with `/repo access`."
+            )
+        return (
+            "Nobody can search it yet. Your own access could not be granted "
+            "automatically (the repository has no confirmed GitHub id yet); run "
+            "`/repo access` for yourself once `/repo status` shows it confirmed."
+        )
+
     def _detect_repo_reference(self, content: str, repos: list[dict]) -> tuple[str, str] | None:
         """Detect if user's message references an indexed repository by name,
         or by its acronym written in capitals ("IAI" for ImageAI, ops #138).
@@ -14432,6 +14487,14 @@ class BBSBot(commands.Bot):
                 if repo_info.commit_sha:
                     embed.add_field(name="Commit SHA", value=repo_info.commit_sha[:8], inline=True)
 
+                # Ops #140: a repository that needs a per-user grant is
+                # unreachable by everyone, the indexer included, until
+                # someone runs /repo access. Say so, and give a bot
+                # administrator who indexed it their grant now.
+                grant_note = await self._grant_indexing_admin(interaction.user, repo_info)
+                if grant_note:
+                    embed.add_field(name="Who can use it", value=_sanitize(grant_note), inline=False)
+
                 from app.repo_knowledge import needs_visibility_heal
                 if needs_visibility_heal(
                     repo_info.metadata,
@@ -14805,7 +14868,7 @@ class BBSBot(commands.Bot):
                 "**Access Levels (for private repos):**\n"
                 "• `none` - Revoke access\n"
                 "• `filtered` - Access with trade secret filtering\n"
-                "• `full` - Unrestricted access"
+                "• `full` - Unrestricted access\n\n**Private repositories:** nobody can search one until access is granted. A bot administrator who indexes it gets `full` access automatically; a moderator does not, and a bot administrator grants access with `/repo access`."
             ),
             usages=[
                 "/repo index repo_url:owner/repo",

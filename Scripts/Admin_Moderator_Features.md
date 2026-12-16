@@ -71,6 +71,14 @@
 - Show message appears prominently in channel
 - Explain requires Manage Roles permission
 
+### 1.2a Indexing a Private Repository (moderator; grant: bot administrator)
+```
+/repo index repo_url:owner/private-repo
+```
+- Nobody can search a private repository until access is granted, and the reply to `/repo index` says so under "Who can use it"
+- A bot administrator who indexes it gets `full` access automatically
+- A moderator who is not a bot administrator gets no access; a bot administrator grants it with `/repo access`
+
 ### 1.3 Rebuilding a Repository Index (moderator)
 ```
 /repo index repo_url:owner/repo rebuild:True
