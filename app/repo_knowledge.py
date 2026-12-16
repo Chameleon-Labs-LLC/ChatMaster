@@ -322,7 +322,7 @@ class SymbolInfo:
     """Code symbol (function, class, method) information."""
     id: int
     file_id: int
-    symbol_type: str  # 'function', 'class', 'method', 'property'
+    symbol_type: str  # 'function', 'class', 'method', 'property', 'macro'
     symbol_name: str
     qualified_name: Optional[str]
     line_start: int
@@ -3790,7 +3790,11 @@ class RepositoryKnowledge:
         language_map = {
             ".py": "python",
             ".js": "javascript",
+            ".mjs": "javascript",
+            ".cjs": "javascript",
             ".ts": "typescript",
+            ".mts": "typescript",
+            ".cts": "typescript",
             ".jsx": "javascript",
             ".tsx": "typescript",
             ".cs": "csharp",
@@ -3798,9 +3802,20 @@ class RepositoryKnowledge:
             ".go": "go",
             ".rs": "rust",
             ".cpp": "cpp",
+            ".cc": "cpp",
+            ".cxx": "cpp",
             ".c": "c",
             ".h": "c",
-            ".hpp": "cpp"
+            ".hpp": "cpp",
+            ".hh": "cpp",
+            ".hxx": "cpp",
+            ".h++": "cpp",
+            ".inl": "cpp",
+            ".asm": "assembly",
+            ".s": "assembly",
+            ".inc": "assembly",
+            ".nasm": "assembly",
+            ".masm": "assembly",
         }
         if suffix in language_map:
             return "code", language_map[suffix]

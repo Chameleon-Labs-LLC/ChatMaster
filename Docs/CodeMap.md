@@ -1707,7 +1707,7 @@ Feature modules, compliance subsystem, configuration, and utility helpers under 
 
 #### repo_parsers
 **Path**: `app/repo_parsers.py` - 350 lines
-**Purpose**: Language-specific symbol extraction (functions/classes/methods/docstrings) for repository indexing — Python via `ast`, JS/TS and C# via regex.
+**Purpose**: Language-specific symbol extraction (functions/classes/methods/docstrings) for repository indexing — Python via `ast`, JS/TS and C# via regex, C/C++ via a brace-aware scan, assembly (MASM/TASM/NASM/GAS) line by line.
 **Language**: Python
 
 | Function | Line | Scope | Description |
@@ -1720,6 +1720,8 @@ Feature modules, compliance subsystem, configuration, and utility helpers under 
 | _extract_js_comment | 213 | private | Pulls the JSDoc/comment block above a symbol |
 | extract_csharp_symbols | 259 | public | Regex extraction for C# (classes, methods, properties) |
 | _extract_csharp_comment | 313 | private | Pulls XML-doc `///` comments above a symbol |
+| extract_c_symbols / _CScanner | — | public / private | C and C++: functions (ANSI, K&R, DOS qualifiers), structs/unions/enums/typedefs, classes with methods, `#define` macros, prototypes in headers |
+| extract_asm_symbols | — | public | Assembly: `PROC` blocks, top-level labels, macros, `EQU`/`%define` constants, `STRUC` blocks |
 
 #### repo_search
 **Path**: `app/repo_search.py` - 429 lines
