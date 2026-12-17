@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.28.1] - 2026-12-17
+
+- An AI chat report no longer picks up an unrelated screenshot posted earlier in the chat; say "don't include the screenshot" to leave images out, or press **Confirm without images** on the preview.
+- `/repo list` shows every indexed repository, not only the 10 newest.
+- The bot can read a large file in parts (line ranges) instead of failing on files over 100 KB.
+
 ## [0.28.0] - 2026-12-17
 
 - Bot operators can shorten the progress message while the bot looks things up: with `llm.show_tool_progress: false` it shows one line with a running count ("🔎 Looking things up (3 lookups)") instead of a line for every tool call and result. The default, `true`, keeps today's detailed list. (#61, thanks SensoriumEmbedded)
