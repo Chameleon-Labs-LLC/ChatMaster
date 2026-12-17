@@ -663,9 +663,16 @@ def _report_image_args(s: "_Session", message, content: str) -> dict:
 
     text = report_user_text(
         s.history, s.report_start_turn, content, s.in_report, _report_author_name(message))
+    # History keeps a shortened copy of each message: judge the full
+    # current message too, so a late "without images" still counts.
+    if content and content not in text:
+        text = f"{text}\n\n{content}"
+    excluded = (
+        message.author.id in s.report_excluded or report_excludes_attachment(text)
+    )
     return {
-        "session_attachments": s.report_images(message.author.id, text),
-        "message_attachments": not report_excludes_attachment(text),
+        "session_attachments": [] if excluded else s.report_images(message.author.id, text),
+        "message_attachments": not excluded,
     }
 
 
@@ -814,6 +821,10 @@ class _Session:
     # When the current report conversation began (time.time()); images
     # staged since then belong to it.
     report_started_at: float | None = None
+    # Authors who said to leave images out of their current report ("don't
+    # include the screenshot"), by user id: kept until the report ends, so
+    # the choice holds after the message leaves the bounded history.
+    report_excluded: set = field(default_factory=set)
     instance_id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])  # Unique per session instance
     started_at: float = field(default_factory=time.time)  # Wall-clock session start
     last_active_at: float = field(default_factory=time.time)  # Wall-clock last activity
@@ -848,6 +859,18 @@ class _Session:
             self.report_attachments = self.report_attachments[-REPORT_ATTACHMENTS_MAX:]
             self._prune_offered()
 
+    def keep_report_images_for_retry(self, author_id: int | None) -> None:
+        """A report failed before it was filed and report mode ends: the
+        images posted for it stay eligible for the retry, as if offered,
+        while earlier unrelated images stay out."""
+        started = self.report_started_at
+        if started is None:
+            return
+        for ts, who, att in self.report_attachments:
+            att_id = getattr(att, "id", None)
+            if ts >= started and who == author_id and att_id is not None:
+                self.report_offered.add(att_id)
+
     def clear_report_offers(self, author_id: int | None) -> None:
         """Forget which of this author's images were offered for a report:
         the report they were offered for was abandoned or replaced."""
@@ -870,7 +893,7 @@ class _Session:
         begins now; the request's own images come with the message."""
         from app.attachment_memory import report_excludes_attachment, report_references_attachment
 
-        if report_excludes_attachment(report_text):
+        if author_id in self.report_excluded or report_excludes_attachment(report_text):
             # "don't include the screenshot": none, whatever else applies.
             return []
         now = time.time() if now is None else now
@@ -915,6 +938,10 @@ class _Session:
         """
         self.in_report = False
         self.drop_report_attachments(author_id)
+        if author_id is None:
+            self.report_excluded.clear()
+        else:
+            self.report_excluded.discard(author_id)
 
 @dataclass
 class ChatPersonality:
@@ -3545,6 +3572,9 @@ class BBSBot(commands.Bot):
         same failing report model (#115). Staged images are kept for a retry.
         """
         if s is not None and getattr(s, "in_report", False):
+            keep = getattr(s, "keep_report_images_for_retry", None)
+            if keep is not None:
+                keep(user_id)
             s.in_report = False
             # Retire the report marker too: a preview still on screen must
             # not later clear the ordinary chat that follows (its confirm and
@@ -24301,9 +24331,17 @@ class BBSBot(commands.Bot):
                         # Images staged from now on belong to this report;
                         # earlier ones only as report_images() decides.
                         s.report_started_at = time.time()
+                        s.report_excluded.discard(message.author.id)
                 # If session is already in report mode, flag all messages as report context
                 if s.in_report:
                     is_report_context = True
+                    from app.attachment_memory import report_excludes_attachment
+
+                    # "Don't include the screenshot" holds for the rest of
+                    # this report, judged on the full message (history keeps
+                    # a shortened copy) and kept by user id.
+                    if report_excludes_attachment(content):
+                        s.report_excluded.add(message.author.id)
                 # Stage images from every turn, not only once report mode is
                 # detected: a conversation can turn into a report ("can you
                 # file this?") after the screenshots were shared (issue #39).
@@ -25201,6 +25239,7 @@ class BBSBot(commands.Bot):
                                         reply = ""
                                 except Exception as e:
                                     log.error(f"Report creation failed: {e}", exc_info=True)
+                                    s.keep_report_images_for_retry(message.author.id)
                                     s.in_report = False  # keep staged images for a retry
                                     error_msg = f"Failed to create report: {e}"
                                     if reply:
@@ -25424,6 +25463,7 @@ class BBSBot(commands.Bot):
                                             reply = ""
                                     except Exception as e:
                                         log.error(f"Report creation failed: {e}", exc_info=True)
+                                        s.keep_report_images_for_retry(message.author.id)
                                         s.in_report = False  # keep staged images for a retry
                                         error_msg = f"Failed to create report: {e}"
                                         if reply:
@@ -25604,6 +25644,7 @@ class BBSBot(commands.Bot):
                                         log.info(f"Successfully executed fallback create_report tool")
                                     except Exception as tool_error:
                                         log.error(f"Failed to execute create_report tool (fallback): {tool_error}", exc_info=True)
+                                        s.keep_report_images_for_retry(message.author.id)
                                         s.in_report = False  # keep staged images for a retry
                                         reply = reply.replace(json_str, f"[Error creating report: {tool_error}]").strip()
                             except json_module.JSONDecodeError:

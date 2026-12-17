@@ -864,6 +864,7 @@ async def test_confirm_without_images_files_none_and_can_be_public(env):
     async with env.store.get_connection() as db:
         async with db.execute("SELECT COUNT(*) FROM report_attachments") as cur:
             assert (await cur.fetchone())[0] == 0
+    dc.upload_report_asset.assert_not_awaited()
 
 
 async def test_confirm_with_images_keeps_them(env):

@@ -1436,6 +1436,10 @@ async def get_github_file_content(
                         return _numbered_file_slice(
                             file_content, line_start, line_end, max_file_size_kb)
 
+                    # The decoded text can be larger than the file (UTF-16):
+                    # the per-read limit applies to what is returned.
+                    _check_read_size(file_content, max_file_size_kb, ranged=False)
+
                     # Return with line numbers
                     lines = _split_lines(file_content)
                     numbered_lines = [f"{i + 1:5d}→{line}" for i, line in enumerate(lines)]

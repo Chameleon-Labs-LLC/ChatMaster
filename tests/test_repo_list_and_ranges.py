@@ -144,3 +144,15 @@ async def test_whole_read_of_a_file_over_the_inline_limit_is_not_sent_to_parts(
         await tools_mod.get_github_file_content(f"{OWNER}/{NAME}", "big.py")
     assert "cannot be read, even in parts" in str(err.value)
     assert "Read it in parts" not in str(err.value)
+
+
+async def test_decoded_text_over_the_limit_is_refused(real_cache, monkeypatch):  # noqa: F811
+    # UTF-16: 78 KB on GitHub, 117 KB once decoded to UTF-8.
+    monkeypatch.setenv("MAX_FILE_SIZE_KB", "100")
+    _authorize_as(monkeypatch, _row(meta={"id": 5}))
+    raw = b"\xff\xfe" + ("\u4e00" * 40000).encode("utf-16-le")
+    body = {"type": "file", "size": len(raw), "sha": "s",
+            "content": base64.b64encode(raw).decode()}
+    _patch_session(monkeypatch, {CONTENTS: _Resp(200, body)})
+    with pytest.raises(ToolExecutionError, match="Read it in parts"):
+        await tools_mod.get_github_file_content(f"{OWNER}/{NAME}", "big.py")

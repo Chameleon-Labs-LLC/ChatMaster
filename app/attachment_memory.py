@@ -82,16 +82,21 @@ REPORT_REFERENCE_PATTERNS = [
     r"\b(file|report|submit|attach|include|add|send|post)\s+(this|that|it|these|those|them)\b",
     r"\b(about|showing|shows)\s+(this|that|it|these|those)\b",
     rf"\b(this|that|these|those|my)\s+{_IMAGE_NOUN}\b",
-    r"\bthe\s+(screenshots?|screen\s*shots?|attachments?|pics?|screencaps?)\b",
     rf"\b{_IMAGE_NOUN}\s+(above|earlier|before|i\s+(sent|posted|shared|uploaded|attached))\b",
     rf"\b(see|attached|as\s+shown\s+in)\s+(the\s+)?{_IMAGE_NOUN}\b",
 ]
-# "don't include the screenshot", "without images", "no attachments":
-# an explicit exclusion outweighs any reference.
-REPORT_EXCLUSION_PATTERN = (
-    r"\b(don'?t|do\s+not|without|no|exclude|excluding|leave\s+out|skip|ignore)\b"
-    rf"(\W+\w+){{0,3}}?\W+{_IMAGE_NOUN}\b"
-)
+# "don't include the screenshot", "without images", "no attachments
+# please": an explicit exclusion outweighs any reference. Each pattern
+# needs an exclusion construction, so a bug description such as "no images
+# load" is not one. Straight and curly apostrophes both count.
+REPORT_EXCLUSION_PATTERNS = [
+    r"\b(don['\u2019]?t|do\s+not|never)\s+(include|attach|add|send|use|post|file|upload)\b"
+    rf"(\W+\w+){{0,3}}?\W+{_IMAGE_NOUN}\b",
+    rf"\bwithout\s+(any\s+|the\s+|my\s+|those\s+|these\s+)?{_IMAGE_NOUN}\b",
+    r"\b(exclude|excluding|leave\s+out|skip|ignore|omit|drop|remove)\s+"
+    rf"(the\s+|any\s+|my\s+|all\s+|those\s+|these\s+)?{_IMAGE_NOUN}\b",
+    rf"\bno\s+{_IMAGE_NOUN}\s*(please|attached|included|needed|[.,!;)]|$)",
+]
 
 
 # A message that offers its own images for a report: a filing verb aimed at
@@ -100,7 +105,8 @@ REPORT_EXCLUSION_PATTERN = (
 # screenshot say?" refers to an image but asks for nothing to be filed.
 REPORT_OFFER_PATTERNS = [
     r"\b(file|report|submit)\s+(this|that|it|these|those|them)\b",
-    r"\b(attach|include|add)\s+(this|that|it|these|those|them)\s+(to|in|on)\s+"
+    r"\b(attach|include|add)\s+(this|that|it|these|those|them)"
+    rf"(\s+{_IMAGE_NOUN})?\s+(to|in|on)\s+"
     r"(the\s+|a\s+|my\s+)?(report|bug|issue|ticket)\b",
 ]
 
@@ -108,7 +114,8 @@ REPORT_OFFER_PATTERNS = [
 def report_excludes_attachment(content: str) -> bool:
     """True when report text says to leave images out ("don't include the
     screenshot", "without images"): then no image goes on the report."""
-    return bool(re.search(REPORT_EXCLUSION_PATTERN, (content or "").lower()))
+    text = (content or "").lower()
+    return any(re.search(p, text) for p in REPORT_EXCLUSION_PATTERNS)
 
 
 def report_references_attachment(content: str) -> bool:
