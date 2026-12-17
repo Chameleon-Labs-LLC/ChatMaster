@@ -262,12 +262,60 @@ _CLONE_LOCKS: Dict[str, asyncio.Lock] = {}
 _PENDING_DELETIONS_LOCK = asyncio.Lock()
 
 
-def _remove_partial_clone(path: Path) -> None:
-    """Delete what a failed or interrupted clone left behind. A partial
-    directory would otherwise be reused as a valid clone next time."""
+def _clear_readonly_tree(path: Path) -> bool:
+    """On Windows, clear the read-only attribute on every file and directory
+    under path (git marks its pack and object files read-only, and Windows
+    refuses to delete those: WinError 5). Links are skipped, so nothing
+    outside the tree is touched. Returns True if any attribute was changed.
+    The clone root itself is left as it is: git never marks it read-only."""
+    import stat
+    if os.name != "nt":
+        return False
+
+    def is_link(p: str) -> bool:
+        # Symlinks and junctions are both reparse points. Checking the
+        # attribute works on every Python version (os.path.isjunction is
+        # 3.12+). If the entry can't be read, treat it as a link and skip it.
+        try:
+            attrs = os.lstat(p).st_file_attributes
+        except (OSError, AttributeError):
+            return True
+        return os.path.islink(p) or bool(attrs & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+    changed = False
+    for root, dirs, files in os.walk(path, followlinks=False):
+        dirs[:] = [d for d in dirs if not is_link(os.path.join(root, d))]
+        for name in [*files, *dirs]:
+            p = os.path.join(root, name)
+            try:
+                if is_link(p):
+                    continue
+                mode = os.lstat(p).st_mode
+                if not mode & stat.S_IWRITE:
+                    os.chmod(p, mode | stat.S_IWRITE)
+                    changed = True
+            except OSError:
+                continue
+    return changed
+
+
+def _rmtree_force(path: Path) -> None:
+    """shutil.rmtree, but on Windows a PermissionError from read-only files
+    (git's .git/objects) clears the read-only attributes and retries once."""
     import shutil
     try:
         shutil.rmtree(path)
+    except PermissionError:
+        if not _clear_readonly_tree(path):
+            raise
+        shutil.rmtree(path)
+
+
+def _remove_partial_clone(path: Path) -> None:
+    """Delete what a failed or interrupted clone left behind. A partial
+    directory would otherwise be reused as a valid clone next time."""
+    try:
+        _rmtree_force(path)
     except FileNotFoundError:
         pass
     except Exception as e:
@@ -402,8 +450,7 @@ async def _rmtree_strict(path: Path) -> None:
     gone afterwards. If the caller is cancelled, the worker (which cannot be
     stopped) is waited for first, so a lock the caller holds is not released
     while files are still being deleted; then the cancellation propagates."""
-    import shutil
-    worker = asyncio.ensure_future(asyncio.to_thread(shutil.rmtree, path))
+    worker = asyncio.ensure_future(asyncio.to_thread(_rmtree_force, path))
     cancelled = False
     while True:
         try:
