@@ -181,6 +181,28 @@ def _public_target_note(private_repo: str | None) -> str:
 
 _NOT_POSTED_NOTE = "was saved here and not posted to GitHub."
 
+# Words that ask the bot to pull earlier messages from the database.
+_REMEMBER_KEYWORDS = (
+    "remember", "recall", "earlier", "before", "previously",
+    "what did i say", "what did we", "our conversation",
+)
+_MORE_KEYWORDS = ("more", "further", "go back", "show more", "continue")
+
+
+def history_recall_request(content: str, *, report_turn: bool) -> tuple[bool, bool]:
+    """Whether a turn asks to recall earlier messages: ``(remember, more)``.
+
+    Never in a report turn. The recall reads the channel's latest stored
+    messages, whoever wrote them, and a report is drafted only from the
+    reporter's own turns, since its draft may be posted publicly (#44).
+    """
+    if report_turn:
+        return False, False
+    lower = content.lower()
+    remember = any(k in lower for k in _REMEMBER_KEYWORDS)
+    more = any(k in lower for k in _MORE_KEYWORDS) and len(lower) < 50
+    return remember, more
+
 
 def _normalised_report_target(repo: str, public: object, private_repo: object) -> ReportTarget:
     """A report target from stored or configured values.
@@ -2966,13 +2988,16 @@ class BBSBot(commands.Bot):
 
         return build_group_context_text(ctx.messages, current_user_id, current_username)
 
-    async def _group_context_active(self, message: discord.Message, key) -> bool:
+    async def _group_context_active(
+        self, message: discord.Message, key, *, fail_closed: bool = False,
+    ) -> bool:
         """Whether shared group context applies to this message.
 
         Channel lanes only: threads already share one session, and DMs have
         one person. On when the operator enables it for every channel
         (llm.group_context_enabled) or a moderator turns it on for this
-        channel with /channel group_context.
+        channel with /channel group_context. A failed read gives False, or
+        True with ``fail_closed`` (a report's privacy check).
         """
         if not message.guild or key.user_id == 0 or key.thread_id:
             return False
@@ -2982,7 +3007,7 @@ class BBSBot(commands.Bot):
             return await self.storage.is_group_context_channel(message.guild.id, message.channel.id)
         except Exception:
             log.warning("Failed to read group-context setting for channel %s", message.channel.id, exc_info=True)
-            return False
+            return fail_closed
 
     async def _get_indexed_repos_context(
         self,
@@ -3956,11 +3981,10 @@ class BBSBot(commands.Bot):
             # (``thread_source``).
             _from_thread = getattr(_session_key, "thread_id", None) is not None
             if not _from_thread:
-                try:
-                    _from_thread = await self._group_context_active(message, _session_key)
-                except Exception:
-                    log.warning("Could not read group context for a chat report", exc_info=True)
-                    _from_thread = True  # unknown: keep it private
+                # A failed read counts as shared: keep the report private.
+                _from_thread = await self._group_context_active(
+                    message, _session_key, fail_closed=True,
+                )
 
             # Where the full report would go now, so Confirm can tell when an
             # admin moved the project while the preview was open (#18). Only
@@ -4100,8 +4124,9 @@ class BBSBot(commands.Bot):
                         log.error(f"Failed to check the report destination: {e}", exc_info=True)
                         # Nothing was saved: leave the preview usable, so
                         # Confirm can be pressed again (or it times out),
-                        # even when the reply below cannot be sent.
-                        self.busy = False
+                        # even when the reply below cannot be sent. ``busy``
+                        # is released last, so a press accepted meanwhile
+                        # cannot have its buttons re-enabled by this edit.
                         try:
                             await interaction.followup.send(
                                 "❌ Couldn't check where this report goes, so nothing was filed. "
@@ -4114,6 +4139,7 @@ class BBSBot(commands.Bot):
                             await interaction.edit_original_response(view=self)
                         except Exception:
                             log.warning("Could not re-enable the report preview buttons", exc_info=True)
+                        self.busy = False
                         return
                     confirmed_destination = self.destination
                     # Committed: stop the view's 120 s timer. The consent
@@ -4354,8 +4380,10 @@ class BBSBot(commands.Bot):
                 @discord.ui.button(label="Cancel", style=discord.ButtonStyle.red, emoji="❌")
                 async def cancel_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
                     if self.busy:
-                        # A Confirm is being handled: it decides the outcome.
+                        # A Confirm (or a Cancel) is being handled: it decides
+                        # the outcome.
                         await interaction.response.send_message(
+                            "ℹ️ This report was cancelled." if self.cancelled else
                             "ℹ️ This report is already being filed.", ephemeral=True,
                         )
                         return
@@ -21368,7 +21396,8 @@ class BBSBot(commands.Bot):
         asked before anything is posted publicly (#44). Without it (the quick
         path, which has no Confirm) there is no one to ask, so nothing is
         filed publicly (``no_consent``). ``from_thread`` marks a report drafted
-        in a thread's shared session: never public (``thread_source``). Both of
+        with shared context (a thread's shared session, or a channel with
+        group context): never public (``thread_source``). Both of
         the tool's branches call this.
         Returns the filing (None when the reporter declined), whether the
         target is marked public, a line for the reply (None when it needs
@@ -24253,8 +24282,10 @@ class BBSBot(commands.Bot):
                             and getattr(self.cfg.llm, 'enable_response_actions', True)):
                         extras.append(RESPONSE_ACTION_GUIDANCE)
 
-                    # Inject channel context when switching channels (auto-follow)
-                    if channel_switched and hasattr(message.channel, 'history'):
+                    # Inject channel context when switching channels (auto-follow).
+                    # Not in a report turn: it holds other members' messages,
+                    # and a report's draft may be posted publicly (#44).
+                    if channel_switched and not is_report_context and hasattr(message.channel, 'history'):
                         try:
                             channel_context = await self._fetch_channel_context(message.channel, limit=15)
                             if channel_context:
@@ -24285,8 +24316,11 @@ class BBSBot(commands.Bot):
                         memory_context = None
                         allow_broad_public_search = self._message_requests_broad_public_search(content)
 
-                        # Try Context Intelligence first (mini-LLM powered)
-                        if self.context_intelligence:
+                        # Try Context Intelligence first (mini-LLM powered).
+                        # Not in a report turn: it searches the channel's
+                        # messages, whoever wrote them, and a report's draft
+                        # may be posted publicly (#44).
+                        if self.context_intelligence and not is_report_context:
                             try:
                                 # Pass recent history for context
                                 recent = s.history[-4:] if s.history else []
@@ -24446,14 +24480,13 @@ class BBSBot(commands.Bot):
                     # Detect if user wants to recall previous conversations
                     lower_content = content.lower()
     
-                    # Keywords that trigger history retrieval
-                    remember_keywords = ["remember", "recall", "earlier", "before", "previously", "what did i say", "what did we", "our conversation"]
-                    more_keywords = ["more", "further", "go back", "show more", "continue"]
+                    # Keywords that trigger history retrieval (never in a report turn)
                     hush_keywords = ["hush", "quiet", "silence", "shut up", "stop talking", "stop responding", "stop replying", "leave me alone", "go away", "shh", "shush", "be quiet", "stfu", "zip it", "knock it off"]
     
                     # Check if user wants historical context
-                    wants_remember = any(keyword in lower_content for keyword in remember_keywords)
-                    wants_more = any(keyword in lower_content for keyword in more_keywords) and len(lower_content) < 50
+                    wants_remember, wants_more = history_recall_request(
+                        content, report_turn=is_report_context,
+                    )
                     has_hush_keywords = any(keyword in lower_content for keyword in hush_keywords)
                     needs_full_context = should_include_full_history(content)
     

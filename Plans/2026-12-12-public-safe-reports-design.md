@@ -422,7 +422,7 @@ and the user guide say this in plain words.
 - Interview: a secret in a structured field such as `error_messages` gives
   private; a thread conversion gives private; Cancel leaves the draft open and
   creates no `reports` row.
-- AI chat tool: the quick path gives private (`no_consent`) on a public target; the confirmed branch is screened and asks, except in a thread, which gives private (`thread_source`).
+- AI chat tool: the quick path gives private (`no_consent`) on a public target; the confirmed branch is screened and asks, except in a thread or a channel with group context, which gives private (`thread_source`). A report turn takes in no recalled history, channel-switch context or Context Intelligence search, so its draft holds only the reporter's own turns.
 - Storage: both migrations on an existing database; guild isolation of the new
   `report_repos` columns.
 - Config: `public` without `private_repo` is treated as private.

@@ -870,6 +870,43 @@ async def test_chat_tool_confirmed_in_a_group_context_channel_stays_private(env)
     assert [r[2:] for r in rows] == [("private", "thread_source")]
 
 
+async def test_chat_tool_group_context_read_failure_stays_private(env):
+    """An unreadable group-context setting counts as shared: private."""
+    await add_target(env.store, public=True)
+    model = FakeModel()
+    env.bot.decision_model = model
+    env.monkeypatch.setattr(
+        env.store, "is_group_context_channel", AsyncMock(side_effect=RuntimeError("db")),
+    )
+    interaction = await chat_confirmed(env)
+
+    assert model.calls == [] and consent_messages(interaction) == []
+    rows = await report_rows(env.store)
+    assert [r[2:] for r in rows] == [("private", "thread_source")]
+
+
+async def test_chat_tool_global_group_context_stays_private(env):
+    await add_target(env.store, public=True)
+    env.bot.decision_model = FakeModel()
+    env.bot.cfg.llm.group_context_enabled = True
+    interaction = await chat_confirmed(env)
+
+    assert consent_messages(interaction) == []
+    rows = await report_rows(env.store)
+    assert [r[2:] for r in rows] == [("private", "thread_source")]
+
+
+async def test_chat_tool_consent_timeout_files_nothing(env):
+    await add_target(env.store, public=True)
+    env.bot.decision_model = FakeModel()
+    interaction = await chat_confirmed(env, consent="timeout")
+
+    assert [p for p in env.session.posts if "/issues" in p[0]] == []
+    rows = await report_rows(env.store)
+    assert [r[1:] for r in rows] == [(None, "private", "consent_declined")]
+    interaction.channel.send.assert_not_awaited()
+
+
 async def test_chat_tool_declined_consent_posts_no_channel_note(env):
     """Cancel at the consent question: the report stays saved, and the
     channel is told nothing about it (CodeRabbit, #51)."""
@@ -2079,6 +2116,9 @@ async def test_cancel_refuses_a_later_confirm(env):
     await confirm.callback(late)
     assert "was cancelled" in late.response.send_message.await_args.args[0]
     assert env.issue_calls == [] and await report_rows(env.store) == []
+    again = _press()
+    await cancel.callback(again)
+    assert "was cancelled" in again.response.send_message.await_args.args[0]
 
 
 async def test_presses_while_a_confirm_is_handled_are_refused(env):
