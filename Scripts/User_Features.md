@@ -120,6 +120,16 @@
 ```
 - Show daily message
 
+```
+/claude
+/claude enabled:off
+/claude delay:0
+```
+- View or change your thinking messages (the short status line shown while the bot works)
+- `delay` is the pause before the answer, 0-10 seconds
+- Until you choose, the bot-wide default applies
+- Level: user
+
 ---
 
 ## SECTION 3: AI PERSONALITIES (4 minutes)

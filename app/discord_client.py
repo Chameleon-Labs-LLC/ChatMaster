@@ -67,6 +67,7 @@ from app.compliance import (
 )
 from app.time_utils import utcnow, now_iso, to_discord_timestamp, parse_stored_timestamp, format_timestamp
 from app.thinking_phrases import get_thinking_phrase, format_thinking_message
+from app.thinking_settings import clamp_delay, default_thinking, resolve_thinking
 from app.github_issues import GitHubIssueClient, issue_title, with_skip_agent_marker
 from app.report_caps import format_cap, get_report_caps, set_report_caps
 from app.report_assets import upload_report_asset
@@ -3231,6 +3232,22 @@ class BBSBot(commands.Bot):
             return (repo.get('repo_name', ''), repo.get('repo_url', ''))
 
         return None
+
+    async def _thinking_settings_for(
+        self, user_id: int, guild_id: int | None
+    ) -> tuple[bool, float]:
+        """``(enabled, delay_seconds)`` for one user: their ``/claude`` choice,
+        else the bot-wide default from config. If their options cannot be read,
+        log it and use the default; never force "on" over an opt-out (ops #159)."""
+        try:
+            user_opts = await self.storage.get_user_options(user_id, guild_id)
+            return resolve_thinking(user_opts, self.cfg.llm)
+        except Exception:
+            log.exception(
+                "Failed to read thinking-message options for user %s; using the default",
+                user_id,
+            )
+            return default_thinking(self.cfg.llm)
 
     async def _send_thinking_message(
         self,
@@ -11338,7 +11355,7 @@ class BBSBot(commands.Bot):
         @self.tree.command(name="claude", description="Configure Claude Code-inspired thinking messages", **cmd_kwargs)
         @app_commands.describe(
             enabled="Enable or disable thinking messages (on/off)",
-            delay="How long to show thinking message in seconds (0.5-10)"
+            delay="Pause in seconds before the answer appears (0-10)"
         )
         async def claude_cmd(
             interaction: discord.Interaction,
@@ -11368,10 +11385,7 @@ class BBSBot(commands.Bot):
 
             # Handle delay setting
             if delay is not None:
-                if delay < 0.5:
-                    delay = 0.5
-                elif delay > 10:
-                    delay = 10
+                delay = clamp_delay(delay)
                 await self.storage.set_user_option(user_id, "thinking_delay", str(delay), guild_id)
                 changes_made.append(f"Thinking delay set to **{delay:.1f}s**")
 
@@ -11385,8 +11399,7 @@ class BBSBot(commands.Bot):
 
             # Otherwise, show current settings and info
             opts = await self.storage.get_user_options(user_id, guild_id)
-            thinking_on = opts.get("thinking_enabled", "1") == "1"  # Default: enabled
-            thinking_delay = float(opts.get("thinking_delay", "1.0"))  # Default: 1s
+            thinking_on, thinking_delay = resolve_thinking(opts, self.cfg.llm)
 
             embed = discord.Embed(
                 title="🤖 Claude Code Features",
@@ -11404,7 +11417,7 @@ class BBSBot(commands.Bot):
             # Current settings
             settings_text = (
                 f"**Thinking Messages:** {'✅ Enabled' if thinking_on else '❌ Disabled'}\n"
-                f"**Display Delay:** {thinking_delay:.1f} seconds"
+                f"**Pause Before Answer:** {thinking_delay:.1f} seconds"
             )
             embed.add_field(name="Your Settings", value=settings_text, inline=False)
 
@@ -11412,7 +11425,7 @@ class BBSBot(commands.Bot):
             usage_text = (
                 "`/claude enabled:on` - Enable thinking messages\n"
                 "`/claude enabled:off` - Disable thinking messages\n"
-                "`/claude delay:2.5` - Show for 2.5 seconds\n"
+                "`/claude delay:2.5` - Pause 2.5 seconds before the answer\n"
                 "`/claude enabled:on delay:3` - Enable with 3s delay"
             )
             embed.add_field(name="Usage", value=usage_text, inline=False)
@@ -11445,12 +11458,13 @@ class BBSBot(commands.Bot):
                 "appear while it works.\n\n"
                 "**Options:**\n"
                 "• `enabled` - Turn thinking messages on or off\n"
-                "• `delay` - How long to display the message (0.5-10 seconds)\n\n"
+                "• `delay` - Pause before the answer appears (0-10 seconds)\n\n"
+                "Until you choose, the bot-wide default set by the bot's operator applies.\n\n"
                 "**Pro Tip:** If your server has a **Claude** personality (run `/be` to check), "
                 "switch to it for a coder-friendly AI that's especially helpful for programming questions!"
             ),
             usages=["/claude", "/claude enabled:on", "/claude enabled:off", "/claude delay:2"],
-            category="General",
+            category="AI",
         )
 
         @self.tree.command(name="time", description="Show server time and uptime")
@@ -24224,13 +24238,9 @@ class BBSBot(commands.Bot):
                         pass  # Non-critical, continue with chat
     
                 # Send an editable progress message and leave it visible after completion
-                try:
-                    guild_id = message.guild.id if message.guild else None
-                    user_opts = await self.storage.get_user_options(message.author.id, guild_id)
-                    thinking_enabled = user_opts.get("thinking_enabled", "1") == "1"  # Default: enabled
-                    thinking_delay = float(user_opts.get("thinking_delay", "1.0"))
-                except Exception:
-                    thinking_enabled = True  # Default to enabled on error
+                thinking_enabled, thinking_delay = await self._thinking_settings_for(
+                    message.author.id, message.guild.id if message.guild else None
+                )
     
                 if thinking_enabled:
                     # Determine category based on context

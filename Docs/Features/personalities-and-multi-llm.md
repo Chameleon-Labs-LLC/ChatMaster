@@ -151,17 +151,19 @@ This displays an interactive guide directly in Discord.
 
 While the bot processes your request, it displays whimsical status messages to let you know it is working. These range from retro-themed phrases like *"Buffering thoughts at 56k..."* and *"Querying the mainframe..."* to playful ones like *"Untangling the thought spaghetti..."* and *"Pondering the imponderables..."*
 
-You can toggle these messages on or off and adjust how long they appear:
+You can toggle these messages on or off and set the pause before the answer:
 
 ```
 /claude                       # View your current thinking message settings
 /claude enabled:on            # Turn thinking messages on
 /claude enabled:off           # Turn thinking messages off
-/claude delay:2.5             # Show messages for 2.5 seconds
-/claude enabled:on delay:3    # Turn on with a 3-second display
+/claude delay:2.5             # Pause 2.5 seconds before the answer
+/claude enabled:on delay:3    # Turn on with a 3-second pause
 ```
 
-The delay controls how long each thinking message is visible before the actual response appears. You can set it anywhere from 0.5 to 10 seconds.
+The delay is a pause between the thinking message and the answer; the thinking message itself stays in the channel. You can set it anywhere from 0 to 10 seconds, where 0 means no pause.
+
+Until you change them, your settings follow the bot-wide default that the bot's operator sets (on, with a 1-second pause, unless they changed it).
 
 ---
 
@@ -207,7 +209,7 @@ Yes. Just send a message in the channel while a conversation is active. Your mes
 Conversations pause after a set number of rounds (3 by default) to prevent runaway discussions. Use `/multi_llm continue` to keep going.
 
 **Q: What are thinking messages?**
-These are the brief, playful status messages you see while the bot is generating a response (things like *"Spinning up the thought drives..."*). Use `/claude` to toggle them on or off and adjust how long they display.
+These are the brief, playful status messages you see while the bot is generating a response (things like *"Spinning up the thought drives..."*). Use `/claude` to toggle them on or off and set the pause before the answer.
 
 **Q: How is Claude different from other personalities?**
 Claude is specifically tuned for programming and technical work. It uses Anthropic's Claude model, has web search capabilities, and follows a communication style optimized for code-related conversations. Other personalities focus on different themes like retro computing, gaming, or general assistance.

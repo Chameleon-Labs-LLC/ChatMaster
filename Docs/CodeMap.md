@@ -121,6 +121,7 @@ ChatMaster/
 │   ├── session_state.py               # 271 lines
 │   ├── storage.py                     # 9322 lines
 │   ├── thinking_phrases.py            # 167 lines
+│   ├── thinking_settings.py           # 69 lines
 │   ├── time_utils.py                  # 250 lines
 │   ├── tool_pipeline.py               # 385 lines
 │   ├── tools.py                       # 1536 lines
@@ -1875,6 +1876,17 @@ Constants: `THINKING_PHRASES` (19, general), `DB_THINKING_PHRASES` (75), `FILE_T
 |----------|------|-------------|
 | get_thinking_phrase | 122 | Random phrase from the category's list, optionally emoji-prefixed |
 | format_thinking_message | 151 | Wraps a phrase in italics for Discord display |
+
+#### thinking_settings
+**Path**: `app/thinking_settings.py` - 69 lines
+**Purpose**: Resolves whether thinking messages show and the pause before the answer: the user's `/claude` choice, else `llm.thinking_messages_enabled` / `llm.thinking_delay_seconds` from config. Pure; used by `BBSBot._thinking_settings_for` and `/claude`.
+**Language**: Python
+
+| Function | Line | Description |
+|----------|------|-------------|
+| clamp_delay | 20 | Clamps a delay to 0-10 seconds |
+| default_thinking | 38 | Bot-wide default from config, or built-in (on, 1.0 s) |
+| resolve_thinking | 47 | `(enabled, delay)` for one user: their option, else the default |
 
 #### time_utils
 **Path**: `app/time_utils.py` - 250 lines
