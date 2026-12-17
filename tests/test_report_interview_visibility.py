@@ -2129,3 +2129,48 @@ async def test_view_timer_stops_before_the_consent_wait(env):
     await confirm.callback(press)
     assert seen == [True]
 
+
+# --- #26: a draft from a turn that outlived /llm reset ---
+
+async def test_late_report_dialog_leaves_a_replacement_session_alone(env):
+    """The turn's own session was reset and replaced before its draft arrived.
+    Cancel must not clear the replacement session's history."""
+    await add_target(env.store, public=True)
+    user = chat_user()
+    message = chat_message(user)
+    key = env.bot.conversation_router.get_key(message)
+    old = SimpleNamespace(report_start_turn=None, history=["old turn"], in_report=True,
+                          end_report=MagicMock())
+    new = SimpleNamespace(report_start_turn=None, history=["new chat"], in_report=False,
+                          end_report=MagicMock())
+    env.bot._sessions[key] = new  # /llm reset, then a new chat, already happened
+    result = await env.bot._execute_report_creation(
+        ReportCreationRequest(PROJECT, "error", TITLE, DETAILS), GUILD_OBJ, user,
+        message=message, origin_session=old,
+    )
+    assert result == ""
+    view = message.reply.await_args.kwargs["view"]
+    cancel = next(item for item in view.children if getattr(item, "label", None) == "Cancel")
+    interaction = make_interaction()
+    await cancel.callback(interaction)
+    assert new.history == ["new chat"]
+    new.end_report.assert_not_called()
+
+
+async def test_report_dialog_still_clears_its_own_session(env):
+    await add_target(env.store, public=True)
+    user = chat_user()
+    message = chat_message(user)
+    key = env.bot.conversation_router.get_key(message)
+    own = SimpleNamespace(report_start_turn=None, history=["report talk"], in_report=True,
+                          end_report=MagicMock())
+    env.bot._sessions[key] = own
+    await env.bot._execute_report_creation(
+        ReportCreationRequest(PROJECT, "error", TITLE, DETAILS), GUILD_OBJ, user,
+        message=message, origin_session=own,
+    )
+    view = message.reply.await_args.kwargs["view"]
+    cancel = next(item for item in view.children if getattr(item, "label", None) == "Cancel")
+    await cancel.callback(make_interaction())
+    assert own.history == []
+    own.end_report.assert_called_once()

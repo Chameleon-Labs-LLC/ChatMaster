@@ -524,3 +524,99 @@ async def test_refused_edit_reply_says_what_part_of_the_message_was_saved():
     text = message.reply.await_args.args[0]
     assert "only 1 attachment(s) of this message" in text and "rest of the message was **not** added" in text
     assert "first" not in text
+
+
+# ------------------------------- #35: an edit that arrives during a Submit
+def _bot_with_draft_status(status):
+    bot = object.__new__(BBSBot)
+    state = {"status": status}
+    bot.storage = SimpleNamespace(
+        get_report_draft=AsyncMock(side_effect=lambda _id: {"id": 5, "status": state["status"]}),
+    )
+    return bot, state
+
+
+@pytest.mark.asyncio
+async def test_edit_refused_during_submit_lands_when_the_draft_comes_back():
+    import asyncio
+
+    bot, state = _bot_with_draft_status("submitting")
+    done = asyncio.Event()
+    bot._interview_submit_events()[5] = done
+    write = AsyncMock(side_effect=lambda: state["status"] == "active")
+    task = asyncio.create_task(bot._draft_write_after_submit(5, write))
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert not task.done() and write.await_count == 1  # waiting for the Submit
+    state["status"] = "active"  # the Submit filed nothing and handed the draft back
+    done.set()
+    assert await task is True and write.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_edit_refused_during_submit_stays_refused_when_the_report_was_filed():
+    import asyncio
+
+    bot, state = _bot_with_draft_status("submitting")
+    done = asyncio.Event()
+    bot._interview_submit_events()[5] = done
+    write = AsyncMock(return_value=False)
+    done.set()
+    state["status"] = "submitting"
+    assert await bot._draft_write_after_submit(5, write) is False
+    assert write.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_edit_is_retried_when_the_submit_already_handed_the_draft_back():
+    # The Submit ended between the refused write and the look at its event.
+    bot, _ = _bot_with_draft_status("active")
+    write = AsyncMock(side_effect=[False, True])
+    assert await bot._draft_write_after_submit(5, write) is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["abandoned", "submitted", None])
+async def test_refused_edit_does_not_wait_for_a_submit_that_does_not_hold_the_draft(status):
+    import asyncio
+
+    # A Submit press is open (asking its reporter), but the draft was closed.
+    bot, _ = _bot_with_draft_status(status)
+    bot._interview_submit_events()[5] = asyncio.Event()  # never set
+    write = AsyncMock(return_value=False)
+    assert await asyncio.wait_for(bot._draft_write_after_submit(5, write), 2) is False
+    assert write.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_refused_edit_with_no_submit_event_is_not_waited_for():
+    bot, _ = _bot_with_draft_status("submitting")
+    write = AsyncMock(return_value=False)
+    assert await bot._draft_write_after_submit(5, write) is False
+    assert write.await_count == 1
+
+
+# ------------------------- #34: /report abandon while a suggestion is read
+def test_abandon_drops_a_suggestion_that_is_still_being_read():
+    bot = object.__new__(BBSBot)
+    token = bot._begin_suggestion_seed(1, 7)
+    assert bot._cancel_suggestion_seed(1, 7) is True
+    assert bot._finish_suggestion_seed(1, 7, token) is False  # no draft is created
+    assert bot._cancel_suggestion_seed(1, 7) is False  # nothing left to drop
+
+
+def test_suggestion_read_that_was_not_abandoned_creates_its_draft():
+    bot = object.__new__(BBSBot)
+    token = bot._begin_suggestion_seed(1, 7)
+    assert bot._cancel_suggestion_seed(2, 7) is False  # another guild's abandon
+    assert bot._cancel_suggestion_seed(1, 8) is False  # another user's abandon
+    assert bot._finish_suggestion_seed(1, 7, token) is True
+    assert bot._suggestion_seeds() == {}
+
+
+def test_a_second_suggestion_read_replaces_the_first():
+    bot = object.__new__(BBSBot)
+    first = bot._begin_suggestion_seed(1, 7)
+    second = bot._begin_suggestion_seed(1, 7)
+    assert bot._finish_suggestion_seed(1, 7, first) is False
+    assert bot._finish_suggestion_seed(1, 7, second) is True

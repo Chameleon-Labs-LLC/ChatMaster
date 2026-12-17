@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.26.14] - 2026-12-16
+
+- Repository search now finds Python class methods. Run `/repo index repo_url:<repo> rebuild:True` on a repository indexed earlier to pick them up.
+- Removing an old repository clone no longer pauses the bot.
+
+skip-auto-fix
+
+## [0.26.13] - 2026-12-17
+
+- A report draft from an AI chat turn that was still running when `/llm reset` was used no longer attaches its Confirm and Cancel buttons to the new conversation, whose history they could clear (#26).
+- A message sent to a report draft while Submit holds it is no longer lost when that Submit files nothing: it waits for the Submit to end and is added once the draft is open again (#35). If the report was filed, the reply still says the message was not added.
+- `/report abandon` now drops a suggestion that is still being read, so its draft never appears (#34). (User command; no change to its options.)
+- Tests only: the cache expiry test now checks the entry lock at the moment the file is deleted (ops #145).
+
 ## [0.26.12] - 2026-12-16
 
 - Code search no longer fails on a query that is not a valid regular expression, such as `def check_access(` with its unclosed parenthesis (#46). The bot used to answer that it could not read the repository. Such a query is now searched once more as plain text, and the result says so.

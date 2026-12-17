@@ -69,6 +69,21 @@ CLONE_FAILED_UNQUEUED = "failed_unqueued"
 PENDING_CLONE_DELETIONS_FILE = ".pending-clone-deletions.json"
 
 
+def _flatten_symbols(symbols: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """One row per symbol: a class's nested ``methods`` (Python parser) follow
+    the class in order. The parser's dicts are not modified. Without this the
+    writer stored only the class, never its methods (ChatMaster-ops issue 152)."""
+    flat: List[Dict[str, Any]] = []
+    for symbol in symbols:
+        nested = symbol.get("methods")
+        if nested is None:
+            flat.append(symbol)
+            continue
+        flat.append({k: v for k, v in symbol.items() if k != "methods"})
+        flat.extend(_flatten_symbols(nested))
+    return flat
+
+
 def _same_checkout(a: Path, b: Path) -> bool:
     """Whether two clone paths name the same checkout on this filesystem: the
     same directory when both exist (a case-insensitive filesystem folds
@@ -2972,8 +2987,9 @@ class RepositoryKnowledge:
                 f"Existing clone at {clone_path} does not match "
                 f"{owner}/{repo}; recloning"
             )
-            import shutil
-            shutil.rmtree(clone_path)
+            # In a worker thread: a large checkout takes seconds to delete,
+            # and the loop serves every guild (ChatMaster-ops issue 139).
+            await _rmtree_strict(clone_path)
 
         repo_url = f"https://github.com/{owner}/{repo}.git"
         log.info(f"Cloning repository: {repo_url} (token: {'yes' if token else 'no'})")
@@ -3069,14 +3085,14 @@ class RepositoryKnowledge:
                 **({"anonymous": True} if anonymous else {}),
             )
         except asyncio.TimeoutError:
-            _remove_partial_clone(clone_path)
+            await _to_thread_drained(_remove_partial_clone, clone_path)
             log.error(f"Git clone of {owner}/{repo} timed out (300s)")
             raise RuntimeError("Git clone timed out (300s)")
         except BaseException:
-            _remove_partial_clone(clone_path)
+            await _to_thread_drained(_remove_partial_clone, clone_path)
             raise
         if rc != 0:
-            _remove_partial_clone(clone_path)
+            await _to_thread_drained(_remove_partial_clone, clone_path)
         return rc, err
 
     async def _scrub_origin(self, clone_path: Path, owner: str, repo: str) -> None:
@@ -3508,7 +3524,8 @@ class RepositoryKnowledge:
             )
             file_id = cursor.lastrowid
             file_count += 1
-            if entry["symbols"]:
+            symbols = _flatten_symbols(entry["symbols"])
+            if symbols:
                 await self.db.executemany(
                     """
                     INSERT INTO repo_symbols (
@@ -3523,10 +3540,10 @@ class RepositoryKnowledge:
                             symbol["line_end"], symbol.get("signature"),
                             symbol.get("docstring"),
                         )
-                        for symbol in entry["symbols"]
+                        for symbol in symbols
                     ],
                 )
-                symbol_count += len(entry["symbols"])
+                symbol_count += len(symbols)
         return file_count, symbol_count
 
     def _collect_files_and_symbols(
