@@ -211,6 +211,28 @@ def history_recall_request(content: str, *, report_turn: bool) -> tuple[bool, bo
 REPORT_PUBLIC_SAFE_TOOLS = frozenset({"create_report", "web_search"})
 
 
+def note_report_turn_exposure(
+    session,
+    *,
+    report_turn: bool,
+    attachments: bool = False,
+    group_context: bool = False,
+    legacy_path: bool = False,
+    tool_names=(),
+) -> None:
+    """Latch ``session.report_shared_context`` for a report turn that took in
+    content that is not the reporter's own words: attachment contents (sent
+    or recalled from memory), other members' group-context messages, the
+    legacy path (no record of the tools it ran), or a tool outside
+    ``REPORT_PUBLIC_SAFE_TOOLS``. Fail closed: the mark stays until a new
+    report starts, and that report is never filed publicly (#44)."""
+    if not report_turn:
+        return
+    if (attachments or group_context or legacy_path
+            or report_turn_shares_context(tool_names, report_turn=True)):
+        session.report_shared_context = True
+
+
 def report_turn_shares_context(tool_names, *, report_turn: bool) -> bool:
     """Whether a drafting turn may have put other people's content into a
     report draft: it was not a report turn (so it ran with the full
@@ -24300,6 +24322,13 @@ class BBSBot(commands.Bot):
                         if group_ctx_block:
                             from app.group_context import SYSTEM_NOTE as GROUP_CONTEXT_NOTE
                             extras.append(GROUP_CONTEXT_NOTE)
+                    # What this report turn takes in besides the reporter's own
+                    # words (#44): attachment contents, sent or recalled, and
+                    # other members' group-context messages.
+                    note_report_turn_exposure(
+                        s, report_turn=is_report_context,
+                        attachments=bool(attachment_data), group_context=bool(group_ctx_block),
+                    )
 
                     # Response-action protocol: allow react-with-emoji / stay-silent
                     # instead of forcing a text reply on every mention. Not in
@@ -24847,12 +24876,12 @@ class BBSBot(commands.Bot):
     
                         # Unpack result into existing variable names
                         reply = loop_result.text
-                        if is_report_context and report_turn_shares_context(
-                            (r.name for r in loop_result.tool_calls_made), report_turn=True,
-                        ):
-                            # A tool may have put other people's content into
-                            # this report's draft: never public (#44).
-                            s.report_shared_context = True
+                        # A tool may have put other people's content into
+                        # this report's draft: never public (#44).
+                        note_report_turn_exposure(
+                            s, report_turn=is_report_context,
+                            tool_names=[r.name for r in loop_result.tool_calls_made],
+                        )
                         if repo_read_failed(loop_result.tool_calls_made):
                             # Every repository read this turn failed. The
                             # notice is added to the text reply further down,
@@ -24989,6 +25018,9 @@ class BBSBot(commands.Bot):
 
                     else:
                         # --- Legacy path: tools disabled or registry unavailable ---
+                        # It may still run repository tools and channel searches
+                        # with no record kept here, so its reports stay private.
+                        note_report_turn_exposure(s, report_turn=is_report_context, legacy_path=True)
                         async def _legacy_complete(model_override):
                             return await self.llm_client.complete(
                                 message.author.id,
@@ -25169,8 +25201,7 @@ class BBSBot(commands.Bot):
                                             origin_session=s,
                                             skip_confirmation=is_quick_report,
                                             potential_duplicates=potential_duplicates if potential_duplicates else None,
-                                            # Tools are off on this path; only
-                                            # a non-report turn is shared.
+                                            # The legacy path latched the mark.
                                             shared_context=not is_report_context or s.report_shared_context,
                                         )
                                         if report_result:
