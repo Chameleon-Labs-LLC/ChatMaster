@@ -974,6 +974,10 @@ class BBSBot(commands.Bot):
         self._spam_exempt_ids: set[int] = set()
         # Interview drafts whose Submit press is being handled (one at a time)
         self._pending_interview_submits: set[int] = set()
+        # Per draft, set when its Submit press ends (#35); per (guild, user),
+        # a suggestion whose text is still being read (#34).
+        self._interview_submit_done: dict[int, asyncio.Event] = {}
+        self._pending_suggestion_seeds: dict[tuple[int, int], object] = {}
         # LLM client (optional; chatbot disabled if missing or failing to import)
         self.llm_client: LLMClient | None = None
         self.llm_classifier: LLMClassifier | None = None
@@ -3790,6 +3794,7 @@ class BBSBot(commands.Bot):
         skip_confirmation: bool = False,
         potential_duplicates: list[dict] | None = None,
         session_attachments: list | None = None,
+        origin_session: "_Session | None" = None,
     ) -> str:
         """Execute a report creation request with user confirmation.
 
@@ -3936,7 +3941,13 @@ class BBSBot(commands.Bot):
             _session_key = self.conversation_router.get_key(message)
             # The report this confirmation belongs to, so its timeout cannot
             # end a newer report started in the same session meanwhile.
-            _origin_session = self._sessions.get(_session_key)
+            # The caller's session when it gives one: a turn that outlived
+            # /llm reset must not bind its dialog to the session that replaced
+            # it, whose history Confirm or Cancel would then clear (#26).
+            _origin_session = (
+                origin_session if origin_session is not None
+                else self._sessions.get(_session_key)
+            )
             _origin_report_start = _origin_session.report_start_turn if _origin_session else None
 
             # Where the full report would go now, so Confirm can tell when an
@@ -6148,11 +6159,24 @@ class BBSBot(commands.Bot):
             # The text is read before the draft exists, and the draft is
             # created already holding it: there is no moment when the draft is
             # active and empty, so a Submit can never get in ahead of the seed.
-            extracted = await extract_from_message(
-                _sanitize(text.strip()),
-                {"category": "suggestion", "title": None, "description": None, "fields": {}},
-                self.llm_client,
-            ) or {}
+            # No draft exists while the text is read, so `/report abandon`
+            # drops this pending read instead (#34).
+            seed = self._begin_suggestion_seed(guild_id, interaction.user.id)
+            try:
+                extracted = await extract_from_message(
+                    _sanitize(text.strip()),
+                    {"category": "suggestion", "title": None, "description": None, "fields": {}},
+                    self.llm_client,
+                ) or {}
+            finally:
+                wanted = self._finish_suggestion_seed(guild_id, interaction.user.id, seed)
+            if not wanted:
+                await interaction.followup.send(
+                    "This suggestion was not turned into a draft: it was abandoned, or a newer "
+                    "suggestion replaced it. Nothing was saved from it.",
+                    ephemeral=True,
+                )
+                return
             # The reading takes a while: check again that no other draft was
             # started meanwhile, so this one cannot shadow it.
             existing = await self.storage.get_active_draft_for_user(guild_id, interaction.user.id)
@@ -6443,7 +6467,11 @@ class BBSBot(commands.Bot):
                 # Get active draft
                 draft = await self.storage.get_active_draft_for_user(guild_id, user_id)
                 if not draft:
-                    await interaction.followup.send("No active draft to abandon.", ephemeral=True)
+                    if self._cancel_suggestion_seed(guild_id, user_id):
+                        text = "Your suggestion was still being read. It was dropped; no draft will be created."
+                    else:
+                        text = "No active draft to abandon."
+                    await interaction.followup.send(text, ephemeral=True)
                     return
                 draft_id = draft["id"]
 
@@ -21491,12 +21519,15 @@ class BBSBot(commands.Bot):
                     except Exception as e:
                         log.warning(f"Failed to describe attachment: {e}")
 
-                if not await self.storage.add_draft_attachment(
+                if not await self._draft_write_after_submit(
                     draft["id"],
-                    filename=att.filename,
-                    url=att.url,
-                    discord_url=att.url,
-                    ai_description=ai_desc,
+                    lambda att=att, ai_desc=ai_desc: self.storage.add_draft_attachment(
+                        draft["id"],
+                        filename=att.filename,
+                        url=att.url,
+                        discord_url=att.url,
+                        ai_description=ai_desc,
+                    ),
                 ):
                     await self._reply_draft_edit_not_saved(
                         message, draft, attachments_saved=attachments_saved,
@@ -21528,11 +21559,14 @@ class BBSBot(commands.Bot):
                 else:
                     structured_fields[key] = value
 
-            if not await self.storage.update_report_draft(
+            if not await self._draft_write_after_submit(
                 draft["id"],
-                **core_fields,
-                fields=structured_fields if structured_fields else None,
-                increment_messages=True,
+                lambda: self.storage.update_report_draft(
+                    draft["id"],
+                    **core_fields,
+                    fields=structured_fields if structured_fields else None,
+                    increment_messages=True,
+                ),
             ):
                 await self._reply_draft_edit_not_saved(
                     message, draft, attachments_saved=attachments_saved,
@@ -21673,6 +21707,9 @@ class BBSBot(commands.Bot):
         if draft["id"] in pending:
             return InterviewSubmitResult(INTERVIEW_SUBMIT_PENDING_NOTE, True)
         pending.add(draft["id"])
+        # Lets a message that arrives while Submit holds the draft wait for
+        # the outcome instead of being lost (#35).
+        submit_done = self._interview_submit_events()[draft["id"]] = asyncio.Event()
         try:
             decision = None
             expected_updated_at = _ANY_DRAFT_VERSION
@@ -21766,6 +21803,69 @@ class BBSBot(commands.Bot):
             return InterviewSubmitResult(message, message == INTERVIEW_DRAFT_CHANGED_NOTE)
         finally:
             pending.discard(draft["id"])
+            self._interview_submit_events().pop(draft["id"], None)
+            submit_done.set()
+
+    # A suggestion typed with its text is read before its draft exists. These
+    # three track that read per (guild, user), so `/report abandon` can drop
+    # it (#34). Kept in memory: a restart ends the read as well.
+    def _suggestion_seeds(self) -> dict:
+        seeds = getattr(self, "_pending_suggestion_seeds", None)
+        if seeds is None:
+            seeds = self._pending_suggestion_seeds = {}
+        return seeds
+
+    def _begin_suggestion_seed(self, guild_id: int, user_id: int) -> object:
+        token = object()
+        self._suggestion_seeds()[(guild_id, user_id)] = token
+        return token
+
+    def _finish_suggestion_seed(self, guild_id: int, user_id: int, token: object) -> bool:
+        """End a read. True if its draft should still be created: the read
+        was not abandoned, and no newer read replaced it."""
+        seeds = self._suggestion_seeds()
+        if seeds.get((guild_id, user_id)) is token:
+            del seeds[(guild_id, user_id)]
+            return True
+        return False
+
+    def _cancel_suggestion_seed(self, guild_id: int, user_id: int) -> bool:
+        """Drop the user's pending read in this guild. True if there was one."""
+        return self._suggestion_seeds().pop((guild_id, user_id), None) is not None
+
+    def _interview_submit_events(self) -> dict:
+        events = getattr(self, "_interview_submit_done", None)
+        if events is None:
+            events = self._interview_submit_done = {}
+        return events
+
+    async def _draft_write_after_submit(self, draft_id: int, write) -> bool:
+        """Run a draft write; if it is refused while Submit holds the draft,
+        wait for that Submit to end and try once more (#35).
+
+        The second try lands only if the Submit filed nothing and handed the
+        draft back: storage refuses a write to a draft that is not active, so
+        nothing is added to a report that was filed, and the Submit in flight
+        files what it had claimed.
+        """
+        if await write():
+            return True
+        submit_done = self._interview_submit_events().get(draft_id)
+        try:
+            status = (await self.storage.get_report_draft(draft_id) or {}).get("status")
+        except Exception:
+            log.exception("Could not read the status of draft %s", draft_id)
+            return False
+        if status == "submitting":
+            # Wait only for a Submit that holds the draft, not for one still
+            # asking its reporter where the report may go.
+            if submit_done is None:
+                return False
+            await submit_done.wait()
+        elif status != "active":
+            return False
+        # Active: the Submit handed the draft back, perhaps before this looked.
+        return await write()
 
     async def _submit_interview_draft(
         self,
@@ -24653,6 +24753,7 @@ class BBSBot(commands.Bot):
                                         user=message.author,
                                         message=message,
                                         session_attachments=s.staged_report_attachments(message.author.id),
+                                        origin_session=s,
                                         skip_confirmation=is_quick_report,
                                         potential_duplicates=potential_duplicates if potential_duplicates else None,
                                     )
@@ -24870,6 +24971,7 @@ class BBSBot(commands.Bot):
                                             user=message.author,
                                             message=message,
                                             session_attachments=s.staged_report_attachments(message.author.id),
+                                            origin_session=s,
                                             skip_confirmation=is_quick_report,
                                             potential_duplicates=potential_duplicates if potential_duplicates else None,
                                         )
@@ -25048,6 +25150,7 @@ class BBSBot(commands.Bot):
                                             user=message.author,
                                             message=message,
                                             session_attachments=s.staged_report_attachments(message.author.id),
+                                            origin_session=s,
                                         )
                                         # Remove the JSON from reply
                                         reply = reply.replace(json_str, '').strip()
