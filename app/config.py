@@ -108,6 +108,18 @@ def _thinking_enabled(value: object) -> bool:
     return True
 
 
+def _show_tool_progress(value: object) -> bool:
+    """``llm.show_tool_progress``: absent or null is on (a line per tool call
+    and result). A value that is not a YAML boolean logs an ERROR and keeps
+    the built-in default, on."""
+    if value is None:
+        return True
+    if isinstance(value, bool):
+        return value
+    log.error("llm.show_tool_progress %r is not true or false; using true", value)
+    return True
+
+
 def _thinking_delay(value: object) -> float:
     """``llm.thinking_delay_seconds``: seconds to pause before the answer when a
     thinking message is shown. 0 means no pause; values above 10 are capped at
@@ -240,6 +252,9 @@ class LLMSettings:
     # setting wins (ops #159). Delay is the pause before the answer, 0-10 s.
     thinking_messages_enabled: bool = True
     thinking_delay_seconds: float = 1.0
+    # Progress message: list every tool call and result (True) or show one
+    # line with a running count of lookups (False)
+    show_tool_progress: bool = True
 
 @dataclass
 class AntiSpamSettings:
@@ -711,6 +726,7 @@ class AppConfig:
                 session_timeout_minutes=int(l.get("session_timeout_minutes", 30)),
                 enable_tools=bool(l.get("enable_tools", True)),
                 max_tool_iterations=int(l.get("max_tool_iterations", 5)),
+                show_tool_progress=_show_tool_progress(l.get("show_tool_progress")),
                 enable_context_intelligence=bool(l.get("enable_context_intelligence", False)),
                 context_mini_model=str(l.get("context_mini_model")) if l.get("context_mini_model") else resolve("openai", "gpt-mini"),
                 feedback_model=str(l.get("feedback_model")) if l.get("feedback_model") else resolve("anthropic", "haiku"),
