@@ -218,8 +218,14 @@ def build_help_entries() -> tuple[dict, set]:
     _add_help(
         name="claude",
         description="Configure Claude Code-inspired thinking messages.",
-        long="Toggle the whimsical thinking messages that appear while the bot processes LLM requests. You can enable/disable them and set the delay.",
-        usages=["/claude enabled:on", "/claude enabled:off", "/claude delay:2"],
+        long=(
+            "Toggle the whimsical thinking messages that appear while the bot processes LLM requests.\n\n"
+            "**Options:**\n"
+            "• `enabled` - Turn thinking messages on or off\n"
+            "• `delay` - Pause before the answer appears (0-10 seconds)\n\n"
+            "Until you choose, the bot-wide default set by the bot's operator applies."
+        ),
+        usages=["/claude", "/claude enabled:on", "/claude enabled:off", "/claude delay:2"],
         category="AI",
         ephemeral=True,
         is_llm=True,
