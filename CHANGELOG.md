@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.27.4] - 2026-12-17
+
+- When commands are registered in one server only, advice for a repository indexed for every server now tells a moderator to index it in a server, instead of pointing at a direct message that offers no commands.
+
 ## [0.27.3] - 2026-12-17
 
 - Container image: upgrade shadow (passwd, login.defs) to 1:4.17.5-0+deb13u1 for CVE-2026-150246.
