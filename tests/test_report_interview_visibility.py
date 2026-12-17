@@ -303,13 +303,13 @@ async def chat_direct(env, attachments=()):
     )
 
 
-async def chat_confirmed(env, attachments=(), consent=None, in_thread=False, shared_context=False):
+async def chat_confirmed(env, attachments=(), consent=None, in_thread=False, shared_context=False, details=DETAILS):
     user = chat_user()
     message = chat_message(user, attachments, in_thread=in_thread)
     # shared_context=False: drafted in report turns with no tool that reads
     # other people's content (the on_message caller decides this).
     result = await env.bot._execute_report_creation(
-        ReportCreationRequest(PROJECT, "error", TITLE, DETAILS), GUILD_OBJ, user, message=message,
+        ReportCreationRequest(PROJECT, "error", TITLE, details), GUILD_OBJ, user, message=message,
         shared_context=shared_context,
     )
     assert result == ""
@@ -2247,3 +2247,19 @@ async def test_report_dialog_still_clears_its_own_session(env):
     await cancel.callback(make_interaction())
     assert own.history == []
     own.end_report.assert_called_once()
+
+
+@pytest.mark.parametrize("name", ["Alice Full", "alice_the_reporter", "ALICE_THE_REPORTER"])
+async def test_chat_draft_naming_the_reporter_stays_private(env, name):
+    """An AI draft can carry the chat turn's "[Name]: " prefix into its
+    details; a report that names its reporter is never posted publicly
+    (cl-pr-reviewer, #51)."""
+    await add_target(env.store, public=True)
+    model = FakeModel()
+    env.bot.decision_model = model
+    interaction = await chat_confirmed(env, details=f"{name} reports that export fails on save.")
+
+    assert model.calls == []
+    assert consent_messages(interaction) == []
+    rows = await report_rows(env.store)
+    assert [r[2:] for r in rows] == [("private", "reporter_name")]

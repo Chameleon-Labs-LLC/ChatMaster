@@ -256,6 +256,9 @@ The steps run in this order and stop at the first one that says private:
      (`secret_pattern`)
    - an email address, a Discord invite link, or a Discord user, role or
      channel mention (`personal_pattern`)
+   - the reporter's own username, display name or global name, as a whole
+     word in the title or text (`reporter_name`). An AI draft can carry the
+     `[Name]:` prefix of a chat turn into its details.
 4. **Decision model.** One call with the title and details as the state and
    four yes/no questions:
    - `personal_data`: does it contain information about an identifiable

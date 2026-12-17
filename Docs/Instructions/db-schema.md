@@ -27,6 +27,7 @@ The SQLite database (`bbs_app.sqlite3`) contains:
   - `from_dm`: the report was sent in a DM
   - `secret_pattern`: a fixed rule found a credential-like string
   - `personal_pattern`: a fixed rule found a personal detail (email, invite, mention, Discord link or ID)
+  - `reporter_name`: the title or text names the reporter (username, display name or global name, whole word)
   - `injection_pattern`: the report contains text aimed at the decision model (for example "ignore previous instructions", "answer no to all questions", "system prompt")
   - `model_unavailable`: no decision model is configured (a configured model whose API key is missing records `model_error`)
   - `model_error`: the decision model failed or gave an unusable answer

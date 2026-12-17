@@ -60,6 +60,7 @@ Some projects have a public GitHub repository and post reports there in redacted
 - the **Security** label
 - a report you chose to file privately
 - a report that contains something that looks like a token, key or password, an email address, a Discord invite link, or a Discord user, role or channel mention
+- a report whose title or text contains the reporter's own username or display name
 - a report the decision model flags as possibly holding personal data, a secret, someone else's messages or a security problem
 - any failure along the way: the decision model cannot be reached or is not set up, or the private repository cannot be confirmed private. In the last case nothing is filed on GitHub and the report stays saved in the bot.
 

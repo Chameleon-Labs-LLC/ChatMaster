@@ -4437,7 +4437,7 @@ class BBSBot(commands.Bot):
                         session = _self._sessions.get(_session_key)
                         if (session is not None and session is _origin_session
                                 and session.report_start_turn is _origin_report_start):
-                            session.in_report = False
+                            _self._leave_report_mode_after_llm_failure(session, user.id)
 
                     self.stop()
 
@@ -21062,9 +21062,15 @@ class BBSBot(commands.Bot):
         # person (requester_id) has no one to ask and is filed privately.
         bridged = bool(getattr(interaction, "_bridge_invocation", False))
         bridge_consent = bridged and reporter_choice == "public" and _bridge_bot_reports_as_itself(interaction)
+        reporter = getattr(interaction, "user", None)
         decision = await decide_report_visibility(
             target=target,
             text=text,
+            # The name check covers everything that could be posted.
+            posted_text=(title, public_body),
+            reporter_names=[
+                getattr(reporter, attr, None) for attr in ("name", "display_name", "global_name")
+            ] if reporter is not None else [],
             reporter_choice=reporter_choice,
             labels=extra_labels or [],
             has_attachment=has_attachment,
@@ -24474,10 +24480,12 @@ class BBSBot(commands.Bot):
     
                         # Inject preference intent context (from semantic detection earlier)
                         # This handles both STORE acknowledgments and RETRIEVE responses
-                        if preference_context:
+                        # Not in a report turn: stored preferences (a preferred
+                        # name, say) must not reach a report's draft (#44).
+                        if preference_context and not is_report_context:
                             extras.append(preference_context)
                         # Fallback to basic preference context if no intent was detected
-                        elif not memory_context and self.preference_manager:
+                        elif not memory_context and self.preference_manager and not is_report_context:
                             try:
                                 memory_context = await self.preference_manager.get_context(
                                     user_id=message.author.id,
