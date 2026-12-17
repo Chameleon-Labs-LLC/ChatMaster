@@ -2976,7 +2976,7 @@ class BBSBot(commands.Bot):
         """
         if not message.guild or key.user_id == 0 or key.thread_id:
             return False
-        if getattr(self.cfg.llm, 'group_context_enabled', False):
+        if getattr(getattr(self.cfg, 'llm', None), 'group_context_enabled', False):
             return True
         try:
             return await self.storage.is_group_context_channel(message.guild.id, message.channel.id)
@@ -3949,11 +3949,18 @@ class BBSBot(commands.Bot):
                 else self._sessions.get(_session_key)
             )
             _origin_report_start = _origin_session.report_start_turn if _origin_session else None
-            # A thread has one session shared by everyone in it, and report
-            # mode drafts from all their turns, so the draft may carry other
-            # members' words. Like /report from_thread it is never filed
-            # publicly (``thread_source``).
+            # Shared context: a thread has one session shared by everyone in
+            # it, and a channel with group context feeds other members' recent
+            # messages into each turn, so the draft may carry their words.
+            # Like /report from_thread it is never filed publicly
+            # (``thread_source``).
             _from_thread = getattr(_session_key, "thread_id", None) is not None
+            if not _from_thread:
+                try:
+                    _from_thread = await self._group_context_active(message, _session_key)
+                except Exception:
+                    log.warning("Could not read group context for a chat report", exc_info=True)
+                    _from_thread = True  # unknown: keep it private
 
             # Where the full report would go now, so Confirm can tell when an
             # admin moved the project while the preview was open (#18). Only
@@ -4089,12 +4096,16 @@ class BBSBot(commands.Bot):
                                 return
                     except Exception as e:
                         log.error(f"Failed to check the report destination: {e}", exc_info=True)
-                        await interaction.followup.send(
-                            "❌ Couldn't check where this report goes, so nothing was filed. "
-                            "Please try again.", ephemeral=True)
                         # Nothing was saved: leave the preview usable, so
-                        # Confirm can be pressed again (or it times out).
+                        # Confirm can be pressed again (or it times out),
+                        # even when the reply below cannot be sent.
                         self.busy = False
+                        try:
+                            await interaction.followup.send(
+                                "❌ Couldn't check where this report goes, so nothing was filed. "
+                                "Please try again.", ephemeral=True)
+                        except Exception:
+                            log.warning("Could not send the destination-check failure reply", exc_info=True)
                         for item in self.children:
                             item.disabled = False  # type: ignore
                         try:
@@ -4320,7 +4331,10 @@ class BBSBot(commands.Bot):
 
                     except Exception as e:
                         log.error(f"Failed to create report: {e}", exc_info=True)
-                        await interaction.followup.send(f"❌ Failed to create report: {e}", ephemeral=True)
+                        try:
+                            await interaction.followup.send(f"❌ Failed to create report: {e}", ephemeral=True)
+                        except Exception:
+                            log.warning("Could not send the report failure reply", exc_info=True)
                         # The view's timer is stopped, so nothing else would
                         # clean up: drop the dead preview and end report mode.
                         if self.message:

@@ -856,6 +856,20 @@ async def test_chat_tool_confirmed_in_a_thread_stays_private(env):
     assert [r[2:] for r in rows] == [("private", "thread_source")]
 
 
+async def test_chat_tool_confirmed_in_a_group_context_channel_stays_private(env):
+    """Group context feeds other members' recent messages into each turn, so
+    the draft may carry their words: never public (council, #51)."""
+    await add_target(env.store, public=True)
+    await env.store.set_group_context_channel(GUILD, 100, True)
+    model = FakeModel()
+    env.bot.decision_model = model
+    interaction = await chat_confirmed(env)
+
+    assert model.calls == [] and consent_messages(interaction) == []
+    rows = await report_rows(env.store)
+    assert [r[2:] for r in rows] == [("private", "thread_source")]
+
+
 async def test_chat_tool_declined_consent_posts_no_channel_note(env):
     """Cancel at the consent question: the report stays saved, and the
     channel is told nothing about it (CodeRabbit, #51)."""

@@ -341,9 +341,10 @@ privately straight away with the same "filed privately" reply as above.
 
 **AI chat report tool.** When the reporter presses Confirm, that press goes to
 the same decision as `/report project`, and a public result leads to the same
-consent question. A report drafted in a thread is never public
-(`thread_source`): a thread has one session shared by everyone in it, so the
-draft may carry other members' words. The quick path (`skip_confirmation`) has
+consent question. A report drafted with shared context is never public
+(`thread_source`): a thread has one session shared by everyone in it, and a
+channel with group context feeds other members' recent messages into each
+turn, so the draft may carry their words. The quick path (`skip_confirmation`) has
 no press, so it never files publicly (`no_consent`).
 
 ### 5. What a public issue contains
