@@ -183,6 +183,10 @@ llm:
   # per server with /toolconfig.
   max_tool_iterations: 5
 
+  # Progress message while the bot works: true lists every tool call and
+  # result; false shows one line with a running count of lookups instead.
+  show_tool_progress: true
+
   # ─────────────────────────────────────────────────────────────────────
   # Context Intelligence (Human-like memory retrieval)
   # ─────────────────────────────────────────────────────────────────────

@@ -68,6 +68,7 @@ from app.compliance import (
 from app.time_utils import utcnow, now_iso, to_discord_timestamp, parse_stored_timestamp, format_timestamp
 from app.thinking_phrases import get_thinking_phrase, format_thinking_message
 from app.thinking_settings import clamp_delay, default_thinking, resolve_thinking
+from app.tool_progress import record_tool_lookup
 from app.github_issues import GitHubIssueClient, issue_title, with_skip_agent_marker
 from app.report_caps import format_cap, get_report_caps, set_report_caps
 from app.report_assets import upload_report_asset
@@ -24856,8 +24857,25 @@ class BBSBot(commands.Bot):
                             message.guild.id if message.guild else 0
                         )
     
+                        # llm.show_tool_progress false: one line with a running
+                        # count instead of a line per tool call and result.
+                        show_tool_progress = getattr(self.cfg.llm, "show_tool_progress", True)
+                        tool_summary_index: int | None = None
+                        tool_call_count = 0
+
                         async def _on_tool_start(tool_name: str, tool_args: dict | None = None):
-                            if thinking_msg:
+                            nonlocal tool_summary_index, tool_call_count
+                            if thinking_msg and not show_tool_progress:
+                                tool_call_count += 1
+                                tool_summary_index = record_tool_lookup(
+                                    progress_entries, tool_summary_index, tool_call_count
+                                )
+                                await self._update_progress_message(
+                                    thinking_msg,
+                                    phrase=thinking_phrase,
+                                    entries=progress_entries,
+                                )
+                            elif thinking_msg:
                                 progress_entries.append(
                                     f"🛠️ Tool call: {self._format_tool_call_preview(tool_name, tool_args)}"
                                 )
@@ -24868,7 +24886,7 @@ class BBSBot(commands.Bot):
                                 )
 
                         async def _on_tool_end(tool_name: str, tool_args: dict | None, result):
-                            if thinking_msg:
+                            if thinking_msg and show_tool_progress:
                                 status_emoji = "✅" if getattr(result, "status", "success") == "success" else "⚠️"
                                 progress_entries.append(
                                     f"{status_emoji} Tool result: {self._format_tool_call_preview(tool_name, tool_args)} → {getattr(result, 'status', 'success')}"

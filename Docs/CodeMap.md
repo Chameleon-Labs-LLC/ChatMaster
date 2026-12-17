@@ -1888,6 +1888,16 @@ Constants: `THINKING_PHRASES` (19, general), `DB_THINKING_PHRASES` (75), `FILE_T
 | default_thinking | 38 | Bot-wide default from config, or built-in (on, 1.0 s) |
 | resolve_thinking | 47 | `(enabled, delay)` for one user: their option, else the default |
 
+#### tool_progress
+**Path**: `app/tool_progress.py` - 31 lines
+**Purpose**: Compact tool progress for `llm.show_tool_progress: false`: one progress-message line with a running count of lookups, rewritten in place, instead of a line per tool call and result. Pure; used by `BBSBot.on_message`.
+**Language**: Python
+
+| Function | Line | Description |
+|----------|------|-------------|
+| tool_progress_summary | 13 | The summary line after N lookups |
+| record_tool_lookup | 20 | Appends the summary line, or rewrites it at its index; returns the index |
+
 #### time_utils
 **Path**: `app/time_utils.py` - 250 lines
 **Purpose**: Centralized timezone/timestamp handling — UTC storage, Discord-native local display (`<t:unix:fmt>`), timezone-aware parsing of stored timestamps. Widely imported across `app/`.
