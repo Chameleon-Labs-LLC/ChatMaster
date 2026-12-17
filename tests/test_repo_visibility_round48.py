@@ -496,3 +496,20 @@ class TestRecheckAndGrantAdvice:
         message = str(err.value)
         assert "If it stays private, a bot administrator can grant access" in message
         assert "direct message" in message and "A moderator" not in message
+
+    async def test_global_row_under_guild_scope_says_it_once(self, auth_db, monkeypatch):
+        # Council review (rb-0118): re-check then grant, with the server
+        # note and the index step once each, and no direct message.
+        monkeypatch.setattr(tools_mod, "_dm_commands_available", False)
+        await _insert_repo(auth_db, URL, OWNER, NAME, guild_id=None,
+                           metadata_json=json.dumps({"id": 77}))
+        with pytest.raises(ToolExecutionError) as err:
+            await tools_mod.authorize_indexed_repo(f"{OWNER}/{NAME}", guild_id="1",
+                                                   user_id="42")
+        message = str(err.value)
+        assert "A moderator can re-check it" in message
+        assert "If it stays private, a bot administrator can then grant access in "\
+            "that server" in message
+        assert message.count("its own index") == 1
+        assert message.count("/repo index") == 1
+        assert "direct message offers" not in message
