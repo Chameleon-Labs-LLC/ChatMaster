@@ -2,8 +2,8 @@
 
 Covers:
 - advice for a global row names a direct message only when commands are
-  offered there; with guild-scoped commands it says how to register them
-  globally first
+  offered there; with guild-scoped commands it sends a moderator to index
+  the repository in a server instead (rb-0118)
 - a /repo index wake that arrives during or after shutdown starts no heal
 - GitHub's Retry-After (429, or 403 with the header) reaches the heal
   summary, and the bot waits at least that long before the next pass, by
@@ -92,13 +92,36 @@ class TestScopeAwareDmAdvice:
         assert "in a direct message" in where
         assert "--scope global" not in where
 
-    def test_guild_scope_says_how_to_reach_a_dm(self):
+    def test_guild_scope_points_at_a_server(self):
+        # rb-0118: a direct message offers no commands under guild scope, so
+        # a moderator indexes the repository in a server, giving it its own
+        # row; the advice names neither a direct message nor /repo remove.
         tools_mod.configure_command_scope("guild", 123)
         who, where = tools_mod._rebuild_scope({"guild_id": None})
-        assert who == "a bot administrator"
-        assert "only once commands are registered globally" in where
-        assert "command_scope: global" in where
-        assert "python main.py --scope global" in where
+        assert who == "a moderator"
+        assert where.startswith("in a server ")
+        assert "its own index" in where
+        for absent in ("direct message", "--scope global", "/repo remove"):
+            assert absent not in where
+
+    @pytest.mark.parametrize("scope, dm", [("global", True), ("guild", False)])
+    def test_global_row_grant_follows_the_scope(self, scope, dm):
+        tools_mod.configure_command_scope(scope, 123)
+        grant = tools_mod._grant_handoff({"guild_id": None})
+        assert ("direct message" in grant) is dm
+        assert "/repo access" in grant
+        if not dm:
+            assert grant.startswith("A moderator can first index it in a server")
+            assert "a bot administrator can then grant access there" in grant
+            assert "/repo remove" not in grant
+
+    @pytest.mark.parametrize("scope", ["global", "guild"])
+    def test_server_row_grant_is_unchanged(self, scope):
+        tools_mod.configure_command_scope(scope, 123)
+        assert tools_mod._grant_handoff({"guild_id": "1"}) == (
+            "A bot administrator can grant access with `/repo access` in the server "
+            "that indexed it."
+        )
 
     @pytest.mark.parametrize("scope, hint", [("global", False), ("guild", True)])
     def test_server_row_advice_is_unchanged(self, scope, hint):
@@ -106,15 +129,19 @@ class TestScopeAwareDmAdvice:
         assert tools_mod._rebuild_scope({"guild_id": "1"}) == (
             "a moderator", "in the server that indexed it")
 
-    @pytest.mark.parametrize("scope, hint", [("global", False), ("guild", True)])
-    async def test_refused_global_read(self, scope, hint):
+    @pytest.mark.parametrize("scope, dm", [("global", True), ("guild", False)])
+    async def test_refused_global_read(self, scope, dm):
         # No row id: nothing is demoted, the global-row refusal is raised.
         tools_mod.configure_command_scope(scope, 123)
         with pytest.raises(ToolExecutionError) as e:
             await tools_mod._deny_stale_public({"guild_id": None}, "o", "r")
         text = str(e.value)
-        assert "direct message" in text
-        assert ("--scope global" in text) is hint
+        assert ("direct message" in text) is dm
+        assert "--scope global" not in text
+        assert "`/repo index repo_url:o/r rebuild:True`" in text
+        if not dm:
+            assert "A moderator can re-check it" in text
+            assert "in a server (it is indexed for every server" in text
 
 
 # ------------------------------- 4866263122: no heal after shutdown began

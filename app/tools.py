@@ -52,17 +52,16 @@ def configure_command_scope(scope: Optional[str], guild_id: Any) -> None:
     )
 
 
-def _dm_command_hint() -> str:
-    """Empty when commands are offered in direct messages; otherwise how a
-    bot administrator makes them available there first (#132 review)."""
-    if _dm_commands_available:
-        return ""
-    return (
-        ". This bot registers its commands in one server only, so a direct message "
-        "offers none: a global index can be handled from a direct message only "
-        "once commands are registered globally (set `command_scope: global` in "
-        "config.yaml, or start the bot with `python main.py --scope global`)"
-    )
+# Under guild scope a direct message offers no commands, so advice for a
+# global row points at a server instead: `/repo index` there creates that
+# server's own row, which every lookup in that server prefers to the global
+# one (the server row is read first; get_repository_by_url matches guild_id
+# exactly). `/repo remove` in a server never reaches the global row, so the
+# advice does not name it (#132 review 7568471620, runbook rb-0118).
+_SERVER_COPY_NOTE = (
+    "(it is indexed for every server; this gives that server its own index, "
+    "which it then uses instead of the shared one)"
+)
 
 
 async def _resolve_member(guild, user_id):
@@ -354,13 +353,16 @@ def _rebuild_scope(repo_info: Dict[str, Any]) -> Tuple[str, str]:
     `/repo access`) in a server reach only that server's row, so a global
     row is handled from a direct message with the bot, by a bot
     administrator (#132 review). When commands are registered in one server
-    only, the advice says how to make them available in a direct message."""
+    only, a direct message offers none, so a moderator indexes the
+    repository in a server instead, giving that server its own row
+    (rb-0118)."""
     if _is_global_row(repo_info):
+        if not _dm_commands_available:
+            return "a moderator", f"in a server {_SERVER_COPY_NOTE}"
         return (
             "a bot administrator",
             "in a direct message with the bot (it is indexed for every server; the "
-            "same command in a server reaches only that server's copy)"
-            + _dm_command_hint(),
+            "same command in a server reaches only that server's copy)",
         )
     return "a moderator", "in the server that indexed it"
 
@@ -369,11 +371,18 @@ def _grant_handoff(repo_info: Dict[str, Any]) -> str:
     """Who can grant access to ``repo_info``'s row, and where. `/repo access`
     needs a bot administrator (not a moderator), and in a server reaches only
     that server's row, so a global row's grants are made from a direct
-    message with the bot (#132 review)."""
+    message with the bot (#132 review). Under guild scope a direct message
+    offers no commands, so the server first gets its own row (rb-0118)."""
     if _is_global_row(repo_info):
+        if not _dm_commands_available:
+            return (
+                "A moderator can first index it in a server with `/repo index` "
+                f"{_SERVER_COPY_NOTE}; a bot administrator can then grant access "
+                "there with `/repo access`."
+            )
         return (
             "A bot administrator can grant access with `/repo access` in a direct "
-            f"message with the bot (it is indexed for every server){_dm_command_hint()}."
+            "message with the bot (it is indexed for every server)."
         )
     return (
         "A bot administrator can grant access with `/repo access` in the server "
@@ -459,7 +468,17 @@ async def _deny_stale_public(repo_info: Dict[str, Any], owner: str, repo: str) -
         # A global row (the fallback for every server): `/repo index` in a
         # server indexes only that server's row and would leave this one as
         # it is; the global row is rebuilt from a direct message with the
-        # bot, by a bot administrator (#132 review).
+        # bot, by a bot administrator (#132 review). Under guild scope a
+        # direct message offers no commands, so the advice is _rebuild_scope's
+        # server route (rb-0118).
+        if not _dm_commands_available:
+            who, where = _rebuild_scope(repo_info)
+            raise ToolExecutionError(
+                f"'{owner}/{repo}' is not publicly available on GitHub right now, so "
+                "this read was refused. Its stored access was not confirmed as "
+                f"changed. {who[0].upper()}{who[1:]} can re-check it on GitHub by "
+                f"running `/repo index repo_url:{owner}/{repo} rebuild:True` {where}."
+            )
         raise ToolExecutionError(
             f"'{owner}/{repo}' is not publicly available on GitHub right now, so this "
             "read was refused. Its stored access was not confirmed as changed. It is "
@@ -467,7 +486,7 @@ async def _deny_stale_public(repo_info: Dict[str, Any], owner: str, repo: str) -
             "re-check it on GitHub by running "
             f"`/repo index repo_url:{owner}/{repo} rebuild:True` in a direct message "
             "with the bot (the same command in a server re-checks only that "
-            f"server's copy){_dm_command_hint()}."
+            "server's copy)."
         )
     raise ToolExecutionError(
         f"'{owner}/{repo}' is not publicly available on GitHub right now, so this read "
