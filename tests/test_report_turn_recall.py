@@ -28,3 +28,27 @@ def test_ordinary_turn_still_recalls():
 def test_more_needs_a_short_message():
     long = "please continue explaining the thing in a lot more detail than that, thanks"
     assert history_recall_request(long, report_turn=False) == (False, False)
+
+
+# --- which drafting turns may have seen other people's content -------------
+
+from app.discord_client import REPORT_PUBLIC_SAFE_TOOLS, report_turn_shares_context  # noqa: E402
+
+
+def test_non_report_turn_is_shared():
+    assert report_turn_shares_context([], report_turn=False)
+    assert report_turn_shares_context(["create_report"], report_turn=False)
+
+
+def test_report_turn_with_safe_tools_only_is_not_shared():
+    assert not report_turn_shares_context([], report_turn=True)
+    assert not report_turn_shares_context(["create_report", "web_search"], report_turn=True)
+
+
+@pytest.mark.parametrize("tool", [
+    "search_channel_messages", "search_thread_messages", "search_support_history",
+    "search_codebase", "get_file_content", "read_attachment_content", "some_mcp_tool",
+])
+def test_report_turn_with_another_tool_is_shared(tool):
+    assert tool not in REPORT_PUBLIC_SAFE_TOOLS
+    assert report_turn_shares_context(["create_report", tool], report_turn=True)

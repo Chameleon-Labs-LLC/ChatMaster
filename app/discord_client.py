@@ -204,6 +204,22 @@ def history_recall_request(content: str, *, report_turn: bool) -> tuple[bool, bo
     return remember, more
 
 
+# Tools whose results hold nobody else's words: a report drafted with only
+# these may be offered publicly. Every other tool (channel, thread and
+# support searches, attachments, repository reads, MCP tools) can put other
+# members' messages or private code into the draft (#44).
+REPORT_PUBLIC_SAFE_TOOLS = frozenset({"create_report", "web_search"})
+
+
+def report_turn_shares_context(tool_names, *, report_turn: bool) -> bool:
+    """Whether a drafting turn may have put other people's content into a
+    report draft: it was not a report turn (so it ran with the full
+    context), or it called a tool outside ``REPORT_PUBLIC_SAFE_TOOLS``."""
+    if not report_turn:
+        return True
+    return any(name not in REPORT_PUBLIC_SAFE_TOOLS for name in tool_names)
+
+
 def _normalised_report_target(repo: str, public: object, private_repo: object) -> ReportTarget:
     """A report target from stored or configured values.
 
@@ -709,6 +725,10 @@ class _Session:
     # turns use the history from this entry on, so follow-up answers ("it's
     # for ChatMaster") keep the details gathered earlier in the report.
     report_start_turn: dict | None = None
+    # A turn of the current report could have seen other people's content
+    # (a tool outside REPORT_PUBLIC_SAFE_TOOLS): its report is never filed
+    # publicly. Reset when a new report starts.
+    report_shared_context: bool = False
     # Images posted in this session, staged for a chat report (issue #39) as
     # (time.time(), author_id, attachment). In memory only: offered on the
     # poster's next report, dropped when a report is confirmed or cancelled.
@@ -3820,6 +3840,7 @@ class BBSBot(commands.Bot):
         potential_duplicates: list[dict] | None = None,
         session_attachments: list | None = None,
         origin_session: "_Session | None" = None,
+        shared_context: bool = True,
     ) -> str:
         """Execute a report creation request with user confirmation.
 
@@ -3832,6 +3853,10 @@ class BBSBot(commands.Bot):
             potential_duplicates: List of potential duplicate issues to show in embed
             session_attachments: Attachments posted earlier in the report
                 conversation (issue #39); merged with the message's own
+            shared_context: The draft may hold other people's content
+                (``report_turn_shares_context``), so it is never filed
+                publicly (``thread_source``). True unless the caller knows
+                the draft came only from the reporter's own report turns.
 
         Returns:
             Formatted string with creation result (empty if handled via reply)
@@ -3979,7 +4004,7 @@ class BBSBot(commands.Bot):
             # messages into each turn, so the draft may carry their words.
             # Like /report from_thread it is never filed publicly
             # (``thread_source``).
-            _from_thread = getattr(_session_key, "thread_id", None) is not None
+            _from_thread = shared_context or getattr(_session_key, "thread_id", None) is not None
             if not _from_thread:
                 # A failed read counts as shared: keep the report private.
                 _from_thread = await self._group_context_active(
@@ -24081,6 +24106,7 @@ class BBSBot(commands.Bot):
                     s.in_report = True
                     if not continues_active_report:
                         s.report_start_turn = current_history_turn
+                        s.report_shared_context = False
                 # If session is already in report mode, flag all messages as report context
                 if s.in_report:
                     is_report_context = True
@@ -24821,6 +24847,12 @@ class BBSBot(commands.Bot):
     
                         # Unpack result into existing variable names
                         reply = loop_result.text
+                        if is_report_context and report_turn_shares_context(
+                            (r.name for r in loop_result.tool_calls_made), report_turn=True,
+                        ):
+                            # A tool may have put other people's content into
+                            # this report's draft: never public (#44).
+                            s.report_shared_context = True
                         if repo_read_failed(loop_result.tool_calls_made):
                             # Every repository read this turn failed. The
                             # notice is added to the text reply further down,
@@ -24918,6 +24950,7 @@ class BBSBot(commands.Bot):
                                         origin_session=s,
                                         skip_confirmation=is_quick_report,
                                         potential_duplicates=potential_duplicates if potential_duplicates else None,
+                                        shared_context=not is_report_context or s.report_shared_context,
                                     )
                                     if report_result:
                                         # Report filed directly (quick report) — end report mode
@@ -25136,6 +25169,9 @@ class BBSBot(commands.Bot):
                                             origin_session=s,
                                             skip_confirmation=is_quick_report,
                                             potential_duplicates=potential_duplicates if potential_duplicates else None,
+                                            # Tools are off on this path; only
+                                            # a non-report turn is shared.
+                                            shared_context=not is_report_context or s.report_shared_context,
                                         )
                                         if report_result:
                                             # Report filed directly — end report mode
@@ -25313,6 +25349,7 @@ class BBSBot(commands.Bot):
                                             message=message,
                                             session_attachments=s.staged_report_attachments(message.author.id),
                                             origin_session=s,
+                                            shared_context=not is_report_context or s.report_shared_context,
                                         )
                                         # Remove the JSON from reply
                                         reply = reply.replace(json_str, '').strip()

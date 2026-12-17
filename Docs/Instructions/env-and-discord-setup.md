@@ -34,7 +34,7 @@ Required Discord permissions:
 
 ## Public report targets (redacted public issues)
 
-A report target can be marked public. Reports to it may then be posted on GitHub in redacted form, after the reporter agrees; everything else goes to a private repository. Reporters see three buttons (Post publicly, File privately, Cancel). A public issue has the title, category, description and fields and a report number, with no name, user ID, server, attachments or links to screenshots. Attachments, DMs, thread conversions, quick AI-chat reports (no Confirm step), AI-chat reports drafted in a thread or in a channel with group context, the Security label, the reporter choosing private, anything a fixed rule or the decision model flags, and any failure always file privately. Cancelling `/report project` keeps the report saved without posting; cancelling in the interview leaves the draft open.
+A report target can be marked public. Reports to it may then be posted on GitHub in redacted form, after the reporter agrees; everything else goes to a private repository. Reporters see three buttons (Post publicly, File privately, Cancel). A public issue has the title, category, description and fields and a report number, with no name, user ID, server, attachments or links to screenshots. Attachments, DMs, thread conversions, quick AI-chat reports (no Confirm step), AI-chat reports drafted in a thread, in a channel with group context, or after a search of messages, attachments or code, the Security label, the reporter choosing private, anything a fixed rule or the decision model flags, and any failure always file privately. Cancelling `/report project` keeps the report saved without posting; cancelling in the interview leaves the draft open.
 
 ### Setup
 

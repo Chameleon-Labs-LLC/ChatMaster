@@ -303,11 +303,14 @@ async def chat_direct(env, attachments=()):
     )
 
 
-async def chat_confirmed(env, attachments=(), consent=None, in_thread=False):
+async def chat_confirmed(env, attachments=(), consent=None, in_thread=False, shared_context=False):
     user = chat_user()
     message = chat_message(user, attachments, in_thread=in_thread)
+    # shared_context=False: drafted in report turns with no tool that reads
+    # other people's content (the on_message caller decides this).
     result = await env.bot._execute_report_creation(
         ReportCreationRequest(PROJECT, "error", TITLE, DETAILS), GUILD_OBJ, user, message=message,
+        shared_context=shared_context,
     )
     assert result == ""
     view = message.reply.await_args.kwargs["view"]
@@ -907,6 +910,20 @@ async def test_chat_tool_consent_timeout_files_nothing(env):
     interaction.channel.send.assert_not_awaited()
 
 
+async def test_chat_tool_shared_context_stays_private(env):
+    """A draft that may hold other people's content (a non-report turn, or a
+    tool such as a channel search) is never public; that is also the
+    default when a caller does not say (cl-pr-reviewer, #51)."""
+    await add_target(env.store, public=True)
+    model = FakeModel()
+    env.bot.decision_model = model
+    interaction = await chat_confirmed(env, shared_context=True)
+
+    assert model.calls == [] and consent_messages(interaction) == []
+    rows = await report_rows(env.store)
+    assert [r[2:] for r in rows] == [("private", "thread_source")]
+
+
 async def test_chat_tool_declined_consent_posts_no_channel_note(env):
     """Cancel at the consent question: the report stays saved, and the
     channel is told nothing about it (CodeRabbit, #51)."""
@@ -1071,6 +1088,7 @@ async def chat_confirmed_after(env, change, again=True):
     message = chat_message(user)
     result = await env.bot._execute_report_creation(
         ReportCreationRequest(PROJECT, "error", TITLE, DETAILS), GUILD_OBJ, user, message=message,
+        shared_context=False,
     )
     assert result == ""
     await change()
@@ -2018,6 +2036,7 @@ async def _preview(env):
     message = chat_message(user)
     assert await env.bot._execute_report_creation(
         ReportCreationRequest(PROJECT, "error", TITLE, DETAILS), GUILD_OBJ, user, message=message,
+        shared_context=False,
     ) == ""
     view = message.reply.await_args.kwargs["view"]
     confirm = next(item for item in view.children if getattr(item, "label", None) == "Confirm")
