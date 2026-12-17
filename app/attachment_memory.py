@@ -70,23 +70,37 @@ class AttachmentRef:
     timestamp: Any  # datetime
 
 
-# A report request that points back at an image posted earlier: a filing
-# verb aimed at "this"/"it" ("can you file this?", issue #39), or an image
-# noun ("the screenshot", "my picture"). Kept apart from REFERENCE_PATTERNS,
-# which general attachment recall also uses.
+# Report text that points back at images posted earlier in the chat, so
+# they belong on the report: a filing verb aimed at "this"/"it" ("can you
+# file this?", issue #39), "about this", or a determiner with an image noun
+# ("this screenshot", "my pictures", "the image I sent", "see the
+# screenshot above"). A bare noun is not enough: "the image doesn't load"
+# describes a bug about images. Kept apart from REFERENCE_PATTERNS, which
+# general attachment recall also uses.
+_IMAGE_NOUN = r"(screenshots?|screen\s*shots?|images?|pictures?|photos?|pics?|attachments?|screencaps?)"
 REPORT_REFERENCE_PATTERNS = [
-    r"\b(file|report|submit|attach|include|add|send)\s+(this|that|it|these|those|them)\b",
-    r"\b(screenshots?|screen\s+shots?|images?|pictures?|photos?|pics?|attachments?|screen\s*caps?)\b",
+    r"\b(file|report|submit|attach|include|add|send|post)\s+(this|that|it|these|those|them)\b",
+    r"\b(about|showing|shows)\s+(this|that|it|these|those)\b",
+    rf"\b(this|that|these|those|my)\s+{_IMAGE_NOUN}\b",
+    r"\bthe\s+(screenshots?|screen\s*shots?|attachments?|pics?|screencaps?)\b",
+    rf"\b{_IMAGE_NOUN}\s+(above|earlier|before|i\s+(sent|posted|shared|uploaded|attached))\b",
+    rf"\b(see|attached|as\s+shown\s+in)\s+(the\s+)?{_IMAGE_NOUN}\b",
 ]
+# "don't include the screenshot", "without images", "no attachments":
+# an explicit exclusion outweighs any reference.
+REPORT_EXCLUSION_PATTERN = (
+    r"\b(don'?t|do\s+not|without|no|exclude|excluding|leave\s+out|skip|ignore)\b"
+    rf"(\W+\w+){{0,3}}?\W+{_IMAGE_NOUN}\b"
+)
 
 
 def report_references_attachment(content: str) -> bool:
-    """True when a report request refers back to an image posted earlier,
-    so images staged before the report started belong on it."""
-    if message_references_attachment(content):
-        return True
-    content_lower = (content or "").lower()
-    return any(re.search(p, content_lower) for p in REPORT_REFERENCE_PATTERNS)
+    """True when report text refers back to images posted earlier, so the
+    images staged before the report started belong on it."""
+    text = (content or "").lower()
+    if not text or re.search(REPORT_EXCLUSION_PATTERN, text):
+        return False
+    return any(re.search(p, text) for p in REPORT_REFERENCE_PATTERNS)
 
 
 def message_references_attachment(content: str) -> bool:

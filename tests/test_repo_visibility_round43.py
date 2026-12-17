@@ -152,7 +152,7 @@ class TestScopeAwareDmAdvice:
         assert "`/repo index repo_url:o/r rebuild:True`" in text
         if not dm:
             assert "A moderator can re-check it" in text
-            assert "commands are available (it is indexed for every server" in text
+            assert "commands are available (it is a global index, shared by every server" in text
 
 
 # ------------------------------- 4866263122: no heal after shutdown began
