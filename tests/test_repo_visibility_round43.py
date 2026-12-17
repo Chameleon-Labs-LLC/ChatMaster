@@ -99,7 +99,7 @@ class TestScopeAwareDmAdvice:
         tools_mod.configure_command_scope("guild", 123)
         who, where = tools_mod._rebuild_scope({"guild_id": None})
         assert who == "a moderator"
-        assert where.startswith("in a server ")
+        assert where.startswith("in the server where the bot's commands are available ")
         assert "its own index" in where
         for absent in ("in a direct message with the bot", "--scope global", "/repo remove"):
             assert absent not in where
@@ -111,7 +111,8 @@ class TestScopeAwareDmAdvice:
         assert ("in a direct message with the bot" in grant) is dm
         assert "/repo access" in grant
         if not dm:
-            assert grant.startswith("A moderator can first index it in a server")
+            assert grant.startswith("A moderator can first index it with `/repo index` in the "
+                                    "server where the bot's commands are available")
             assert "a bot administrator can then grant access there" in grant
             assert "/repo remove" not in grant
             assert "ask again in that server" in grant
@@ -151,7 +152,7 @@ class TestScopeAwareDmAdvice:
         assert "`/repo index repo_url:o/r rebuild:True`" in text
         if not dm:
             assert "A moderator can re-check it" in text
-            assert "in a server (it is indexed for every server" in text
+            assert "commands are available (it is indexed for every server" in text
 
 
 # ------------------------------- 4866263122: no heal after shutdown began

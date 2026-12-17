@@ -39,8 +39,9 @@ def _resolve_db_path() -> str:
 
 # Whether the bot's slash commands are offered in direct messages: False when
 # they are registered in one server only (command_scope "guild" with a
-# guild_id, see BBSBot.setup_hook). A global row is re-indexed and granted
-# from a direct message, so the advice for it depends on this (#132 review).
+# guild_id, see BBSBot.setup_hook). Under global scope a global row is
+# re-indexed and granted from a direct message; under guild scope, in the
+# server where the commands are registered (#132 review, rb-0118).
 _dm_commands_available: bool = True
 
 
@@ -359,7 +360,7 @@ def _rebuild_scope(repo_info: Dict[str, Any]) -> Tuple[str, str]:
     (rb-0118)."""
     if _is_global_row(repo_info):
         if not _dm_commands_available:
-            return "a moderator", f"in a server {_SERVER_COPY_NOTE}"
+            return "a moderator", f"in the server where the bot's commands are available {_SERVER_COPY_NOTE}"
         return (
             "a bot administrator",
             "in a direct message with the bot (it is indexed for every server; the "
@@ -385,7 +386,8 @@ def _grant_handoff(repo_info: Dict[str, Any], *, after_index: bool = False) -> s
                     "with `/repo access`."
                 )
             return (
-                "A moderator can first index it in a server with `/repo index` "
+                "A moderator can first index it with `/repo index` in the server where "
+                "the bot's commands are available "
                 f"{_SERVER_COPY_NOTE}; a bot administrator can then grant access "
                 "there with `/repo access`."
             )
@@ -478,24 +480,14 @@ async def _deny_stale_public(repo_info: Dict[str, Any], owner: str, repo: str) -
         # server indexes only that server's row and would leave this one as
         # it is; the global row is rebuilt from a direct message with the
         # bot, by a bot administrator (#132 review). Under guild scope a
-        # direct message offers no commands, so the advice is _rebuild_scope's
-        # server route (rb-0118).
-        if not _dm_commands_available:
-            who, where = _rebuild_scope(repo_info)
-            raise ToolExecutionError(
-                f"'{owner}/{repo}' is not publicly available on GitHub right now, so "
-                "this read was refused. Its stored access was not confirmed as "
-                f"changed. {who[0].upper()}{who[1:]} can re-check it on GitHub by "
-                f"running `/repo index repo_url:{owner}/{repo} rebuild:True` {where}."
-            )
+        # direct message offers no commands, so _rebuild_scope gives the
+        # server route instead (rb-0118).
+        who, where = _rebuild_scope(repo_info)
         raise ToolExecutionError(
             f"'{owner}/{repo}' is not publicly available on GitHub right now, so this "
-            "read was refused. Its stored access was not confirmed as changed. It is "
-            "indexed for every server (a global index): a bot administrator can "
-            "re-check it on GitHub by running "
-            f"`/repo index repo_url:{owner}/{repo} rebuild:True` in a direct message "
-            "with the bot (the same command in a server re-checks only that "
-            "server's copy)."
+            "read was refused. Its stored access was not confirmed as changed. "
+            f"{who[0].upper()}{who[1:]} can re-check it on GitHub by running "
+            f"`/repo index repo_url:{owner}/{repo} rebuild:True` {where}."
         )
     raise ToolExecutionError(
         f"'{owner}/{repo}' is not publicly available on GitHub right now, so this read "
@@ -841,7 +833,8 @@ async def authorize_indexed_repo(
                 subject = f"'{owner}/{repo}'"
                 # Scoped like the no-id advice below: in a server, the
                 # commands reach only that server's row, so a global row
-                # (reached as a fallback) is for a bot administrator in a
+                # (reached as a fallback) is, under global scope, for a bot
+                # administrator in a
                 # direct message (#132 review).
                 who, where = _rebuild_scope(repo_info)
                 # Who can re-check (who, where) is not who can grant: a
