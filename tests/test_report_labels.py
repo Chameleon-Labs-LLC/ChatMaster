@@ -1,0 +1,41 @@
+"""Report labels: words or codes, and only labels a user may pick (#68)."""
+import pytest
+
+from app.github_issues import (
+    USER_LABELS, format_label_list, label_choices_text, resolve_label, resolve_labels,
+)
+from app.tools import ReportCreationRequest
+
+
+@pytest.mark.parametrize("text, label", [
+    ("P3", "P3: Low"), ("low", "P3: Low"), ("low priority", "P3: Low"),
+    ("Low  Priority", "P3: Low"), ("priority: high", "P1: High"),
+    ("priority P2", "P2: Medium"), ("critical", "P0: Critical"),
+    ("p1: high", "P1: High"), ("bug", "bug"), ("Security", "security"),
+])
+def test_resolves_words_and_codes(text, label):
+    assert resolve_label(text) == label
+
+
+@pytest.mark.parametrize("text", [
+    "priority", "urgent priority", "test", "wontfix", "from-discord", "", "made-up",
+])
+def test_rejects_anything_a_user_may_not_pick(text):
+    assert resolve_label(text) is None
+
+
+def test_resolve_labels_keeps_order_and_drops_repeats_and_unknowns():
+    assert resolve_labels(["low priority", "P3", "test", None, 7, "bug"]) == ["P3: Low", "bug"]
+    assert resolve_labels(None) == []
+
+
+def test_chat_report_request_never_carries_an_internal_label():
+    assert ReportCreationRequest("p", "error", "t", "d", ["test", "wontfix"]).extra_labels is None
+    req = ReportCreationRequest("p", "error", "t", "d", ["high priority", "Security"])
+    assert req.extra_labels == ["P1: High", "security"]
+
+
+def test_the_model_is_told_the_labels():
+    text = label_choices_text()
+    assert all(label in text for label in USER_LABELS)
+    assert "low priority" in text and "low priority" in format_label_list()

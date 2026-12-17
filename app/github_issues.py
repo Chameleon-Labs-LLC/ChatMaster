@@ -139,18 +139,48 @@ PRIORITY_ALIASES = {
 }
 
 
+# "low priority", "priority: high", "priority P2": a priority in words.
+_PRIORITY_PHRASE = re.compile(r"(?:priority\s*[:=-]?\s*)?(\w+)(?:\s+priority)?")
+
+
 def resolve_label(text: str) -> str | None:
     """Resolve a label name or priority alias to the canonical label name.
     Returns None if not a valid user-selectable label."""
-    lower = text.strip().lower()
-    # Check priority aliases first
+    lower = " ".join(str(text or "").lower().split())
+    # Check priority aliases first, alone or in a phrase ("low priority")
     if lower in PRIORITY_ALIASES:
         return PRIORITY_ALIASES[lower]
+    phrase = _PRIORITY_PHRASE.fullmatch(lower)
+    if phrase and lower != phrase.group(1) and phrase.group(1) in PRIORITY_ALIASES:
+        return PRIORITY_ALIASES[phrase.group(1)]
     # Check exact match against user labels (case-insensitive)
     for label in USER_LABELS:
         if label.lower() == lower:
             return label
     return None
+
+
+def resolve_labels(labels) -> list[str]:
+    """The user-selectable labels among ``labels``, canonical and in order,
+    without repeats. Anything else (an internal label such as ``test``, a
+    label that does not exist) is left out, so a report can never create or
+    apply one."""
+    out: list[str] = []
+    for item in labels or []:
+        label = resolve_label(item) if isinstance(item, str) else None
+        if label and label not in out:
+            out.append(label)
+    return out
+
+
+def label_choices_text() -> str:
+    """One line naming the labels a report can carry, for the model."""
+    names = ", ".join(USER_LABELS)
+    return (
+        f"Allowed labels: {names}. Priority in codes or words: P0 = critical, "
+        "P1 = high, P2 = medium, P3 = low (\"low priority\" = P3). Anything "
+        "else is ignored."
+    )
 
 
 def format_label_list() -> str:
@@ -160,6 +190,7 @@ def format_label_list() -> str:
         lines.append(f"**{label}** — {desc}")
     lines.append("")
     lines.append("*Priority shortcuts: P0/critical, P1/high, P2/medium, P3/low (case-insensitive)*")
+    lines.append("*In a chat report, say it in words or codes: \"label low priority\" = P3, \"label critical\" = P0.*")
     return "\n".join(lines)
 
 
