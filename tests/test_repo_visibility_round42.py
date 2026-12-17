@@ -23,6 +23,7 @@ import asyncio
 import json
 import os
 import time
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, List
 from unittest.mock import AsyncMock, MagicMock
@@ -212,7 +213,7 @@ class TestExpiryUnderTheEntryLock:
         assert entry.exists()
         assert json.loads(entry.read_text(encoding="utf-8"))["formatted_output"] == "new"
 
-    async def test_write_between_recheck_and_unlink_is_kept(self, tmp_path):
+    async def test_write_between_recheck_and_unlink_is_kept(self, tmp_path, monkeypatch):
         # A writer that arrives after the cleanup's expiry recheck but before
         # its unlink waits for the entry lock, so the unlink cannot remove
         # the replacement. A cleanup that released the lock between the two
@@ -226,6 +227,7 @@ class TestExpiryUnderTheEntryLock:
         os.utime(entry, (old, old))
         rechecked, written = threading.Event(), threading.Event()
         attempted = threading.Event()
+        writer_has_lock = threading.Event()
         calls = []
         held_at_attempt = []
         real_state = cache._expiry_state
@@ -240,9 +242,26 @@ class TestExpiryUnderTheEntryLock:
                 # recheck): record whether the cleanup still holds it.
                 held_at_attempt.append(lock.locked())
                 attempted.set()
+                result = await real_acquire()
+                writer_has_lock.set()
+                return result
             return await real_acquire()
 
         lock.acquire = acquire
+
+        # The state at the unlink itself (ops #145): the entry lock is held,
+        # and not by the writer. A cleanup that let go of the lock between
+        # its recheck and the unlink fails here even when the unlink happens
+        # to run before the write.
+        at_unlink = []
+        real_unlink = Path.unlink
+
+        def unlink(path, *args, **kwargs):
+            if path == entry:
+                at_unlink.append((lock.locked(), writer_has_lock.is_set()))
+            return real_unlink(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "unlink", unlink)
 
         def state(cache_file, ttl=None):
             result = real_state(cache_file, ttl)
@@ -275,6 +294,7 @@ class TestExpiryUnderTheEntryLock:
             await asyncio.wait_for(write, 10)
         # The write waited for the unlink: the cleanup held the entry lock
         assert held_at_attempt[:1] == [True]
+        assert at_unlink == [(True, False)]
         assert entry.exists()
         assert '"new"' in entry.read_text(encoding="utf-8")
 
