@@ -7,8 +7,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-- Bot operators can shorten the progress message while the bot looks things up: with `llm.show_tool_progress: false` it shows one line with a running count ("🔎 Looking things up (3 lookups)") instead of a line for every tool call and result. The default, `true`, keeps today's detailed list.
-
 ## [0.27.3] - 2026-12-17
 
 - Container image: upgrade shadow (passwd, login.defs) to 1:4.17.5-0+deb13u1 for CVE-2026-150246.
