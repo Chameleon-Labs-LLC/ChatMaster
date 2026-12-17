@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.28.0] - 2026-12-17
+
+- Bot operators can shorten the progress message while the bot looks things up: with `llm.show_tool_progress: false` it shows one line with a running count ("🔎 Looking things up (3 lookups)") instead of a line for every tool call and result. The default, `true`, keeps today's detailed list. (#61, thanks SensoriumEmbedded)
+- On Windows, re-indexing a repository that has new commits no longer fails with "Access is denied" and leaves a half-deleted clone: git's read-only files are made writable before the old clone is deleted. (#60, thanks SensoriumEmbedded)
+
 ## [0.27.4] - 2026-12-17
 
 - When commands are registered in one server only, advice for a repository indexed for every server now tells a moderator to index it in a server, instead of pointing at a direct message that offers no commands.
