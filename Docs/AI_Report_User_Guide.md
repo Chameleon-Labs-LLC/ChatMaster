@@ -101,7 +101,7 @@ When using `/report project`, you can attach a screenshot:
 
 The AI will automatically describe the screenshot content in the GitHub issue.
 
-In an AI chat report, images you post while the report is under way go on it. An image you posted earlier in the chat goes on it only when your request points back at it, for example "can you file this?" or "report a bug, see the screenshot above". Otherwise an unrelated screenshot is left off. The preview lists every image it will include; press **Confirm without images** to file the report without them.
+In an AI chat report, images you post while the report is under way go on it. An image you posted earlier in the chat goes on it only when you posted it with a request to file it ("can you file this?"), or when your report points back at it ("see the screenshot above"). Otherwise an unrelated screenshot is left off, and so is any image when you say not to include it. The preview lists every image it will include; press **Confirm without images** to file the report without them.
 
 ## Public Projects and Your Privacy
 
