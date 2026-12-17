@@ -40,7 +40,7 @@ later.
 - No change to what a private issue contains.
 - No public screenshots in this version. A report with an attachment is
   private.
-- No public reports from the AI chat report tool or from a thread conversion
+- No public reports from the AI chat report tool's quick path or from a thread conversion
   (`/report from_thread`). Both always file privately.
 - No use of the decision model outside reports in this change. Only the
   interface is general.
@@ -227,7 +227,8 @@ path can skip it. It returns `public` or `private` plus a short reason code.
 | `/report project` slash command | `report_project_cmd` | Yes |
 | Report interview, including `/suggest` | `_submit_interview_draft`, reached from two Submit views | Yes |
 | Thread conversion, `/report from_thread` | the same submit function, on a draft built by `synthesize_thread` | No, always private (`thread_source`) |
-| AI chat report tool | `_execute_report_creation`, both its confirmed and its direct branch | No, always private (`no_consent`) |
+| AI chat report tool, confirmed | `_execute_report_creation`, its Confirm branch | Yes, after screening and the reporter's consent; never from a thread (`thread_source`) |
+| AI chat report tool, quick path | `_execute_report_creation`, its direct (`skip_confirmation`) branch | No, always private (`no_consent`) |
 
 > **Amended 2026-12-16 (issue #44, Leland):** the AI chat report tool's confirmed branch now passes the reporter's Confirm press, so it is screened and can publish with consent like `/report project`. Only its direct (quick, `skip_confirmation`) branch stays private (`no_consent`).
 
@@ -338,8 +339,12 @@ a file in that same message.
 When a rule or the model made an interview report private, it is submitted
 privately straight away with the same "filed privately" reply as above.
 
-**AI chat report tool.** Its confirmation is a channel-visible reply, or there
-is none, so it never files publicly.
+**AI chat report tool.** When the reporter presses Confirm, that press goes to
+the same decision as `/report project`, and a public result leads to the same
+consent question. A report drafted in a thread is never public
+(`thread_source`): a thread has one session shared by everyone in it, so the
+draft may carry other members' words. The quick path (`skip_confirmation`) has
+no press, so it never files publicly (`no_consent`).
 
 ### 5. What a public issue contains
 
@@ -416,7 +421,7 @@ and the user guide say this in plain words.
 - Interview: a secret in a structured field such as `error_messages` gives
   private; a thread conversion gives private; Cancel leaves the draft open and
   creates no `reports` row.
-- AI chat tool: both branches give private on a public target.
+- AI chat tool: the quick path gives private (`no_consent`) on a public target; the confirmed branch is screened and asks, except in a thread, which gives private (`thread_source`).
 - Storage: both migrations on an existing database; guild isolation of the new
   `report_repos` columns.
 - Config: `public` without `private_repo` is treated as private.
@@ -441,7 +446,7 @@ command-help places.
 5. With no decision model, a public target files everything privately.
 6. Any attachment, and any report from a DM, is private.
 7. No private duplicate of a public report.
-8. The AI chat report tool and thread conversions never file publicly.
+8. The AI chat report tool's quick path and thread conversions never file publicly.
 9. A public issue always carries the skip-agent marker.
 10. "Urgent" stays what it is today, the P0 and P1 labels; only `Security` is
     added, and it forces private.
