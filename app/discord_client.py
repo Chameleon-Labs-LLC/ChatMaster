@@ -974,6 +974,10 @@ class BBSBot(commands.Bot):
         self._spam_exempt_ids: set[int] = set()
         # Interview drafts whose Submit press is being handled (one at a time)
         self._pending_interview_submits: set[int] = set()
+        # Per draft, set when its Submit press ends (#35); per (guild, user),
+        # a suggestion whose text is still being read (#34).
+        self._interview_submit_done: dict[int, asyncio.Event] = {}
+        self._pending_suggestion_seeds: dict[tuple[int, int], object] = {}
         # LLM client (optional; chatbot disabled if missing or failing to import)
         self.llm_client: LLMClient | None = None
         self.llm_classifier: LLMClassifier | None = None
@@ -6158,7 +6162,6 @@ class BBSBot(commands.Bot):
             # No draft exists while the text is read, so `/report abandon`
             # drops this pending read instead (#34).
             seed = self._begin_suggestion_seed(guild_id, interaction.user.id)
-            wanted = False
             try:
                 extracted = await extract_from_message(
                     _sanitize(text.strip()),
@@ -6169,7 +6172,8 @@ class BBSBot(commands.Bot):
                 wanted = self._finish_suggestion_seed(guild_id, interaction.user.id, seed)
             if not wanted:
                 await interaction.followup.send(
-                    "Your suggestion was dropped before its draft was created. Nothing was saved.",
+                    "This suggestion was not turned into a draft: it was abandoned, or a newer "
+                    "suggestion replaced it. Nothing was saved from it.",
                     ephemeral=True,
                 )
                 return
@@ -21705,7 +21709,7 @@ class BBSBot(commands.Bot):
         pending.add(draft["id"])
         # Lets a message that arrives while Submit holds the draft wait for
         # the outcome instead of being lost (#35).
-        submit_done = self._interview_submit_events().setdefault(draft["id"], asyncio.Event())
+        submit_done = self._interview_submit_events()[draft["id"]] = asyncio.Event()
         try:
             decision = None
             expected_updated_at = _ANY_DRAFT_VERSION
@@ -21847,9 +21851,20 @@ class BBSBot(commands.Bot):
         if await write():
             return True
         submit_done = self._interview_submit_events().get(draft_id)
-        if submit_done is None:
+        try:
+            status = (await self.storage.get_report_draft(draft_id) or {}).get("status")
+        except Exception:
+            log.exception("Could not read the status of draft %s", draft_id)
             return False
-        await submit_done.wait()
+        if status == "submitting":
+            # Wait only for a Submit that holds the draft, not for one still
+            # asking its reporter where the report may go.
+            if submit_done is None:
+                return False
+            await submit_done.wait()
+        elif status != "active":
+            return False
+        # Active: the Submit handed the draft back, perhaps before this looked.
         return await write()
 
     async def _submit_interview_draft(
