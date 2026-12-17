@@ -7,8 +7,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-- On Windows, re-indexing a repository that has new commits no longer fails with "Access is denied" and leaves a half-deleted clone: git's read-only files are made writable before the old clone is deleted.
-
 ## [0.27.3] - 2026-12-17
 
 - Container image: upgrade shadow (passwd, login.defs) to 1:4.17.5-0+deb13u1 for CVE-2026-150246.
