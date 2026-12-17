@@ -299,7 +299,7 @@ async def chat_direct(env, attachments=()):
     )
 
 
-async def chat_confirmed(env, attachments=()):
+async def chat_confirmed(env, attachments=(), consent=None):
     user = chat_user()
     message = chat_message(user, attachments)
     result = await env.bot._execute_report_creation(
@@ -308,7 +308,7 @@ async def chat_confirmed(env, attachments=()):
     assert result == ""
     view = message.reply.await_args.kwargs["view"]
     confirm = next(item for item in view.children if getattr(item, "label", None) == "Confirm")
-    interaction = make_interaction()
+    interaction = make_interaction(consent=consent)
     interaction.response.edit_message = AsyncMock()
     await confirm.callback(interaction)
     return interaction
@@ -743,20 +743,22 @@ async def test_thread_flag_is_read_from_storage(env):
 # --- AI chat tool ------------------------------------------------------------
 
 
-async def test_chat_tool_confirmed_branch_is_private_on_public_target(env):
+async def test_chat_tool_confirmed_branch_reporter_files_privately_on_public_target(env):
+    """Issue #44: Confirm is the reporter's own press, so the model screens
+    the report and the reporter is asked; choosing private files it there."""
     await add_target(env.store, public=True)
     model = FakeModel()
     env.bot.decision_model = model
-    interaction = await chat_confirmed(env)
+    interaction = await chat_confirmed(env, consent="private")
 
-    assert model.calls == []
-    assert consent_messages(interaction) == []
+    assert len(model.calls) == 1
+    assert len(consent_messages(interaction)) == 1
     assert env.issue_calls == [(PRIVATE_REPO, chat_issue_kwargs())]
     text = reply(interaction)
     assert text.startswith(f"✅ Created report **#1** for **{PROJECT}**")
     assert text.endswith(f"\n{CHOSE_PRIVATE_SENTENCE}")
     assert_no_private_repo(text)
-    assert await report_rows(env.store) == [(1, PRIVATE_URL, "private", "no_consent")]
+    assert await report_rows(env.store) == [(1, PRIVATE_URL, "private", "reporter_choice")]
     kwargs = notified(env)
     assert kwargs["github_url"] == PRIVATE_URL and kwargs["reporter_sees_link"] is False
     note = channel_note(interaction)
@@ -805,11 +807,34 @@ async def test_chat_tool_private_sentence_is_the_last_line(env, branch):
         text = await chat_direct(env, attachments=[image_attachment()])
 
     assert "\n📎 1 attachment(s) included\n" in text
-    assert text.endswith(f"\n{CHOSE_PRIVATE_SENTENCE}")
+    # The confirmed branch is screened (#44): an attachment is a content
+    # reason, so its sentence says the report may hold sensitive details.
+    expected = FLAGGED_SENTENCE if branch == "confirmed" else CHOSE_PRIVATE_SENTENCE
+    assert text.endswith(f"\n{expected}")
     assert_no_private_repo(text)
     (url, _), = [p for p in env.session.posts if "/issues" in p[0]]
     assert url == f"https://api.github.com/repos/{PRIVATE_REPO}/issues"
-    assert await report_rows(env.store) == [(1, PRIVATE_URL, "private", "no_consent")]
+    reason = "has_attachment" if branch == "confirmed" else "no_consent"
+    assert await report_rows(env.store) == [(1, PRIVATE_URL, "private", reason)]
+
+
+async def test_chat_tool_confirmed_branch_can_post_publicly_with_consent(env):
+    """Issue #44: an eligible confirmed chat report is posted publicly in
+    redacted form once the reporter agrees; the channel note does not name them."""
+    await add_target(env.store, public=True)
+    model = FakeModel()
+    env.bot.decision_model = model
+    interaction = await chat_confirmed(env, consent="public")
+
+    assert len(model.calls) == 1
+    assert len(consent_messages(interaction)) == 1
+    (url, payload), = [p for p in env.session.posts if "/issues" in p[0]]
+    assert url == f"https://api.github.com/repos/{PUBLIC_REPO}/issues"
+    for private in ("Alice Full", "alice_the_reporter", str(USER_ID)):
+        assert private not in payload["body"] and private not in payload["title"]
+    rows = await report_rows(env.store)
+    assert [r[2:] for r in rows] == [("public", "consented")]
+    assert f"<@{USER_ID}>" not in channel_note(interaction)
 
 
 # --- review round 1: the stored draft is what a public target files ----------
@@ -1898,3 +1923,62 @@ async def test_failed_submit_keeps_the_row_of_a_capped_report(env):
     await press_submit(view, make_interaction())
     assert (await env.store.get_report_draft(draft["id"]))["status"] == "active"
     assert len(await report_rows(env.store)) == 1
+
+
+# --- council review: Confirm presses during or before a re-ask ---------------
+
+
+async def _preview(env):
+    user = chat_user()
+    message = chat_message(user)
+    assert await env.bot._execute_report_creation(
+        ReportCreationRequest(PROJECT, "error", TITLE, DETAILS), GUILD_OBJ, user, message=message,
+    ) == ""
+    view = message.reply.await_args.kwargs["view"]
+    confirm = next(item for item in view.children if getattr(item, "label", None) == "Confirm")
+    return view, confirm
+
+
+def _press(created_at=None):
+    interaction = make_interaction()
+    interaction.response.edit_message = AsyncMock()
+    interaction.edit_original_response = AsyncMock()
+    if created_at is not None:
+        interaction.created_at = created_at
+    return interaction
+
+
+async def test_press_made_before_the_reask_is_refused(env):
+    import datetime as _dt
+
+    await add_target(env.store, public=False)
+    view, confirm = await _preview(env)
+    await env.store.update_report_repo(GUILD, PROJECT, repo=LEGACY_REPO)
+    tokens_for(env, LEGACY_REPO)
+    before = _dt.datetime.now(_dt.timezone.utc) - _dt.timedelta(seconds=5)
+    first = _press(created_at=before + _dt.timedelta(seconds=1))
+    await confirm.callback(first)
+    first.edit_original_response.assert_awaited()  # asked again
+    assert view.reasked_at is not None and not view.busy
+
+    queued = _press(created_at=before + _dt.timedelta(seconds=2))  # pressed before the re-ask
+    await confirm.callback(queued)
+    queued.response.send_message.assert_awaited_once()
+    assert "changed after you pressed Confirm" in queued.response.send_message.await_args.args[0]
+    assert env.issue_calls == [] and await report_rows(env.store) == []
+
+    later = _press(created_at=_dt.datetime.now(_dt.timezone.utc) + _dt.timedelta(seconds=1))
+    await confirm.callback(later)
+    assert posted_repos(env) == [LEGACY_REPO]
+
+
+async def test_second_press_while_busy_is_refused(env):
+    await add_target(env.store, public=False)
+    view, confirm = await _preview(env)
+    view.busy = True
+    press = _press()
+    await confirm.callback(press)
+    press.response.send_message.assert_awaited_once()
+    assert "already being filed" in press.response.send_message.await_args.args[0]
+    assert env.issue_calls == []
+

@@ -398,7 +398,7 @@ Methods that decide and file a `/report` issue publicly (redacted) or privately;
 | `_file_decided_report` | 19949 | Yes | Re-resolves the target, then files the decided report through `file_report_issue` and builds the reporter's reply; a changed target never files publicly; holds the report target lock from the final read through the filing; the 60 s bound covers the read and the GitHub calls, and an answered POST's bookkeeping is let finish (`filing_timeout` otherwise) |
 | `_resolve_and_file_locked` | 20054 | Yes | The locked part of `_file_decided_report`: final target read, re-decision without asking (a protected target downgraded to the legacy one files nothing, `target_changed`), `file_report_issue` |
 | `_decide_and_file_report` | 20138 | Yes | `_decide_report` then `_file_decided_report`; consent declined files nothing |
-| `_file_chat_report_issue` | 20215 | Yes | AI chat report tool filing (always private, `no_consent`) |
+| `_file_chat_report_issue` | 20215 | Yes | AI chat report tool filing (Confirm press: screened, may publish with consent; quick path: private, `no_consent`) |
 | `_submit_interview_with_consent` | 20590 | Yes | Interview Submit: files the stored draft after the visibility decision |
 
 Module constant `_NOT_POSTED_NOTE` (159): shared "saved here and not posted to GitHub" wording.

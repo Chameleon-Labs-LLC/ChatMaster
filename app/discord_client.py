@@ -3964,6 +3964,12 @@ class BBSBot(commands.Bot):
                     # that read "no destination" keeps that answer, so a
                     # destination appearing later is asked about.
                     self.destination_unread: bool = _preview_unread
+                    # A press is being handled: another one (a double click,
+                    # or one queued meanwhile) is refused.
+                    self.busy = False
+                    # When the requester was last asked again (#18): a press
+                    # made before that never saw the change and is refused.
+                    self.reasked_at = None
 
                 async def interaction_check(self, interaction: discord.Interaction) -> bool:
                     if interaction.user.id != self.author_id:
@@ -3991,6 +3997,19 @@ class BBSBot(commands.Bot):
 
                 @discord.ui.button(label="Confirm", style=discord.ButtonStyle.green, emoji="✅")
                 async def confirm_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+                    pressed_at = getattr(interaction, "created_at", None)
+                    if self.busy or (
+                        self.reasked_at is not None and pressed_at is not None
+                        and pressed_at <= self.reasked_at
+                    ):
+                        await interaction.response.send_message(
+                            "ℹ️ This report is already being filed." if self.busy else
+                            "ℹ️ Where this report goes changed after you pressed Confirm. "
+                            "Read the notice on the preview, then press **Confirm** again.",
+                            ephemeral=True,
+                        )
+                        return
+                    self.busy = True
                     # Disable buttons immediately
                     for item in self.children:
                         item.disabled = True  # type: ignore
@@ -4014,6 +4033,8 @@ class BBSBot(commands.Bot):
                             self.destination_unread = False
                             if current is not None and current != self.destination:
                                 self.destination = current
+                                self.reasked_at = discord.utils.utcnow()
+                                self.busy = False
                                 for item in self.children:
                                     item.disabled = False  # type: ignore
                                 notice = discord.Embed(
@@ -4041,6 +4062,7 @@ class BBSBot(commands.Bot):
                             "Please try again.", ephemeral=True)
                         # Nothing was saved: leave the preview usable, so
                         # Confirm can be pressed again (or it times out).
+                        self.busy = False
                         for item in self.children:
                             item.disabled = False  # type: ignore
                         try:
@@ -4049,6 +4071,11 @@ class BBSBot(commands.Bot):
                             log.warning("Could not re-enable the report preview buttons", exc_info=True)
                         return
                     confirmed_destination = self.destination
+                    # Committed: stop the view's 120 s timer. The consent
+                    # prompt for a public target can wait up to 5 minutes,
+                    # and on_timeout would delete this preview and end
+                    # report mode meanwhile (#44).
+                    self.stop()
 
                     # Create the report
                     try:
@@ -4128,6 +4155,10 @@ class BBSBot(commands.Bot):
                                 filing, target_public, chat_note, show_link = await _self._file_chat_report_issue(
                                     target=confirm_target,
                                     confirmed_destination=confirmed_destination,
+                                    # The reporter's own press: a report to a
+                                    # public target is screened and may be
+                                    # offered publicly (#44).
+                                    interaction=interaction,
                                     guild=_guild,
                                     user=_user,
                                     report_id=report_id,
@@ -4193,7 +4224,13 @@ class BBSBot(commands.Bot):
                         # channel gets a public note, with the link only for a
                         # public repo (issues #90, #48): the repository the
                         # issue was filed in, never the target's main one.
-                        is_public = (
+                        # As /report project: a public filing (or one that may
+                        # be public) shows its link; a private filing on a
+                        # public target never does.
+                        filed_publicly = filing is not None and (
+                            filing.filed_in == "public" or filing.may_be_public
+                        )
+                        is_public = filed_publicly or (
                             not target_public and bool(github_url)
                             and await repo_is_public(filing.client if filing else None)
                         )
@@ -4212,11 +4249,8 @@ class BBSBot(commands.Bot):
                             report_id=report_id,
                             github_url=github_url,
                             is_public=is_public,
-                            # Chat reports are never public (no one to ask);
-                            # kept anonymous should that change.
-                            name_reporter=not (filing is not None and (
-                                filing.filed_in == "public" or filing.may_be_public
-                            )),
+                            # A public filing never names the reporter.
+                            name_reporter=not filed_publicly,
                         )
 
                         # DM the reporter and subscribed admins, as /report does (issue #57)
@@ -21210,14 +21244,20 @@ class BBSBot(commands.Bot):
         private_issue_kwargs: dict,
         target: ReportTarget | None = None,
         confirmed_destination: str | None = None,
+        interaction: discord.Interaction | None = None,
     ) -> tuple[FilingResult | None, bool, str | None, bool]:
         """File the GitHub issue for a report from the AI chat tool.
 
-        The tool has no reporter interaction to ask through, so nothing it
-        files is public (``no_consent``). Both of its branches call this.
-        Returns the filing, whether the target is marked public, a line for
-        the reply (None when it needs nothing extra), and whether the reply
-        and the reporter's DM may show the issue link.
+        ``interaction`` is the reporter's own Confirm press. With it, a report
+        to a target marked public is screened like /report project (fixed
+        rules, then the decision model) and, when eligible, the reporter is
+        asked before anything is posted publicly (#44). Without it (the quick
+        path, which has no Confirm) there is no one to ask, so nothing is
+        filed publicly (``no_consent``). Both of the tool's branches call this.
+        Returns the filing (None when the reporter declined), whether the
+        target is marked public, a line for the reply (None when it needs
+        nothing extra), and whether the reply and the reporter's DM may show
+        the issue link.
         """
         # ``repo_config`` can be minutes old (the confirmation wait): the
         # target is read fresh now (``target``, when the caller has just read
@@ -21246,7 +21286,7 @@ class BBSBot(commands.Bot):
                 return current
 
         filing, note, show_link = await self._decide_and_file_report(
-            None,
+            interaction,
             target=target,
             report_id=report_id,
             title=title,

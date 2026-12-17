@@ -229,6 +229,8 @@ path can skip it. It returns `public` or `private` plus a short reason code.
 | Thread conversion, `/report from_thread` | the same submit function, on a draft built by `synthesize_thread` | No, always private (`thread_source`) |
 | AI chat report tool | `_execute_report_creation`, both its confirmed and its direct branch | No, always private (`no_consent`) |
 
+> **Amended 2026-12-16 (issue #44, Leland):** the AI chat report tool's confirmed branch now passes the reporter's Confirm press, so it is screened and can publish with consent like `/report project`. Only its direct (quick, `skip_confirmation`) branch stays private (`no_consent`).
+
 A thread conversion is private because its text is an AI summary of other
 people's messages. The draft must record that it came from a thread; an empty
 contributor list is not proof that it did not.
