@@ -3975,6 +3975,8 @@ class BBSBot(commands.Bot):
                     # that read "no destination" keeps that answer, so a
                     # destination appearing later is asked about.
                     self.destination_unread: bool = _preview_unread
+                    # True once a Confirm press has started saving the report.
+                    self.filing: bool = False
 
                 async def interaction_check(self, interaction: discord.Interaction) -> bool:
                     if interaction.user.id != self.author_id:
@@ -3986,6 +3988,9 @@ class BBSBot(commands.Bot):
                     return True
 
                 async def on_timeout(self):
+                    if self.filing:
+                        # Confirm is being handled and cleans up itself.
+                        return
                     # Delete the confirmation message on timeout
                     if self.message:
                         try:
@@ -4060,6 +4065,10 @@ class BBSBot(commands.Bot):
                             log.warning("Could not re-enable the report preview buttons", exc_info=True)
                         return
                     confirmed_destination = self.destination
+                    # From here the press is being handled; it may wait for
+                    # the reporter's answer about a public issue for longer
+                    # than this view's timeout.
+                    self.filing = True
 
                     # Create the report
                     try:
@@ -4139,6 +4148,12 @@ class BBSBot(commands.Bot):
                                 filing, target_public, chat_note, show_link = await _self._file_chat_report_issue(
                                     target=confirm_target,
                                     confirmed_destination=confirmed_destination,
+                                    # The reporter's own press: lets a report
+                                    # to a public project be screened and the
+                                    # reporter asked (#44). Not from a thread,
+                                    # whose chat is shared.
+                                    interaction=interaction,
+                                    from_thread=getattr(_session_key, "thread_id", None) is not None,
                                     guild=_guild,
                                     user=_user,
                                     report_id=report_id,
@@ -4223,8 +4238,7 @@ class BBSBot(commands.Bot):
                             report_id=report_id,
                             github_url=github_url,
                             is_public=is_public,
-                            # Chat reports are never public (no one to ask);
-                            # kept anonymous should that change.
+                            # A public issue never names its reporter.
                             name_reporter=not (filing is not None and (
                                 filing.filed_in == "public" or filing.may_be_public
                             )),
@@ -21162,9 +21176,13 @@ class BBSBot(commands.Bot):
         resolve: Callable[[], Awaitable[ReportTarget | None]],
         guild_id: int | None = None,
         user_id: int | None = None,
+        from_thread: bool = False,
     ) -> tuple[FilingResult | None, str | None, bool]:
         """Decide where a saved report's issue goes, ask the reporter when it
         may be public, and file it (/report project and the AI chat tool).
+
+        ``from_thread`` marks text that may carry other people's words (a
+        thread's shared chat): such a report is never filed publicly.
 
         Without ``interaction`` nothing is filed publicly (``no_consent``);
         ``guild_id`` and ``user_id`` then say whose report it is (with one,
@@ -21198,6 +21216,7 @@ class BBSBot(commands.Bot):
             reporter_choice=reporter_choice,
             has_attachment=has_attachment,
             from_dm=from_dm,
+            from_thread=from_thread,
             ref=f"report {report_id}",
         )
         if visibility is None:
@@ -21238,12 +21257,19 @@ class BBSBot(commands.Bot):
         private_issue_kwargs: dict,
         target: ReportTarget | None = None,
         confirmed_destination: str | None = None,
+        interaction: discord.Interaction | None = None,
+        from_thread: bool = False,
     ) -> tuple[FilingResult | None, bool, str | None, bool]:
         """File the GitHub issue for a report from the AI chat tool.
 
-        The tool has no reporter interaction to ask through, so nothing it
-        files is public (``no_consent``). Both of its branches call this.
-        Returns the filing, whether the target is marked public, a line for
+        ``interaction`` is the reporter's own Confirm press (#44): with it, a
+        report to a target marked public is screened and the reporter is
+        asked, as for /report project. The quick path has no press to ask
+        through, so nothing it files is public (``no_consent``). A report
+        made in a thread (``from_thread``) is never public either: a thread's
+        chat is shared, so its text may carry other people's words.
+        Returns the filing (None when the reporter was asked and did not
+        agree), whether the target is marked public, a line for
         the reply (None when it needs nothing extra), and whether the reply
         and the reporter's DM may show the issue link.
         """
@@ -21274,7 +21300,7 @@ class BBSBot(commands.Bot):
                 return current
 
         filing, note, show_link = await self._decide_and_file_report(
-            None,
+            interaction,
             target=target,
             report_id=report_id,
             title=title,
@@ -21287,6 +21313,7 @@ class BBSBot(commands.Bot):
             resolve=resolve,
             guild_id=guild.id,
             user_id=user.id,
+            from_thread=from_thread,
         )
         if filing is not None and filing.url:
             await self.storage.update_report_github_url(report_id, filing.url)

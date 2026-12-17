@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.26.14] - 2026-12-17
+
+- A report made through the AI chat and confirmed with its **Confirm** button is now screened like `/report project` when its project is marked public (#44). A report that passes is shown to its reporter as the public text, and is filed publicly only if they agree; they can also choose private, and with no answer nothing is posted to GitHub. Until now these reports always went to the private repository. Still always private: the quick path with no preview, a chat report made inside a thread (a thread's chat is shared), a report with an attachment, and one sent in a DM.
+
 ## [0.26.13] - 2026-12-17
 
 - A report draft from an AI chat turn that was still running when `/llm reset` was used no longer attaches its Confirm and Cancel buttons to the new conversation, whose history they could clear (#26).

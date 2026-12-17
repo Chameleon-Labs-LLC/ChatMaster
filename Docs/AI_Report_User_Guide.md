@@ -103,7 +103,7 @@ The AI will automatically describe the screenshot content in the GitHub issue.
 
 ## Public Projects and Your Privacy
 
-Some projects post reports in a public GitHub repository. When you report to one with `/report project`, you are asked before anything goes up. A message only you can see shows exactly what would be public, with three buttons:
+Some projects post reports in a public GitHub repository. When you report to one with `/report project`, with the Submit button of a report interview, or by confirming a report the AI chat drafted for you, you are asked before anything goes up. A message only you can see shows exactly what would be public, with three buttons:
 
 - **Post publicly**: creates the public issue and gives you the link.
 - **File privately**: files the full report in the project's private repository instead.
@@ -113,7 +113,7 @@ Add `visibility:Private` to `/report project` to skip the question and file priv
 
 **Posted publicly:** the title, the category, and the description and fields you wrote, plus a report number. **Never posted:** your name or username, your user ID, the server's name, attachments, and links to screenshots.
 
-**Always private:** reports with an attachment or screenshot, reports sent in a DM, reports the AI chat creates for you ("@ChatMaster error for ..."), reports converted from a thread, the **Security** label, a report you chose to file privately, and anything that looks like a token, password, email address, Discord invite or mention, or that may contain personal or sensitive details. If anything goes wrong while checking, the report is filed privately too. The reply says that your report was filed privately; when the report's content is the reason, it adds that the report may contain personal or sensitive details. It does not name the rule that applied or the private repository.
+**Always private:** reports with an attachment or screenshot, reports sent in a DM, reports the AI chat files at once with no preview ("@ChatMaster quick error for ..."), reports the AI chat creates inside a thread, reports converted from a thread, the **Security** label, a report you chose to file privately, and anything that looks like a token, password, email address, Discord invite or mention, or that may contain personal or sensitive details. If anything goes wrong while checking, the report is filed privately too. The reply says that your report was filed privately; when the report's content is the reason, it adds that the report may contain personal or sensitive details. It does not name the rule that applied or the private repository.
 
 When a decision model is turned on, a report's title and details are sent to TypeSafe, the service that makes the call, so it can judge whether the report is safe to post publicly. The reporter's Discord identity and the server name are not sent. Nothing is sent for a report that a fixed rule has already made private.
 

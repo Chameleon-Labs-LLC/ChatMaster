@@ -20,6 +20,7 @@ from app import github_issues
 from app.conversation_router import ConversationRouter
 from app.github_issues import SKIP_AGENT_MARKER
 from app.report_interview import format_draft_for_github
+from app.report_visibility import REPORT_QUESTIONS
 from app.report_notes import PRIVATE_LINK_NOTE
 from app.report_visibility import (
     REPORT_QUESTIONS,
@@ -278,10 +279,13 @@ def image_attachment():
     )
 
 
-def chat_message(user, attachments=()):
+def chat_message(user, attachments=(), thread=False):
+    channel = SimpleNamespace(id=100, name="general")
+    if thread:
+        channel.parent_id = 50  # what the router reads as a thread
     return SimpleNamespace(
         id=5001, author=user, guild=SimpleNamespace(id=GUILD),
-        channel=SimpleNamespace(id=100, name="general"),
+        channel=channel,
         content="file a bug for Proj", attachments=list(attachments),
         reply=AsyncMock(return_value=SimpleNamespace(delete=AsyncMock())),
     )
@@ -299,16 +303,16 @@ async def chat_direct(env, attachments=()):
     )
 
 
-async def chat_confirmed(env, attachments=()):
+async def chat_confirmed(env, attachments=(), consent=None, thread=False):
     user = chat_user()
-    message = chat_message(user, attachments)
+    message = chat_message(user, attachments, thread=thread)
     result = await env.bot._execute_report_creation(
         ReportCreationRequest(PROJECT, "error", TITLE, DETAILS), GUILD_OBJ, user, message=message,
     )
     assert result == ""
     view = message.reply.await_args.kwargs["view"]
     confirm = next(item for item in view.children if getattr(item, "label", None) == "Confirm")
-    interaction = make_interaction()
+    interaction = make_interaction(consent=consent)
     interaction.response.edit_message = AsyncMock()
     await confirm.callback(interaction)
     return interaction
@@ -743,25 +747,87 @@ async def test_thread_flag_is_read_from_storage(env):
 # --- AI chat tool ------------------------------------------------------------
 
 
-async def test_chat_tool_confirmed_branch_is_private_on_public_target(env):
+# Issue #44: Confirm is the reporter's own press, so a chat report to a public
+# target is screened and the reporter asked, as for /report project.
+
+async def test_chat_confirmed_public_target_is_screened_and_filed_public_on_consent(env):
     await add_target(env.store, public=True)
     model = FakeModel()
     env.bot.decision_model = model
-    interaction = await chat_confirmed(env)
+    interaction = await chat_confirmed(env, consent="public")
 
-    assert model.calls == []
-    assert consent_messages(interaction) == []
+    assert len(model.calls) == 1
+    (consent,) = consent_messages(interaction)
+    assert consent.kwargs["ephemeral"] is True
+    assert DETAILS in consent.content and "Alice" not in consent.content
+    ((repo, kwargs),) = env.issue_calls
+    assert repo == PUBLIC_REPO
+    assert "Alice" not in kwargs["body"] and "alice_the_reporter" not in kwargs["body"]
+    assert await report_rows(env.store) == [(1, PUBLIC_URL, "public", "consented")]
+    assert PUBLIC_URL in reply(interaction)
+    # A public issue never names its reporter in the channel note.
+    assert f"<@{USER_ID}>" not in channel_note(interaction)
+
+
+async def test_chat_confirmed_public_target_files_private_when_reporter_says_so(env):
+    await add_target(env.store, public=True)
+    env.bot.decision_model = FakeModel()
+    interaction = await chat_confirmed(env, consent="private")
+
+    assert len(consent_messages(interaction)) == 1
     assert env.issue_calls == [(PRIVATE_REPO, chat_issue_kwargs())]
+    assert await report_rows(env.store) == [(1, PRIVATE_URL, "private", "reporter_choice")]
+    assert_no_private_repo(reply(interaction))
+
+
+@pytest.mark.parametrize("answer", ["cancel", "timeout"])
+async def test_chat_confirmed_public_target_files_nothing_without_an_answer(env, answer):
+    await add_target(env.store, public=True)
+    env.bot.decision_model = FakeModel()
+    interaction = await chat_confirmed(env, consent=answer)
+
+    assert env.issue_calls == []
+    assert await report_rows(env.store) == [(1, None, "private", "consent_declined")]
     text = reply(interaction)
-    assert text.startswith(f"✅ Created report **#1** for **{PROJECT}**")
-    assert text.endswith(f"\n{CHOSE_PRIVATE_SENTENCE}")
-    assert_no_private_repo(text)
-    assert await report_rows(env.store) == [(1, PRIVATE_URL, "private", "no_consent")]
-    kwargs = notified(env)
-    assert kwargs["github_url"] == PRIVATE_URL and kwargs["reporter_sees_link"] is False
-    note = channel_note(interaction)
-    assert_no_private_repo(note)
-    assert f"<@{USER_ID}>" in note
+    assert "saved" in text and "not posted to GitHub" in text
+
+
+async def test_chat_confirmed_flagged_report_stays_private_without_asking(env):
+    await add_target(env.store, public=True)
+    model = FakeModel({name: 0.9 for name in REPORT_QUESTIONS})
+    env.bot.decision_model = model
+    interaction = await chat_confirmed(env)  # a consent message would fail the test
+
+    assert len(model.calls) == 1
+    assert env.issue_calls == [(PRIVATE_REPO, chat_issue_kwargs())]
+    assert_no_private_repo(reply(interaction))
+
+
+async def test_chat_confirmed_in_a_thread_is_private_and_not_screened(env):
+    # A thread's chat is shared: its report may carry other people's words.
+    await add_target(env.store, public=True)
+    model = FakeModel()
+    env.bot.decision_model = model
+    interaction = await chat_confirmed(env, thread=True)
+
+    assert model.calls == [] and consent_messages(interaction) == []
+    assert env.issue_calls == [(PRIVATE_REPO, chat_issue_kwargs())]
+    assert await report_rows(env.store) == [(1, PRIVATE_URL, "private", "thread_source")]
+
+
+async def test_chat_confirmed_with_attachment_is_private_and_not_screened(env):
+    await add_target(env.store, public=True)
+    model = FakeModel()
+    env.bot.decision_model = model
+    attachment = SimpleNamespace(
+        filename="shot.png", url="https://cdn.example/shot.png", content_type="image/png",
+        size=10, read=AsyncMock(return_value=b"x"),
+    )
+    interaction = await chat_confirmed(env, attachments=[attachment])
+
+    assert model.calls == [] and consent_messages(interaction) == []
+    assert [repo for repo, _ in env.issue_calls] == [PRIVATE_REPO]
+    assert (await report_rows(env.store))[0][2:] == ("private", "has_attachment")
 
 
 async def test_chat_tool_direct_branch_is_private_on_public_target(env):
@@ -805,11 +871,15 @@ async def test_chat_tool_private_sentence_is_the_last_line(env, branch):
         text = await chat_direct(env, attachments=[image_attachment()])
 
     assert "\n📎 1 attachment(s) included\n" in text
-    assert text.endswith(f"\n{CHOSE_PRIVATE_SENTENCE}")
+    # Confirm is screened like /report project (#44): an attachment is a
+    # content reason. The quick path has no one to ask.
+    last = FLAGGED_SENTENCE if branch == "confirmed" else CHOSE_PRIVATE_SENTENCE
+    assert text.endswith(f"\n{last}")
     assert_no_private_repo(text)
     (url, _), = [p for p in env.session.posts if "/issues" in p[0]]
     assert url == f"https://api.github.com/repos/{PRIVATE_REPO}/issues"
-    assert await report_rows(env.store) == [(1, PRIVATE_URL, "private", "no_consent")]
+    assert await report_rows(env.store) == [(1, PRIVATE_URL, "private",
+         "has_attachment" if branch == "confirmed" else "no_consent")]
 
 
 # --- review round 1: the stored draft is what a public target files ----------
