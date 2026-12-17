@@ -182,6 +182,66 @@ def _public_target_note(private_repo: str | None) -> str:
 
 _NOT_POSTED_NOTE = "was saved here and not posted to GitHub."
 
+# Words that ask the bot to pull earlier messages from the database.
+_REMEMBER_KEYWORDS = (
+    "remember", "recall", "earlier", "before", "previously",
+    "what did i say", "what did we", "our conversation",
+)
+_MORE_KEYWORDS = ("more", "further", "go back", "show more", "continue")
+
+
+def history_recall_request(content: str, *, report_turn: bool) -> tuple[bool, bool]:
+    """Whether a turn asks to recall earlier messages: ``(remember, more)``.
+
+    Never in a report turn. The recall reads the channel's latest stored
+    messages, whoever wrote them, and a report is drafted only from the
+    reporter's own turns, since its draft may be posted publicly (#44).
+    """
+    if report_turn:
+        return False, False
+    lower = content.lower()
+    remember = any(k in lower for k in _REMEMBER_KEYWORDS)
+    more = any(k in lower for k in _MORE_KEYWORDS) and len(lower) < 50
+    return remember, more
+
+
+# Tools whose results hold nobody else's words: a report drafted with only
+# these may be offered publicly. Every other tool (channel, thread and
+# support searches, attachments, repository reads, MCP tools) can put other
+# members' messages or private code into the draft (#44).
+REPORT_PUBLIC_SAFE_TOOLS = frozenset({"create_report", "web_search"})
+
+
+def note_report_turn_exposure(
+    session,
+    *,
+    report_turn: bool,
+    attachments: bool = False,
+    group_context: bool = False,
+    legacy_path: bool = False,
+    tool_names=(),
+) -> None:
+    """Latch ``session.report_shared_context`` for a report turn that took in
+    content that is not the reporter's own words: attachment contents (sent
+    or recalled from memory), other members' group-context messages, the
+    legacy path (no record of the tools it ran), or a tool outside
+    ``REPORT_PUBLIC_SAFE_TOOLS``. Fail closed: the mark stays until a new
+    report starts, and that report is never filed publicly (#44)."""
+    if not report_turn:
+        return
+    if (attachments or group_context or legacy_path
+            or report_turn_shares_context(tool_names, report_turn=True)):
+        session.report_shared_context = True
+
+
+def report_turn_shares_context(tool_names, *, report_turn: bool) -> bool:
+    """Whether a drafting turn may have put other people's content into a
+    report draft: it was not a report turn (so it ran with the full
+    context), or it called a tool outside ``REPORT_PUBLIC_SAFE_TOOLS``."""
+    if not report_turn:
+        return True
+    return any(name not in REPORT_PUBLIC_SAFE_TOOLS for name in tool_names)
+
 
 def _normalised_report_target(repo: str, public: object, private_repo: object) -> ReportTarget:
     """A report target from stored or configured values.
@@ -688,6 +748,10 @@ class _Session:
     # turns use the history from this entry on, so follow-up answers ("it's
     # for ChatMaster") keep the details gathered earlier in the report.
     report_start_turn: dict | None = None
+    # A turn of the current report could have seen other people's content
+    # (a tool outside REPORT_PUBLIC_SAFE_TOOLS): its report is never filed
+    # publicly. Reset when a new report starts.
+    report_shared_context: bool = False
     # Images posted in this session, staged for a chat report (issue #39) as
     # (time.time(), author_id, attachment). In memory only: offered on the
     # poster's next report, dropped when a report is confirmed or cancelled.
@@ -2967,23 +3031,26 @@ class BBSBot(commands.Bot):
 
         return build_group_context_text(ctx.messages, current_user_id, current_username)
 
-    async def _group_context_active(self, message: discord.Message, key) -> bool:
+    async def _group_context_active(
+        self, message: discord.Message, key, *, fail_closed: bool = False,
+    ) -> bool:
         """Whether shared group context applies to this message.
 
         Channel lanes only: threads already share one session, and DMs have
         one person. On when the operator enables it for every channel
         (llm.group_context_enabled) or a moderator turns it on for this
-        channel with /channel group_context.
+        channel with /channel group_context. A failed read gives False, or
+        True with ``fail_closed`` (a report's privacy check).
         """
         if not message.guild or key.user_id == 0 or key.thread_id:
             return False
-        if getattr(self.cfg.llm, 'group_context_enabled', False):
+        if getattr(getattr(self.cfg, 'llm', None), 'group_context_enabled', False):
             return True
         try:
             return await self.storage.is_group_context_channel(message.guild.id, message.channel.id)
         except Exception:
             log.warning("Failed to read group-context setting for channel %s", message.channel.id, exc_info=True)
-            return False
+            return fail_closed
 
     async def _get_indexed_repos_context(
         self,
@@ -3812,6 +3879,7 @@ class BBSBot(commands.Bot):
         potential_duplicates: list[dict] | None = None,
         session_attachments: list | None = None,
         origin_session: "_Session | None" = None,
+        shared_context: bool = True,
     ) -> str:
         """Execute a report creation request with user confirmation.
 
@@ -3824,6 +3892,10 @@ class BBSBot(commands.Bot):
             potential_duplicates: List of potential duplicate issues to show in embed
             session_attachments: Attachments posted earlier in the report
                 conversation (issue #39); merged with the message's own
+            shared_context: The draft may hold other people's content
+                (``report_turn_shares_context``), so it is never filed
+                publicly (``thread_source``). True unless the caller knows
+                the draft came only from the reporter's own report turns.
 
         Returns:
             Formatted string with creation result (empty if handled via reply)
@@ -3966,6 +4038,17 @@ class BBSBot(commands.Bot):
                 else self._sessions.get(_session_key)
             )
             _origin_report_start = _origin_session.report_start_turn if _origin_session else None
+            # Shared context: a thread has one session shared by everyone in
+            # it, and a channel with group context feeds other members' recent
+            # messages into each turn, so the draft may carry their words.
+            # Like /report from_thread it is never filed publicly
+            # (``thread_source``).
+            _from_thread = shared_context or getattr(_session_key, "thread_id", None) is not None
+            if not _from_thread:
+                # A failed read counts as shared: keep the report private.
+                _from_thread = await self._group_context_active(
+                    message, _session_key, fail_closed=True,
+                )
 
             # Where the full report would go now, so Confirm can tell when an
             # admin moved the project while the preview was open (#18). Only
@@ -3992,6 +4075,13 @@ class BBSBot(commands.Bot):
                     # that read "no destination" keeps that answer, so a
                     # destination appearing later is asked about.
                     self.destination_unread: bool = _preview_unread
+                    # A press is being handled: another one (a double click,
+                    # or one queued meanwhile) is refused.
+                    self.busy = False
+                    # When the requester was last asked again (#18): a press
+                    # made before that never saw the change and is refused.
+                    self.reasked_at = None
+                    self.cancelled = False
 
                 async def interaction_check(self, interaction: discord.Interaction) -> bool:
                     if interaction.user.id != self.author_id:
@@ -4019,10 +4109,29 @@ class BBSBot(commands.Bot):
 
                 @discord.ui.button(label="Confirm", style=discord.ButtonStyle.green, emoji="✅")
                 async def confirm_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+                    pressed_at = getattr(interaction, "created_at", None)
+                    if self.busy or (
+                        self.reasked_at is not None and pressed_at is not None
+                        and pressed_at <= self.reasked_at
+                    ):
+                        await interaction.response.send_message(
+                            "ℹ️ This report was cancelled." if self.cancelled else
+                            "ℹ️ This report is already being filed." if self.busy else
+                            "ℹ️ Where this report goes changed after you pressed Confirm. "
+                            "Read the notice on the preview, then press **Confirm** again.",
+                            ephemeral=True,
+                        )
+                        return
+                    self.busy = True
                     # Disable buttons immediately
                     for item in self.children:
                         item.disabled = True  # type: ignore
-                    await interaction.response.edit_message(view=self)
+                    try:
+                        await interaction.response.edit_message(view=self)
+                    except BaseException:
+                        # Nothing was done: let the next press through.
+                        self.busy = False
+                        raise
 
                     # Issue #18: the target is read fresh at Confirm, which is
                     # deliberate, so an admin may have moved the project to
@@ -4041,7 +4150,13 @@ class BBSBot(commands.Bot):
                                 self.destination = current
                             self.destination_unread = False
                             if current is not None and current != self.destination:
-                                self.destination = current
+                                # ``self.destination`` takes the new value only
+                                # once the notice is shown: if the edit fails,
+                                # the next press sees the change and asks again.
+                                # Any press made before now never saw the
+                                # notice. ``busy`` stays set until the notice
+                                # is on screen, so none slips through meanwhile.
+                                self.reasked_at = discord.utils.utcnow()
                                 for item in self.children:
                                     item.disabled = False  # type: ignore
                                 notice = discord.Embed(
@@ -4057,6 +4172,13 @@ class BBSBot(commands.Bot):
                                 await interaction.edit_original_response(
                                     embeds=[embed, notice], view=self,
                                 )
+                                # Again now the notice is on screen: a press
+                                # made while the edit was in flight never saw
+                                # it either. (The cutoff above stays, so a
+                                # failed edit still refuses earlier presses.)
+                                self.reasked_at = discord.utils.utcnow()
+                                self.destination = current
+                                self.busy = False
                                 log.info(
                                     "Chat report for %s by %s: destination changed before Confirm; asked again",
                                     _repo_name, _user.id,
@@ -4064,19 +4186,31 @@ class BBSBot(commands.Bot):
                                 return
                     except Exception as e:
                         log.error(f"Failed to check the report destination: {e}", exc_info=True)
-                        await interaction.followup.send(
-                            "❌ Couldn't check where this report goes, so nothing was filed. "
-                            "Please try again.", ephemeral=True)
                         # Nothing was saved: leave the preview usable, so
-                        # Confirm can be pressed again (or it times out).
+                        # Confirm can be pressed again (or it times out),
+                        # even when the reply below cannot be sent. ``busy``
+                        # is released last, so a press accepted meanwhile
+                        # cannot have its buttons re-enabled by this edit.
+                        try:
+                            await interaction.followup.send(
+                                "❌ Couldn't check where this report goes, so nothing was filed. "
+                                "Please try again.", ephemeral=True)
+                        except Exception:
+                            log.warning("Could not send the destination-check failure reply", exc_info=True)
                         for item in self.children:
                             item.disabled = False  # type: ignore
                         try:
                             await interaction.edit_original_response(view=self)
                         except Exception:
                             log.warning("Could not re-enable the report preview buttons", exc_info=True)
+                        self.busy = False
                         return
                     confirmed_destination = self.destination
+                    # Committed: stop the view's 120 s timer. The consent
+                    # prompt for a public target can wait up to 5 minutes,
+                    # and on_timeout would delete this preview and end
+                    # report mode meanwhile (#44).
+                    self.stop()
 
                     # Create the report
                     try:
@@ -4088,6 +4222,19 @@ class BBSBot(commands.Bot):
                             details=_details,
                         )
                         await _self.storage.update_report_target_repo(report_id, _repo_name)
+
+                        # The report exists now: end report mode first, before
+                        # the consent question (up to 5 minutes) and filing,
+                        # so the reporter's messages meanwhile are ordinary
+                        # chat, and a failed or slow reply can't leave it on.
+                        # Only if the session is still on this report: a newer
+                        # report started meanwhile keeps its context.
+                        session = _self._sessions.get(_session_key)
+                        if (session is not None and session is _origin_session
+                                and session.report_start_turn is _origin_report_start):
+                            session.history.clear()
+                            session.end_report(_user.id)
+                            log.info(f"Cleared session history and ended report mode after confirmation for user {_user.id}")
 
                         # Store attachments in database
                         for att in _attachments:
@@ -4109,6 +4256,10 @@ class BBSBot(commands.Bot):
                         fileable = False
                         target_public = False
                         filing: FilingResult | None = None
+                        # The reporter answered the consent question with
+                        # Cancel (or not at all): the report stays saved and
+                        # nothing is posted, not even the channel note.
+                        declined = False
                         chat_note: str | None = None
                         show_link = True  # False: the reporter must not see the issue link
                         if _category in _categories:
@@ -4156,6 +4307,11 @@ class BBSBot(commands.Bot):
                                 filing, target_public, chat_note, show_link = await _self._file_chat_report_issue(
                                     target=confirm_target,
                                     confirmed_destination=confirmed_destination,
+                                    # The reporter's own press: a report to a
+                                    # public target is screened and may be
+                                    # offered publicly (#44).
+                                    interaction=interaction,
+                                    from_thread=_from_thread,
                                     guild=_guild,
                                     user=_user,
                                     report_id=report_id,
@@ -4178,6 +4334,9 @@ class BBSBot(commands.Bot):
                                 )
                                 if filing is not None:
                                     github_url, cap_notice = filing.url, filing.cap_notice
+                                else:
+                                    # Only a declined consent files nothing here.
+                                    declined = True
 
                         # Build result message. A private-repository link of
                         # a public target is never shown.
@@ -4206,22 +4365,17 @@ class BBSBot(commands.Bot):
 
                         log.info(f"Report created via AI confirmation: #{report_id} for {_repo_name} by {_user} with {len(_attachments)} attachments")
 
-                        # The report exists now: end report mode first, so a
-                        # failed or slow success message or DM can't leave it on.
-                        # Only if the session is still on this report: a newer
-                        # report started meanwhile keeps its context.
-                        session = _self._sessions.get(_session_key)
-                        if (session is not None and session is _origin_session
-                                and session.report_start_turn is _origin_report_start):
-                            session.history.clear()
-                            session.end_report(_user.id)
-                            log.info(f"Cleared session history and ended report mode after confirmation for user {_user.id}")
-
                         # The reporter's confirmation is always ephemeral; the
                         # channel gets a public note, with the link only for a
                         # public repo (issues #90, #48): the repository the
                         # issue was filed in, never the target's main one.
-                        is_public = (
+                        # As /report project: a public filing (or one that may
+                        # be public) shows its link; a private filing on a
+                        # public target never does.
+                        filed_publicly = filing is not None and (
+                            filing.filed_in == "public" or filing.may_be_public
+                        )
+                        is_public = filed_publicly or (
                             not target_public and bool(github_url)
                             and await repo_is_public(filing.client if filing else None)
                         )
@@ -4231,21 +4385,20 @@ class BBSBot(commands.Bot):
                             log.exception("Failed to send success message for report #%s", report_id)
                         # Separate from the confirmation: the report exists, so
                         # tell the channel even if the confirmation failed.
-                        await _self._post_public_report_note(
-                            interaction.channel,
-                            _user,
-                            repo_name=_repo_name,
-                            category=_category,
-                            title=_title,
-                            report_id=report_id,
-                            github_url=github_url,
-                            is_public=is_public,
-                            # Chat reports are never public (no one to ask);
-                            # kept anonymous should that change.
-                            name_reporter=not (filing is not None and (
-                                filing.filed_in == "public" or filing.may_be_public
-                            )),
-                        )
+                        # Not when the reporter declined to post it.
+                        if not declined:
+                            await _self._post_public_report_note(
+                                interaction.channel,
+                                _user,
+                                repo_name=_repo_name,
+                                category=_category,
+                                title=_title,
+                                report_id=report_id,
+                                github_url=github_url,
+                                is_public=is_public,
+                                # A public filing never names the reporter.
+                                name_reporter=not filed_publicly,
+                            )
 
                         # DM the reporter and subscribed admins, as /report does (issue #57)
                         try:
@@ -4270,14 +4423,45 @@ class BBSBot(commands.Bot):
 
                     except Exception as e:
                         log.error(f"Failed to create report: {e}", exc_info=True)
-                        await interaction.followup.send(f"❌ Failed to create report: {e}", ephemeral=True)
+                        try:
+                            await interaction.followup.send(f"❌ Failed to create report: {e}", ephemeral=True)
+                        except Exception:
+                            log.warning("Could not send the report failure reply", exc_info=True)
+                        # The view's timer is stopped, so nothing else would
+                        # clean up: drop the dead preview and end report mode.
+                        if self.message:
+                            try:
+                                await self.message.delete()
+                            except Exception:
+                                pass
+                        session = _self._sessions.get(_session_key)
+                        if (session is not None and session is _origin_session
+                                and session.report_start_turn is _origin_report_start):
+                            _self._leave_report_mode_after_llm_failure(session, user.id)
 
                     self.stop()
 
                 @discord.ui.button(label="Cancel", style=discord.ButtonStyle.red, emoji="❌")
                 async def cancel_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+                    if self.busy:
+                        # A Confirm (or a Cancel) is being handled: it decides
+                        # the outcome.
+                        await interaction.response.send_message(
+                            "ℹ️ This report was cancelled." if self.cancelled else
+                            "ℹ️ This report is already being filed.", ephemeral=True,
+                        )
+                        return
+                    # Claimed, so a Confirm arriving meanwhile is refused.
+                    self.busy = True
+                    self.cancelled = True
                     # Send ephemeral cancel message and delete the confirmation
-                    await interaction.response.send_message("❌ Report cancelled.", ephemeral=True)
+                    try:
+                        await interaction.response.send_message("❌ Report cancelled.", ephemeral=True)
+                    except BaseException:
+                        # Nothing was done: let the next press through.
+                        self.busy = False
+                        self.cancelled = False
+                        raise
                     if self.message:
                         try:
                             await self.message.delete()
@@ -5835,6 +6019,10 @@ class BBSBot(commands.Bot):
                 target_disabled = target is not None and target.public and not target_enabled
                 filing: FilingResult | None = None
                 privacy_note: str | None = None
+                # The reporter answered the consent question with Cancel (or
+                # not at all): saved, and nothing posted, not even the
+                # channel note.
+                declined = False
                 if target_disabled:
                     await self._set_report_visibility_safely(rid, "private", "target_disabled")
                     privacy_note = f"Report #{rid} {_NOT_POSTED_NOTE}"
@@ -5875,6 +6063,9 @@ class BBSBot(commands.Bot):
                         github_url, cap_notice, issue_client = filing.url, filing.cap_notice, filing.client
                         if github_url:
                             await self.storage.update_report_github_url(rid, github_url)
+                    else:
+                        # Only a declined consent files nothing here.
+                        declined = True
 
                 # Send success message
                 msg = f"✅ Created report #{rid}"
@@ -5922,17 +6113,18 @@ class BBSBot(commands.Bot):
                     note_is_public = False
                 else:
                     note_is_public = bool(github_url) and await repo_is_public(issue_client)
-                await self._post_public_report_note(
-                    interaction.channel,
-                    interaction.user,
-                    repo_name=repo_config[1] if repo_config else "this server",
-                    category=cat,
-                    title=title.strip()[:200],
-                    report_id=rid,
-                    github_url=github_url,
-                    is_public=note_is_public,
-                    name_reporter=not filed_publicly,
-                )
+                if not declined:
+                    await self._post_public_report_note(
+                        interaction.channel,
+                        interaction.user,
+                        repo_name=repo_config[1] if repo_config else "this server",
+                        category=cat,
+                        title=title.strip()[:200],
+                        report_id=rid,
+                        github_url=github_url,
+                        is_public=note_is_public,
+                        name_reporter=not filed_publicly,
+                    )
             else:
                 # Support existing and add optional comment
                 # Either write is refused when the picked report is gone, and
@@ -20870,9 +21062,15 @@ class BBSBot(commands.Bot):
         # person (requester_id) has no one to ask and is filed privately.
         bridged = bool(getattr(interaction, "_bridge_invocation", False))
         bridge_consent = bridged and reporter_choice == "public" and _bridge_bot_reports_as_itself(interaction)
+        reporter = getattr(interaction, "user", None)
         decision = await decide_report_visibility(
             target=target,
             text=text,
+            # The name check covers everything that could be posted.
+            posted_text=(title, public_body),
+            reporter_names=[
+                getattr(reporter, attr, None) for attr in ("name", "display_name", "global_name")
+            ] if reporter is not None else [],
             reporter_choice=reporter_choice,
             labels=extra_labels or [],
             has_attachment=has_attachment,
@@ -21176,6 +21374,7 @@ class BBSBot(commands.Bot):
         resolve: Callable[[], Awaitable[ReportTarget | None]],
         guild_id: int | None = None,
         user_id: int | None = None,
+        from_thread: bool = False,
     ) -> tuple[FilingResult | None, str | None, bool]:
         """Decide where a saved report's issue goes, ask the reporter when it
         may be public, and file it (/report project and the AI chat tool).
@@ -21212,6 +21411,7 @@ class BBSBot(commands.Bot):
             reporter_choice=reporter_choice,
             has_attachment=has_attachment,
             from_dm=from_dm,
+            from_thread=from_thread,
             ref=f"report {report_id}",
         )
         if visibility is None:
@@ -21252,14 +21452,24 @@ class BBSBot(commands.Bot):
         private_issue_kwargs: dict,
         target: ReportTarget | None = None,
         confirmed_destination: str | None = None,
+        interaction: discord.Interaction | None = None,
+        from_thread: bool = False,
     ) -> tuple[FilingResult | None, bool, str | None, bool]:
         """File the GitHub issue for a report from the AI chat tool.
 
-        The tool has no reporter interaction to ask through, so nothing it
-        files is public (``no_consent``). Both of its branches call this.
-        Returns the filing, whether the target is marked public, a line for
-        the reply (None when it needs nothing extra), and whether the reply
-        and the reporter's DM may show the issue link.
+        ``interaction`` is the reporter's own Confirm press. With it, a report
+        to a target marked public is screened like /report project (fixed
+        rules, then the decision model) and, when eligible, the reporter is
+        asked before anything is posted publicly (#44). Without it (the quick
+        path, which has no Confirm) there is no one to ask, so nothing is
+        filed publicly (``no_consent``). ``from_thread`` marks a report drafted
+        with shared context (a thread's shared session, or a channel with
+        group context): never public (``thread_source``). Both of
+        the tool's branches call this.
+        Returns the filing (None when the reporter declined), whether the
+        target is marked public, a line for the reply (None when it needs
+        nothing extra), and whether the reply and the reporter's DM may show
+        the issue link.
         """
         # ``repo_config`` can be minutes old (the confirmation wait): the
         # target is read fresh now (``target``, when the caller has just read
@@ -21288,7 +21498,7 @@ class BBSBot(commands.Bot):
                 return current
 
         filing, note, show_link = await self._decide_and_file_report(
-            None,
+            interaction,
             target=target,
             report_id=report_id,
             title=title,
@@ -21301,6 +21511,7 @@ class BBSBot(commands.Bot):
             resolve=resolve,
             guild_id=guild.id,
             user_id=user.id,
+            from_thread=from_thread,
         )
         if filing is not None and filing.url:
             await self.storage.update_report_github_url(report_id, filing.url)
@@ -23937,6 +24148,7 @@ class BBSBot(commands.Bot):
                     s.in_report = True
                     if not continues_active_report:
                         s.report_start_turn = current_history_turn
+                        s.report_shared_context = False
                 # If session is already in report mode, flag all messages as report context
                 if s.in_report:
                     is_report_context = True
@@ -24126,6 +24338,13 @@ class BBSBot(commands.Bot):
                         if group_ctx_block:
                             from app.group_context import SYSTEM_NOTE as GROUP_CONTEXT_NOTE
                             extras.append(GROUP_CONTEXT_NOTE)
+                    # What this report turn takes in besides the reporter's own
+                    # words (#44): attachment contents, sent or recalled, and
+                    # other members' group-context messages.
+                    note_report_turn_exposure(
+                        s, report_turn=is_report_context,
+                        attachments=bool(attachment_data), group_context=bool(group_ctx_block),
+                    )
 
                     # Response-action protocol: allow react-with-emoji / stay-silent
                     # instead of forcing a text reply on every mention. Not in
@@ -24134,8 +24353,10 @@ class BBSBot(commands.Bot):
                             and getattr(self.cfg.llm, 'enable_response_actions', True)):
                         extras.append(RESPONSE_ACTION_GUIDANCE)
 
-                    # Inject channel context when switching channels (auto-follow)
-                    if channel_switched and hasattr(message.channel, 'history'):
+                    # Inject channel context when switching channels (auto-follow).
+                    # Not in a report turn: it holds other members' messages,
+                    # and a report's draft may be posted publicly (#44).
+                    if channel_switched and not is_report_context and hasattr(message.channel, 'history'):
                         try:
                             channel_context = await self._fetch_channel_context(message.channel, limit=15)
                             if channel_context:
@@ -24166,8 +24387,11 @@ class BBSBot(commands.Bot):
                         memory_context = None
                         allow_broad_public_search = self._message_requests_broad_public_search(content)
 
-                        # Try Context Intelligence first (mini-LLM powered)
-                        if self.context_intelligence:
+                        # Try Context Intelligence first (mini-LLM powered).
+                        # Not in a report turn: it searches the channel's
+                        # messages, whoever wrote them, and a report's draft
+                        # may be posted publicly (#44).
+                        if self.context_intelligence and not is_report_context:
                             try:
                                 # Pass recent history for context
                                 recent = s.history[-4:] if s.history else []
@@ -24256,10 +24480,12 @@ class BBSBot(commands.Bot):
     
                         # Inject preference intent context (from semantic detection earlier)
                         # This handles both STORE acknowledgments and RETRIEVE responses
-                        if preference_context:
+                        # Not in a report turn: stored preferences (a preferred
+                        # name, say) must not reach a report's draft (#44).
+                        if preference_context and not is_report_context:
                             extras.append(preference_context)
                         # Fallback to basic preference context if no intent was detected
-                        elif not memory_context and self.preference_manager:
+                        elif not memory_context and self.preference_manager and not is_report_context:
                             try:
                                 memory_context = await self.preference_manager.get_context(
                                     user_id=message.author.id,
@@ -24327,14 +24553,13 @@ class BBSBot(commands.Bot):
                     # Detect if user wants to recall previous conversations
                     lower_content = content.lower()
     
-                    # Keywords that trigger history retrieval
-                    remember_keywords = ["remember", "recall", "earlier", "before", "previously", "what did i say", "what did we", "our conversation"]
-                    more_keywords = ["more", "further", "go back", "show more", "continue"]
+                    # Keywords that trigger history retrieval (never in a report turn)
                     hush_keywords = ["hush", "quiet", "silence", "shut up", "stop talking", "stop responding", "stop replying", "leave me alone", "go away", "shh", "shush", "be quiet", "stfu", "zip it", "knock it off"]
     
                     # Check if user wants historical context
-                    wants_remember = any(keyword in lower_content for keyword in remember_keywords)
-                    wants_more = any(keyword in lower_content for keyword in more_keywords) and len(lower_content) < 50
+                    wants_remember, wants_more = history_recall_request(
+                        content, report_turn=is_report_context,
+                    )
                     has_hush_keywords = any(keyword in lower_content for keyword in hush_keywords)
                     needs_full_context = should_include_full_history(content)
     
@@ -24669,6 +24894,12 @@ class BBSBot(commands.Bot):
     
                         # Unpack result into existing variable names
                         reply = loop_result.text
+                        # A tool may have put other people's content into
+                        # this report's draft: never public (#44).
+                        note_report_turn_exposure(
+                            s, report_turn=is_report_context,
+                            tool_names=[r.name for r in loop_result.tool_calls_made],
+                        )
                         if repo_read_failed(loop_result.tool_calls_made):
                             # Every repository read this turn failed. The
                             # notice is added to the text reply further down,
@@ -24766,6 +24997,7 @@ class BBSBot(commands.Bot):
                                         origin_session=s,
                                         skip_confirmation=is_quick_report,
                                         potential_duplicates=potential_duplicates if potential_duplicates else None,
+                                        shared_context=not is_report_context or s.report_shared_context,
                                     )
                                     if report_result:
                                         # Report filed directly (quick report) — end report mode
@@ -24804,6 +25036,9 @@ class BBSBot(commands.Bot):
 
                     else:
                         # --- Legacy path: tools disabled or registry unavailable ---
+                        # It may still run repository tools and channel searches
+                        # with no record kept here, so its reports stay private.
+                        note_report_turn_exposure(s, report_turn=is_report_context, legacy_path=True)
                         async def _legacy_complete(model_override):
                             return await self.llm_client.complete(
                                 message.author.id,
@@ -24984,6 +25219,8 @@ class BBSBot(commands.Bot):
                                             origin_session=s,
                                             skip_confirmation=is_quick_report,
                                             potential_duplicates=potential_duplicates if potential_duplicates else None,
+                                            # The legacy path latched the mark.
+                                            shared_context=not is_report_context or s.report_shared_context,
                                         )
                                         if report_result:
                                             # Report filed directly — end report mode
@@ -25161,6 +25398,7 @@ class BBSBot(commands.Bot):
                                             message=message,
                                             session_attachments=s.staged_report_attachments(message.author.id),
                                             origin_session=s,
+                                            shared_context=not is_report_context or s.report_shared_context,
                                         )
                                         # Remove the JSON from reply
                                         reply = reply.replace(json_str, '').strip()

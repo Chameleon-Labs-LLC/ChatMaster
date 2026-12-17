@@ -56,14 +56,15 @@ Some projects have a public GitHub repository and post reports there in redacted
 
 - anything with an attachment or screenshot
 - reports sent in a DM
-- a report converted from a thread, and a report the AI chat creates for you
+- a report converted from a thread, a report the AI chat drafts in a thread or in a channel with group context, or after searching messages, attachments or code (its draft may hold other people's words), and a quick AI report (`quick error for …`), which has no Confirm step to ask you through
 - the **Security** label
 - a report you chose to file privately
 - a report that contains something that looks like a token, key or password, an email address, a Discord invite link, or a Discord user, role or channel mention
+- a report whose title or text contains the reporter's own username or display name
 - a report the decision model flags as possibly holding personal data, a secret, someone else's messages or a security problem
 - any failure along the way: the decision model cannot be reached or is not set up, or the private repository cannot be confirmed private. In the last case nothing is filed on GitHub and the report stays saved in the bot.
 
-The reply never says which rule applied. In an interview (`/report start`), pressing Submit asks the same question in a second message only you can see; Cancel there leaves your draft open. See the [Report Interview Guide](../Report_Interview_Guide.md).
+The reply never says which rule applied. In an interview (`/report start`), pressing Submit asks the same question in a second message only you can see; Cancel there leaves your draft open. A report the AI chat drafts for you works the same way: pressing **Confirm** on its preview asks the question, and Cancel there keeps the report saved in the bot and posts nothing. See the [Report Interview Guide](../Report_Interview_Guide.md).
 
 When a decision model is turned on, a report's title and details are sent to TypeSafe, the service that makes the call, so it can judge whether the report is safe to post publicly. The reporter's Discord identity and the server name are not sent. Nothing is sent for a report that a fixed rule has already made private.
 

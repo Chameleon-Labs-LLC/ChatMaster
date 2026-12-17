@@ -40,7 +40,7 @@ later.
 - No change to what a private issue contains.
 - No public screenshots in this version. A report with an attachment is
   private.
-- No public reports from the AI chat report tool or from a thread conversion
+- No public reports from the AI chat report tool's quick path or from a thread conversion
   (`/report from_thread`). Both always file privately.
 - No use of the decision model outside reports in this change. Only the
   interface is general.
@@ -227,7 +227,10 @@ path can skip it. It returns `public` or `private` plus a short reason code.
 | `/report project` slash command | `report_project_cmd` | Yes |
 | Report interview, including `/suggest` | `_submit_interview_draft`, reached from two Submit views | Yes |
 | Thread conversion, `/report from_thread` | the same submit function, on a draft built by `synthesize_thread` | No, always private (`thread_source`) |
-| AI chat report tool | `_execute_report_creation`, both its confirmed and its direct branch | No, always private (`no_consent`) |
+| AI chat report tool, confirmed | `_execute_report_creation`, its Confirm branch | Yes, after screening and the reporter's consent; never from a thread (`thread_source`) |
+| AI chat report tool, quick path | `_execute_report_creation`, its direct (`skip_confirmation`) branch | No, always private (`no_consent`) |
+
+> **Amended 2026-12-16 (issue #44, Leland):** the AI chat report tool's confirmed branch now passes the reporter's Confirm press, so it is screened and can publish with consent like `/report project`. Only its direct (quick, `skip_confirmation`) branch stays private (`no_consent`).
 
 A thread conversion is private because its text is an AI summary of other
 people's messages. The draft must record that it came from a thread; an empty
@@ -253,6 +256,9 @@ The steps run in this order and stop at the first one that says private:
      (`secret_pattern`)
    - an email address, a Discord invite link, or a Discord user, role or
      channel mention (`personal_pattern`)
+   - the reporter's own username, display name or global name, as a whole
+     word in the title or text (`reporter_name`). An AI draft can carry the
+     `[Name]:` prefix of a chat turn into its details.
 4. **Decision model.** One call with the title and details as the state and
    four yes/no questions:
    - `personal_data`: does it contain information about an identifiable
@@ -336,8 +342,13 @@ a file in that same message.
 When a rule or the model made an interview report private, it is submitted
 privately straight away with the same "filed privately" reply as above.
 
-**AI chat report tool.** Its confirmation is a channel-visible reply, or there
-is none, so it never files publicly.
+**AI chat report tool.** When the reporter presses Confirm, that press goes to
+the same decision as `/report project`, and a public result leads to the same
+consent question. A report drafted with shared context is never public
+(`thread_source`): a thread has one session shared by everyone in it, and a
+channel with group context feeds other members' recent messages into each
+turn, so the draft may carry their words. The quick path (`skip_confirmation`) has
+no press, so it never files publicly (`no_consent`).
 
 ### 5. What a public issue contains
 
@@ -414,7 +425,7 @@ and the user guide say this in plain words.
 - Interview: a secret in a structured field such as `error_messages` gives
   private; a thread conversion gives private; Cancel leaves the draft open and
   creates no `reports` row.
-- AI chat tool: both branches give private on a public target.
+- AI chat tool: the quick path gives private (`no_consent`) on a public target; the confirmed branch is screened and asks, except in a thread or a channel with group context, which gives private (`thread_source`). A report turn takes in no recalled history, channel-switch context or Context Intelligence search. A report is also private (`thread_source`) when the turn that drafted it was not a report turn, or when any turn of the report called a tool other than `create_report` and `web_search` (`REPORT_PUBLIC_SAFE_TOOLS`): channel, thread and support searches, attachments, repository reads and MCP tools can all put other people's words or private code into the draft. The same mark is set by a report turn that took in attachment contents (sent, or recalled from attachment memory) or group-context messages, and by any report turn on the legacy path, which keeps no record of the tools it ran. The mark (`report_shared_context`) lasts until a new report starts.
 - Storage: both migrations on an existing database; guild isolation of the new
   `report_repos` columns.
 - Config: `public` without `private_repo` is treated as private.
@@ -439,7 +450,7 @@ command-help places.
 5. With no decision model, a public target files everything privately.
 6. Any attachment, and any report from a DM, is private.
 7. No private duplicate of a public report.
-8. The AI chat report tool and thread conversions never file publicly.
+8. The AI chat report tool's quick path and thread conversions never file publicly.
 9. A public issue always carries the skip-agent marker.
 10. "Urgent" stays what it is today, the P0 and P1 labels; only `Security` is
     added, and it forces private.

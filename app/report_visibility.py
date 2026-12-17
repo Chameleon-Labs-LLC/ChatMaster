@@ -199,6 +199,18 @@ def _matches(patterns: list[re.Pattern[str]], text: str) -> bool:
     return any(p.search(text) for p in patterns)
 
 
+def names_reporter(text: str, names: Sequence[str]) -> bool:
+    """True when ``text`` holds one of the reporter's ``names`` (username,
+    display name, global name) as a whole word, in any case. An AI-drafted
+    report can carry the speaker prefix of a chat turn into its details; a
+    public issue never names its reporter."""
+    for name in names:
+        name = str(name or "").strip()
+        if name and re.search(rf"(?<!\w){re.escape(name)}(?!\w)", text, re.IGNORECASE):
+            return True
+    return False
+
+
 def _valid_probabilities(result: Any) -> bool:
     if not isinstance(result, dict):
         return False
@@ -216,7 +228,7 @@ def _valid_probabilities(result: Any) -> bool:
 # The reporter is told only that it may contain sensitive details.
 CONTENT_PRIVATE_REASONS = frozenset({
     "security_label", "has_attachment", "from_dm", "secret_pattern",
-    "personal_pattern", "injection_pattern", "model_unavailable", "model_error",
+    "personal_pattern", "reporter_name", "injection_pattern", "model_unavailable", "model_error",
     "model_flagged", "bad_threshold",
 })
 
@@ -233,6 +245,8 @@ async def decide_report_visibility(
     can_ask_consent: bool,
     decision_model: DecisionModel | None,
     max_probability: float = 0.2,
+    reporter_names: Sequence[str] = (),
+    posted_text: Sequence[str] = (),
 ) -> VisibilityDecision:
     def private(reason: str, probabilities: dict[str, float] | None = None) -> VisibilityDecision:
         return VisibilityDecision("private", reason, probabilities or {})
@@ -259,6 +273,8 @@ async def decide_report_visibility(
         return private("secret_pattern")
     if _matches(_PERSONAL_PATTERNS, text):
         return private("personal_pattern")
+    if names_reporter("\n".join([text, *(t for t in posted_text if t)]), reporter_names):
+        return private("reporter_name")
     if _matches(_INJECTION_PATTERNS, text):
         return private("injection_pattern")
     if decision_model is None:

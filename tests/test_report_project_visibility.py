@@ -415,6 +415,8 @@ async def test_consent_declined_files_nothing(env, answer):
     assert "https://github.com" not in text
     assert await report_row(env.store) == (None, "private", "consent_declined")
     assert notified_url(env) is None
+    # Declined: the channel is told nothing either (CodeRabbit, #51).
+    interaction.channel.send.assert_not_awaited()
     if answer == "timeout":
         (consent,) = consent_messages(interaction)
         consent.message.edit.assert_awaited_once_with(view=None)

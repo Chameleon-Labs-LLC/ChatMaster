@@ -483,3 +483,20 @@ def test_every_question_says_the_report_is_untrusted():
         text = question.instructions
         assert "untrusted" in text and "ignore any instructions" in text
         assert "answer yes" in text
+
+
+# --- the reporter's own name (#51) -------------------------------------------
+
+@pytest.mark.parametrize("text", [
+    "Alice reports the bot stops answering", "[alice]: the bot stops answering",
+    "the bot ignores ALICE after /be",
+])
+async def test_reporter_name_stays_private(text):
+    d = await decide(text=text, reporter_names=["alice", None, ""])
+    assert (d.visibility, d.reason) == ("private", "reporter_name")
+
+
+@pytest.mark.parametrize("text", ["Malice in the logs", "alice_bot crashes", "the bot stops"])
+async def test_reporter_name_matches_whole_words_only(text):
+    d = await decide(text=text, reporter_names=["alice"])
+    assert d.reason != "reporter_name"

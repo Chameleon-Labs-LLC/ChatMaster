@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.27.1] - 2026-12-16
+
+- A report you file through the AI chat and then confirm is now checked by the decision model, as `/report project` reports are. For a public project you may be offered a redacted public issue; you choose Post publicly, File privately or Cancel.
+
 ## [0.27.0] - 2026-12-16
 
 - Bot operators can set a bot-wide default for thinking messages and the pause before the answer (`llm.thinking_messages_enabled`, `llm.thinking_delay_seconds`). Your own `/claude` setting still wins.

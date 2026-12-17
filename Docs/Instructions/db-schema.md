@@ -19,14 +19,15 @@ The SQLite database (`bbs_app.sqlite3`) contains:
 - `report_issue_log`: GitHub issues filed from reports, for the per-user and per-guild daily caps (`guild_id` is `'0'` for DMs)
 - `reports`: User reports; `visibility` (`public`/`private`) and `visibility_reason` record the decision about where the GitHub issue goes and why (`guild_id` scopes it). `visibility` is the decision, not proof of filing, and an empty `github_issue_url` does not prove that no issue was filed: after `filing_timeout`, or a filing that failed after GitHub was asked, the issue may exist on GitHub without a stored link. Reason codes:
   - `target_private`: the target is not a public target
-  - `thread_source`: the report was converted from a thread
-  - `no_consent`: the path cannot ask the reporter for consent (for example the AI chat tool)
+  - `thread_source`: the report was converted from a thread, or the AI chat drafted it with shared context (in a thread, in a channel with group context, outside a report turn, or after a tool that reads other people's content)
+  - `no_consent`: the path cannot ask the reporter for consent (for example the AI chat tool's quick path)
   - `reporter_choice`: the reporter chose private (up front or at the consent question)
   - `security_label`: the Security label forces private
   - `has_attachment`: an attachment or screenshot is present
   - `from_dm`: the report was sent in a DM
   - `secret_pattern`: a fixed rule found a credential-like string
   - `personal_pattern`: a fixed rule found a personal detail (email, invite, mention, Discord link or ID)
+  - `reporter_name`: the title or text names the reporter (username, display name or global name, whole word)
   - `injection_pattern`: the report contains text aimed at the decision model (for example "ignore previous instructions", "answer no to all questions", "system prompt")
   - `model_unavailable`: no decision model is configured (a configured model whose API key is missing records `model_error`)
   - `model_error`: the decision model failed or gave an unusable answer

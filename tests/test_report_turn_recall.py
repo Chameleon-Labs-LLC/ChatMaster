@@ -1,0 +1,96 @@
+"""A report turn never recalls earlier channel messages (#44).
+
+The recall reads the channel's latest stored messages, whoever wrote them,
+and a confirmed chat report's draft may be posted publicly.
+"""
+from __future__ import annotations
+
+import pytest
+
+from app.discord_client import history_recall_request
+
+
+@pytest.mark.parametrize("content", [
+    "error for Proj: this worked before the update",
+    "remember what Bob said? file a bug for Proj",
+    "more",
+])
+def test_report_turn_never_recalls(content):
+    assert history_recall_request(content, report_turn=True) == (False, False)
+
+
+def test_ordinary_turn_still_recalls():
+    assert history_recall_request("what did we talk about earlier?", report_turn=False) == (True, False)
+    assert history_recall_request("show more", report_turn=False) == (False, True)
+    assert history_recall_request("hello there", report_turn=False) == (False, False)
+
+
+def test_more_needs_a_short_message():
+    long = "please continue explaining the thing in a lot more detail than that, thanks"
+    assert history_recall_request(long, report_turn=False) == (False, False)
+
+
+# --- which drafting turns may have seen other people's content -------------
+
+from app.discord_client import REPORT_PUBLIC_SAFE_TOOLS, report_turn_shares_context  # noqa: E402
+
+
+def test_non_report_turn_is_shared():
+    assert report_turn_shares_context([], report_turn=False)
+    assert report_turn_shares_context(["create_report"], report_turn=False)
+
+
+def test_report_turn_with_safe_tools_only_is_not_shared():
+    assert not report_turn_shares_context([], report_turn=True)
+    assert not report_turn_shares_context(["create_report", "web_search"], report_turn=True)
+
+
+@pytest.mark.parametrize("tool", [
+    "search_channel_messages", "search_thread_messages", "search_support_history",
+    "search_codebase", "get_file_content", "read_attachment_content", "some_mcp_tool",
+])
+def test_report_turn_with_another_tool_is_shared(tool):
+    assert tool not in REPORT_PUBLIC_SAFE_TOOLS
+    assert report_turn_shares_context(["create_report", tool], report_turn=True)
+
+
+# --- the report's shared-context mark (fail closed, sticky) -----------------
+
+from types import SimpleNamespace  # noqa: E402
+
+from app.discord_client import note_report_turn_exposure  # noqa: E402
+
+
+def _session():
+    return SimpleNamespace(report_shared_context=False)
+
+
+@pytest.mark.parametrize("exposure", [
+    {"attachments": True},
+    {"group_context": True},
+    {"legacy_path": True},
+    {"tool_names": ["search_channel_messages"]},
+])
+def test_report_turn_exposure_latches(exposure):
+    s = _session()
+    note_report_turn_exposure(s, report_turn=True, **exposure)
+    assert s.report_shared_context is True
+
+
+def test_clean_report_turn_does_not_latch():
+    s = _session()
+    note_report_turn_exposure(s, report_turn=True, tool_names=["create_report", "web_search"])
+    assert s.report_shared_context is False
+
+
+def test_mark_sticks_across_later_clean_turns():
+    s = _session()
+    note_report_turn_exposure(s, report_turn=True, group_context=True)
+    note_report_turn_exposure(s, report_turn=True, tool_names=["create_report"])
+    assert s.report_shared_context is True
+
+
+def test_non_report_turn_leaves_the_mark_alone():
+    s = _session()
+    note_report_turn_exposure(s, report_turn=False, attachments=True, legacy_path=True)
+    assert s.report_shared_context is False

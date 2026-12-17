@@ -278,10 +278,14 @@ def image_attachment():
     )
 
 
-def chat_message(user, attachments=()):
+def chat_message(user, attachments=(), in_thread=False):
+    channel = (
+        SimpleNamespace(id=300, name="bug-thread", parent_id=100) if in_thread
+        else SimpleNamespace(id=100, name="general")
+    )
     return SimpleNamespace(
         id=5001, author=user, guild=SimpleNamespace(id=GUILD),
-        channel=SimpleNamespace(id=100, name="general"),
+        channel=channel,
         content="file a bug for Proj", attachments=list(attachments),
         reply=AsyncMock(return_value=SimpleNamespace(delete=AsyncMock())),
     )
@@ -299,16 +303,19 @@ async def chat_direct(env, attachments=()):
     )
 
 
-async def chat_confirmed(env, attachments=()):
+async def chat_confirmed(env, attachments=(), consent=None, in_thread=False, shared_context=False, details=DETAILS):
     user = chat_user()
-    message = chat_message(user, attachments)
+    message = chat_message(user, attachments, in_thread=in_thread)
+    # shared_context=False: drafted in report turns with no tool that reads
+    # other people's content (the on_message caller decides this).
     result = await env.bot._execute_report_creation(
-        ReportCreationRequest(PROJECT, "error", TITLE, DETAILS), GUILD_OBJ, user, message=message,
+        ReportCreationRequest(PROJECT, "error", TITLE, details), GUILD_OBJ, user, message=message,
+        shared_context=shared_context,
     )
     assert result == ""
     view = message.reply.await_args.kwargs["view"]
     confirm = next(item for item in view.children if getattr(item, "label", None) == "Confirm")
-    interaction = make_interaction()
+    interaction = make_interaction(consent=consent)
     interaction.response.edit_message = AsyncMock()
     await confirm.callback(interaction)
     return interaction
@@ -743,20 +750,22 @@ async def test_thread_flag_is_read_from_storage(env):
 # --- AI chat tool ------------------------------------------------------------
 
 
-async def test_chat_tool_confirmed_branch_is_private_on_public_target(env):
+async def test_chat_tool_confirmed_branch_reporter_files_privately_on_public_target(env):
+    """Issue #44: Confirm is the reporter's own press, so the model screens
+    the report and the reporter is asked; choosing private files it there."""
     await add_target(env.store, public=True)
     model = FakeModel()
     env.bot.decision_model = model
-    interaction = await chat_confirmed(env)
+    interaction = await chat_confirmed(env, consent="private")
 
-    assert model.calls == []
-    assert consent_messages(interaction) == []
+    assert len(model.calls) == 1
+    assert len(consent_messages(interaction)) == 1
     assert env.issue_calls == [(PRIVATE_REPO, chat_issue_kwargs())]
     text = reply(interaction)
     assert text.startswith(f"✅ Created report **#1** for **{PROJECT}**")
     assert text.endswith(f"\n{CHOSE_PRIVATE_SENTENCE}")
     assert_no_private_repo(text)
-    assert await report_rows(env.store) == [(1, PRIVATE_URL, "private", "no_consent")]
+    assert await report_rows(env.store) == [(1, PRIVATE_URL, "private", "reporter_choice")]
     kwargs = notified(env)
     assert kwargs["github_url"] == PRIVATE_URL and kwargs["reporter_sees_link"] is False
     note = channel_note(interaction)
@@ -805,11 +814,129 @@ async def test_chat_tool_private_sentence_is_the_last_line(env, branch):
         text = await chat_direct(env, attachments=[image_attachment()])
 
     assert "\n📎 1 attachment(s) included\n" in text
-    assert text.endswith(f"\n{CHOSE_PRIVATE_SENTENCE}")
+    # The confirmed branch is screened (#44): an attachment is a content
+    # reason, so its sentence says the report may hold sensitive details.
+    expected = FLAGGED_SENTENCE if branch == "confirmed" else CHOSE_PRIVATE_SENTENCE
+    assert text.endswith(f"\n{expected}")
     assert_no_private_repo(text)
     (url, _), = [p for p in env.session.posts if "/issues" in p[0]]
     assert url == f"https://api.github.com/repos/{PRIVATE_REPO}/issues"
-    assert await report_rows(env.store) == [(1, PRIVATE_URL, "private", "no_consent")]
+    reason = "has_attachment" if branch == "confirmed" else "no_consent"
+    assert await report_rows(env.store) == [(1, PRIVATE_URL, "private", reason)]
+
+
+async def test_chat_tool_confirmed_branch_can_post_publicly_with_consent(env):
+    """Issue #44: an eligible confirmed chat report is posted publicly in
+    redacted form once the reporter agrees; the channel note does not name them."""
+    await add_target(env.store, public=True)
+    model = FakeModel()
+    env.bot.decision_model = model
+    interaction = await chat_confirmed(env, consent="public")
+
+    assert len(model.calls) == 1
+    assert len(consent_messages(interaction)) == 1
+    (url, payload), = [p for p in env.session.posts if "/issues" in p[0]]
+    assert url == f"https://api.github.com/repos/{PUBLIC_REPO}/issues"
+    for private in ("Alice Full", "alice_the_reporter", str(USER_ID)):
+        assert private not in payload["body"] and private not in payload["title"]
+    rows = await report_rows(env.store)
+    assert [r[2:] for r in rows] == [("public", "consented")]
+    assert f"<@{USER_ID}>" not in channel_note(interaction)
+
+
+async def test_chat_tool_confirmed_in_a_thread_stays_private(env):
+    """A thread's session is shared, so its draft may carry other members'
+    words: like /report from_thread it is never public (cl-pr-reviewer, #51)."""
+    await add_target(env.store, public=True)
+    model = FakeModel()
+    env.bot.decision_model = model
+    interaction = await chat_confirmed(env, in_thread=True)
+
+    assert model.calls == [] and consent_messages(interaction) == []
+    (url, _), = [p for p in env.session.posts if "/issues" in p[0]]
+    assert url == f"https://api.github.com/repos/{PRIVATE_REPO}/issues"
+    rows = await report_rows(env.store)
+    assert [r[2:] for r in rows] == [("private", "thread_source")]
+
+
+async def test_chat_tool_confirmed_in_a_group_context_channel_stays_private(env):
+    """Group context feeds other members' recent messages into each turn, so
+    the draft may carry their words: never public (council, #51)."""
+    await add_target(env.store, public=True)
+    await env.store.set_group_context_channel(GUILD, 100, True)
+    model = FakeModel()
+    env.bot.decision_model = model
+    interaction = await chat_confirmed(env)
+
+    assert model.calls == [] and consent_messages(interaction) == []
+    rows = await report_rows(env.store)
+    assert [r[2:] for r in rows] == [("private", "thread_source")]
+
+
+async def test_chat_tool_group_context_read_failure_stays_private(env):
+    """An unreadable group-context setting counts as shared: private."""
+    await add_target(env.store, public=True)
+    model = FakeModel()
+    env.bot.decision_model = model
+    env.monkeypatch.setattr(
+        env.store, "is_group_context_channel", AsyncMock(side_effect=RuntimeError("db")),
+    )
+    interaction = await chat_confirmed(env)
+
+    assert model.calls == [] and consent_messages(interaction) == []
+    rows = await report_rows(env.store)
+    assert [r[2:] for r in rows] == [("private", "thread_source")]
+
+
+async def test_chat_tool_global_group_context_stays_private(env):
+    await add_target(env.store, public=True)
+    env.bot.decision_model = FakeModel()
+    env.bot.cfg.llm.group_context_enabled = True
+    interaction = await chat_confirmed(env)
+
+    assert consent_messages(interaction) == []
+    rows = await report_rows(env.store)
+    assert [r[2:] for r in rows] == [("private", "thread_source")]
+
+
+async def test_chat_tool_consent_timeout_files_nothing(env):
+    await add_target(env.store, public=True)
+    env.bot.decision_model = FakeModel()
+    interaction = await chat_confirmed(env, consent="timeout")
+
+    assert [p for p in env.session.posts if "/issues" in p[0]] == []
+    rows = await report_rows(env.store)
+    assert [r[1:] for r in rows] == [(None, "private", "consent_declined")]
+    interaction.channel.send.assert_not_awaited()
+
+
+async def test_chat_tool_shared_context_stays_private(env):
+    """A draft that may hold other people's content (a non-report turn, or a
+    tool such as a channel search) is never public; that is also the
+    default when a caller does not say (cl-pr-reviewer, #51)."""
+    await add_target(env.store, public=True)
+    model = FakeModel()
+    env.bot.decision_model = model
+    interaction = await chat_confirmed(env, shared_context=True)
+
+    assert model.calls == [] and consent_messages(interaction) == []
+    rows = await report_rows(env.store)
+    assert [r[2:] for r in rows] == [("private", "thread_source")]
+
+
+async def test_chat_tool_declined_consent_posts_no_channel_note(env):
+    """Cancel at the consent question: the report stays saved, and the
+    channel is told nothing about it (CodeRabbit, #51)."""
+    await add_target(env.store, public=True)
+    env.bot.decision_model = FakeModel()
+    interaction = await chat_confirmed(env, consent="cancel")
+
+    assert [p for p in env.session.posts if "/issues" in p[0]] == []
+    rows = await report_rows(env.store)
+    assert [r[1:] for r in rows] == [(None, "private", "consent_declined")]
+    interaction.channel.send.assert_not_awaited()
+    text = interaction.followup.send.await_args.args[0]
+    assert "#1" in text and "not posted to GitHub" in text
 
 
 # --- review round 1: the stored draft is what a public target files ----------
@@ -961,6 +1088,7 @@ async def chat_confirmed_after(env, change, again=True):
     message = chat_message(user)
     result = await env.bot._execute_report_creation(
         ReportCreationRequest(PROJECT, "error", TITLE, DETAILS), GUILD_OBJ, user, message=message,
+        shared_context=False,
     )
     assert result == ""
     await change()
@@ -1900,6 +2028,181 @@ async def test_failed_submit_keeps_the_row_of_a_capped_report(env):
     assert len(await report_rows(env.store)) == 1
 
 
+# --- council review: Confirm presses during or before a re-ask ---------------
+
+
+async def _preview(env):
+    user = chat_user()
+    message = chat_message(user)
+    assert await env.bot._execute_report_creation(
+        ReportCreationRequest(PROJECT, "error", TITLE, DETAILS), GUILD_OBJ, user, message=message,
+        shared_context=False,
+    ) == ""
+    view = message.reply.await_args.kwargs["view"]
+    confirm = next(item for item in view.children if getattr(item, "label", None) == "Confirm")
+    return view, confirm
+
+
+def _press(created_at=None):
+    interaction = make_interaction()
+    interaction.response.edit_message = AsyncMock()
+    interaction.edit_original_response = AsyncMock()
+    if created_at is not None:
+        interaction.created_at = created_at
+    return interaction
+
+
+async def test_press_made_before_the_reask_is_refused(env):
+    import datetime as _dt
+
+    await add_target(env.store, public=False)
+    view, confirm = await _preview(env)
+    await env.store.update_report_repo(GUILD, PROJECT, repo=LEGACY_REPO)
+    tokens_for(env, LEGACY_REPO)
+    before = _dt.datetime.now(_dt.timezone.utc) - _dt.timedelta(seconds=5)
+    first = _press(created_at=before + _dt.timedelta(seconds=1))
+    await confirm.callback(first)
+    first.edit_original_response.assert_awaited()  # asked again
+    assert view.reasked_at is not None and not view.busy
+
+    queued = _press(created_at=before + _dt.timedelta(seconds=2))  # pressed before the re-ask
+    await confirm.callback(queued)
+    queued.response.send_message.assert_awaited_once()
+    assert "changed after you pressed Confirm" in queued.response.send_message.await_args.args[0]
+    assert env.issue_calls == [] and await report_rows(env.store) == []
+
+    later = _press(created_at=_dt.datetime.now(_dt.timezone.utc) + _dt.timedelta(seconds=1))
+    await confirm.callback(later)
+    assert posted_repos(env) == [LEGACY_REPO]
+
+
+async def test_press_made_while_the_notice_is_drawn_is_refused(env):
+    """The cutoff is taken again once the notice is on screen: a press made
+    while the notice edit was in flight never saw it (CodeRabbit, #51)."""
+    import datetime as _dt
+
+    await add_target(env.store, public=False)
+    view, confirm = await _preview(env)
+    await env.store.update_report_repo(GUILD, PROJECT, repo=LEGACY_REPO)
+    tokens_for(env, LEGACY_REPO)
+    stamps = []
+    first = _press(created_at=_dt.datetime.now(_dt.timezone.utc) - _dt.timedelta(seconds=5))
+
+    async def slow_edit(**_kwargs):
+        # A press lands while the edit is on its way to Discord.
+        stamps.append(_dt.datetime.now(_dt.timezone.utc))
+
+    first.edit_original_response = AsyncMock(side_effect=slow_edit)
+    await confirm.callback(first)
+    (mid_edit,) = stamps
+    assert view.reasked_at >= mid_edit
+
+    during = _press(created_at=mid_edit)
+    await confirm.callback(during)
+    assert "changed after you pressed Confirm" in during.response.send_message.await_args.args[0]
+    assert env.issue_calls == [] and await report_rows(env.store) == []
+
+
+async def test_failed_notice_edit_asks_again_on_the_next_press(env):
+    """The new destination is taken only once the notice is shown: when that
+    edit fails, the next press asks again instead of filing (cl-pr-reviewer)."""
+    await add_target(env.store, public=False)
+    view, confirm = await _preview(env)
+    before = view.destination
+    await env.store.update_report_repo(GUILD, PROJECT, repo=LEGACY_REPO)
+    tokens_for(env, LEGACY_REPO)
+    first = _press()
+    first.edit_original_response = AsyncMock(side_effect=[RuntimeError("edit"), None])
+    await confirm.callback(first)
+    assert view.destination == before and not view.busy
+    assert "Couldn't check" in first.followup.send.await_args.args[0]
+
+    import datetime as _dt
+    second = _press(created_at=_dt.datetime.now(_dt.timezone.utc) + _dt.timedelta(seconds=1))
+    await confirm.callback(second)
+    assert env.issue_calls == [] and await report_rows(env.store) == []
+    second.edit_original_response.assert_awaited()  # the notice, this time
+    assert view.destination != before
+
+
+async def test_cancel_refuses_a_later_confirm(env):
+    """Cancel claims the preview, so a Confirm handled after it files nothing."""
+    await add_target(env.store, public=False)
+    view, confirm = await _preview(env)
+    cancel = next(item for item in view.children if getattr(item, "label", None) == "Cancel")
+    await cancel.callback(_press())
+    late = _press()
+    await confirm.callback(late)
+    assert "was cancelled" in late.response.send_message.await_args.args[0]
+    assert env.issue_calls == [] and await report_rows(env.store) == []
+    again = _press()
+    await cancel.callback(again)
+    assert "was cancelled" in again.response.send_message.await_args.args[0]
+
+
+async def test_presses_while_a_confirm_is_handled_are_refused(env):
+    """A real Confirm is held mid-way (its target read stalls); a second
+    Confirm and a Cancel arriving meanwhile are refused, and the first files."""
+    import asyncio
+
+    await add_target(env.store, public=False)
+    view, confirm = await _preview(env)
+    cancel = next(item for item in view.children if getattr(item, "label", None) == "Cancel")
+    gate = asyncio.Event()
+    real_target = env.bot._report_target
+
+    async def slow_target(*a, **k):
+        await gate.wait()
+        return await real_target(*a, **k)
+
+    env.monkeypatch.setattr(env.bot, "_report_target", slow_target)
+    first = _press()
+    task = asyncio.create_task(confirm.callback(first))
+    await asyncio.sleep(0)
+    assert view.busy
+
+    second, cancelling = _press(), _press()
+    await confirm.callback(second)
+    await cancel.callback(cancelling)
+    for refused in (second, cancelling):
+        refused.response.send_message.assert_awaited_once()
+        assert "already being filed" in refused.response.send_message.await_args.args[0]
+
+    gate.set()
+    await task
+    assert posted_repos(env) == [PRIVATE_REPO]
+
+
+async def test_failed_acknowledgement_releases_the_guard(env):
+    await add_target(env.store, public=False)
+    view, confirm = await _preview(env)
+    press = _press()
+    press.response.edit_message = AsyncMock(side_effect=RuntimeError("discord down"))
+    with pytest.raises(RuntimeError):
+        await confirm.callback(press)
+    assert not view.busy
+
+
+async def test_view_timer_stops_before_the_consent_wait(env):
+    """#44: once Confirm is accepted the 120 s view timer is stopped, so it
+    cannot fire during the (up to 5 minute) consent prompt."""
+    await add_target(env.store, public=True)
+    env.bot.decision_model = FakeModel()
+    view, confirm = await _preview(env)
+    seen: list[bool] = []
+    real_ask = env.bot._ask_report_consent
+
+    async def ask(*a, **k):
+        seen.append(view.is_finished())
+        return await real_ask(*a, **k)
+
+    env.monkeypatch.setattr(env.bot, "_ask_report_consent", ask)
+    press = make_interaction(consent="private")
+    press.response.edit_message = AsyncMock()
+    await confirm.callback(press)
+    assert seen == [True]
+
+
 # --- #26: a draft from a turn that outlived /llm reset ---
 
 async def test_late_report_dialog_leaves_a_replacement_session_alone(env):
@@ -1944,3 +2247,19 @@ async def test_report_dialog_still_clears_its_own_session(env):
     await cancel.callback(make_interaction())
     assert own.history == []
     own.end_report.assert_called_once()
+
+
+@pytest.mark.parametrize("name", ["Alice Full", "alice_the_reporter", "ALICE_THE_REPORTER"])
+async def test_chat_draft_naming_the_reporter_stays_private(env, name):
+    """An AI draft can carry the chat turn's "[Name]: " prefix into its
+    details; a report that names its reporter is never posted publicly
+    (cl-pr-reviewer, #51)."""
+    await add_target(env.store, public=True)
+    model = FakeModel()
+    env.bot.decision_model = model
+    interaction = await chat_confirmed(env, details=f"{name} reports that export fails on save.")
+
+    assert model.calls == []
+    assert consent_messages(interaction) == []
+    rows = await report_rows(env.store)
+    assert [r[2:] for r in rows] == [("private", "reporter_name")]
