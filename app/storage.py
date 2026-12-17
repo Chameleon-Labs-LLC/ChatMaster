@@ -3810,7 +3810,7 @@ class Storage:
     async def get_llm_messages_for_channel(
         self, scope_id: int, channel_id: int, limit: int = 20, before_timestamp: str | None = None,
         exclude_report_context: bool = True, conversation_id: str | None = None,
-        exclude_id: int | None = None,
+        exclude_id: int | None = None, route_id: str | None = None,
     ) -> list[tuple[str, str, str]]:
         """Fetch recent messages for a specific channel (for 'remember' context).
 
@@ -3823,6 +3823,11 @@ class Storage:
             conversation_id: Optional conversation ID to filter by
             exclude_id: Optional llm_messages row id to leave out (the current
                 message, which the caller already appends itself)
+            route_id: Optional conversation route (``ConversationKey.to_db_string()``):
+                only rows of that route, from any of its sessions
+                (``<route>`` or ``<route>#<instance>``). A channel lane's route
+                names its user, so one user never reads another's lane (#55).
+                Rows with no conversation ID are left out.
 
         Returns:
             List of (created_at, role, content) tuples, ordered by created_at DESC
@@ -3832,10 +3837,16 @@ class Storage:
             report_filter = " AND (is_report_context IS NULL OR is_report_context = 0)" if exclude_report_context else ""
             conv_filter = " AND conversation_id = ?" if conversation_id else ""
             id_filter = " AND id != ?" if exclude_id is not None else ""
+            route_filter = (
+                " AND (conversation_id = ? OR substr(conversation_id, 1, ?) = ?)"
+                if route_id else ""
+            )
 
             params = [str(scope_id), str(channel_id)]
             if conversation_id:
                 params.append(conversation_id)
+            if route_id:
+                params.extend([route_id, len(route_id) + 1, f"{route_id}#"])
             if exclude_id is not None:
                 params.append(int(exclude_id))
             if before_timestamp:
@@ -3845,7 +3856,7 @@ class Storage:
             sql = f"""
                 SELECT created_at, role, content
                 FROM llm_messages
-                WHERE scope_id = ? AND channel_id = ?{report_filter}{conv_filter}{id_filter}
+                WHERE scope_id = ? AND channel_id = ?{report_filter}{conv_filter}{route_filter}{id_filter}
                 { "AND created_at < ?" if before_timestamp else "" }
                 ORDER BY created_at DESC
                 LIMIT ?

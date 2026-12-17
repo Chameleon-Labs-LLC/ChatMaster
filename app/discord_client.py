@@ -24748,6 +24748,12 @@ class BBSBot(commands.Bot):
                             # Fetch historical messages from database
                             history_rows = await self.storage.get_llm_messages_for_channel(
                                 scope_id, message.channel.id, limit=fetch_count, before_timestamp=oldest_ts,
+                                # Only this conversation's route, over all its
+                                # sessions: in a channel lane that is the
+                                # requester's own talk with the bot, never
+                                # another user's (#55). A thread's route is
+                                # shared by its members, as before.
+                                route_id=route_id,
                                 # The current message is already stored and already in messages_to_send
                                 exclude_id=stored_user_msg_id,
                             )
