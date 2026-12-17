@@ -654,6 +654,21 @@ def _report_author_name(message) -> str | None:
     return getattr(author, "display_name", None) or author.name
 
 
+def _report_image_args(s: "_Session", message, content: str) -> dict:
+    """_execute_report_creation's image arguments for a chat report: the
+    staged images that belong on it (_Session.report_images, judged by the
+    reporter's own words in this report), and whether the request's own
+    images count (not when the reporter said to leave images out)."""
+    from app.attachment_memory import report_excludes_attachment
+
+    text = report_user_text(
+        s.history, s.report_start_turn, content, s.in_report, _report_author_name(message))
+    return {
+        "session_attachments": s.report_images(message.author.id, text),
+        "message_attachments": not report_excludes_attachment(text),
+    }
+
+
 def report_user_text(
     history: List[dict],
     start_turn: dict | None,
@@ -833,6 +848,15 @@ class _Session:
             self.report_attachments = self.report_attachments[-REPORT_ATTACHMENTS_MAX:]
             self._prune_offered()
 
+    def clear_report_offers(self, author_id: int | None) -> None:
+        """Forget which of this author's images were offered for a report:
+        the report they were offered for was abandoned or replaced."""
+        ids = {
+            getattr(a, "id", None) for _, who, a in self.report_attachments
+            if author_id is None or who == author_id
+        }
+        self.report_offered -= ids
+
     def _prune_offered(self) -> None:
         kept = {getattr(a, "id", None) for _, _, a in self.report_attachments}
         self.report_offered &= kept
@@ -844,8 +868,11 @@ class _Session:
         screenshot above"), every one staged in the window. An earlier,
         unrelated screenshot is left off. Outside report mode the report
         begins now; the request's own images come with the message."""
-        from app.attachment_memory import report_references_attachment
+        from app.attachment_memory import report_excludes_attachment, report_references_attachment
 
+        if report_excludes_attachment(report_text):
+            # "don't include the screenshot": none, whatever else applies.
+            return []
         now = time.time() if now is None else now
         started = (
             self.report_started_at
@@ -3978,8 +4005,12 @@ class BBSBot(commands.Bot):
         session_attachments: list | None = None,
         origin_session: "_Session | None" = None,
         shared_context: bool = True,
+        message_attachments: bool = True,
     ) -> str:
         """Execute a report creation request with user confirmation.
+
+        message_attachments=False leaves out the images on ``message`` too
+        (the reporter said not to include images).
 
         Args:
             report_request: ReportCreationRequest with project, category, title, details
@@ -4048,7 +4079,7 @@ class BBSBot(commands.Bot):
         # Extract valid image attachments from the message
         valid_attachments: list[discord.Attachment] = []
         candidate_attachments = list(session_attachments or [])
-        if message and getattr(message, "attachments", None):
+        if message_attachments and message and getattr(message, "attachments", None):
             candidate_attachments.extend(message.attachments)
         seen_attachment_ids: set = set()
         for att in candidate_attachments:
@@ -4212,6 +4243,7 @@ class BBSBot(commands.Bot):
                     if (session is not None and session is _origin_session
                             and session.report_start_turn is _origin_report_start):
                         session.in_report = False
+                        session.clear_report_offers(_user.id)
 
                 @discord.ui.button(label="Confirm", style=discord.ButtonStyle.green, emoji="✅")
                 async def confirm_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -24257,7 +24289,12 @@ class BBSBot(commands.Bot):
                             str(s.report_start_turn.get("content") or ""),
                         )
                     )
+                    replaces_active_report = s.in_report and not continues_active_report
                     s.in_report = True
+                    if replaces_active_report:
+                        # Images offered for the report this one replaces
+                        # do not carry over to it.
+                        s.clear_report_offers(message.author.id)
                     if not continues_active_report:
                         s.report_start_turn = current_history_turn
                         s.report_shared_context = False
@@ -24272,14 +24309,15 @@ class BBSBot(commands.Bot):
                 # file this?") after the screenshots were shared (issue #39).
                 # The confirmation preview lists them before anything is filed.
                 if getattr(message, "attachments", None):
-                    from app.attachment_memory import report_references_attachment
+                    from app.attachment_memory import report_offers_attachment
 
                     # Posted with an offer to file them ("can you file
                     # this?"): they go on the next report even if the report
-                    # starts on a later message.
+                    # starts on a later message. In report mode they belong
+                    # to the current report by time already.
                     s.add_report_attachments(
                         message.attachments, author_id=message.author.id,
-                        offered=report_references_attachment(content),
+                        offered=not s.in_report and report_offers_attachment(content),
                     )
 
                 # Persist user message and log
@@ -25139,9 +25177,7 @@ class BBSBot(commands.Bot):
                                         guild=message.guild,
                                         user=message.author,
                                         message=message,
-                                        session_attachments=s.report_images(message.author.id, report_user_text(
-                                            s.history, s.report_start_turn, content, s.in_report,
-                                            _report_author_name(message))),
+                                        **_report_image_args(s, message, content),
                                         origin_session=s,
                                         skip_confirmation=is_quick_report,
                                         potential_duplicates=potential_duplicates if potential_duplicates else None,
@@ -25363,9 +25399,7 @@ class BBSBot(commands.Bot):
                                             guild=message.guild,
                                             user=message.author,
                                             message=message,
-                                            session_attachments=s.report_images(message.author.id, report_user_text(
-                                            s.history, s.report_start_turn, content, s.in_report,
-                                            _report_author_name(message))),
+                                            **_report_image_args(s, message, content),
                                             origin_session=s,
                                             skip_confirmation=is_quick_report,
                                             potential_duplicates=potential_duplicates if potential_duplicates else None,
@@ -25546,9 +25580,7 @@ class BBSBot(commands.Bot):
                                             guild=message.guild,
                                             user=message.author,
                                             message=message,
-                                            session_attachments=s.report_images(message.author.id, report_user_text(
-                                            s.history, s.report_start_turn, content, s.in_report,
-                                            _report_author_name(message))),
+                                            **_report_image_args(s, message, content),
                                             origin_session=s,
                                             shared_context=not is_report_context or s.report_shared_context,
                                         )

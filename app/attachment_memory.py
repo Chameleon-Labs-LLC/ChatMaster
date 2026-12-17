@@ -94,13 +94,38 @@ REPORT_EXCLUSION_PATTERN = (
 )
 
 
+# A message that offers its own images for a report: a filing verb aimed at
+# them ("can you file this?", "report these"), or attaching them to a
+# report. Narrower than REPORT_REFERENCE_PATTERNS: "what does this
+# screenshot say?" refers to an image but asks for nothing to be filed.
+REPORT_OFFER_PATTERNS = [
+    r"\b(file|report|submit)\s+(this|that|it|these|those|them)\b",
+    r"\b(attach|include|add)\s+(this|that|it|these|those|them)\s+(to|in|on)\s+"
+    r"(the\s+|a\s+|my\s+)?(report|bug|issue|ticket)\b",
+]
+
+
+def report_excludes_attachment(content: str) -> bool:
+    """True when report text says to leave images out ("don't include the
+    screenshot", "without images"): then no image goes on the report."""
+    return bool(re.search(REPORT_EXCLUSION_PATTERN, (content or "").lower()))
+
+
 def report_references_attachment(content: str) -> bool:
     """True when report text refers back to images posted earlier, so the
     images staged before the report started belong on it."""
     text = (content or "").lower()
-    if not text or re.search(REPORT_EXCLUSION_PATTERN, text):
+    if not text or report_excludes_attachment(text):
         return False
     return any(re.search(p, text) for p in REPORT_REFERENCE_PATTERNS)
+
+
+def report_offers_attachment(content: str) -> bool:
+    """True when a message offers the images posted with it for a report."""
+    text = (content or "").lower()
+    if not text or report_excludes_attachment(text):
+        return False
+    return any(re.search(p, text) for p in REPORT_OFFER_PATTERNS)
 
 
 def message_references_attachment(content: str) -> bool:

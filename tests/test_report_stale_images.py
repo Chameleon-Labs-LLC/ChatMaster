@@ -7,7 +7,9 @@ from types import SimpleNamespace
 import pytest
 
 import app.discord_client as dc
-from app.attachment_memory import report_references_attachment
+from app.attachment_memory import (
+    report_excludes_attachment, report_offers_attachment, report_references_attachment,
+)
 
 ME, OTHER = 200, 201
 
@@ -89,7 +91,7 @@ def test_offered_image_survives_a_later_report_start():
     # start; the clarification that follows is. The screenshot stays.
     s = _session()
     s.add_report_attachments([_att(1)], author_id=ME, now=NOW - 60,
-                             offered=report_references_attachment("can you file this as a bug?"))
+                             offered=report_offers_attachment("can you file this as a bug?"))
     s.in_report, s.report_started_at = True, NOW - 30
     assert _ids(s.report_images(ME, "bug for CM: the Save button crashes", now=NOW)) == [1]
 
@@ -122,3 +124,57 @@ def test_end_report_still_drops_only_that_author():
     assert s.in_report is False
     assert _ids(s.staged_report_attachments(OTHER)) == [2]
     assert s.staged_report_attachments(ME) == []
+
+
+# ------------------------------------------------ council review, round 2
+
+
+@pytest.mark.parametrize("text, offered", [
+    ("can you file this as a bug?", True),
+    ("report these please", True),
+    ("attach this to the report", True),
+    ("What does this screenshot say?", False),   # a reference, not an offer
+    ("Can you explain this image?", False),
+    ("add this to my shopping list", False),
+    ("file this, but don't include the screenshot", False),
+])
+def test_offer_needs_a_filing_request(text, offered):
+    assert report_offers_attachment(text) is offered
+
+
+def test_image_discussed_in_chat_stays_off_a_later_report():
+    s = _session()
+    s.add_report_attachments([_att(1)], author_id=ME, now=NOW - 60,
+                             offered=report_offers_attachment("What does this screenshot say?"))
+    assert s.report_images(ME, UNRELATED, now=NOW) == []
+
+
+@pytest.mark.parametrize("text", [
+    "actually don't include the screenshot, file it",
+    "report a bug for CM without images: /ping is slow",
+])
+def test_exclusion_wins_over_every_rule(text):
+    s = _session(in_report=True, report_started_at=NOW - 30)
+    s.add_report_attachments([_att(1)], author_id=ME, now=NOW - 60, offered=True)
+    s.add_report_attachments([_att(2)], author_id=ME, now=NOW - 10)   # during it
+    assert report_excludes_attachment(text)
+    assert s.report_images(ME, text, now=NOW) == []
+
+
+def test_exclusion_also_leaves_out_the_requests_own_images():
+    s = _session()
+    message = SimpleNamespace(guild=None, author=SimpleNamespace(id=ME, name="me"))
+    args = dc._report_image_args(s, message, "file a bug without images: it crashes")
+    assert args == {"session_attachments": [], "message_attachments": False}
+    args = dc._report_image_args(s, message, "file a bug: it crashes")
+    assert args["message_attachments"] is True
+
+
+def test_clearing_offers_is_per_author():
+    s = _session()
+    s.add_report_attachments([_att(1)], author_id=ME, offered=True)
+    s.add_report_attachments([_att(2)], author_id=OTHER, offered=True)
+    s.clear_report_offers(ME)
+    assert s.report_offered == {2}
+    # The image stays staged; it just no longer rides along on its own.
+    assert _ids(s.staged_report_attachments(ME)) == [1]

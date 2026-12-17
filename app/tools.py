@@ -1397,9 +1397,6 @@ async def get_github_file_content(
                     # then applies to the lines returned.
                     file_size_kb = file_data.get("size", 0) / 1024
                     ranged = bool(line_start or line_end)
-                    if file_size_kb > max_file_size_kb and not ranged:
-                        raise ToolExecutionError(_whole_file_too_large(
-                            file_size_kb, max_file_size_kb))
                     ranged_max_kb = max(MAX_RANGED_FILE_KB, max_file_size_kb)
                     if file_size_kb > ranged_max_kb:
                         raise ToolExecutionError(
@@ -1407,6 +1404,9 @@ async def get_github_file_content(
                             f"{ranged_max_kb}KB cannot be read, even in parts; use "
                             "search_codebase to find what you need in it."
                         )
+                    if file_size_kb > max_file_size_kb and not ranged:
+                        raise ToolExecutionError(_whole_file_too_large(
+                            file_size_kb, max_file_size_kb))
 
                     # Decode base64 content
                     content = file_data.get("content", "")

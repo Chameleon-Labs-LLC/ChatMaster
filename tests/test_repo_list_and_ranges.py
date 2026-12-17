@@ -133,3 +133,14 @@ async def test_small_file_reads_as_before(real_cache, monkeypatch):  # noqa: F81
     _patch_session(monkeypatch, {CONTENTS: _Resp(200, _file_body("a\nb\n"))})
     out = await tools_mod.get_github_file_content(f"{OWNER}/{NAME}", "big.py")
     assert out == "    1→a\n    2→b"
+
+
+async def test_whole_read_of_a_file_over_the_inline_limit_is_not_sent_to_parts(
+        real_cache, monkeypatch):  # noqa: F811
+    _authorize_as(monkeypatch, _row(meta={"id": 5}))
+    body = {"type": "file", "size": 2 * 1024 * 1024, "sha": "s", "content": ""}
+    _patch_session(monkeypatch, {CONTENTS: _Resp(200, body)})
+    with pytest.raises(ToolExecutionError) as err:
+        await tools_mod.get_github_file_content(f"{OWNER}/{NAME}", "big.py")
+    assert "cannot be read, even in parts" in str(err.value)
+    assert "Read it in parts" not in str(err.value)
