@@ -266,15 +266,21 @@ def _clear_readonly_tree(path: Path) -> bool:
     """On Windows, clear the read-only attribute on every file and directory
     under path (git marks its pack and object files read-only, and Windows
     refuses to delete those: WinError 5). Links are skipped, so nothing
-    outside the tree is touched. Returns True if any attribute was changed."""
-    import os
+    outside the tree is touched. Returns True if any attribute was changed.
+    The clone root itself is left as it is: git never marks it read-only."""
     import stat
     if os.name != "nt":
         return False
 
     def is_link(p: str) -> bool:
-        isjunction = getattr(os.path, "isjunction", None)
-        return os.path.islink(p) or bool(isjunction and isjunction(p))
+        # Symlinks and junctions are both reparse points. Checking the
+        # attribute works on every Python version (os.path.isjunction is
+        # 3.12+). If the entry can't be read, treat it as a link and skip it.
+        try:
+            attrs = os.lstat(p).st_file_attributes
+        except (OSError, AttributeError):
+            return True
+        return os.path.islink(p) or bool(attrs & stat.FILE_ATTRIBUTE_REPARSE_POINT)
 
     changed = False
     for root, dirs, files in os.walk(path, followlinks=False):
