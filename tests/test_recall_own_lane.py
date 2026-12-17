@@ -6,8 +6,13 @@ session adds ``#<instance>``. ``Storage.get_llm_messages_for_channel`` with
 user's rows in the same channel.
 """
 
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import discord
 import pytest
 
+from app.discord_client import BBSBot
 from app.storage import Storage
 
 SCOPE, CHANNEL = 1, 123
@@ -54,6 +59,21 @@ async def test_recall_leaves_out_rows_with_no_conversation(store):
     assert await _recall(store, MINE) == {"mine"}
 
 
+async def test_route_with_exclude_id_and_timestamp(store):
+    """The exact parameters the recall call passes: route, the current row
+    left out, and a timestamp bound (parameter order is positional SQL)."""
+    await _log(store, "mine", f"{MINE}#aaa")
+    await _log(store, "theirs", f"{OTHER}#ccc", user_id=4)
+    current = await store.log_llm_message(
+        None, 3, SCOPE, CHANNEL, "user", "now", conversation_id=f"{MINE}#bbb",
+    )
+    rows = await store.get_llm_messages_for_channel(
+        SCOPE, CHANNEL, limit=50, route_id=MINE, exclude_id=current,
+        before_timestamp="9999-12-31 00:00:00",
+    )
+    assert {content for _ts, _role, content in rows} == {"mine"}
+
+
 async def test_no_route_keeps_the_old_channel_wide_read(store):
     await _log(store, "mine", f"{MINE}#aaa")
     await _log(store, "theirs", f"{OTHER}#ccc", user_id=4)
@@ -61,13 +81,6 @@ async def test_no_route_keeps_the_old_channel_wide_read(store):
 
 
 # --- the live-history fallback on a fresh session (council, #55) ------------
-
-from types import SimpleNamespace  # noqa: E402
-from unittest.mock import AsyncMock  # noqa: E402
-
-import discord  # noqa: E402
-
-from app.discord_client import BBSBot  # noqa: E402
 
 BOT, ME, THEM = 999, 3, 4
 
