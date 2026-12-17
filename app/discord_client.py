@@ -4013,7 +4013,12 @@ class BBSBot(commands.Bot):
                     # Disable buttons immediately
                     for item in self.children:
                         item.disabled = True  # type: ignore
-                    await interaction.response.edit_message(view=self)
+                    try:
+                        await interaction.response.edit_message(view=self)
+                    except BaseException:
+                        # Nothing was done: let the next press through.
+                        self.busy = False
+                        raise
 
                     # Issue #18: the target is read fresh at Confirm, which is
                     # deliberate, so an admin may have moved the project to
@@ -4033,8 +4038,10 @@ class BBSBot(commands.Bot):
                             self.destination_unread = False
                             if current is not None and current != self.destination:
                                 self.destination = current
+                                # Any press made before now never saw the
+                                # notice. ``busy`` stays set until the notice
+                                # is on screen, so none slips through meanwhile.
                                 self.reasked_at = discord.utils.utcnow()
-                                self.busy = False
                                 for item in self.children:
                                     item.disabled = False  # type: ignore
                                 notice = discord.Embed(
@@ -4050,6 +4057,7 @@ class BBSBot(commands.Bot):
                                 await interaction.edit_original_response(
                                     embeds=[embed, notice], view=self,
                                 )
+                                self.busy = False
                                 log.info(
                                     "Chat report for %s by %s: destination changed before Confirm; asked again",
                                     _repo_name, _user.id,
@@ -4282,6 +4290,12 @@ class BBSBot(commands.Bot):
 
                 @discord.ui.button(label="Cancel", style=discord.ButtonStyle.red, emoji="❌")
                 async def cancel_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+                    if self.busy:
+                        # A Confirm is being handled: it decides the outcome.
+                        await interaction.response.send_message(
+                            "ℹ️ This report is already being filed.", ephemeral=True,
+                        )
+                        return
                     # Send ephemeral cancel message and delete the confirmation
                     await interaction.response.send_message("❌ Report cancelled.", ephemeral=True)
                     if self.message:

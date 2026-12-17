@@ -1972,13 +1972,65 @@ async def test_press_made_before_the_reask_is_refused(env):
     assert posted_repos(env) == [LEGACY_REPO]
 
 
-async def test_second_press_while_busy_is_refused(env):
+async def test_presses_while_a_confirm_is_handled_are_refused(env):
+    """A real Confirm is held mid-way (its target read stalls); a second
+    Confirm and a Cancel arriving meanwhile are refused, and the first files."""
+    import asyncio
+
     await add_target(env.store, public=False)
     view, confirm = await _preview(env)
-    view.busy = True
+    cancel = next(item for item in view.children if getattr(item, "label", None) == "Cancel")
+    gate = asyncio.Event()
+    real_target = env.bot._report_target
+
+    async def slow_target(*a, **k):
+        await gate.wait()
+        return await real_target(*a, **k)
+
+    env.monkeypatch.setattr(env.bot, "_report_target", slow_target)
+    first = _press()
+    task = asyncio.create_task(confirm.callback(first))
+    await asyncio.sleep(0)
+    assert view.busy
+
+    second, cancelling = _press(), _press()
+    await confirm.callback(second)
+    await cancel.callback(cancelling)
+    for refused in (second, cancelling):
+        refused.response.send_message.assert_awaited_once()
+        assert "already being filed" in refused.response.send_message.await_args.args[0]
+
+    gate.set()
+    await task
+    assert posted_repos(env) == [PRIVATE_REPO]
+
+
+async def test_failed_acknowledgement_releases_the_guard(env):
+    await add_target(env.store, public=False)
+    view, confirm = await _preview(env)
     press = _press()
+    press.response.edit_message = AsyncMock(side_effect=RuntimeError("discord down"))
+    with pytest.raises(RuntimeError):
+        await confirm.callback(press)
+    assert not view.busy
+
+
+async def test_view_timer_stops_before_the_consent_wait(env):
+    """#44: once Confirm is accepted the 120 s view timer is stopped, so it
+    cannot fire during the (up to 5 minute) consent prompt."""
+    await add_target(env.store, public=True)
+    env.bot.decision_model = FakeModel()
+    view, confirm = await _preview(env)
+    seen: list[bool] = []
+    real_ask = env.bot._ask_report_consent
+
+    async def ask(*a, **k):
+        seen.append(view.is_finished())
+        return await real_ask(*a, **k)
+
+    env.monkeypatch.setattr(env.bot, "_ask_report_consent", ask)
+    press = make_interaction(consent="private")
+    press.response.edit_message = AsyncMock()
     await confirm.callback(press)
-    press.response.send_message.assert_awaited_once()
-    assert "already being filed" in press.response.send_message.await_args.args[0]
-    assert env.issue_calls == []
+    assert seen == [True]
 
