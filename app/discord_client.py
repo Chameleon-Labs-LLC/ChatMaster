@@ -654,6 +654,28 @@ def _report_author_name(message) -> str | None:
     return getattr(author, "display_name", None) or author.name
 
 
+def _report_image_args(s: "_Session", message, content: str) -> dict:
+    """_execute_report_creation's image arguments for a chat report: the
+    staged images that belong on it (_Session.report_images, judged by the
+    reporter's own words in this report), and whether the request's own
+    images count (not when the reporter said to leave images out)."""
+    from app.attachment_memory import report_excludes_attachment
+
+    text = report_user_text(
+        s.history, s.report_start_turn, content, s.in_report, _report_author_name(message))
+    # History keeps a shortened copy of each message: judge the full
+    # current message too, so a late "without images" still counts.
+    if content and content not in text:
+        text = f"{text}\n\n{content}"
+    excluded = (
+        message.author.id in s.report_excluded or report_excludes_attachment(text)
+    )
+    return {
+        "session_attachments": [] if excluded else s.report_images(message.author.id, text),
+        "message_attachments": not excluded,
+    }
+
+
 def report_user_text(
     history: List[dict],
     start_turn: dict | None,
@@ -720,6 +742,40 @@ REPORT_ATTACHMENTS_MAX = 10  # max images staged per chat session for reports
 REPORT_ATTACHMENT_WINDOW_SECONDS = 30 * 60  # staged images older than this are left out
 
 
+# /repo list: one line per repository, in pages that fit an embed
+# description (4096 characters), at most REPO_LIST_MAX_PAGES messages.
+REPO_LIST_PAGE_CHARS = 3900
+REPO_LIST_MAX_PAGES = 10
+
+
+def repo_list_pages(repos: list) -> list[str]:
+    """The /repo list text for ``repos``: a count, then one line per
+    repository, split into pages (ops issue 160: only 10 were shown)."""
+    count = len(repos)
+    header = f"Found {count} indexed {'repository' if count == 1 else 'repositories'}"
+    pages: list[str] = []
+    current = header + "\n"
+    shown = 0
+    for repo in repos:
+        line = (
+            f"`{repo.get('repo_owner')}/{repo.get('repo_name')}` · "
+            f"{repo.get('indexing_mode')} · {repo.get('file_count') or 0} files, "
+            f"{repo.get('symbol_count') or 0} symbols · indexed "
+            f"{str(repo.get('indexed_at') or '')[:10] or 'unknown'}"
+        )
+        if len(current) + len(line) + 1 > REPO_LIST_PAGE_CHARS:
+            if len(pages) + 1 == REPO_LIST_MAX_PAGES:
+                break
+            pages.append(current.rstrip())
+            current = ""
+        current += line + "\n"
+        shown += 1
+    if shown < count:
+        current += f"… and {count - shown} more, not shown"
+    pages.append(current.rstrip())
+    return pages
+
+
 def _is_reportable_image(att) -> bool:
     """Whether a Discord attachment can go on a report (supported image,
     within the size limit). Uses the attachment's MIME type, falling back to
@@ -759,6 +815,16 @@ class _Session:
     # Keyed by author so a shared thread never puts one member's images on
     # another member's report.
     report_attachments: List[Tuple[float, Optional[int], Any]] = field(default_factory=list)
+    # Ids of staged images posted with text that offers them for a report
+    # ("can you file this?"): they go on the poster's next report.
+    report_offered: set = field(default_factory=set)
+    # When the current report conversation began (time.time()); images
+    # staged since then belong to it.
+    report_started_at: float | None = None
+    # Authors who said to leave images out of their current report ("don't
+    # include the screenshot"), by user id: kept until the report ends, so
+    # the choice holds after the message leaves the bounded history.
+    report_excluded: set = field(default_factory=set)
     instance_id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])  # Unique per session instance
     started_at: float = field(default_factory=time.time)  # Wall-clock session start
     last_active_at: float = field(default_factory=time.time)  # Wall-clock last activity
@@ -772,7 +838,8 @@ class _Session:
         """
         return f"{route_id}#{self.instance_id}"
 
-    def add_report_attachments(self, attachments, author_id: int | None = None, now: float | None = None) -> None:
+    def add_report_attachments(self, attachments, author_id: int | None = None, now: float | None = None,
+                               offered: bool = False) -> None:
         """Stage reportable images from a message, skipping files that can't
         go on a report and any attachment already held (same Discord id).
         Keeps the newest REPORT_ATTACHMENTS_MAX."""
@@ -786,8 +853,61 @@ class _Session:
                 continue
             self.report_attachments.append((now, author_id, att))
             seen.add(att_id)
+            if offered and att_id is not None:
+                self.report_offered.add(att_id)
         if len(self.report_attachments) > REPORT_ATTACHMENTS_MAX:
             self.report_attachments = self.report_attachments[-REPORT_ATTACHMENTS_MAX:]
+            self._prune_offered()
+
+    def keep_report_images_for_retry(self, author_id: int | None) -> None:
+        """A report failed before it was filed and report mode ends: the
+        images posted for it stay eligible for the retry, as if offered,
+        while earlier unrelated images stay out."""
+        started = self.report_started_at
+        if started is None:
+            return
+        for ts, who, att in self.report_attachments:
+            att_id = getattr(att, "id", None)
+            if ts >= started and who == author_id and att_id is not None:
+                self.report_offered.add(att_id)
+
+    def clear_report_offers(self, author_id: int | None) -> None:
+        """Forget which of this author's images were offered for a report:
+        the report they were offered for was abandoned or replaced."""
+        ids = {
+            getattr(a, "id", None) for _, who, a in self.report_attachments
+            if author_id is None or who == author_id
+        }
+        self.report_offered -= ids
+
+    def _prune_offered(self) -> None:
+        kept = {getattr(a, "id", None) for _, _, a in self.report_attachments}
+        self.report_offered &= kept
+
+    def report_images(self, author_id: int | None, report_text: str, now: float | None = None) -> list:
+        """The staged images that belong on this author's report: those
+        posted since the report began, those posted with an offer to file
+        them, and, when the report text points back at images ("the
+        screenshot above"), every one staged in the window. An earlier,
+        unrelated screenshot is left off. Outside report mode the report
+        begins now; the request's own images come with the message."""
+        from app.attachment_memory import report_excludes_attachment, report_references_attachment
+
+        if author_id in self.report_excluded or report_excludes_attachment(report_text):
+            # "don't include the screenshot": none, whatever else applies.
+            return []
+        now = time.time() if now is None else now
+        started = (
+            self.report_started_at
+            if self.in_report and self.report_started_at is not None else now
+        )
+        refers = report_references_attachment(report_text)
+        cutoff = now - REPORT_ATTACHMENT_WINDOW_SECONDS
+        return [
+            att for ts, who, att in self.report_attachments
+            if ts >= cutoff and (author_id is None or who == author_id)
+            and (refers or ts >= started or getattr(att, "id", None) in self.report_offered)
+        ]
 
     def staged_report_attachments(self, author_id: int | None = None, now: float | None = None) -> list:
         """Images this author staged within the last
@@ -799,6 +919,17 @@ class _Session:
             if ts >= cutoff and (author_id is None or who == author_id)
         ]
 
+    def drop_report_attachments(self, author_id: int | None = None) -> None:
+        """Drop staged images: only author_id's when given, so a shared
+        thread keeps the other members' images for their own reports."""
+        if author_id is None:
+            self.report_attachments.clear()
+        else:
+            self.report_attachments = [
+                entry for entry in self.report_attachments if entry[1] != author_id
+            ]
+        self._prune_offered()
+
     def end_report(self, author_id: int | None = None) -> None:
         """Leave report mode and drop images staged for it.
 
@@ -806,12 +937,11 @@ class _Session:
         the other members' staged images for their own reports.
         """
         self.in_report = False
+        self.drop_report_attachments(author_id)
         if author_id is None:
-            self.report_attachments.clear()
+            self.report_excluded.clear()
         else:
-            self.report_attachments = [
-                entry for entry in self.report_attachments if entry[1] != author_id
-            ]
+            self.report_excluded.discard(author_id)
 
 @dataclass
 class ChatPersonality:
@@ -3442,6 +3572,9 @@ class BBSBot(commands.Bot):
         same failing report model (#115). Staged images are kept for a retry.
         """
         if s is not None and getattr(s, "in_report", False):
+            keep = getattr(s, "keep_report_images_for_retry", None)
+            if keep is not None:
+                keep(user_id)
             s.in_report = False
             # Retire the report marker too: a preview still on screen must
             # not later clear the ordinary chat that follows (its confirm and
@@ -3902,8 +4035,12 @@ class BBSBot(commands.Bot):
         session_attachments: list | None = None,
         origin_session: "_Session | None" = None,
         shared_context: bool = True,
+        message_attachments: bool = True,
     ) -> str:
         """Execute a report creation request with user confirmation.
+
+        message_attachments=False leaves out the images on ``message`` too
+        (the reporter said not to include images).
 
         Args:
             report_request: ReportCreationRequest with project, category, title, details
@@ -3972,7 +4109,7 @@ class BBSBot(commands.Bot):
         # Extract valid image attachments from the message
         valid_attachments: list[discord.Attachment] = []
         candidate_attachments = list(session_attachments or [])
-        if message and getattr(message, "attachments", None):
+        if message_attachments and message and getattr(message, "attachments", None):
             candidate_attachments.extend(message.attachments)
         seen_attachment_ids: set = set()
         for att in candidate_attachments:
@@ -4086,6 +4223,12 @@ class BBSBot(commands.Bot):
                     _preview_unread = True
                     log.exception("Could not read the report target for the preview of %s", _repo_name)
 
+            # How the re-ask notices name the buttons: with images listed,
+            # whichever Confirm the reporter chose (council review).
+            _confirm_names = (
+                "**Confirm** or **Confirm without images**" if _attachments else "**Confirm**"
+            )
+
             class _ReportConfirmView(discord.ui.View):
                 def __init__(self, author_id: int):
                     super().__init__(timeout=120)
@@ -4104,6 +4247,8 @@ class BBSBot(commands.Bot):
                     # made before that never saw the change and is refused.
                     self.reasked_at = None
                     self.cancelled = False
+                    if not _attachments:
+                        self.remove_item(self.confirm_no_images_btn)
 
                 async def interaction_check(self, interaction: discord.Interaction) -> bool:
                     if interaction.user.id != self.author_id:
@@ -4128,9 +4273,20 @@ class BBSBot(commands.Bot):
                     if (session is not None and session is _origin_session
                             and session.report_start_turn is _origin_report_start):
                         session.in_report = False
+                        session.clear_report_offers(_user.id)
 
                 @discord.ui.button(label="Confirm", style=discord.ButtonStyle.green, emoji="✅")
                 async def confirm_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+                    await self._confirm(interaction, _attachments)
+
+                # Files the report without the images listed on the preview,
+                # for images the reporter did not mean to include. Shown only
+                # when the preview lists any (see __init__).
+                @discord.ui.button(label="Confirm without images", style=discord.ButtonStyle.grey, emoji="🖼️")
+                async def confirm_no_images_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+                    await self._confirm(interaction, [])
+
+                async def _confirm(self, interaction: discord.Interaction, attachments: list):
                     pressed_at = getattr(interaction, "created_at", None)
                     if self.busy or (
                         self.reasked_at is not None and pressed_at is not None
@@ -4140,7 +4296,7 @@ class BBSBot(commands.Bot):
                             "ℹ️ This report was cancelled." if self.cancelled else
                             "ℹ️ This report is already being filed." if self.busy else
                             "ℹ️ Where this report goes changed after you pressed Confirm. "
-                            "Read the notice on the preview, then press **Confirm** again.",
+                            f"Read the notice on the preview, then press {_confirm_names} again.",
                             ephemeral=True,
                         )
                         return
@@ -4186,7 +4342,7 @@ class BBSBot(commands.Bot):
                                     description=(
                                         f"An admin changed where reports for **{_repo_name}** "
                                         "are filed while this preview was open, so nothing was "
-                                        "filed yet. Press **Confirm** again to file it to the "
+                                        f"filed yet. Press {_confirm_names} again to file it to the "
                                         "new destination, or **Cancel**."
                                     ),
                                     color=discord.Color.orange(),
@@ -4259,7 +4415,7 @@ class BBSBot(commands.Bot):
                             log.info(f"Cleared session history and ended report mode after confirmation for user {_user.id}")
 
                         # Store attachments in database
-                        for att in _attachments:
+                        for att in attachments:
                             try:
                                 await _self.storage.add_report_attachment(
                                     report_id=report_id,
@@ -4288,9 +4444,9 @@ class BBSBot(commands.Bot):
                             issue_details = f"**Reported by:** {_reporter_name} (`{_reporter_full}`)\n\n{_details}"
 
                             # Store attachments in S3 (Discord CDN URLs expire)
-                            if _attachments:
+                            if attachments:
                                 issue_details += "\n\n### Attachments\n"
-                                for att in _attachments:
+                                for att in attachments:
                                     s3_uri = None
                                     try:
                                         att_bytes = await att.read()
@@ -4342,7 +4498,7 @@ class BBSBot(commands.Bot):
                                     details=_details,
                                     category=_category,
                                     extra_labels=_extra_labels,
-                                    has_attachment=bool(_attachments),
+                                    has_attachment=bool(attachments),
                                     private_issue_kwargs=dict(
                                         title=_title,
                                         body=issue_details,
@@ -4380,12 +4536,12 @@ class BBSBot(commands.Bot):
                         )
                         if filing_note:
                             result += f"\n{filing_note}"
-                        if _attachments:
-                            result += f"\n📎 {len(_attachments)} attachment(s) included"
+                        if attachments:
+                            result += f"\n📎 {len(attachments)} attachment(s) included"
                         if chat_note:
                             result += f"\n{chat_note}"
 
-                        log.info(f"Report created via AI confirmation: #{report_id} for {_repo_name} by {_user} with {len(_attachments)} attachments")
+                        log.info(f"Report created via AI confirmation: #{report_id} for {_repo_name} by {_user} with {len(attachments)} attachments")
 
                         # The reporter's confirmation is always ephemeral; the
                         # channel gets a public note, with the link only for a
@@ -15008,25 +15164,21 @@ class BBSBot(commands.Bot):
                 )
                 return
 
-            embed = discord.Embed(
-                title="📚 Indexed Repositories",
-                description=f"Found {len(repos)} indexed repository/repositories",
-                color=discord.Color.blue()
-            )
-
-            for repo in repos[:10]:  # Limit to 10 for embed size
-                owner_repo = f"{repo['repo_owner']}/{repo['repo_name']}"
-                value = (
-                    f"**Mode:** {repo['indexing_mode']}\n"
-                    f"**Files:** {repo['file_count']} | **Symbols:** {repo['symbol_count']}\n"
-                    f"**Indexed:** {repo['indexed_at'][:10]}"
+            # Every repository, one line each (ops issue 160: only the 10
+            # newest were shown). Pages are sent as follow-up messages.
+            pages = repo_list_pages(repos)
+            for number, page in enumerate(pages, start=1):
+                embed = discord.Embed(
+                    title="📚 Indexed Repositories",
+                    description=page,
+                    color=discord.Color.blue(),
                 )
-                embed.add_field(name=owner_repo, value=value, inline=False)
-
-            if len(repos) > 10:
-                embed.set_footer(text=f"Showing 10 of {len(repos)} repositories")
-
-            await interaction.response.send_message(embed=embed)
+                if len(pages) > 1:
+                    embed.set_footer(text=f"Page {number} of {len(pages)}")
+                if number == 1:
+                    await interaction.response.send_message(embed=embed)
+                else:
+                    await interaction.followup.send(embed=embed)
 
         # Help entry moved to consolidated repo group help below
 
@@ -24167,19 +24319,44 @@ class BBSBot(commands.Bot):
                             str(s.report_start_turn.get("content") or ""),
                         )
                     )
+                    replaces_active_report = s.in_report and not continues_active_report
                     s.in_report = True
+                    if replaces_active_report:
+                        # Images offered for the report this one replaces
+                        # do not carry over to it.
+                        s.clear_report_offers(message.author.id)
                     if not continues_active_report:
                         s.report_start_turn = current_history_turn
                         s.report_shared_context = False
+                        # Images staged from now on belong to this report;
+                        # earlier ones only as report_images() decides.
+                        s.report_started_at = time.time()
+                        s.report_excluded.discard(message.author.id)
                 # If session is already in report mode, flag all messages as report context
                 if s.in_report:
                     is_report_context = True
+                    from app.attachment_memory import report_excludes_attachment
+
+                    # "Don't include the screenshot" holds for the rest of
+                    # this report, judged on the full message (history keeps
+                    # a shortened copy) and kept by user id.
+                    if report_excludes_attachment(content):
+                        s.report_excluded.add(message.author.id)
                 # Stage images from every turn, not only once report mode is
                 # detected: a conversation can turn into a report ("can you
                 # file this?") after the screenshots were shared (issue #39).
                 # The confirmation preview lists them before anything is filed.
                 if getattr(message, "attachments", None):
-                    s.add_report_attachments(message.attachments, author_id=message.author.id)
+                    from app.attachment_memory import report_offers_attachment
+
+                    # Posted with an offer to file them ("can you file
+                    # this?"): they go on the next report even if the report
+                    # starts on a later message. In report mode they belong
+                    # to the current report by time already.
+                    s.add_report_attachments(
+                        message.attachments, author_id=message.author.id,
+                        offered=not s.in_report and report_offers_attachment(content),
+                    )
 
                 # Persist user message and log
                 # Skip storage for excluded channels to keep content private
@@ -25038,7 +25215,7 @@ class BBSBot(commands.Bot):
                                         guild=message.guild,
                                         user=message.author,
                                         message=message,
-                                        session_attachments=s.staged_report_attachments(message.author.id),
+                                        **_report_image_args(s, message, content),
                                         origin_session=s,
                                         skip_confirmation=is_quick_report,
                                         potential_duplicates=potential_duplicates if potential_duplicates else None,
@@ -25062,6 +25239,7 @@ class BBSBot(commands.Bot):
                                         reply = ""
                                 except Exception as e:
                                     log.error(f"Report creation failed: {e}", exc_info=True)
+                                    s.keep_report_images_for_retry(message.author.id)
                                     s.in_report = False  # keep staged images for a retry
                                     error_msg = f"Failed to create report: {e}"
                                     if reply:
@@ -25260,7 +25438,7 @@ class BBSBot(commands.Bot):
                                             guild=message.guild,
                                             user=message.author,
                                             message=message,
-                                            session_attachments=s.staged_report_attachments(message.author.id),
+                                            **_report_image_args(s, message, content),
                                             origin_session=s,
                                             skip_confirmation=is_quick_report,
                                             potential_duplicates=potential_duplicates if potential_duplicates else None,
@@ -25285,6 +25463,7 @@ class BBSBot(commands.Bot):
                                             reply = ""
                                     except Exception as e:
                                         log.error(f"Report creation failed: {e}", exc_info=True)
+                                        s.keep_report_images_for_retry(message.author.id)
                                         s.in_report = False  # keep staged images for a retry
                                         error_msg = f"Failed to create report: {e}"
                                         if reply:
@@ -25441,7 +25620,7 @@ class BBSBot(commands.Bot):
                                             guild=message.guild,
                                             user=message.author,
                                             message=message,
-                                            session_attachments=s.staged_report_attachments(message.author.id),
+                                            **_report_image_args(s, message, content),
                                             origin_session=s,
                                             shared_context=not is_report_context or s.report_shared_context,
                                         )
@@ -25465,6 +25644,7 @@ class BBSBot(commands.Bot):
                                         log.info(f"Successfully executed fallback create_report tool")
                                     except Exception as tool_error:
                                         log.error(f"Failed to execute create_report tool (fallback): {tool_error}", exc_info=True)
+                                        s.keep_report_images_for_retry(message.author.id)
                                         s.in_report = False  # keep staged images for a retry
                                         reply = reply.replace(json_str, f"[Error creating report: {tool_error}]").strip()
                             except json_module.JSONDecodeError:

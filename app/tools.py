@@ -60,7 +60,7 @@ def configure_command_scope(scope: Optional[str], guild_id: Any) -> None:
 # exactly). `/repo remove` in a server never reaches the global row, so the
 # advice does not name it (#132 review 7568471620, runbook rb-0118).
 _SERVER_COPY_NOTE = (
-    "(it is indexed for every server; this gives that server its own index, "
+    "(it is a global index, shared by every server; this gives that server its own index, "
     "which it then uses instead of the shared one, so ask again in that server: "
     "a direct message still reads the shared one)"
 )
@@ -304,6 +304,44 @@ def _shared_cache_ok(repo_info: Dict[str, Any]) -> bool:
     return not _repo_is_restricted(repo_info) and _recorded_github_id(repo_info) is not None
 
 
+# The largest file a line-range read may come from: GitHub's contents API
+# returns a file's content inline only up to 1 MB. The per-read limit
+# (MAX_FILE_SIZE_KB) still applies to the lines returned (ops issue 160).
+MAX_RANGED_FILE_KB = 1024
+
+
+def _whole_file_too_large(size_kb: float, max_kb: int) -> str:
+    return (
+        f"File too large to read whole: {size_kb:.1f}KB (max {max_kb}KB per read). "
+        "Read it in parts with line_start and line_end."
+    )
+
+
+def _check_read_size(text: str, max_kb: int, *, ranged: bool) -> None:
+    """Refuse a read whose text is over the per-read limit."""
+    size_kb = len(text.encode("utf-8")) / 1024
+    if size_kb <= max_kb:
+        return
+    if ranged:
+        raise ToolExecutionError(
+            f"Those lines are {size_kb:.1f}KB (max {max_kb}KB per read). "
+            "Ask for fewer lines."
+        )
+    raise ToolExecutionError(_whole_file_too_large(size_kb, max_kb))
+
+
+def _numbered_file_slice(text: str, line_start: Optional[int], line_end: Optional[int],
+                         max_kb: int) -> str:
+    """Lines line_start..line_end of ``text``, numbered, within the
+    per-read limit."""
+    lines = _split_lines(text)
+    start_idx = (line_start - 1) if line_start else 0
+    end_idx = line_end if line_end else len(lines)
+    part = lines[start_idx:end_idx]
+    _check_read_size("\n".join(part), max_kb, ranged=True)
+    return "\n".join(f"{i + start_idx + 1:5d}→{line}" for i, line in enumerate(part))
+
+
 def _split_lines(text: str) -> List[str]:
     """``text`` split at LF only, a CRLF counting as one break, as the
     local search counts lines (form feeds and other separators that
@@ -363,8 +401,8 @@ def _rebuild_scope(repo_info: Dict[str, Any]) -> Tuple[str, str]:
             return "a moderator", f"in the server where the bot's commands are available {_SERVER_COPY_NOTE}"
         return (
             "a bot administrator",
-            "in a direct message with the bot (it is indexed for every server; the "
-            "same command in a server reaches only that server's copy)",
+            "in a direct message with the bot (it is a global index, shared by every "
+            "server; the same command in a server reaches only that server's copy)",
         )
     return "a moderator", "in the server that indexed it"
 
@@ -1294,13 +1332,10 @@ async def get_github_file_content(
         cached_content = _filter_repo_content(cached_content, repo_info)
         # Apply line range if specified
         if line_start or line_end:
-            lines = _split_lines(cached_content)
-            start_idx = (line_start - 1) if line_start else 0
-            end_idx = line_end if line_end else len(lines)
-            lines = lines[start_idx:end_idx]
-            # Add line numbers
-            numbered_lines = [f"{i + start_idx + 1:5d}→{line}" for i, line in enumerate(lines)]
-            return "\n".join(numbered_lines)
+            return _numbered_file_slice(cached_content, line_start, line_end, max_file_size_kb)
+        # A whole-file read keeps the per-read limit: a file fetched for a
+        # line range may be larger than it.
+        _check_read_size(cached_content, max_file_size_kb, ranged=False)
         return cached_content
 
     try:
@@ -1357,13 +1392,21 @@ async def get_github_file_content(
                     if file_data.get("type") != "file":
                         raise ToolExecutionError(f"Path is not a file: {file_path}")
 
-                    # Check file size
+                    # Check file size. A line range may come from a larger
+                    # file (up to what GitHub returns inline); the limit
+                    # then applies to the lines returned.
                     file_size_kb = file_data.get("size", 0) / 1024
-                    if file_size_kb > max_file_size_kb:
+                    ranged = bool(line_start or line_end)
+                    ranged_max_kb = max(MAX_RANGED_FILE_KB, max_file_size_kb)
+                    if file_size_kb > ranged_max_kb:
                         raise ToolExecutionError(
-                            f"File too large: {file_size_kb:.1f}KB (max: {max_file_size_kb}KB). "
-                            "Use smaller line range or increase max_file_size_kb."
+                            f"File too large: {file_size_kb:.1f}KB. Files over "
+                            f"{ranged_max_kb}KB cannot be read, even in parts; use "
+                            "search_codebase to find what you need in it."
                         )
+                    if file_size_kb > max_file_size_kb and not ranged:
+                        raise ToolExecutionError(_whole_file_too_large(
+                            file_size_kb, max_file_size_kb))
 
                     # Decode base64 content
                     content = file_data.get("content", "")
@@ -1390,13 +1433,12 @@ async def get_github_file_content(
 
                     # Apply line range if specified
                     if line_start or line_end:
-                        lines = _split_lines(file_content)
-                        start_idx = (line_start - 1) if line_start else 0
-                        end_idx = line_end if line_end else len(lines)
-                        lines = lines[start_idx:end_idx]
-                        # Add line numbers
-                        numbered_lines = [f"{i + start_idx + 1:5d}→{line}" for i, line in enumerate(lines)]
-                        return "\n".join(numbered_lines)
+                        return _numbered_file_slice(
+                            file_content, line_start, line_end, max_file_size_kb)
+
+                    # The decoded text can be larger than the file (UTF-16):
+                    # the per-read limit applies to what is returned.
+                    _check_read_size(file_content, max_file_size_kb, ranged=False)
 
                     # Return with line numbers
                     lines = _split_lines(file_content)
@@ -1652,7 +1694,10 @@ GET_FILE_CONTENT_TOOL: Dict[str, Any] = {
             },
             "line_start": {
                 "type": "integer",
-                "description": "Optional: Starting line number for partial file retrieval (1-indexed)"
+                "description": (
+                    "Optional: Starting line number for partial file retrieval (1-indexed). "
+                    "A file too large to read whole can be read in parts this way."
+                )
             },
             "line_end": {
                 "type": "integer",

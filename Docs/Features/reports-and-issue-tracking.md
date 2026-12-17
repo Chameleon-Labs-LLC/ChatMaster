@@ -290,7 +290,7 @@ You can also create reports through a natural conversation with the bot, without
 
 The bot will parse your message, show a preview of the report, and ask you to confirm or cancel before creating the GitHub issue.
 
-You can attach images (PNG, JPEG, GIF, WebP, BMP, TIFF) to any message in your conversation with the bot, not only the last one. Images from the last 30 minutes (up to 10) are listed in the preview and added to the GitHub issue when you confirm. Cancelling drops them.
+You can attach images (PNG, JPEG, GIF, WebP, BMP, TIFF) to any message of your report conversation, not only the last one. Images you post during the report go on it. An image you posted earlier in the chat (in the last 30 minutes, up to 10) goes on it only when you posted it with a request to file it ("can you file this?"), or when your report points back at it ("see the screenshot above"). When you say not to include images ("don't include the screenshot"), none go on the report. The preview lists the images it will include; **Confirm without images** files the report without them, and cancelling drops them.
 
 **Structured patterns that work well:**
 
