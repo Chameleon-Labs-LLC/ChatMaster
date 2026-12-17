@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.27.0] - 2026-12-16
+
+- Bot operators can set a bot-wide default for thinking messages and the pause before the answer (`llm.thinking_messages_enabled`, `llm.thinking_delay_seconds`). Your own `/claude` setting still wins.
+- `/claude delay` now accepts 0 (no pause), and its help explains that the delay is a pause before the answer.
+- If the bot cannot read your thinking-message setting, it now uses the default instead of turning the messages on.
+
+skip-auto-fix
+
 ## [0.26.14] - 2026-12-16
 
 - Repository search now finds Python class methods. Run `/repo index repo_url:<repo> rebuild:True` on a repository indexed earlier to pick them up.

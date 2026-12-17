@@ -234,6 +234,17 @@ llm:
   enable_response_actions: true
 
   # ─────────────────────────────────────────────────────────────────────
+  # Thinking Messages (/claude)
+  # ─────────────────────────────────────────────────────────────────────
+  # Bot-wide default for the short status line ("💻 Manifesting...") posted
+  # while the bot works on a chat reply. A user's own /claude setting wins.
+  # Use an unquoted true/false.
+  thinking_messages_enabled: true
+  # Pause, in seconds, before the answer is sent when a thinking message is
+  # shown. 0 removes the pause; the maximum is 10.
+  thinking_delay_seconds: 1.0
+
+  # ─────────────────────────────────────────────────────────────────────
   # Report Model (Cost Optimization)
   # ─────────────────────────────────────────────────────────────────────
   # Use a cheaper/faster model for report conversations to reduce costs.

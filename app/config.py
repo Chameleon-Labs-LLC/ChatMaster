@@ -95,6 +95,36 @@ def _strict_text(value: object) -> tuple[str, bool]:
         return value, False
     return "", True
 
+
+def _thinking_enabled(value: object) -> bool:
+    """``llm.thinking_messages_enabled``: absent or null is on. A value that is
+    not a YAML boolean (the string "false" would read as true) logs an ERROR
+    and keeps the built-in default, on."""
+    if value is None:
+        return True
+    if isinstance(value, bool):
+        return value
+    log.error("llm.thinking_messages_enabled %r is not true or false; using true", value)
+    return True
+
+
+def _thinking_delay(value: object) -> float:
+    """``llm.thinking_delay_seconds``: seconds to pause before the answer when a
+    thinking message is shown. 0 means no pause; values above 10 are capped at
+    10. A bool, text, negative or non-finite value logs an ERROR and gives the
+    built-in 1.0, never an exception."""
+    if value is None:
+        return 1.0
+    if not isinstance(value, bool) and isinstance(value, (int, float)):
+        try:
+            number = float(value)
+        except (OverflowError, ValueError):
+            number = float("nan")
+        if math.isfinite(number) and number >= 0:
+            return min(number, 10.0)
+    log.error("llm.thinking_delay_seconds %r is not a number from 0 to 10; using 1.0", value)
+    return 1.0
+
 @dataclass
 class BotCommandBridgeSettings:
     enabled: bool
@@ -206,6 +236,10 @@ class LLMSettings:
     enable_response_actions: bool = True
     # Channel history: max Discord messages to fetch for conversation context
     channel_history_fetch_limit: int = 150
+    # Bot-wide default for /claude thinking messages; a user's own /claude
+    # setting wins (ops #159). Delay is the pause before the answer, 0-10 s.
+    thinking_messages_enabled: bool = True
+    thinking_delay_seconds: float = 1.0
 
 @dataclass
 class AntiSpamSettings:
@@ -688,6 +722,8 @@ class AppConfig:
                 group_context_timeout_minutes=int(l.get("group_context_timeout_minutes", 20)),
                 enable_response_actions=bool(l.get("enable_response_actions", True)),
                 channel_history_fetch_limit=int(l.get("channel_history_fetch_limit", 150)),
+                thinking_messages_enabled=_thinking_enabled(l.get("thinking_messages_enabled")),
+                thinking_delay_seconds=_thinking_delay(l.get("thinking_delay_seconds")),
             ),
             compliance=compliance,
             chameleon_labs=chameleon_labs,
