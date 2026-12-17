@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.27.2] - 2026-12-16
+
+- Asking the bot to remember something you said earlier now looks only through your own conversation with it in that channel, never other people's.
+- Chats saved before conversation tracking existed are no longer recalled.
+
+skip-auto-fix
+
 ## [0.27.1] - 2026-12-16
 
 - A report you file through the AI chat and then confirm is now checked by the decision model, as `/report project` reports are. For a public project you may be offered a redacted public issue; you choose Post publicly, File privately or Cancel.

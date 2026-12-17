@@ -240,6 +240,8 @@ To see statistics about your AI usage (how many messages, which models, etc.):
 
 ChatMaster can remember things across conversations. Over time, the bot learns your preferences and recalls relevant context from past interactions.
 
+When you ask about something you said earlier ("remember when…", "what did I say before?"), the bot looks back only through your own conversation with it in that channel, across your earlier sessions. It does not read other people's conversations with the bot. In a thread, everyone shares one conversation, so the thread's whole history counts.
+
 **Managing your memories:**
 
 ```
