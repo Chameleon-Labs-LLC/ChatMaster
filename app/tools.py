@@ -60,7 +60,8 @@ def configure_command_scope(scope: Optional[str], guild_id: Any) -> None:
 # advice does not name it (#132 review 7568471620, runbook rb-0118).
 _SERVER_COPY_NOTE = (
     "(it is indexed for every server; this gives that server its own index, "
-    "which it then uses instead of the shared one)"
+    "which it then uses instead of the shared one, so ask again in that server: "
+    "a direct message still reads the shared one)"
 )
 
 
@@ -367,14 +368,22 @@ def _rebuild_scope(repo_info: Dict[str, Any]) -> Tuple[str, str]:
     return "a moderator", "in the server that indexed it"
 
 
-def _grant_handoff(repo_info: Dict[str, Any]) -> str:
+def _grant_handoff(repo_info: Dict[str, Any], *, after_index: bool = False) -> str:
     """Who can grant access to ``repo_info``'s row, and where. `/repo access`
     needs a bot administrator (not a moderator), and in a server reaches only
     that server's row, so a global row's grants are made from a direct
     message with the bot (#132 review). Under guild scope a direct message
-    offers no commands, so the server first gets its own row (rb-0118)."""
+    offers no commands, so the server first gets its own row (rb-0118).
+    ``after_index``: the message has already told a moderator to index it
+    in a server (_rebuild_scope), so only the grant step follows (council
+    review)."""
     if _is_global_row(repo_info):
         if not _dm_commands_available:
+            if after_index:
+                return (
+                    "A bot administrator can then grant access in that server "
+                    "with `/repo access`."
+                )
             return (
                 "A moderator can first index it in a server with `/repo index` "
                 f"{_SERVER_COPY_NOTE}; a bot administrator can then grant access "
@@ -838,7 +847,7 @@ async def authorize_indexed_repo(
                 # Who can re-check (who, where) is not who can grant: a
                 # moderator can run /repo index, only a bot administrator
                 # /repo access (#132 review).
-                grant = _grant_handoff(repo_info)
+                grant = _grant_handoff(repo_info, after_index=True)
                 hint = (
                     " Its GitHub visibility could not be confirmed, so it is treated as "
                     f"private. {who[0].upper()}{who[1:]} can re-check it with "

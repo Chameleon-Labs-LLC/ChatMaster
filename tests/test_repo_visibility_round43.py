@@ -101,19 +101,29 @@ class TestScopeAwareDmAdvice:
         assert who == "a moderator"
         assert where.startswith("in a server ")
         assert "its own index" in where
-        for absent in ("direct message", "--scope global", "/repo remove"):
+        for absent in ("in a direct message with the bot", "--scope global", "/repo remove"):
             assert absent not in where
 
     @pytest.mark.parametrize("scope, dm", [("global", True), ("guild", False)])
     def test_global_row_grant_follows_the_scope(self, scope, dm):
         tools_mod.configure_command_scope(scope, 123)
         grant = tools_mod._grant_handoff({"guild_id": None})
-        assert ("direct message" in grant) is dm
+        assert ("in a direct message with the bot" in grant) is dm
         assert "/repo access" in grant
         if not dm:
             assert grant.startswith("A moderator can first index it in a server")
             assert "a bot administrator can then grant access there" in grant
             assert "/repo remove" not in grant
+            assert "ask again in that server" in grant
+
+    def test_after_index_grant_skips_the_index_step(self):
+        tools_mod.configure_command_scope("guild", 123)
+        assert tools_mod._grant_handoff({"guild_id": None}, after_index=True) == (
+            "A bot administrator can then grant access in that server with "
+            "`/repo access`.")
+        tools_mod.configure_command_scope("global", 123)
+        assert tools_mod._grant_handoff({"guild_id": None}, after_index=True) == (
+            tools_mod._grant_handoff({"guild_id": None}))
 
     @pytest.mark.parametrize("scope", ["global", "guild"])
     def test_server_row_grant_is_unchanged(self, scope):
@@ -136,7 +146,7 @@ class TestScopeAwareDmAdvice:
         with pytest.raises(ToolExecutionError) as e:
             await tools_mod._deny_stale_public({"guild_id": None}, "o", "r")
         text = str(e.value)
-        assert ("direct message" in text) is dm
+        assert ("in a direct message with the bot" in text) is dm
         assert "--scope global" not in text
         assert "`/repo index repo_url:o/r rebuild:True`" in text
         if not dm:
