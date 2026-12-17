@@ -140,7 +140,7 @@ PRIORITY_ALIASES = {
 
 
 # "low priority", "priority: high", "priority P2": a priority in words.
-_PRIORITY_PHRASE = re.compile(r"(?:priority\s*[:=-]?\s*)?(\w+)(?:\s+priority)?")
+_PRIORITY_PHRASE = re.compile(r"(?:priority\s*[:=-]?\s*)?(\w+)(?:\s*-\s*priority|\s+priority)?")
 
 
 def resolve_label(text: str) -> str | None:
@@ -165,8 +165,15 @@ def resolve_labels(labels) -> list[str]:
     without repeats. Anything else (an internal label such as ``test``, a
     label that does not exist) is left out, so a report can never create or
     apply one."""
+    # The model may send one label as a bare string ("security"): that is
+    # one label, not a list of characters. Anything else that is not a
+    # list or tuple carries no label.
+    if isinstance(labels, str):
+        labels = [labels]
+    elif not isinstance(labels, (list, tuple)):
+        labels = []
     out: list[str] = []
-    for item in labels or []:
+    for item in labels:
         label = resolve_label(item) if isinstance(item, str) else None
         if label and label not in out:
             out.append(label)

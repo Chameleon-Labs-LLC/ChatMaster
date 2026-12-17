@@ -10,7 +10,7 @@ from app.tools import ReportCreationRequest
 @pytest.mark.parametrize("text, label", [
     ("P3", "P3: Low"), ("low", "P3: Low"), ("low priority", "P3: Low"),
     ("Low  Priority", "P3: Low"), ("priority: high", "P1: High"),
-    ("priority P2", "P2: Medium"), ("critical", "P0: Critical"),
+    ("priority P2", "P2: Medium"), ("low-priority", "P3: Low"), ("High-Priority", "P1: High"), ("critical", "P0: Critical"),
     ("p1: high", "P1: High"), ("bug", "bug"), ("Security", "security"),
 ])
 def test_resolves_words_and_codes(text, label):
@@ -39,3 +39,11 @@ def test_the_model_is_told_the_labels():
     text = label_choices_text()
     assert all(label in text for label in USER_LABELS)
     assert "low priority" in text and "low priority" in format_label_list()
+
+
+def test_a_bare_string_is_one_label_and_other_shapes_carry_none():
+    # "security" must survive: it forces a private filing.
+    assert resolve_labels("security") == ["security"]
+    assert resolve_labels("low priority") == ["P3: Low"]
+    assert resolve_labels(5) == [] and resolve_labels({"a": 1}) == []
+    assert ReportCreationRequest("p", "error", "t", "d", "Security").extra_labels == ["security"]
