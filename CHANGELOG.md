@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.26.14] - 2026-12-16
+
+- Repository search now finds Python class methods. Run `/repo index repo_url:<repo> rebuild:True` on a repository indexed earlier to pick them up.
+- Removing an old repository clone no longer pauses the bot.
+
+skip-auto-fix
+
 ## [0.26.13] - 2026-12-17
 
 - A report draft from an AI chat turn that was still running when `/llm reset` was used no longer attaches its Confirm and Cancel buttons to the new conversation, whose history they could clear (#26).
