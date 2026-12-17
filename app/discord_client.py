@@ -3993,6 +3993,7 @@ class BBSBot(commands.Bot):
                     # When the requester was last asked again (#18): a press
                     # made before that never saw the change and is refused.
                     self.reasked_at = None
+                    self.cancelled = False
 
                 async def interaction_check(self, interaction: discord.Interaction) -> bool:
                     if interaction.user.id != self.author_id:
@@ -4026,6 +4027,7 @@ class BBSBot(commands.Bot):
                         and pressed_at <= self.reasked_at
                     ):
                         await interaction.response.send_message(
+                            "ℹ️ This report was cancelled." if self.cancelled else
                             "ℹ️ This report is already being filed." if self.busy else
                             "ℹ️ Where this report goes changed after you pressed Confirm. "
                             "Read the notice on the preview, then press **Confirm** again.",
@@ -4359,12 +4361,14 @@ class BBSBot(commands.Bot):
                         return
                     # Claimed, so a Confirm arriving meanwhile is refused.
                     self.busy = True
+                    self.cancelled = True
                     # Send ephemeral cancel message and delete the confirmation
                     try:
                         await interaction.response.send_message("❌ Report cancelled.", ephemeral=True)
                     except BaseException:
                         # Nothing was done: let the next press through.
                         self.busy = False
+                        self.cancelled = False
                         raise
                     if self.message:
                         try:

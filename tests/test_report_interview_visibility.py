@@ -2077,7 +2077,7 @@ async def test_cancel_refuses_a_later_confirm(env):
     await cancel.callback(_press())
     late = _press()
     await confirm.callback(late)
-    assert "already being filed" in late.response.send_message.await_args.args[0]
+    assert "was cancelled" in late.response.send_message.await_args.args[0]
     assert env.issue_calls == [] and await report_rows(env.store) == []
 
 

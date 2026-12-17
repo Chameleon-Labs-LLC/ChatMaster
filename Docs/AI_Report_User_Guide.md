@@ -111,7 +111,7 @@ Some projects post reports in a public GitHub repository. When you report to one
 
 Add `visibility:Private` to `/report project` to skip the question and file privately. A report the AI chat drafts for you asks the same question when you press **Confirm** on its preview.
 
-**Posted publicly:** the title, the category, and the description and fields you wrote, plus a report number. **Never posted:** your name or username, your user ID, the server's name, attachments, and links to screenshots.
+**Posted publicly:** the title, the category, and the description and fields (for a report the AI chat drafted, its draft, which you see before you agree), plus a report number. **Never posted:** your name or username, your user ID, the server's name, attachments, and links to screenshots.
 
 **Always private:** reports with an attachment or screenshot, reports sent in a DM, quick AI reports ("@ChatMaster quick error for ...", which have no Confirm step), reports the AI drafts in a thread or in a channel with group context (the draft may hold other members' words), reports converted from a thread, the **Security** label, a report you chose to file privately, and anything that looks like a token, password, email address, Discord invite or mention, or that may contain personal or sensitive details. If anything goes wrong while checking, the report is filed privately too. The reply says that your report was filed privately; when the report's content is the reason, it adds that the report may contain personal or sensitive details. It does not name the rule that applied or the private repository.
 
