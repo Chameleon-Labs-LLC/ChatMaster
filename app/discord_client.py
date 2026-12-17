@@ -2965,6 +2965,27 @@ class BBSBot(commands.Bot):
             log.warning("Failed to fetch channel history for conversation context", exc_info=True)
             return []
 
+        if filter_user_id:
+            # A lane keeps only bot messages that reply to this user: a bot
+            # message here may answer someone else and carry their
+            # conversation (#55). Ordinary answers are sent as plain channel
+            # messages, not replies, so they are left out too; the
+            # requester's own earlier answers come from the route-scoped
+            # database recall instead.
+            own_ids = {m.id for m in raw_messages if m.author.id == filter_user_id}
+
+            def _replies_to_user(m) -> bool:
+                ref = getattr(m, "reference", None)
+                if ref is None:
+                    return False
+                resolved = getattr(ref, "resolved", None)
+                author = getattr(resolved, "author", None)
+                return ref.message_id in own_ids or getattr(author, "id", None) == filter_user_id
+
+            raw_messages = [
+                m for m in raw_messages if m.author.id == filter_user_id or _replies_to_user(m)
+            ]
+
         if not raw_messages:
             return []
 

@@ -58,3 +58,67 @@ async def test_no_route_keeps_the_old_channel_wide_read(store):
     await _log(store, "mine", f"{MINE}#aaa")
     await _log(store, "theirs", f"{OTHER}#ccc", user_id=4)
     assert await _recall(store, None) == {"mine", "theirs"}
+
+
+# --- the live-history fallback on a fresh session (council, #55) ------------
+
+from types import SimpleNamespace  # noqa: E402
+from unittest.mock import AsyncMock  # noqa: E402
+
+import discord  # noqa: E402
+
+from app.discord_client import BBSBot  # noqa: E402
+
+BOT, ME, THEM = 999, 3, 4
+
+
+def _m(mid, author, content, reply_to=None):
+    ref = None if reply_to is None else SimpleNamespace(message_id=reply_to, resolved=None)
+    return SimpleNamespace(
+        id=mid, author=SimpleNamespace(id=author, name=f"u{author}", display_name=f"u{author}"),
+        content=content, attachments=[], type=discord.MessageType.default, reference=ref,
+    )
+
+
+def _channel(messages):
+    class Channel:
+        id = CHANNEL
+
+        async def history(self, limit=None, before=None):
+            for msg in messages:  # newest first, like discord.py
+                yield msg
+
+    return Channel()
+
+
+async def _fallback(messages, filter_user_id):
+    fake = SimpleNamespace(
+        storage=SimpleNamespace(get_llm_messages_for_channel=AsyncMock(return_value=[])),
+        cfg=SimpleNamespace(llm=SimpleNamespace(channel_history_fetch_limit=150)),
+        user=SimpleNamespace(id=BOT),
+    )
+    current = SimpleNamespace(guild=SimpleNamespace(id=SCOPE), channel=SimpleNamespace(id=CHANNEL))
+    result = await BBSBot._build_conversation_from_channel(
+        fake, channel=_channel(messages), current_message=current, model_name="gpt-4o",
+        conversation_id=f"{MINE}#new", filter_user_id=filter_user_id, allow_channel_fallback=True,
+    )
+    return [r["content"] for r in result]
+
+
+HISTORY = [  # newest first
+    _m(6, BOT, "your shipping address is noted", reply_to=5),
+    _m(5, THEM, "my address is 1 Main St"),
+    _m(4, BOT, "status update"),  # not a reply
+    _m(2, BOT, "the export bug is fixed", reply_to=1),
+    _m(1, ME, "is the export bug fixed?"),
+]
+
+
+async def test_lane_fallback_keeps_only_replies_to_the_requester():
+    contents = await _fallback(HISTORY, filter_user_id=ME)
+    assert contents == ["[u3]: is the export bug fixed?", "the export bug is fixed"]
+
+
+async def test_thread_fallback_is_unfiltered():
+    contents = await _fallback(HISTORY, filter_user_id=None)
+    assert "your shipping address is noted" in contents and len(contents) == 5
