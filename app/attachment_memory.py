@@ -70,6 +70,25 @@ class AttachmentRef:
     timestamp: Any  # datetime
 
 
+# A report request that points back at an image posted earlier: a filing
+# verb aimed at "this"/"it" ("can you file this?", issue #39), or an image
+# noun ("the screenshot", "my picture"). Kept apart from REFERENCE_PATTERNS,
+# which general attachment recall also uses.
+REPORT_REFERENCE_PATTERNS = [
+    r"\b(file|report|submit|attach|include|add|send)\s+(this|that|it|these|those|them)\b",
+    r"\b(screenshots?|screen\s+shots?|images?|pictures?|photos?|pics?|attachments?|screen\s*caps?)\b",
+]
+
+
+def report_references_attachment(content: str) -> bool:
+    """True when a report request refers back to an image posted earlier,
+    so images staged before the report started belong on it."""
+    if message_references_attachment(content):
+        return True
+    content_lower = (content or "").lower()
+    return any(re.search(p, content_lower) for p in REPORT_REFERENCE_PATTERNS)
+
+
 def message_references_attachment(content: str) -> bool:
     """Check if message content suggests user is referencing a previous attachment."""
     if not content:

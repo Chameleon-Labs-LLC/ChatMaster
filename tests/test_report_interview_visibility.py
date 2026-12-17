@@ -303,7 +303,8 @@ async def chat_direct(env, attachments=()):
     )
 
 
-async def chat_confirmed(env, attachments=(), consent=None, in_thread=False, shared_context=False, details=DETAILS):
+async def chat_confirmed(env, attachments=(), consent=None, in_thread=False, shared_context=False, details=DETAILS,
+                         label="Confirm"):
     user = chat_user()
     message = chat_message(user, attachments, in_thread=in_thread)
     # shared_context=False: drafted in report turns with no tool that reads
@@ -314,7 +315,7 @@ async def chat_confirmed(env, attachments=(), consent=None, in_thread=False, sha
     )
     assert result == ""
     view = message.reply.await_args.kwargs["view"]
-    confirm = next(item for item in view.children if getattr(item, "label", None) == "Confirm")
+    confirm = next(item for item in view.children if getattr(item, "label", None) == label)
     interaction = make_interaction(consent=consent)
     interaction.response.edit_message = AsyncMock()
     await confirm.callback(interaction)
@@ -842,6 +843,50 @@ async def test_chat_tool_confirmed_branch_can_post_publicly_with_consent(env):
     rows = await report_rows(env.store)
     assert [r[2:] for r in rows] == [("public", "consented")]
     assert f"<@{USER_ID}>" not in channel_note(interaction)
+
+
+async def test_confirm_without_images_files_none_and_can_be_public(env):
+    """Confirm without images leaves out the images the preview listed: no
+    attachment is stored, uploaded or counted, so the report is screened
+    like one without images and can be public with consent."""
+    await add_target(env.store, public=True)
+    model = FakeModel()
+    env.bot.decision_model = model
+    interaction = await chat_confirmed(env, attachments=[image_attachment()], consent="public",
+                                       label="Confirm without images")
+
+    assert len(model.calls) == 1
+    (url, payload), = [p for p in env.session.posts if "/issues" in p[0]]
+    assert url == f"https://api.github.com/repos/{PUBLIC_REPO}/issues"
+    assert "Attachments" not in payload["body"]
+    assert "attachment(s) included" not in reply(interaction)
+    assert [r[2:] for r in await report_rows(env.store)] == [("public", "consented")]
+    async with env.store.get_connection() as db:
+        async with db.execute("SELECT COUNT(*) FROM report_attachments") as cur:
+            assert (await cur.fetchone())[0] == 0
+
+
+async def test_confirm_with_images_keeps_them(env):
+    await add_target(env.store, public=True)
+    env.bot.decision_model = FakeModel()
+    text = reply(await chat_confirmed(env, attachments=[image_attachment()]))
+    assert "\n📎 1 attachment(s) included\n" in text
+    assert await report_rows(env.store) == [(1, PRIVATE_URL, "private", "has_attachment")]
+
+
+@pytest.mark.parametrize("attachments, shown", [((), False), ("image", True)])
+async def test_without_images_button_only_when_images_are_listed(env, attachments, shown):
+    await add_target(env.store, public=True)
+    user = chat_user()
+    atts = [image_attachment()] if attachments == "image" else []
+    message = chat_message(user, atts)
+    await env.bot._execute_report_creation(
+        ReportCreationRequest(PROJECT, "error", TITLE, DETAILS), GUILD_OBJ, user, message=message,
+    )
+    view = message.reply.await_args.kwargs["view"]
+    labels = [getattr(item, "label", None) for item in view.children]
+    assert ("Confirm without images" in labels) is shown
+    assert "Confirm" in labels and "Cancel" in labels
 
 
 async def test_chat_tool_confirmed_in_a_thread_stays_private(env):

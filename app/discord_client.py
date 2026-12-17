@@ -799,6 +799,27 @@ class _Session:
             if ts >= cutoff and (author_id is None or who == author_id)
         ]
 
+    def drop_report_attachments(self, author_id: int | None = None) -> None:
+        """Drop staged images: only author_id's when given, so a shared
+        thread keeps the other members' images for their own reports."""
+        if author_id is None:
+            self.report_attachments.clear()
+        else:
+            self.report_attachments = [
+                entry for entry in self.report_attachments if entry[1] != author_id
+            ]
+
+    def start_report_images(self, author_id: int | None, request: str) -> None:
+        """A new report starts: keep the images this author staged earlier in
+        the chat only when the request points back at one ("file this", "the
+        screenshot above"). Otherwise an unrelated screenshot posted earlier
+        rode along on the next report. Images on the request itself are
+        staged after this, so they always count."""
+        from app.attachment_memory import report_references_attachment
+
+        if not report_references_attachment(request):
+            self.drop_report_attachments(author_id)
+
     def end_report(self, author_id: int | None = None) -> None:
         """Leave report mode and drop images staged for it.
 
@@ -806,12 +827,7 @@ class _Session:
         the other members' staged images for their own reports.
         """
         self.in_report = False
-        if author_id is None:
-            self.report_attachments.clear()
-        else:
-            self.report_attachments = [
-                entry for entry in self.report_attachments if entry[1] != author_id
-            ]
+        self.drop_report_attachments(author_id)
 
 @dataclass
 class ChatPersonality:
@@ -4104,6 +4120,8 @@ class BBSBot(commands.Bot):
                     # made before that never saw the change and is refused.
                     self.reasked_at = None
                     self.cancelled = False
+                    if not _attachments:
+                        self.remove_item(self.confirm_no_images_btn)
 
                 async def interaction_check(self, interaction: discord.Interaction) -> bool:
                     if interaction.user.id != self.author_id:
@@ -4131,6 +4149,16 @@ class BBSBot(commands.Bot):
 
                 @discord.ui.button(label="Confirm", style=discord.ButtonStyle.green, emoji="✅")
                 async def confirm_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+                    await self._confirm(interaction, _attachments)
+
+                # Files the report without the images listed on the preview,
+                # for images the reporter did not mean to include. Shown only
+                # when the preview lists any (see __init__).
+                @discord.ui.button(label="Confirm without images", style=discord.ButtonStyle.grey, emoji="🖼️")
+                async def confirm_no_images_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+                    await self._confirm(interaction, [])
+
+                async def _confirm(self, interaction: discord.Interaction, attachments: list):
                     pressed_at = getattr(interaction, "created_at", None)
                     if self.busy or (
                         self.reasked_at is not None and pressed_at is not None
@@ -4259,7 +4287,7 @@ class BBSBot(commands.Bot):
                             log.info(f"Cleared session history and ended report mode after confirmation for user {_user.id}")
 
                         # Store attachments in database
-                        for att in _attachments:
+                        for att in attachments:
                             try:
                                 await _self.storage.add_report_attachment(
                                     report_id=report_id,
@@ -4288,9 +4316,9 @@ class BBSBot(commands.Bot):
                             issue_details = f"**Reported by:** {_reporter_name} (`{_reporter_full}`)\n\n{_details}"
 
                             # Store attachments in S3 (Discord CDN URLs expire)
-                            if _attachments:
+                            if attachments:
                                 issue_details += "\n\n### Attachments\n"
-                                for att in _attachments:
+                                for att in attachments:
                                     s3_uri = None
                                     try:
                                         att_bytes = await att.read()
@@ -4342,7 +4370,7 @@ class BBSBot(commands.Bot):
                                     details=_details,
                                     category=_category,
                                     extra_labels=_extra_labels,
-                                    has_attachment=bool(_attachments),
+                                    has_attachment=bool(attachments),
                                     private_issue_kwargs=dict(
                                         title=_title,
                                         body=issue_details,
@@ -4380,12 +4408,12 @@ class BBSBot(commands.Bot):
                         )
                         if filing_note:
                             result += f"\n{filing_note}"
-                        if _attachments:
-                            result += f"\n📎 {len(_attachments)} attachment(s) included"
+                        if attachments:
+                            result += f"\n📎 {len(attachments)} attachment(s) included"
                         if chat_note:
                             result += f"\n{chat_note}"
 
-                        log.info(f"Report created via AI confirmation: #{report_id} for {_repo_name} by {_user} with {len(_attachments)} attachments")
+                        log.info(f"Report created via AI confirmation: #{report_id} for {_repo_name} by {_user} with {len(attachments)} attachments")
 
                         # The reporter's confirmation is always ephemeral; the
                         # channel gets a public note, with the link only for a
@@ -24171,6 +24199,12 @@ class BBSBot(commands.Bot):
                     if not continues_active_report:
                         s.report_start_turn = current_history_turn
                         s.report_shared_context = False
+                        # Images staged earlier in the chat go on a new report
+                        # only when its request points back at one ("file
+                        # this", "the screenshot above"); otherwise an
+                        # unrelated screenshot rode along on the next report.
+                        # This message's own images are staged just below.
+                        s.start_report_images(message.author.id, content)
                 # If session is already in report mode, flag all messages as report context
                 if s.in_report:
                     is_report_context = True
