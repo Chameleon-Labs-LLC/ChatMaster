@@ -46,6 +46,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 # Application code and runtime data
 COPY main.py .
+COPY VERSION .
 COPY config.example.yaml .
 COPY app/ app/
 COPY data/ data/

@@ -67,6 +67,7 @@ from app.compliance import (
     ComplianceMetrics
 )
 from app.time_utils import utcnow, now_iso, to_discord_timestamp, parse_stored_timestamp, format_timestamp
+from app.version import VERSION as CHATMASTER_VERSION
 from app.thinking_phrases import get_thinking_phrase, format_thinking_message
 from app.thinking_settings import clamp_delay, default_thinking, resolve_thinking
 from app.tool_progress import record_tool_lookup
@@ -11756,7 +11757,7 @@ class BBSBot(commands.Bot):
             category="AI",
         )
 
-        @self.tree.command(name="time", description="Show server time and uptime")
+        @self.tree.command(name="time", description="Show server time, uptime and version")
         async def time_cmd(interaction: discord.Interaction):
             # Server time (UTC)
             now = utcnow()
@@ -11779,13 +11780,14 @@ class BBSBot(commands.Bot):
 
             msg = (
                 f"🕐 **Server Time:** {server_time}\n"
-                f"⏱️ **Bot Uptime:** {uptime_str}"
+                f"⏱️ **Bot Uptime:** {uptime_str}\n"
+                f"ℹ️ **Version:** ChatMaster v{CHATMASTER_VERSION}"
             )
             await interaction.response.send_message(msg, ephemeral=False)
         _add_help(
             name="time",
-            description="Show current server time and bot uptime.",
-            long="Classic BBS utility showing server time (UTC) and approximate bot uptime since last restart.",
+            description="Show current server time, bot uptime and version.",
+            long="Classic BBS utility showing server time (UTC), approximate bot uptime since last restart, and the ChatMaster version running.",
             usages=["/time"],
             category="BBS",
         )
@@ -19630,7 +19632,7 @@ class BBSBot(commands.Bot):
         self._petscii_app_tiles = await petscii.sync_app_emoji(self)
 
     async def on_ready(self):
-        log.info("Bot connected as %s", self.user)
+        log.info("Bot connected as %s (ChatMaster v%s)", self.user, CHATMASTER_VERSION)
         # Track bot start time for uptime calculations
         if self._start_time is None:
             self._start_time = utcnow()
@@ -24664,7 +24666,7 @@ class BBSBot(commands.Bot):
                     # table (global + guild rows, /be order), never a literal list.
                     personality_roster = await self._personality_roster_rows(guild_id)
                     self_awareness = (
-                        f"You are {bot_name}, a Discord bot. "
+                        f"You are {bot_name}, a Discord bot running ChatMaster version {CHATMASTER_VERSION}. "
                         + personality_roster_context(personality_roster, personality_name) + " "
                         "The bot supports BBS-style commands, private channels, user keys, and retro theming. "
                         "You have full conversation context - reference earlier messages when relevant. "

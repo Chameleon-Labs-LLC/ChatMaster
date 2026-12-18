@@ -26,7 +26,8 @@ async def amain(scope_override: str | None = None) -> int:
         cfg.discord.command_scope = scope_override
     setup_logging(cfg.app.log_path)
     # Log basic config context without secrets
-    logging.info("Starting ChatMaster (scope=%s, guild_id=%s)", cfg.discord.command_scope, cfg.discord.guild_id)
+    from app.version import VERSION
+    logging.info("Starting ChatMaster v%s (scope=%s, guild_id=%s)", VERSION, cfg.discord.command_scope, cfg.discord.guild_id)
 
     # Initialize LLM thread pool for multi-LLM support
     try:
