@@ -243,13 +243,15 @@ def note_report_turn_exposure(
 
 
 def _draft_changed_under(stored: dict, read_against: dict | None, changes: dict | None) -> bool:
-    """Whether a value an edit would set differs, in the stored draft, from
-    the copy the edit was worked out from (#53). False without that copy."""
+    """Whether the title or a field an edit would set differs, in the stored
+    draft, from the copy the edit was worked out from (#53). False without
+    that copy."""
     if not read_against or not changes or stored.get("status") != "active":
         return False
-    for key in ("title", "description"):
-        if key in changes and stored.get(key) != read_against.get(key):
-            return True
+    # The description is not compared: most messages rewrite it, so two
+    # messages held by one Submit would always drop the second.
+    if "title" in changes and stored.get("title") != read_against.get("title"):
+        return True
     old, now = read_against.get("fields") or {}, stored.get("fields") or {}
     return any(now.get(key) != old.get(key) for key in (changes.get("fields") or {}))
 
@@ -22551,7 +22553,7 @@ class BBSBot(commands.Bot):
 
         ``read_against`` is the draft copy the write was worked out from and
         ``changes`` what it would set (``title``, ``description``, ``fields``).
-        A retry is dropped when one of those values was changed meanwhile, so
+        A retry is dropped when its title or one of its fields was changed meanwhile, so
         a replayed edit never overwrites a later correction (#53).
         """
         if await write():

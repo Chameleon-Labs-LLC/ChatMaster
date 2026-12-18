@@ -683,6 +683,12 @@ async def test_replayed_edit_is_dropped_when_the_draft_changed_meanwhile():
     assert await bot._draft_write_after_submit(
         5, write, read_against=read, changes={"description": "more", "fields": {"steps": "b"}}) is True
 
+    # A changed description alone does not drop it: most messages rewrite it.
+    stored["description"] = "rewritten by another held message"
+    write = AsyncMock(side_effect=[False, True])
+    assert await bot._draft_write_after_submit(
+        5, write, read_against=read, changes={"description": "more", "fields": {}}) is True
+
     # A changed field the edit would set also drops it.
     stored["fields"] = {"steps": "z"}
     write = AsyncMock(side_effect=[False, True])
