@@ -239,7 +239,16 @@ def parse_period(start: str | None, end: str | None, days: int, now) -> tuple[st
         start_dt = now.replace(tzinfo=None) - timedelta(days=days)
         label = f"last {days} day{'s' if days != 1 else ''}"
     else:
-        label = f"{(start or 'the beginning').strip()} to {(end or 'now').strip()}"
+        # Built from the parsed values, never the typed text: a label goes in
+        # an embed title and replies (council review of PR 81).
+        def _show(value, text, fallback):
+            if value is None:
+                return fallback
+            if len(text.strip()) == 10:
+                return text.strip()
+            return value.strftime("%Y-%m-%d %H:%M UTC")
+        label = (f"{_show(start_dt, start or '', 'the beginning')} to "
+                 f"{_show(_parse(end, 'end'), end or '', 'now')}")
 
     def _iso(value):
         return value.isoformat() if value is not None else None

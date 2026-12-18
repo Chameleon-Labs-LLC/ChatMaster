@@ -129,6 +129,36 @@ async def test_a_real_litellm_call_is_recorded_for_the_turn(store):
     assert len(await store.llm_usage_rows(scope_id=42)) == 1
 
 
+async def test_concurrent_litellm_calls_keep_their_own_scopes(store):
+    """Two turns in different servers on one loop: each call is recorded for
+    its own turn. Fails if litellm stops running callbacks in a copy of the
+    caller's context (council review of PR 81)."""
+    import litellm
+
+    assert CA.install(store) is True
+
+    async def turn(scope, user):
+        CA.set_usage_scope(scope_id=scope, channel_id=scope + 1, user_id=user, feature="chat")
+        await litellm.acompletion(
+            model="gpt-4o", messages=[{"role": "user", "content": f"hi {user}"}],
+            mock_response="hello")
+
+    try:
+        await asyncio.gather(
+            asyncio.create_task(turn(100, 7)), asyncio.create_task(turn(200, 8)),
+            asyncio.create_task(turn(100, 7)), asyncio.create_task(turn(200, 8)))
+        for _ in range(100):
+            a = await store.llm_usage_rows(scope_id=100)
+            b = await store.llm_usage_rows(scope_id=200)
+            if len(a) == 2 and len(b) == 2:
+                break
+            await asyncio.sleep(0.05)
+    finally:
+        CA.uninstall()
+    assert [r[1:4] for r in a] == [("100", "101", "7")] * 2
+    assert [r[1:4] for r in b] == [("200", "201", "8")] * 2
+
+
 async def test_a_failed_write_never_raises(caplog):
     class Broken:
         async def record_llm_usage(self, **kwargs):
@@ -225,7 +255,11 @@ def test_config_block_and_its_defaults(caplog):
     with caplog.at_level("ERROR"):
         assert _cost_audit_settings({"enabled": "yes", "viewer_user_ids": "abc", "retention_days": 0}) == {}
         assert _cost_audit_settings("on") == {}
-    assert len(caplog.records) == 4
+        # A string or true/false is not a list of ids (council review).
+        assert _cost_audit_settings({"viewer_user_ids": "123456789012345678"}) == {}
+        assert _cost_audit_settings({"viewer_role_ids": [True]}) == {}
+        assert _cost_audit_settings({"viewer_user_ids": {"111": "5"}}) == {}
+    assert len(caplog.records) == 7
 
 
 def test_viewers_can_be_listed_per_server():
@@ -245,6 +279,10 @@ def test_period_reads_dates_and_refuses_what_it_cannot_read():
     assert (start, end) == ("2026-12-01T00:00:00", "2026-12-02T00:00:00")
     # An offset is turned into UTC, the form the rows are stored in.
     assert CA.parse_period("2026-12-01T05:00:00+05:00", None, 30, now)[0] == "2026-12-01T00:00:00"
+    # The label comes from the parsed dates, not the typed text.
+    assert label == "2026-12-01 to 2026-12-01"
+    assert CA.parse_period("2026-12-01T05:00:00+05:00", None, 30, now)[2] == (
+        "2026-12-01 00:00 UTC to now")
     for bad in (("2026-13-01", "2026-12-31"), ("2026-12-01", "soon"), ("2026-12-10", "2026-12-01")):
         with pytest.raises(CA.PeriodError):
             CA.parse_period(*bad, 30, now)

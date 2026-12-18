@@ -20243,6 +20243,11 @@ class BBSBot(commands.Bot):
         # Stop embedding worker if running
         if self._embedding_service:
             await self._embedding_service.stop_worker()
+        # No usage callback may reopen storage after it is closed.
+        try:
+            cost_audit.uninstall()
+        except Exception:
+            log.exception("Could not remove the cost audit recorder on shutdown")
         # Close all storage connections and checkpoint WAL
         try:
             await self.storage.close_all_connections()

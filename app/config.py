@@ -477,9 +477,14 @@ def _cost_audit_settings(raw: object) -> dict:
     if isinstance(users, dict):
         # {server id: [user ids]}: each user reads only the servers listed for them.
         try:
-            out["cost_audit_viewer_user_ids_by_server"] = {
-                int(guild): [int(u) for u in (ids or [])] for guild, ids in users.items()
-            }
+            by_server = {}
+            for guild, ids in users.items():
+                ids = ids or []
+                if (isinstance(guild, bool) or not isinstance(ids, (list, tuple))
+                        or any(isinstance(u, bool) for u in ids)):
+                    raise TypeError("viewer_user_ids")
+                by_server[int(guild)] = [int(u) for u in ids]
+            out["cost_audit_viewer_user_ids_by_server"] = by_server
         except (TypeError, ValueError):
             logging.getLogger(__name__).error(
                 "llm.cost_audit.viewer_user_ids must map server ids to lists of user ids; ignoring it")
@@ -487,6 +492,12 @@ def _cost_audit_settings(raw: object) -> dict:
         if raw.get(key) is None or isinstance(raw.get(key), dict):
             continue
         try:
+            # Only a list: a string would be read one character at a time,
+            # and a true/false is not an id (council review of PR 81).
+            if not isinstance(raw[key], (list, tuple)) or any(
+                isinstance(x, bool) for x in raw[key]
+            ):
+                raise TypeError(key)
             out[f"cost_audit_{key}"] = [int(x) for x in raw[key]]
         except (TypeError, ValueError):
             logging.getLogger(__name__).error("llm.cost_audit.%s must be a list of ids; ignoring it", key)
