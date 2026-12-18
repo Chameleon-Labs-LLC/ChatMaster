@@ -4640,44 +4640,58 @@ class Storage:
             )
             await db.commit()
 
-    async def get_suspicious_offense(self, offense_id: int) -> dict | None:
+    async def get_suspicious_offense(self, offense_id: int, guild_id: int) -> dict | None:
+        """One offense, only if it belongs to this guild."""
         async with self.get_connection() as db:
             async with db.execute(
-                f"SELECT {self._SUSPICIOUS_COLS} FROM suspicious_offenses WHERE id=?",
-                (int(offense_id),),
+                f"SELECT {self._SUSPICIOUS_COLS} FROM suspicious_offenses WHERE id=? AND guild_id=?",
+                (int(offense_id), str(guild_id)),
             ) as cur:
                 row = await cur.fetchone()
                 return self._row_to_offense(row) if row else None
 
     async def count_suspicious_offenses(self, guild_id: int, user_id: int, days: int = 30) -> int:
-        """Offenses in the last `days` days that a moderator has not dismissed."""
+        """Offenses in the last `days` days that moderators were shown (an alert
+        was posted) and have not dismissed. An offense whose alert never
+        posted cannot be reviewed, so it does not count toward an action."""
         cutoff = (utcnow() - timedelta(days=days)).isoformat().replace("+00:00", "Z")
         async with self.get_connection() as db:
             async with db.execute(
                 "SELECT COUNT(*) FROM suspicious_offenses WHERE guild_id=? AND user_id=? "
-                "AND status != 'dismissed' AND created_at >= ?",
+                "AND status != 'dismissed' AND alert_message_id IS NOT NULL AND created_at >= ?",
                 (str(guild_id), str(user_id), cutoff),
             ) as cur:
                 row = await cur.fetchone()
                 return int(row[0]) if row else 0
 
-    async def resolve_suspicious_offense(self, offense_id: int, status: str, by_user_id: int) -> bool:
-        """Close an open offense. False when it was already closed."""
+    async def transition_suspicious_offense(
+        self, offense_id: int, guild_id: int, from_statuses: tuple[str, ...],
+        to_status: str, by_user_id: int,
+    ) -> bool:
+        """Move an offense from one of `from_statuses` to `to_status` in one
+        UPDATE. False when it was in another status (someone else got there
+        first) or belongs to another guild."""
+        marks = ", ".join("?" for _ in from_statuses)
         async with self.get_connection() as db:
             cur = await db.execute(
                 "UPDATE suspicious_offenses SET status=?, resolved_by=?, resolved_at=? "
-                "WHERE id=? AND status='open'",
-                (status, str(by_user_id), now_iso(), int(offense_id)),
+                f"WHERE id=? AND guild_id=? AND status IN ({marks})",
+                (to_status, str(by_user_id), now_iso(), int(offense_id), str(guild_id),
+                 *from_statuses),
             )
             await db.commit()
             return cur.rowcount > 0
 
     async def list_open_suspicious_offenses(self) -> list[dict]:
-        """Open offenses with an alert message, for re-adding their buttons at startup."""
+        """Offenses whose alert still has live buttons, for re-adding them at startup.
+        An offense left in 'acting' by a restart goes back to 'open' here."""
         async with self.get_connection() as db:
+            # No action survives a restart, so a row still 'acting' never finished one.
+            await db.execute("UPDATE suspicious_offenses SET status='open' WHERE status='acting'")
+            await db.commit()
             async with db.execute(
                 f"SELECT {self._SUSPICIOUS_COLS} FROM suspicious_offenses "
-                "WHERE status='open' AND alert_message_id IS NOT NULL",
+                "WHERE status IN ('open', 'actioned') AND alert_message_id IS NOT NULL",
             ) as cur:
                 return [self._row_to_offense(r) for r in await cur.fetchall()]
 

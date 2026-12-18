@@ -31,14 +31,25 @@ class FakeModel:
         return dict(self.answers)
 
 
+class FakeSent:
+    def __init__(self, channel, kw):
+        self.id = next(_ids)
+        self.kw = kw
+        self.channel = channel
+
+    async def edit(self, **kw):
+        self.kw.update(kw)
+
+
 class FakeChannel:
-    def __init__(self, cid):
+    def __init__(self, cid, guild_id=GUILD):
         self.id = cid
+        self.guild = SimpleNamespace(id=guild_id)
         self.sent = []
 
     async def send(self, **kw):
         self.sent.append(kw)
-        return SimpleNamespace(id=next(_ids))
+        return FakeSent(self, kw)
 
 
 def _member(uid=10, *, timed_out=False, timeout_exc=None, kick_exc=None):
@@ -70,6 +81,7 @@ async def bot(tmp_path):
         anti_spam=SimpleNamespace(trusted_bot_ids=[], alert_channel_id=0),
     )
     b.decision_model = FakeModel()
+    b._SUSPICIOUS_MEMBER_CALL_SECONDS = 0  # the per-member cap has its own test
     b.alert = FakeChannel(ALERT)
     b.get_channel = lambda cid: b.alert if cid == ALERT else None
     b._safe_fetch_channel = AsyncMock(return_value=None)
@@ -124,9 +136,13 @@ async def test_not_flagged_when_jev_says_fine(bot):
     assert bot.alert.sent == []
 
 
+def _policy(action, offenses=3, hours=24):
+    from app.suspicious import policy_value
+    return policy_value(action, offenses, hours)
+
+
 async def test_third_offense_times_out_when_action_timeout(bot):
-    await bot.storage.set_setting(GUILD, "suspicious_action", "timeout")
-    await bot.storage.set_setting(GUILD, "suspicious_duration_hours", "48")
+    await bot.storage.set_setting(GUILD, "suspicious_policy", _policy("timeout", 3, 48))
     m = _member()
     g = _guild({10: m})
     for i, text in enumerate(["Looking for developers", "Need a partner in the US", "hiring, DM me now"]):
@@ -134,31 +150,30 @@ async def test_third_offense_times_out_when_action_timeout(bot):
     m.timeout.assert_awaited_once()
     assert m.timeout.await_args.args[0] == timedelta(hours=48)
     last = bot.alert.sent[-1]
-    assert last["view"] is None and "automatically" in last["embed"].description
-    assert bot.alert.sent[0]["view"] is not None
+    assert "automatically" in last["embed"].description
+    # Dismiss stays live after an automatic action; Timeout and Kick do not.
+    assert not last["view"].dismiss_btn.disabled and last["view"].kick_btn.disabled
+    assert not bot.alert.sent[0]["view"].kick_btn.disabled
 
 
 async def test_kick_forbidden_is_logged_and_alert_still_posts(bot, caplog):
-    await bot.storage.set_setting(GUILD, "suspicious_action", "kick")
-    await bot.storage.set_setting(GUILD, "suspicious_offenses", "1")
+    await bot.storage.set_setting(GUILD, "suspicious_policy", _policy("kick", 1))
     m = _member(kick_exc=discord.Forbidden(MagicMock(status=403), "nope"))
     await _post(bot, _guild({10: m}), m, "Looking for developers, DM me")
     desc = bot.alert.sent[0]["embed"].description
     assert "Automatic kick failed" in desc and "Kick Members" in desc
-    assert isinstance(bot.alert.sent[0]["view"], SuspiciousPosterView)
+    assert not bot.alert.sent[0]["view"].kick_btn.disabled  # still open for a moderator
     assert "no permission to kick" in caplog.text
 
 
 async def test_member_gone_skips_action(bot):
-    await bot.storage.set_setting(GUILD, "suspicious_action", "timeout")
-    await bot.storage.set_setting(GUILD, "suspicious_offenses", "1")
+    await bot.storage.set_setting(GUILD, "suspicious_policy", _policy("timeout", 1))
     await _post(bot, _guild({}), _member(), "Looking for developers, DM me")
     assert "no longer in the server" in bot.alert.sent[0]["embed"].description
 
 
 async def test_already_timed_out_member_is_skipped(bot):
-    await bot.storage.set_setting(GUILD, "suspicious_action", "timeout")
-    await bot.storage.set_setting(GUILD, "suspicious_offenses", "1")
+    await bot.storage.set_setting(GUILD, "suspicious_policy", _policy("timeout", 1))
     m = _member(timed_out=True)
     await _post(bot, _guild({10: m}), m, "Looking for developers, DM me")
     m.timeout.assert_not_awaited()
@@ -195,6 +210,11 @@ async def test_replies_count_as_engagement(bot):
     reply.reference = SimpleNamespace(resolved=SimpleNamespace(author=poster))
     await bot._check_suspicious_poster(reply)
     assert bot._suspicious_state()["tracker"].engagement(GUILD, 10) == (1, 0)
+    mention = _msg(g, poster, "hey <@11> check this out")
+    mention.mentions = [other]
+    await bot._check_suspicious_poster(mention)
+    # A mention is not a reply: a spam post can mention anyone.
+    assert bot._suspicious_state()["tracker"].engagement(GUILD, 11) == (0, 1)
 
 
 async def test_view_custom_ids_are_persistent(bot):
@@ -202,3 +222,184 @@ async def test_view_custom_ids_are_persistent(bot):
     assert view.timeout is None
     assert {c.custom_id for c in view.children} == {
         "suspicious:dismiss:7", "suspicious:timeout:7", "suspicious:kick:7"}
+
+
+# --- council findings ---------------------------------------------------------
+
+async def test_alert_channel_in_another_server_is_never_used(bot, caplog):
+    bot.alert = FakeChannel(ALERT, guild_id=2)  # the bot-wide fallback, say
+    await bot.storage.set_setting(GUILD, "suspicious_policy", _policy("kick", 1))
+    m = _member()
+    await _post(bot, _guild({10: m}), m, "Looking for developers, DM me")
+    assert bot.alert.sent == []
+    m.kick.assert_not_awaited()  # unseen offenses neither count nor act
+    assert await bot.storage.count_suspicious_offenses(GUILD, 10) == 0
+    assert "not in guild" in caplog.text
+
+
+async def test_failed_alert_neither_counts_nor_acts(bot):
+    async def boom(**kw):
+        raise discord.HTTPException(MagicMock(status=500), "down")
+    bot.alert.send = boom
+    await bot.storage.set_setting(GUILD, "suspicious_policy", _policy("kick", 1))
+    m = _member()
+    await _post(bot, _guild({10: m}), m, "Looking for developers, DM me")
+    m.kick.assert_not_awaited()
+    assert await bot.storage.count_suspicious_offenses(GUILD, 10) == 0
+
+
+async def test_policy_is_reread_after_the_model_answers(bot):
+    await bot.storage.set_setting(GUILD, "suspicious_policy", _policy("kick", 1))
+    m = _member()
+    model = bot.decision_model
+
+    async def decide(state, questions):
+        # A moderator turns automatic action off while the model is thinking.
+        await bot.storage.set_setting(GUILD, "suspicious_policy", _policy("none"))
+        return dict(SCAMMY)
+    model.decide = decide
+    await bot._suspicious_settings(GUILD)  # cached with the old policy
+    await _post(bot, _guild({10: m}), m, "Looking for developers, DM me")
+    m.kick.assert_not_awaited()
+    assert len(bot.alert.sent) == 1
+
+
+async def test_exempt_target_is_never_actioned(bot):
+    m = _member(uid=42)  # a bot admin
+    done, detail = await bot._apply_suspicious_action(_guild({42: m}), 42, "kick", 24, reason="x")
+    assert not done and "moderator" in detail
+    m.kick.assert_not_awaited()
+
+
+async def test_member_call_cap(bot):
+    bot._SUSPICIOUS_MEMBER_CALL_SECONDS = 300
+    g, m = _guild({}), _member()
+    await _post(bot, g, m, "Looking for developers, DM me")
+    await _post(bot, g, m, "Need a partner in the US for business")
+    assert bot.decision_model.calls == 1
+
+
+async def test_guild_call_cap(bot):
+    bot._SUSPICIOUS_GUILD_CALLS_PER_HOUR = 2
+    g = _guild({})
+    for uid in (10, 11, 12):
+        await _post(bot, g, _member(uid=uid), "Looking for developers, DM me")
+    assert bot.decision_model.calls == 2
+
+
+async def test_model_error_lets_a_later_copy_be_checked(bot):
+    bot.decision_model = FakeModel(error=DecisionModelError("down"))
+    g, m = _guild({}), _member()
+    await _post(bot, g, m, "Looking for developers, DM me")
+    bot.decision_model = FakeModel()
+    await _post(bot, g, m, "Looking for developers, DM me")
+    assert bot.decision_model.calls == 1 and len(bot.alert.sent) == 1
+
+
+async def test_two_posts_at_once_act_only_once(bot):
+    import asyncio
+    await bot.storage.set_setting(GUILD, "suspicious_policy", _policy("timeout", 1))
+    m = _member()
+    timed_out = []
+    m.is_timed_out = lambda: bool(timed_out)
+
+    async def timeout(*a, **kw):
+        await asyncio.sleep(0)
+        timed_out.append(1)
+    m.timeout = AsyncMock(side_effect=timeout)
+    g = _guild({10: m})
+    await asyncio.gather(_post(bot, g, m, "Looking for developers, DM me"),
+                         _post(bot, g, m, "Need a partner in the US for business"))
+    assert m.timeout.await_count == 1
+
+
+# --- the buttons ----------------------------------------------------------------
+
+def _interaction(guild, *, guild_id=GUILD, kick=True, moderate=True, uid=77):
+    perms = SimpleNamespace(kick_members=kick, moderate_members=moderate, administrator=False)
+    return SimpleNamespace(
+        guild=guild, guild_id=guild_id,
+        user=SimpleNamespace(id=uid, mention=f"<@{uid}>", guild_permissions=perms),
+        response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock()),
+        followup=SimpleNamespace(send=AsyncMock()),
+        edit_original_response=AsyncMock(),
+    )
+
+
+async def _alerted_offense(bot, m):
+    await _post(bot, _guild({10: m}), m, "Looking for developers, DM me")
+    view = bot.alert.sent[-1]["view"]
+    return view, view.offense_id
+
+
+async def test_kick_button_acts_and_leaves_dismiss(bot):
+    m = _member()
+    view, oid = await _alerted_offense(bot, m)
+    inter = _interaction(_guild({10: m}))
+    await view.kick_btn.callback(inter)
+    m.kick.assert_awaited_once()
+    assert (await bot.storage.get_suspicious_offense(oid, GUILD))["status"] == "actioned"
+    assert view.kick_btn.disabled and not view.dismiss_btn.disabled
+    await view.dismiss_btn.callback(_interaction(_guild({10: m})))
+    assert (await bot.storage.get_suspicious_offense(oid, GUILD))["status"] == "dismissed"
+    assert await bot.storage.count_suspicious_offenses(GUILD, 10) == 0
+
+
+async def test_second_press_does_not_act_again(bot):
+    m = _member()
+    view, oid = await _alerted_offense(bot, m)
+    await view.kick_btn.callback(_interaction(_guild({10: m})))
+    late = _interaction(_guild({10: m}))
+    await view.timeout_btn.callback(late)
+    m.timeout.assert_not_awaited()
+    assert "already handled" in late.followup.send.await_args.args[0]
+
+
+async def test_dismiss_then_kick_does_not_kick(bot):
+    m = _member()
+    view, oid = await _alerted_offense(bot, m)
+    await view.dismiss_btn.callback(_interaction(_guild({10: m})))
+    await view.kick_btn.callback(_interaction(_guild({10: m})))
+    m.kick.assert_not_awaited()
+
+
+async def test_button_in_another_server_is_refused(bot):
+    m = _member()
+    view, oid = await _alerted_offense(bot, m)
+    inter = _interaction(_guild({10: m}), guild_id=2)
+    await view.kick_btn.callback(inter)
+    m.kick.assert_not_awaited()
+    assert "another server" in inter.followup.send.await_args.args[0]
+    assert (await bot.storage.get_suspicious_offense(oid, GUILD))["status"] == "open"
+
+
+async def test_moderator_without_kick_permission_is_refused(bot):
+    m = _member()
+    view, oid = await _alerted_offense(bot, m)
+    inter = _interaction(_guild({10: m}), kick=False)
+    await view.kick_btn.callback(inter)
+    m.kick.assert_not_awaited()
+    assert "Kick Members" in inter.followup.send.await_args.args[0]
+
+
+async def test_failed_manual_action_reopens_the_offense(bot):
+    m = _member(kick_exc=discord.Forbidden(MagicMock(status=403), "nope"))
+    view, oid = await _alerted_offense(bot, m)
+    inter = _interaction(_guild({10: m}))
+    await view.kick_btn.callback(inter)
+    assert (await bot.storage.get_suspicious_offense(oid, GUILD))["status"] == "open"
+    assert "Could not kick" in inter.followup.send.await_args.args[0]
+
+
+async def test_close_cancels_running_checks(bot):
+    import asyncio
+    started = asyncio.Event()
+
+    async def slow(state, questions):
+        started.set()
+        await asyncio.sleep(60)
+    bot.decision_model.decide = slow
+    bot._spawn_suspicious_check(_msg(_guild({}), _member(), "Looking for developers, DM me"))
+    await asyncio.wait_for(started.wait(), 5)
+    await bot._stop_suspicious_checks()
+    assert not [t for t in bot._suspicious_state()["tasks"] if not t.done()]

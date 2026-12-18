@@ -1027,15 +1027,27 @@ class _ChannelOverrideMessageProxy:
 
 
 class SuspiciousPosterView(discord.ui.View):
-    """Persistent Dismiss / Timeout / Kick buttons on a suspicious-poster alert (#22)."""
+    """Persistent Dismiss / Timeout / Kick buttons on a suspicious-poster alert (#22).
 
-    def __init__(self, client, offense_id: int):
+    Every press works on the offense only in the server it belongs to. An
+    action claims the offense first ('open' -> 'acting'), so two presses
+    cannot both act and a Dismiss cannot slip in under a Kick. Dismiss stays
+    available after an action, so a false positive can still be cleared.
+    """
+
+    def __init__(self, client, offense_id: int, status: str = "open"):
         super().__init__(timeout=None)
         self.client = client
         self.offense_id = offense_id
         self.dismiss_btn.custom_id = f"suspicious:dismiss:{offense_id}"
         self.timeout_btn.custom_id = f"suspicious:timeout:{offense_id}"
         self.kick_btn.custom_id = f"suspicious:kick:{offense_id}"
+        self.show_status(status)
+
+    def show_status(self, status: str) -> None:
+        self.timeout_btn.disabled = status != "open"
+        self.kick_btn.disabled = status != "open"
+        self.dismiss_btn.disabled = status == "dismissed"
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if not self.client._is_moderator(interaction):
@@ -1044,52 +1056,72 @@ class SuspiciousPosterView(discord.ui.View):
             return False
         return True
 
-    async def _close(self, interaction, note: str) -> None:
-        for item in self.children:
-            item.disabled = True
+    async def _tell(self, interaction, text: str) -> None:
         try:
-            await interaction.response.edit_message(
+            await interaction.followup.send(_sanitize(text), ephemeral=True,
+                                            allowed_mentions=discord.AllowedMentions.none())
+        except Exception:
+            log.exception("suspicious: could not answer a moderator on offense %s", self.offense_id)
+
+    async def _show(self, interaction, status: str, note: str) -> None:
+        self.show_status(status)
+        try:
+            await interaction.edit_original_response(
                 content=_sanitize(note), view=self,
                 allowed_mentions=discord.AllowedMentions.none())
         except Exception:
             log.exception("suspicious: could not update alert for offense %s", self.offense_id)
-        self.stop()
 
-    async def _open_offense(self, interaction):
-        off = await self.client.storage.get_suspicious_offense(self.offense_id)
-        if off is None or off["status"] != "open":
-            await self._close(interaction, "This alert is already resolved.")
-            return None
+    async def _load(self, interaction):
+        await interaction.response.defer()
+        off = await self.client.storage.get_suspicious_offense(self.offense_id, interaction.guild_id)
+        if off is None:
+            await self._tell(interaction, "This alert belongs to another server or no longer exists.")
         return off
 
     async def _act(self, interaction, action: str) -> None:
-        off = await self._open_offense(interaction)
+        off = await self._load(interaction)
         if off is None:
             return
-        guild = interaction.guild
-        settings = await self.client._suspicious_settings(guild.id)
+        need = "moderate_members" if action == "timeout" else "kick_members"
+        perms = getattr(interaction.user, "guild_permissions", None)
+        if not (perms and (getattr(perms, need, False) or perms.administrator)):
+            await self._tell(interaction, f"You need the {'Moderate' if action == 'timeout' else 'Kick'} "
+                                          f"Members permission to {action} members.")
+            return
+        storage = self.client.storage
+        gid = interaction.guild_id
+        if not await storage.transition_suspicious_offense(
+                self.offense_id, gid, ("open",), "acting", interaction.user.id):
+            await self._tell(interaction, "This alert was already handled, or an action is in progress.")
+            return
+        settings = await self.client._suspicious_settings(gid, fresh=True)
         done, detail = await self.client._apply_suspicious_action(
-            guild, off["user_id"], action, settings.duration_hours,
+            interaction.guild, off["user_id"], action, settings.duration_hours,
             reason=f"Suspicious poster: {action} by moderator")
         if not done:
-            # The offense stays open, so another moderator can still act on it.
-            await interaction.response.send_message(
-                f"Could not {action} <@{off['user_id']}>: {detail}", ephemeral=True,
-                allowed_mentions=discord.AllowedMentions.none())
+            await storage.transition_suspicious_offense(
+                self.offense_id, gid, ("acting",), "open", interaction.user.id)
+            await self._tell(interaction, f"Could not {action} <@{off['user_id']}>: {detail}")
             return
-        await self.client.storage.resolve_suspicious_offense(
-            self.offense_id, "actioned", interaction.user.id)
-        await self._close(interaction, f"{detail} by {interaction.user.mention}.")
+        await storage.transition_suspicious_offense(
+            self.offense_id, gid, ("acting",), "actioned", interaction.user.id)
+        await self._show(interaction, "actioned", f"{detail} by {interaction.user.mention}.")
 
     @discord.ui.button(label="✋ Dismiss", style=discord.ButtonStyle.secondary)
     async def dismiss_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        off = await self._open_offense(interaction)
+        off = await self._load(interaction)
         if off is None:
             return
-        await self.client.storage.resolve_suspicious_offense(
-            self.offense_id, "dismissed", interaction.user.id)
-        await self._close(interaction, f"✋ Dismissed by {interaction.user.mention}; "
-                                       "this flag no longer counts as an offense.")
+        if not await self.client.storage.transition_suspicious_offense(
+                self.offense_id, interaction.guild_id, ("open", "actioned"), "dismissed",
+                interaction.user.id):
+            await self._tell(interaction, "This alert was already dismissed, or an action is in progress.")
+            return
+        note = (f"✋ Dismissed by {interaction.user.mention}; this flag no longer counts as an offense.")
+        if off["status"] == "actioned":
+            note += " The timeout or kick already applied stays; undo it in Discord if it was wrong."
+        await self._show(interaction, "dismissed", note)
 
     @discord.ui.button(label="⏳ Timeout", style=discord.ButtonStyle.primary)
     async def timeout_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -1811,6 +1843,8 @@ class BBSBot(commands.Bot):
 
     _SUSPICIOUS_SETTINGS_TTL = 60.0
     _SUSPICIOUS_GUARD_SECONDS = 24 * 3600
+    _SUSPICIOUS_MEMBER_CALL_SECONDS = 300   # one decision-model call per member per 5 min
+    _SUSPICIOUS_GUILD_CALLS_PER_HOUR = 60
 
     def _suspicious_state(self) -> dict:
         """Lazily created state, so bots built without __init__ (tests) work too."""
@@ -1818,19 +1852,22 @@ class BBSBot(commands.Bot):
         if st is None:
             st = {
                 "tracker": suspicious_mod.ActivityTracker(),
-                "settings": {},   # guild_id -> (monotonic time, SuspiciousSettings)
-                "guard": {},      # (guild, user, fingerprint) -> monotonic expiry
+                "settings": {},     # guild_id -> (monotonic time, SuspiciousSettings)
+                "guard": {},        # (guild, user, fingerprint) -> monotonic expiry
+                "member_calls": {}, # (guild, user) -> monotonic time of the last call
+                "guild_calls": {},  # guild_id -> deque of monotonic call times
+                "locks": {},        # (guild, user) -> asyncio.Lock
                 "tasks": set(),
                 "last_prune": 0.0,
             }
             self.__dict__["_suspicious"] = st
         return st
 
-    async def _suspicious_settings(self, guild_id: int):
+    async def _suspicious_settings(self, guild_id: int, *, fresh: bool = False):
         st = self._suspicious_state()
         cached = st["settings"].get(guild_id)
         now = time.monotonic()
-        if cached and now - cached[0] < self._SUSPICIOUS_SETTINGS_TTL:
+        if not fresh and cached and now - cached[0] < self._SUSPICIOUS_SETTINGS_TTL:
             return cached[1]
         settings = await suspicious_mod.load_settings(self.storage, guild_id)
         st["settings"][guild_id] = (now, settings)
@@ -1852,11 +1889,38 @@ class BBSBot(commands.Bot):
         st["tasks"].add(task)
         task.add_done_callback(st["tasks"].discard)
 
+    async def _stop_suspicious_checks(self) -> None:
+        st = self.__dict__.get("_suspicious")
+        tasks = [t for t in (st["tasks"] if st else ()) if not t.done()]
+        for t in tasks:
+            t.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
     async def _check_suspicious_poster(self, message) -> None:
         try:
             await self._check_suspicious_poster_inner(message)
+        except asyncio.CancelledError:
+            raise
         except Exception:
             log.exception("suspicious: check failed for message %s", getattr(message, "id", "?"))
+
+    def _suspicious_call_allowed(self, guild_id: int, user_id: int, now_m: float) -> bool:
+        """The cap on paid decision-model calls: per member and per server."""
+        st = self._suspicious_state()
+        last = st["member_calls"].get((guild_id, user_id))
+        if last is not None and now_m - last < self._SUSPICIOUS_MEMBER_CALL_SECONDS:
+            return False
+        calls = st["guild_calls"].setdefault(guild_id, deque())
+        while calls and now_m - calls[0] > 3600:
+            calls.popleft()
+        if len(calls) >= self._SUSPICIOUS_GUILD_CALLS_PER_HOUR:
+            log.warning("suspicious: guild %s reached %d decision-model calls this hour; skipping",
+                        guild_id, self._SUSPICIOUS_GUILD_CALLS_PER_HOUR)
+            return False
+        calls.append(now_m)
+        st["member_calls"][(guild_id, user_id)] = now_m
+        return True
 
     async def _check_suspicious_poster_inner(self, message) -> None:
         guild = message.guild
@@ -1870,19 +1934,17 @@ class BBSBot(commands.Bot):
             st["last_prune"] = now_m
             tracker.prune(utcnow())
             st["guard"] = {k: v for k, v in st["guard"].items() if v > now_m}
+            st["member_calls"] = {k: v for k, v in st["member_calls"].items()
+                                  if now_m - v < self._SUSPICIOUS_MEMBER_CALL_SECONDS}
         author = message.author
-        # Engagement: replies and mentions, in both directions.
-        targets = set()
+        # Engagement: a reply to someone's message counts in both directions.
+        # A mention does not: a spam post can mention anyone.
         ref = getattr(message, "reference", None)
         resolved = getattr(ref, "resolved", None) if ref else None
         ref_author = getattr(resolved, "author", None)
         if ref_author is not None and not getattr(ref_author, "bot", False):
-            targets.add(ref_author.id)
-        for m in getattr(message, "mentions", None) or []:
-            if not getattr(m, "bot", False):
-                targets.add(m.id)
-        for uid in targets:
-            tracker.record_reply(guild.id, from_user_id=author.id, to_user_id=uid)
+            tracker.record_reply(guild.id, from_user_id=author.id, to_user_id=ref_author.id,
+                                 at=message.created_at)
         if self._is_spam_exempt(author):
             return
         text = message.content or ""
@@ -1894,8 +1956,10 @@ class BBSBot(commands.Bot):
         posts = tracker.posts(guild.id, author.id)
         if not (suspicious_mod.looks_like_solicitation(text) or suspicious_mod.is_repeat(posts, rec)):
             return
-        key = (guild.id, author.id, fp)
+        key = (guild.id, author.id, suspicious_mod.offense_key(fp))
         if st["guard"].get(key, 0) > now_m:
+            return
+        if not self._suspicious_call_allowed(guild.id, author.id, now_m):
             return
         # Set before the call, so a second copy of the post cannot race it.
         st["guard"][key] = now_m + self._SUSPICIOUS_GUARD_SECONDS
@@ -1903,70 +1967,100 @@ class BBSBot(commands.Bot):
         try:
             answers = await self.decision_model.decide(state, suspicious_mod.QUESTIONS)
         except DecisionModelError as e:
+            # No answer is not a "no": let a later copy of the post be checked.
+            st["guard"].pop(key, None)
             log.warning("suspicious: decision model gave no answer for message %s: %s", message.id, e)
             return
         flagged, reasons = suspicious_mod.combine(answers)
         if not flagged:
             return
-        await self._record_suspicious_offense(guild, author, rec, posts, text, answers, reasons, settings)
+        lock = st["locks"].setdefault((guild.id, author.id), asyncio.Lock())
+        async with lock:
+            await self._record_suspicious_offense(guild, author, rec, posts, text, answers, reasons)
 
-    async def _record_suspicious_offense(self, guild, author, rec, posts, text, answers, reasons, settings) -> None:
-        links = [p.jump_url for p in posts if suspicious_mod.similar_post(p, rec)][-5:] or [rec.jump_url]
-        offense_id = await self.storage.create_suspicious_offense(
-            guild_id=guild.id, user_id=author.id, fingerprint=rec.fingerprint,
-            score=float(answers.get("solicitation", 0.0)), reasons=reasons,
-            jump_urls=links, snippet=_sanitize(text[:80]))
-        count = await self.storage.count_suspicious_offenses(guild.id, author.id)
-        log.info("suspicious: offense %s in guild %s (count %d, reasons %s)",
-                 offense_id, guild.id, count, ",".join(reasons))
-
-        action = suspicious_mod.auto_action(count, settings.action, settings.offenses)
-        action_note = ""
-        if action:
-            done, detail = await self._apply_suspicious_action(
-                guild, author.id, action, settings.duration_hours,
-                reason=f"Suspicious poster: {count} offenses (automatic {action})")
-            if done:
-                await self.storage.resolve_suspicious_offense(
-                    offense_id, "actioned", self.user.id if self.user else 0)
-                action_note = f"🤖 {detail} automatically (offense {count} of {settings.offenses})."
-            else:
-                action_note = f"⚠ Automatic {action} failed: {detail}"
-
-        alert_channel_id = await self._resolve_spam_alert_channel(guild.id)
-        channel = None
-        if alert_channel_id:
-            channel = self.get_channel(alert_channel_id) or await self._safe_fetch_channel(alert_channel_id)
+    async def _suspicious_alert_channel(self, guild):
+        """The alert channel, only if it is in this server. The bot-wide
+        fallback channel belongs to one server; another server's flags never
+        go there."""
+        channel_id = await self._resolve_spam_alert_channel(guild.id)
+        if not channel_id:
+            return None
+        channel = self.get_channel(channel_id) or await self._safe_fetch_channel(channel_id)
         if channel is None:
-            log.warning("suspicious: no usable alert channel for guild %s; offense %s not posted "
-                        "(set one with /antispam channel)", guild.id, offense_id)
-            return
+            return None
+        if getattr(getattr(channel, "guild", None), "id", None) != guild.id:
+            log.warning("suspicious: alert channel %s is not in guild %s; not posting there",
+                        channel_id, guild.id)
+            return None
+        return channel
+
+    def _suspicious_embed(self, author_id: int, count: int, settings, reasons, text, links, note=""):
         reason_text = {
             "scam": "the offer reads like a scam",
             "avoids_engagement": "keeps posting without answering anyone",
             "bot_like": "reads like an automated or copy-pasted account",
         }
         lines = [
-            f"**Member:** <@{author.id}>",
+            f"**Member:** <@{author_id}>",
             f"**Offense:** {count} in the last 30 days"
             + (f" (automatic {settings.action} at {settings.offenses})" if settings.action != "none" else ""),
             "**Why:** solicitation, and " + "; ".join(reason_text[r] for r in reasons),
             f"**Post:** {discord.utils.escape_markdown(_sanitize(text[:300]))}",
             "**Links:** " + " ".join(links),
         ]
-        if action_note:
-            lines.append(action_note)
+        if note:
+            lines.append(note)
         embed = discord.Embed(title="🕵️ Suspicious poster", description="\n".join(lines)[:4000],
                               color=discord.Color.orange())
         embed.set_footer(text="Dismiss if this is wrong; dismissed flags do not count.")
-        view = None if action_note.startswith("🤖") else SuspiciousPosterView(self, offense_id)
+        return embed
+
+    async def _record_suspicious_offense(self, guild, author, rec, posts, text, answers, reasons) -> None:
+        links = [p.jump_url for p in posts if suspicious_mod.similar_post(p, rec)][-5:] or [rec.jump_url]
+        offense_id = await self.storage.create_suspicious_offense(
+            guild_id=guild.id, user_id=author.id,
+            fingerprint=suspicious_mod.offense_key(rec.fingerprint),
+            score=float(answers.get("solicitation", 0.0)), reasons=reasons,
+            jump_urls=links, snippet=_sanitize(text[:80]))
+        log.info("suspicious: offense %s in guild %s (reasons %s)", offense_id, guild.id, ",".join(reasons))
+        channel = await self._suspicious_alert_channel(guild)
+        if channel is None:
+            # Moderators cannot see it, so it neither counts nor acts.
+            log.warning("suspicious: no usable alert channel for guild %s; offense %s not posted, "
+                        "not counted (set one with /antispam channel)", guild.id, offense_id)
+            return
+        settings = await self._suspicious_settings(guild.id, fresh=True)
+        count = await self.storage.count_suspicious_offenses(guild.id, author.id) + 1
+        embed = self._suspicious_embed(author.id, count, settings, reasons, text, links)
         try:
-            sent = await channel.send(embed=embed, view=view,
+            sent = await channel.send(embed=embed, view=SuspiciousPosterView(self, offense_id),
                                       allowed_mentions=discord.AllowedMentions.none())
         except Exception:
-            log.exception("suspicious: could not post alert for offense %s", offense_id)
+            log.exception("suspicious: could not post alert for offense %s; it does not count", offense_id)
             return
         await self.storage.set_suspicious_alert_message(offense_id, channel.id, sent.id)
+
+        # The policy as it is now, not as it was before the model answered.
+        settings = await self._suspicious_settings(guild.id, fresh=True)
+        action = suspicious_mod.auto_action(count, settings.action, settings.offenses) if settings.enabled else None
+        if not action:
+            return
+        bot_id = self.user.id if self.user else 0
+        if not await self.storage.transition_suspicious_offense(
+                offense_id, guild.id, ("open",), "acting", bot_id):
+            return  # a moderator got to it first
+        done, detail = await self._apply_suspicious_action(
+            guild, author.id, action, settings.duration_hours,
+            reason=f"Suspicious poster: {count} offenses (automatic {action})")
+        status = "actioned" if done else "open"
+        await self.storage.transition_suspicious_offense(offense_id, guild.id, ("acting",), status, bot_id)
+        note = (f"🤖 {detail} automatically (offense {count} of {settings.offenses})." if done
+                else f"⚠ Automatic {action} failed: {detail}")
+        try:
+            await sent.edit(embed=self._suspicious_embed(author.id, count, settings, reasons, text, links, note),
+                            view=SuspiciousPosterView(self, offense_id, status))
+        except Exception:
+            log.exception("suspicious: could not update alert for offense %s", offense_id)
 
     async def _apply_suspicious_action(self, guild, user_id: int, action: str,
                                        duration_hours: int, *, reason: str) -> tuple[bool, str]:
@@ -1981,6 +2075,9 @@ class BBSBot(commands.Bot):
         if member is None:
             log.info("suspicious: %s skipped; member %s is no longer in guild %s", action, user_id, guild.id)
             return False, "the member is no longer in the server"
+        if self._is_spam_exempt(member):
+            log.info("suspicious: %s skipped; member %s in guild %s is exempt", action, user_id, guild.id)
+            return False, "the member is a moderator, an admin or a trusted bot"
         try:
             if action == "timeout":
                 if member.is_timed_out():
@@ -2094,7 +2191,7 @@ class BBSBot(commands.Bot):
             log.exception("anti-spam: failed to re-register pending views")
         try:
             for off in await self.storage.list_open_suspicious_offenses():
-                self.add_view(SuspiciousPosterView(self, off["id"]),
+                self.add_view(SuspiciousPosterView(self, off["id"], off["status"]),
                               message_id=off["alert_message_id"])
         except Exception:
             log.exception("suspicious: failed to re-register open alert views")
@@ -19766,6 +19863,9 @@ class BBSBot(commands.Bot):
         @app_commands.choices(state=[app_commands.Choice(name="on", value="on"),
                                      app_commands.Choice(name="off", value="off")])
         async def antispam_suspicious_cmd(interaction: discord.Interaction, state: str):
+            if interaction.guild_id is None:
+                await interaction.response.send_message("Use this in a server.", ephemeral=True)
+                return
             if not self._is_moderator(interaction):
                 await interaction.response.send_message("Moderators only.", ephemeral=True)
                 return
@@ -19791,14 +19891,17 @@ class BBSBot(commands.Bot):
         async def antispam_suspicious_action_cmd(interaction: discord.Interaction, action: str,
                                                  offenses: int = suspicious_mod.DEFAULT_OFFENSES,
                                                  duration_hours: int = suspicious_mod.DEFAULT_DURATION_HOURS):
+            if interaction.guild_id is None:
+                await interaction.response.send_message("Use this in a server.", ephemeral=True)
+                return
             if not self._is_moderator(interaction):
                 await interaction.response.send_message("Moderators only.", ephemeral=True)
                 return
             act, n, hours = suspicious_mod.clamp_settings(action, offenses, duration_hours)
             gid = interaction.guild_id
-            await self.storage.set_setting(gid, "suspicious_action", act)
-            await self.storage.set_setting(gid, "suspicious_offenses", str(n))
-            await self.storage.set_setting(gid, "suspicious_duration_hours", str(hours))
+            # One setting, so a reader never sees a new action with an old threshold.
+            await self.storage.set_setting(gid, "suspicious_policy",
+                                           suspicious_mod.policy_value(act, n, hours))
             self._forget_suspicious_settings(gid)
             if act == "none":
                 msg = "Suspicious posters: alert only; no automatic action."
@@ -20216,6 +20319,7 @@ class BBSBot(commands.Bot):
         # heal that outlives storage (#132 review).
         self._repo_visibility_heal_closed = True
         await self._stop_repo_visibility_heal()
+        await self._stop_suspicious_checks()
         sync_task = self._petscii_sync_task
         if sync_task and not sync_task.done():
             sync_task.cancel()

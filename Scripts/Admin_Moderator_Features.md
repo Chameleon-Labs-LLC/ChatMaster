@@ -123,6 +123,9 @@
 /antispam suspicious_action action:none
 ```
 - Off by default; it needs an alert channel (`/antispam channel`) and a working decision model
+- Posts that pass the local check are sent to the decision model provider to be scored, the same service report visibility uses; most messages never leave the bot
+- Alerts go only to an alert channel in the same server; an offense whose alert could not be posted does not count and never triggers an action
+- The buttons need the matching permission: Timeout needs Moderate Members, Kick needs Kick Members. Dismiss stays available after an action, so a false positive can still be cleared
 - `timeout` is temporary and ends on its own (at most 672 hours, 28 days); `kick` removes the member, who can rejoin with an invite; bans stay a moderator's decision
 - An offense counts for 30 days; a dismissed flag does not count
 - The same post is checked at most once a day; moderators, admins and trusted bots are never checked
