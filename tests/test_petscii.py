@@ -845,3 +845,4 @@ def test_prompt_keeps_a_picture_in_the_reply_not_in_a_file():
     # A live 80x50 request came back as an HTML attachment (v0.31.0).
     p = P.petscii_prompt()
     assert "in the reply itself" in p and "never use a file tool" in p
+    assert "Never put a PETSCII picture in a file" in p and "still uses the file tool" in p

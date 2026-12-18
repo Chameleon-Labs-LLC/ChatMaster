@@ -144,6 +144,7 @@ def test_public_repo_reads_do_not_count_against_a_public_report():
     [_call("search_codebase", public=True), _call("list_symbols")],  # one restricted read among public ones
     [_call("search_channel_messages", public=True)],                # the flag means nothing on other tools
     [_call("read_attachment_content")],
+    [_call("search_codebase", public=True, status="error")],        # a failed read never counts as public
 ])
 def test_other_reads_still_keep_a_report_private(calls):
     s = SimpleNamespace(report_shared_context=False)

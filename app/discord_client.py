@@ -263,7 +263,11 @@ def report_exposing_tool_names(tool_calls) -> list[str]:
     repository, or a failed read, still counts."""
     return [
         r.name for r in tool_calls
-        if not (r.name in REPORT_PUBLIC_REPO_TOOLS and getattr(r, "public_repo_read", False) is True)
+        if not (
+            r.name in REPORT_PUBLIC_REPO_TOOLS
+            and getattr(r, "result_status", None) == "success"
+            and getattr(r, "public_repo_read", False) is True
+        )
     ]
 
 
