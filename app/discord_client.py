@@ -81,6 +81,8 @@ from app.report_consent import ReportConsentView, build_consent_message, public_
 from app.report_filing import FilingResult, file_report_issue
 from app.report_visibility import (
     CONTENT_PRIVATE_REASONS,
+    RestrictedNames,
+    restricted_repo_names,
     ReportTarget,
     build_public_body,
     build_public_body_for_draft,
@@ -22577,6 +22579,36 @@ class BBSBot(commands.Bot):
                 log.warning("Could not remove the consent buttons for %s", ref, exc_info=True)
         return choice
 
+    async def _restricted_report_names(self, guild) -> RestrictedNames:
+        """Names, URLs and aliases of every restricted repository indexed for
+        ``guild`` or globally, for the report screening rule (ops #166). All
+        restricted rows count, not only the ones the reporter can use. Read on
+        each decision, so a repository restricted after the draft was written
+        is still caught. Fails closed: when the list cannot be read, every
+        report counts as naming one."""
+        from app.repo_aliases import alias_for, build_alias_map
+        from app.tools import _repo_is_restricted
+
+        try:
+            guild_rows = (
+                await self.storage.list_indexed_repositories(str(guild.id))
+                if guild is not None else []
+            )
+            global_rows = await self.storage.list_indexed_repositories(None)
+        except Exception:
+            log.warning("Could not list indexed repositories for report screening", exc_info=True)
+            return RestrictedNames(unavailable=True)
+        restricted = [r for r in [*guild_rows, *global_rows] if _repo_is_restricted(r)]
+        aliases: list[str] = []
+        # The aliases the chat prompt would give them, over the same lists.
+        for rows in (guild_rows, global_rows):
+            alias_map = build_alias_map(rows)
+            for row in rows:
+                alias = alias_for(row, alias_map) if _repo_is_restricted(row) else None
+                if alias and alias not in aliases:
+                    aliases.append(alias)
+        return restricted_repo_names(restricted, aliases)
+
     async def _decide_report(
         self,
         interaction: discord.Interaction | None,
@@ -22613,9 +22645,11 @@ class BBSBot(commands.Bot):
         bridged = bool(getattr(interaction, "_bridge_invocation", False))
         bridge_consent = bridged and reporter_choice == "public" and _bridge_bot_reports_as_itself(interaction)
         reporter = getattr(interaction, "user", None)
+        restricted = await self._restricted_report_names(getattr(interaction, "guild", None))
         decision = await decide_report_visibility(
             target=target,
             text=text,
+            restricted_names=restricted,
             # The name check covers everything that could be posted.
             posted_text=(title, public_body),
             reporter_names=[
@@ -26286,7 +26320,11 @@ class BBSBot(commands.Bot):
                     bound_tools = bound_tool_names(
                         personality_enable_tools, self._tool_registry, self.llm_client is not None
                     )
-                    if message.guild:
+                    # Ops #166: a report draft never sees indexed repository
+                    # names, aliases or URLs. The screening rules cannot tell a
+                    # restricted one from a public one in the draft text, and a
+                    # report turn binds no repository tool to use them with.
+                    if message.guild and not is_report_context:
                         try:
                             repos_context, indexed_repos = await self._get_indexed_repos_context(
                                 str(message.guild.id),

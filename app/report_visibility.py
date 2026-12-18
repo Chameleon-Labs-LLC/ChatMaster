@@ -211,6 +211,54 @@ def names_reporter(text: str, names: Sequence[str]) -> bool:
     return False
 
 
+# A restricted repository name shorter than this is not matched on its own
+# (``api``, ``bot``): too many ordinary reports would go private. Its
+# ``owner/name`` and URL forms are always matched.
+RESTRICTED_NAME_MIN_LEN = 4
+
+
+@dataclass(frozen=True)
+class RestrictedNames:
+    """What screening looks for from restricted indexed repositories (ops
+    #166): names, ``owner/name`` forms and URLs in any case, and short
+    aliases (acronyms) only as written in capitals, as chat reads them."""
+
+    names: tuple = ()
+    aliases: tuple = ()
+    # The list could not be read: every report counts as naming one.
+    unavailable: bool = False
+
+    def found_in(self, text: str) -> bool:
+        if self.unavailable:
+            return True
+        for name in self.names:
+            name = str(name or "").strip().rstrip("/")
+            if not name or ("/" not in name and len(name) < RESTRICTED_NAME_MIN_LEN):
+                continue
+            if re.search(rf"(?<![\w/.-]){re.escape(name)}(?![\w-]|\.\w)", text, re.IGNORECASE):
+                return True
+        for alias in self.aliases:
+            alias = str(alias or "").strip()
+            if alias and re.search(rf"(?<!\w){re.escape(alias.upper())}(?!\w)", text):
+                return True
+        return False
+
+
+def restricted_repo_names(rows: Sequence[dict], aliases: Sequence[str] = ()) -> RestrictedNames:
+    """The names screening matches for restricted repository ``rows``: each
+    row's name, ``owner/name`` and URL (with and without the scheme), plus
+    the ``aliases`` the chat prompt gives them (ops #166)."""
+    names: list[str] = []
+    for row in rows:
+        owner, name = str(row.get("repo_owner") or ""), str(row.get("repo_name") or "")
+        url = str(row.get("repo_url") or "")
+        for value in (name, f"{owner}/{name}" if owner and name else "", url,
+                      url.split("://", 1)[-1] if url else ""):
+            if value and value not in names:
+                names.append(value)
+    return RestrictedNames(tuple(names), tuple(a for a in aliases if a))
+
+
 def _valid_probabilities(result: Any) -> bool:
     if not isinstance(result, dict):
         return False
@@ -228,7 +276,8 @@ def _valid_probabilities(result: Any) -> bool:
 # The reporter is told only that it may contain sensitive details.
 CONTENT_PRIVATE_REASONS = frozenset({
     "security_label", "has_attachment", "from_dm", "secret_pattern",
-    "personal_pattern", "reporter_name", "injection_pattern", "model_unavailable", "model_error",
+    "personal_pattern", "reporter_name", "restricted_repo", "injection_pattern",
+    "model_unavailable", "model_error",
     "model_flagged", "bad_threshold",
 })
 
@@ -247,6 +296,7 @@ async def decide_report_visibility(
     max_probability: float = 0.2,
     reporter_names: Sequence[str] = (),
     posted_text: Sequence[str] = (),
+    restricted_names: RestrictedNames | None = None,
 ) -> VisibilityDecision:
     def private(reason: str, probabilities: dict[str, float] | None = None) -> VisibilityDecision:
         return VisibilityDecision("private", reason, probabilities or {})
@@ -275,6 +325,10 @@ async def decide_report_visibility(
         return private("personal_pattern")
     if names_reporter("\n".join([text, *(t for t in posted_text if t)]), reporter_names):
         return private("reporter_name")
+    if restricted_names is not None and restricted_names.found_in(
+        "\n".join([text, *(t for t in posted_text if t)])
+    ):
+        return private("restricted_repo")
     if _matches(_INJECTION_PATTERNS, text):
         return private("injection_pattern")
     if decision_model is None:
