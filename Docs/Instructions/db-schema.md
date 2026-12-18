@@ -19,7 +19,7 @@ The SQLite database (`bbs_app.sqlite3`) contains:
 - `report_issue_log`: GitHub issues filed from reports, for the per-user and per-guild daily caps (`guild_id` is `'0'` for DMs)
 - `reports`: User reports; `visibility` (`public`/`private`) and `visibility_reason` record the decision about where the GitHub issue goes and why (`guild_id` scopes it). `visibility` is the decision, not proof of filing, and an empty `github_issue_url` does not prove that no issue was filed: after `filing_timeout`, or a filing that failed after GitHub was asked, the issue may exist on GitHub without a stored link. Reason codes:
   - `target_private`: the target is not a public target
-  - `thread_source`: the report was converted from a thread, or the AI chat drafted it with shared context (outside a report turn, with attachment contents, after a tool that reads other people's content, with other members' group-context messages in a turn, or with a report turn from another member of a thread). A thread or a group-context channel alone does not set it
+  - `thread_source`: the report was converted from a thread, or the AI chat drafted it with shared context (outside a report turn, with attachment contents, after a tool that reads other people's content (a read of a verified public repository does not count), with other members' group-context messages in a turn, or with a report turn from another member of a thread). A thread or a group-context channel alone does not set it
   - `no_consent`: the path cannot ask the reporter for consent (for example the AI chat tool's quick path)
   - `reporter_choice`: the reporter chose private (up front or at the consent question)
   - `security_label`: the Security label forces private

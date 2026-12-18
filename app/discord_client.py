@@ -124,6 +124,7 @@ from app.prompt_tools import (
     indexed_repos_context,
     REPO_LIST_UNAVAILABLE_CONTEXT,
     REPO_READ_FAILED_FOOTER,
+    REPO_TOOLS,
     repo_read_failed,
     personality_roster_context,
     tool_switch_targets,
@@ -211,7 +212,9 @@ def history_recall_request(content: str, *, report_turn: bool) -> tuple[bool, bo
 # Tools whose results hold nobody else's words: a report drafted with only
 # these may be offered publicly. Every other tool (channel, thread and
 # support searches, attachments, repository reads, MCP tools) can put other
-# members' messages or private code into the draft (#44).
+# members' messages or private code into the draft (#44). One exemption: a
+# repository read that took in verified public repositories only
+# (``report_exposing_tool_names``).
 REPORT_PUBLIC_SAFE_TOOLS = frozenset({"create_report", "web_search"})
 
 
@@ -228,7 +231,9 @@ def note_report_turn_exposure(
     content that is not the reporter's own words: attachment contents (sent
     or recalled from memory), other members' group-context messages (only
     when some were actually fed to the turn), the legacy path (no record of
-    the tools it ran), or a tool outside ``REPORT_PUBLIC_SAFE_TOOLS``. Fail closed: the mark stays until a new
+    the tools it ran), or a tool outside ``REPORT_PUBLIC_SAFE_TOOLS`` (the
+    caller leaves out reads of public repositories only, see
+    ``report_exposing_tool_names``). Fail closed: the mark stays until a new
     report starts, and that report is never filed publicly (#44)."""
     if not report_turn:
         return
@@ -244,6 +249,26 @@ def note_report_turn_author(session, author_id: int) -> None:
     draft; an unknown starter counts as someone else (fail closed)."""
     if getattr(session, "report_starter_id", None) != author_id:
         session.report_shared_context = True
+
+
+# Repository reads that stay eligible for a public report when the call
+# read verified public repositories only (``ToolCallRecord.public_repo_read``).
+REPORT_PUBLIC_REPO_TOOLS = frozenset(REPO_TOOLS)
+
+
+def report_exposing_tool_names(tool_calls) -> list[str]:
+    """The tools of a report turn that count against a public report: every
+    call except a repository read that took in public repositories only.
+    Public code is nobody's private words; a read of a restricted
+    repository, or a failed read, still counts."""
+    return [
+        r.name for r in tool_calls
+        if not (
+            r.name in REPORT_PUBLIC_REPO_TOOLS
+            and getattr(r, "result_status", None) == "success"
+            and getattr(r, "public_repo_read", False) is True
+        )
+    ]
 
 
 def report_turn_shares_context(tool_names, *, report_turn: bool) -> bool:
@@ -830,7 +855,8 @@ class _Session:
     # for ChatMaster") keep the details gathered earlier in the report.
     report_start_turn: dict | None = None
     # A turn of the current report could have seen other people's content
-    # (a tool outside REPORT_PUBLIC_SAFE_TOOLS): its report is never filed
+    # (a tool outside REPORT_PUBLIC_SAFE_TOOLS, other than a read of public
+    # repositories only): its report is never filed
     # publicly. Reset when a new report starts.
     report_shared_context: bool = False
     # Who started the current report. In a thread the session is shared, so
@@ -25387,7 +25413,7 @@ class BBSBot(commands.Bot):
                         # this report's draft: never public (#44).
                         note_report_turn_exposure(
                             s, report_turn=is_report_context,
-                            tool_names=[r.name for r in loop_result.tool_calls_made],
+                            tool_names=report_exposing_tool_names(loop_result.tool_calls_made),
                         )
                         if repo_read_failed(loop_result.tool_calls_made):
                             # Every repository read this turn failed. The

@@ -839,3 +839,10 @@ def test_picture_output_budget_is_bounded():
     assert client.bounded_output_tokens(P.PICTURE_OUTPUT_TOKENS) == 32000
     client._max_tokens = 64000
     assert client.bounded_output_tokens(P.PICTURE_OUTPUT_TOKENS) == 64000
+
+
+def test_prompt_keeps_a_picture_in_the_reply_not_in_a_file():
+    # A live 80x50 request came back as an HTML attachment (v0.31.0).
+    p = P.petscii_prompt()
+    assert "in the reply itself" in p and "never use a file tool" in p
+    assert "Never put a PETSCII picture in a file" in p and "still uses the file tool" in p

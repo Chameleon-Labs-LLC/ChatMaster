@@ -6,6 +6,7 @@ that work with any LLM model.
 Also supports file generation via create_file tool and GitHub repository access.
 """
 from __future__ import annotations
+import contextvars
 import json
 import logging
 import os
@@ -298,6 +299,35 @@ def validate_repo_url(repo_url: str) -> tuple[str, str]:
 def _repo_is_restricted(repo_info: Dict[str, Any]) -> bool:
     """True when a repo row needs a per-user ACL entry (not verified public)."""
     return bool(repo_info.get("is_private")) or repo_info.get("access_level") != "public"
+
+
+# While a repository tool runs, every registry row its authorization reached
+# is noted here (True for a verified public row), so the tool result can say
+# whether it read public repositories only.
+_repo_reads: contextvars.ContextVar[Optional[List[bool]]] = contextvars.ContextVar(
+    "repo_reads", default=None)
+
+# ToolResult.metadata key: the call succeeded and read verified public
+# repositories only. A chat report may then still be filed publicly.
+PUBLIC_REPO_READ = "public_repo_read"
+
+
+async def _repo_tool_result(call) -> ToolResult:
+    """Run one repository tool call and say whether it read only public
+    repositories. A failed call, or one that reached a restricted row
+    (allowed or denied), is not a public read."""
+    marks: List[bool] = []
+    token = _repo_reads.set(marks)
+    try:
+        content = await call
+    except ToolExecutionError as exc:
+        return ToolResult(content=str(exc), status="error")
+    finally:
+        _repo_reads.reset(token)
+    return ToolResult(
+        content=content, status="success",
+        metadata={PUBLIC_REPO_READ: bool(marks) and all(marks)},
+    )
 
 
 def _shared_cache_ok(repo_info: Dict[str, Any]) -> bool:
@@ -879,6 +909,9 @@ async def authorize_indexed_repo(
                 f"Ask a moderator to index it first with `/repo index {owner}/{repo}`."
             )
 
+        marks = _repo_reads.get()
+        if marks is not None:
+            marks.append(not _repo_is_restricted(repo_info))
         if _repo_is_restricted(repo_info):
             try:
                 await _authorize_restricted(
@@ -2420,14 +2453,10 @@ def get_pipeline_registry() -> ToolRegistry:
     async def _fetch_github_repo_handler(
         *, repo_url: str, ctx: ToolContext
     ) -> ToolResult:
-        try:
-            result = await fetch_github_info(
+        return await _repo_tool_result(fetch_github_info(
                 repo_url, guild_id=ctx.guild_id, user_id=ctx.user_id,
                 requester=await _ctx_requester(ctx),
-            )
-            return ToolResult(content=result, status="success")
-        except ToolExecutionError as exc:
-            return ToolResult(content=str(exc), status="error")
+        ))
 
     # ------------------------------------------------------------------
     # 10. get_file_content (inline)
@@ -2446,15 +2475,11 @@ def get_pipeline_registry() -> ToolRegistry:
         line_end: Optional[int] = None,
         ctx: ToolContext,
     ) -> ToolResult:
-        try:
-            result = await get_github_file_content(
+        return await _repo_tool_result(get_github_file_content(
                 repo_url, file_path, line_start, line_end,
                 guild_id=ctx.guild_id, user_id=ctx.user_id,
                 requester=await _ctx_requester(ctx),
-            )
-            return ToolResult(content=result, status="success")
-        except ToolExecutionError as exc:
-            return ToolResult(content=str(exc), status="error")
+        ))
 
     # ------------------------------------------------------------------
     # 11. search_codebase (inline)
@@ -2475,15 +2500,11 @@ def get_pipeline_registry() -> ToolRegistry:
         ctx: ToolContext,
     ) -> ToolResult:
         max_results = min(max(1, max_results), 20)
-        try:
-            result = await search_repository(
+        return await _repo_tool_result(search_repository(
                 repo_url, query, file_pattern, search_type, max_results,
                 guild_id=ctx.guild_id, user_id=ctx.user_id,
                 requester=await _ctx_requester(ctx),
-            )
-            return ToolResult(content=result, status="success")
-        except ToolExecutionError as exc:
-            return ToolResult(content=str(exc), status="error")
+        ))
 
     # ------------------------------------------------------------------
     # 12. list_symbols (inline)
@@ -2503,15 +2524,11 @@ def get_pipeline_registry() -> ToolRegistry:
         ctx: ToolContext,
     ) -> ToolResult:
         limit = min(max(1, limit), 200)
-        try:
-            result = await list_repository_symbols(
+        return await _repo_tool_result(list_repository_symbols(
                 repo_url, symbol_type, symbol_name, limit,
                 guild_id=ctx.guild_id, user_id=ctx.user_id,
                 requester=await _ctx_requester(ctx),
-            )
-            return ToolResult(content=result, status="success")
-        except ToolExecutionError as exc:
-            return ToolResult(content=str(exc), status="error")
+        ))
 
     return registry
 
