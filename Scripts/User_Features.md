@@ -338,7 +338,7 @@
 ```
 /time
 ```
-- Server time and bot uptime
+- Server time, bot uptime and the ChatMaster version (user level). You can also ask the bot what version it runs
 
 ---
 
