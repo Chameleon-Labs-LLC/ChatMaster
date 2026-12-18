@@ -339,10 +339,10 @@ def contact_sheet_png(tiles: list[Tile], per_row: int = 8) -> bytes:
 # ── Using tiles in replies ────────────────────────────────────────────────
 
 # Plain "ASCII art" is left out: it belongs in a code block, where tiles
-# cannot render. "draw" counts only as a request for a picture, never in
+# cannot render. "Pixel art" is left out too: it is mostly asked about tools. "draw" counts only as a request for a picture, never in
 # "draw a conclusion" or "draw a card".
 _WANTS_RE = re.compile(
-    r"\b(petscii|commodore|c-?64|c-?128|vic-?20|ansi\s+art|pixel\s+art|block\s+graphics|"
+    r"\b(petscii|commodore|c-?64|c-?128|vic-?20|ansi\s+art|block\s+graphics|"
     r"draw\s+(?:me|us)\s+(?:a|an|some)\b|"
     r"(?:draw|make|do)\s+(?:me\s+|us\s+)?(?:a|an|some)\s+(?:little\s+|small\s+)?"
     r"(?:picture|drawing|sketch|image|icon)s?\b)",
@@ -399,7 +399,7 @@ def usable_tiles(emojis: Iterable[object]) -> dict[str, object]:
 
 _PLACEHOLDER_RE = re.compile(r"\{p:([0-9a-f]{2}s?)\}", re.IGNORECASE)
 _FENCE_RE = re.compile(r"(```.*?```|`[^`\n]*`)", re.DOTALL)
-_RAW_TILE_RE = re.compile(r"<a?:(petscii_[0-9a-f]{2}s?):(\d+)>")
+_RAW_TILE_RE = re.compile(r"<a?:(petscii_[0-9a-f]{2}s?):(\d+)>", re.IGNORECASE)
 
 
 def _token(emoji: object) -> str:
@@ -442,6 +442,19 @@ def expand_placeholders(text: str, guild_tiles: dict, app_tiles: dict) -> str:
     # Code spans and blocks are left exactly as written.
     parts = _FENCE_RE.split(text)
     return "".join(part if i % 2 else expand(part) for i, part in enumerate(parts))
+
+
+def compact_tiles(text: str) -> str:
+    """Turn sent tile emoji back into ``{p:xx}`` placeholders, for storage."""
+    if not text or "petscii_" not in text.lower():
+        return text
+
+    def compact(segment: str) -> str:
+        return _RAW_TILE_RE.sub(lambda m: "{p:" + m.group(1).lower()[len("petscii_"):] + "}", segment)
+
+    # Code spans and blocks are left exactly as written, as on expansion.
+    parts = _FENCE_RE.split(text)
+    return "".join(part if i % 2 else compact(part) for i, part in enumerate(parts))
 
 
 CUT_NOTE = "(picture cut short)"
@@ -628,9 +641,22 @@ async def _fresh_emojis(guild) -> list:
         try:
             return list(await fetch())
         except Exception:
-            log.warning("PETSCII: could not fetch emoji for guild %s; using cache",
+            log.warning("PETSCII: could not fetch emoji for guild %s; using the cache, which can "
+                        "miss a just-created tile and so add a duplicate name",
                         getattr(guild, "id", "?"))
     return list(getattr(guild, "emojis", None) or [])
+
+
+MAX_EMOJI_REACHED = 30008  # Discord error code: "Maximum number of emojis reached"
+
+
+def _stops_install(exc: BaseException) -> bool:
+    """True for an error every remaining upload would hit too."""
+    if discord is None:  # pragma: no cover
+        return False
+    if isinstance(exc, discord.Forbidden):
+        return True
+    return isinstance(exc, discord.HTTPException) and getattr(exc, "code", None) == MAX_EMOJI_REACHED
 
 
 async def _install_locked(guild, tiles: list[Tile], *, reason: str, pause: float) -> str:
@@ -656,8 +682,8 @@ async def _install_locked(guild, tiles: list[Tile], *, reason: str, pause: float
             failed.append(tile.name)
             log.error("PETSCII: could not create %s in guild %s: %s",
                       tile.name, getattr(guild, "id", "?"), type(exc).__name__)
-            if "Forbidden" in type(exc).__name__:
-                break  # permission removed mid-install: the rest would fail too
+            if _stops_install(exc):
+                break  # permission removed, or the server filled up: the rest would fail too
             continue
         created.append(tile.name)
     lines = [f"Created {len(created)} PETSCII emoji."]
