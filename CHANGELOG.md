@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.30.1] - 2026-12-18
+
+- A long PETSCII picture no longer drops a file the bot made in the same reply.
+- Adding PETSCII emoji stops right away when the server runs out of emoji slots.
+- Asking about "pixel art" no longer makes the bot answer in PETSCII tiles.
+
 ## [0.30.0] - 2026-12-18
 
 - ChatMaster knows its version. Ask the bot, or run `/time`.
