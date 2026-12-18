@@ -3581,6 +3581,32 @@ class BBSBot(commands.Bot):
         )
         self._leave_report_mode_after_llm_failure(s, message.author.id)
 
+    async def _send_petscii_screens(self, message, screens) -> None:
+        """Post each PETSCII screen of a reply as a PNG image (ops issue 165).
+
+        Rendering is CPU work, so it runs off the event loop. A screen that
+        cannot be rendered or posted gets a short notice; once ChatMaster may
+        no longer post there, the rest is skipped quietly (#120).
+        """
+        for n, screen in enumerate(screens, start=1):
+            try:
+                data = await asyncio.to_thread(petscii.screen_file_bytes, screen)
+                await message.channel.send(
+                    file=discord.File(io.BytesIO(data), filename=f"petscii_{screen.size_text}_{n}.png"),
+                )
+            except discord.Forbidden:
+                log.warning("PETSCII screen not sent: no permission in channel %s", message.channel.id)
+                return
+            except ValueError:
+                try:
+                    await message.channel.send(
+                        f"⚠️ That PETSCII picture ({screen.size_text}) is too large to post as one image."
+                    )
+                except Exception:
+                    log.warning("PETSCII size notice not sent", exc_info=True)
+            except Exception:
+                log.warning("PETSCII screen %d of %d not sent", n, len(screens), exc_info=True)
+
     async def _send_generated_files(self, message, file_requests) -> None:
         """Post files the model generated after its reply.
 
@@ -26014,7 +26040,11 @@ class BBSBot(commands.Bot):
 
             # Issue 163: PETSCII placeholders become real tiles (the server's
             # own first, else the bot's); invented tiles are dropped.
+            # Ops issue 165: a picture larger than a small inline one, or in
+            # colour, leaves the text here and is posted as an image below.
+            petscii_screens: list = []
             if reply:
+                reply, petscii_screens = petscii.extract_screens(reply)
                 reply = petscii.expand_placeholders(
                     reply,
                     petscii.usable_tiles(getattr(message.guild, "emojis", None) or []),
@@ -26136,6 +26166,8 @@ class BBSBot(commands.Bot):
                     # Send file attachments if LLM generated any (native tool calling)
                     if file_requests:
                         await self._send_generated_files(message, file_requests)
+                    if petscii_screens:
+                        await self._send_petscii_screens(message, petscii_screens)
                     if s.session_id is not None:
                         try:
                             await self.storage.incr_llm_bot_reply(s.session_id)

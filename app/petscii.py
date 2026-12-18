@@ -336,6 +336,31 @@ def contact_sheet_png(tiles: list[Tile], per_row: int = 8) -> bytes:
     return _png(cols * cell, nrows * cell, rows)
 
 
+# The Commodore 64 text screen, and its 16 colours (the "Pepto" palette).
+SCREEN_COLS = 40
+SCREEN_ROWS = 25
+C64_COLOURS: tuple[tuple[str, tuple[int, int, int]], ...] = (
+    ("black", (0x00, 0x00, 0x00)),
+    ("white", (0xFF, 0xFF, 0xFF)),
+    ("red", (0x68, 0x37, 0x2B)),
+    ("cyan", (0x70, 0xA4, 0xB2)),
+    ("purple", (0x6F, 0x3D, 0x86)),
+    ("green", (0x58, 0x8D, 0x43)),
+    ("blue", (0x35, 0x28, 0x79)),
+    ("yellow", (0xB8, 0xC7, 0x6F)),
+    ("orange", (0x6F, 0x4F, 0x25)),
+    ("brown", (0x43, 0x39, 0x00)),
+    ("light red", (0x9A, 0x67, 0x59)),
+    ("dark grey", (0x44, 0x44, 0x44)),
+    ("grey", (0x6C, 0x6C, 0x6C)),
+    ("light green", (0x9A, 0xD2, 0x84)),
+    ("light blue", (0x6C, 0x5E, 0xB5)),
+    ("light grey", (0x95, 0x95, 0x95)),
+)
+DEFAULT_FG = 14  # light blue
+DEFAULT_BG = 6   # blue
+
+
 # ── Using tiles in replies ────────────────────────────────────────────────
 
 # Plain "ASCII art" is left out: it belongs in a code block, where tiles
@@ -365,12 +390,21 @@ def petscii_prompt(available: Iterable[str] | None = None) -> str:
     names = set(available) if available is not None else set(CATALOGUE)
     lines = [
         "PETSCII TILES: you can draw with Commodore 64 PETSCII graphic tiles. "
-        "Write a tile as its placeholder, e.g. {p:a0}; it is shown as a square "
-        "emoji tile (light blue on blue). Rules: one picture row per line; at most "
-        f"{MAX_ROW_TILES} tiles per row; no spaces between tiles in a row; never put "
-        "tiles inside a code block (they would not render); keep pictures small, "
-        f"at most {MAX_PICTURE_ROWS} rows (one Discord message holds about "
-        f"{MAX_PICTURE_ROWS * MAX_ROW_TILES} tiles). Use {{p:a0}} for empty background if it is listed. Tiles:",
+        "Write a tile as its placeholder, e.g. {p:a0}. Rules: one picture row per "
+        "line; no spaces between tiles in a row; every row of a picture the same "
+        "length; never put tiles inside a code block (they would not render). "
+        f"SMALL PICTURES, up to {MAX_PICTURE_ROWS} rows of {MAX_ROW_TILES} tiles with no colours, are "
+        "shown inline as square emoji tiles (light blue on blue). "
+        "SCREENS: any picture that is larger, or that uses colour, is rendered "
+        "as one image, so it can be any size. By default draw a screen at the "
+        f"Commodore 64 size: {SCREEN_COLS} tiles wide and {SCREEN_ROWS} rows. If the user names a size "
+        "(for example 80x50), use exactly that size; draw a small inline picture "
+        "only when the user asks for a small, inline or emoji picture. "
+        "COLOUR: add a C64 colour digit to a tile to colour its glyph, e.g. "
+        "{p:a9:7} is yellow; a tile with no digit is light blue. Put {bg:N} on "
+        "a line of its own just before the picture to set the background (default "
+        "{bg:6}, blue). Colours: " + ", ".join(f"{i:x} {name}" for i, (name, _) in enumerate(C64_COLOURS)) + ". "
+        "Use {p:a0} for empty background if it is listed. Tiles:",
     ]
     lines.extend(f"{t.placeholder} {t.description}" for t in CATALOGUE.values() if t.name in names)
     return "\n".join(lines)
@@ -398,7 +432,9 @@ def usable_tiles(emojis: Iterable[object]) -> dict[str, object]:
     }
 
 
-_PLACEHOLDER_RE = re.compile(r"\{p:([0-9a-f]{2}s?)\}", re.IGNORECASE)
+# ``{p:a0}``, or with a C64 colour 0-f for the glyph: ``{p:a0:7}``. Emoji
+# tiles have one fixed colour, so the inline path ignores the colour.
+_PLACEHOLDER_RE = re.compile(r"\{p:([0-9a-f]{2}s?)(?::([0-9a-f]))?\}", re.IGNORECASE)
 _FENCE_RE = re.compile(r"(```.*?```|`[^`\n]*`)", re.DOTALL)
 _RAW_TILE_RE = re.compile(r"<a?:(petscii_[0-9a-f]{2}s?):(\d+)>", re.IGNORECASE)
 
@@ -517,6 +553,148 @@ def split_picture(text: str, limit: int = 2000, max_messages: int | None = 3) ->
             last = last[:last.rfind("\n", 0, room)] if "\n" in last[:room] else last[:room]
         chunks[-1] = f"{last}\n{CUT_NOTE}"
     return [c for c in chunks if c.strip()]
+
+
+# ── Screens: pictures of any size, in colour, rendered as one image ──────
+
+# An image side is kept within this many pixels, so a runaway picture cannot
+# use unbounded memory; at one pixel per glyph dot that is 512 tiles a side.
+MAX_SCREEN_PIXELS = 4096
+# The largest file posted; a bigger render is scaled down first.
+MAX_SCREEN_BYTES = 8 * 1024 * 1024
+MAX_SCREENS_PER_REPLY = 10
+
+_BG_RE = re.compile(r"^\s*\{bg:([0-9a-f])\}\s*$", re.IGNORECASE)
+_ROW_RE = re.compile(r"^\s*(?:\{p:[0-9a-f]{2}s?(?::[0-9a-f])?\})+\s*$", re.IGNORECASE)
+_BLANK_BITMAP = ("." * _SIZE,) * _SIZE
+
+
+@dataclass(frozen=True)
+class Screen:
+    """One picture to render: rows of (tile key, colour index) cells."""
+    rows: tuple[tuple[tuple[str, int], ...], ...]
+    background: int = DEFAULT_BG
+
+    @property
+    def cols(self) -> int:
+        return max((len(r) for r in self.rows), default=0)
+
+    @property
+    def size_text(self) -> str:
+        return f"{self.cols}x{len(self.rows)}"
+
+
+def _is_screen(rows: list[list[tuple[str, int | None]]], background: int | None) -> bool:
+    """A picture block is a screen when the emoji path cannot show it: it is
+    larger than a small inline picture, or it uses colour."""
+    if background is not None or any(c is not None for row in rows for _, c in row):
+        return True
+    return len(rows) > MAX_PICTURE_ROWS or any(len(row) > MAX_ROW_TILES for row in rows)
+
+
+def extract_screens(text: str) -> tuple[str, list[Screen]]:
+    """Take the screens out of a reply.
+
+    A screen is a run of lines that hold only tile placeholders (optionally
+    after a ``{bg:N}`` line) and is larger than a small inline picture or
+    uses colour. Each is replaced by a one-line caption and returned for
+    rendering; small plain pictures and anything in a code block stay as
+    written. At most ``MAX_SCREENS_PER_REPLY`` are taken.
+    """
+    if not text or "{p:" not in text.lower():
+        return text, []
+    screens: list[Screen] = []
+
+    def take(segment: str) -> str:
+        out: list[str] = []
+        lines = segment.split("\n")
+        i = 0
+        while i < len(lines):
+            background: int | None = None
+            start = i
+            m = _BG_RE.match(lines[i])
+            if m and i + 1 < len(lines) and _ROW_RE.match(lines[i + 1]):
+                background = int(m.group(1), 16)
+                i += 1
+            rows: list[list[tuple[str, int | None]]] = []
+            while i < len(lines) and _ROW_RE.match(lines[i]):
+                rows.append([
+                    (pm.group(1).lower(), int(pm.group(2), 16) if pm.group(2) else None)
+                    for pm in _PLACEHOLDER_RE.finditer(lines[i])
+                ])
+                i += 1
+            if rows and len(screens) < MAX_SCREENS_PER_REPLY and _is_screen(rows, background):
+                screen = Screen(
+                    rows=tuple(
+                        tuple((key, DEFAULT_FG if colour is None else colour) for key, colour in row)
+                        for row in rows
+                    ),
+                    background=DEFAULT_BG if background is None else background,
+                )
+                screens.append(screen)
+                out.append(f"🖼️ PETSCII picture, {screen.size_text} (image below)")
+            elif rows or i > start:
+                out.extend(lines[start:i])
+            else:
+                out.append(lines[i])
+                i += 1
+        return "\n".join(out)
+
+    parts = _FENCE_RE.split(text)
+    return "".join(part if n % 2 else take(part) for n, part in enumerate(parts)), screens
+
+
+def screen_scale(screen: Screen) -> int:
+    """Pixels per glyph dot: about 1280 pixels wide for a 40-column screen,
+    smaller for bigger screens, never below 1. 0 when even 1 does not fit."""
+    side = max(screen.cols, len(screen.rows)) * _SIZE
+    if side == 0 or side > MAX_SCREEN_PIXELS:
+        return 0
+    return max(1, min(8, 1280 // (screen.cols * _SIZE), MAX_SCREEN_PIXELS // side))
+
+
+def screen_png(screen: Screen, scale: int | None = None) -> bytes:
+    """The screen as a PNG. CPU-bound: call it off the event loop.
+
+    Unknown tiles and short rows are drawn as background. Raises ValueError
+    for a screen too large to render at all."""
+    scale = screen_scale(screen) if scale is None else scale
+    if scale < 1:
+        raise ValueError("screen too large to render")
+    cols = screen.cols
+    colours = [bytes(rgb) for _, rgb in C64_COLOURS]
+    bg = colours[screen.background % len(colours)]
+    blank_row = bg * (cols * _SIZE * scale)
+    out: list[bytes] = []
+    for row in screen.rows:
+        cells = []
+        for key, colour in row:
+            tile = CATALOGUE.get("petscii_" + key)
+            cells.append((tile.bitmap if tile else _BLANK_BITMAP, colours[colour % len(colours)]))
+        pad = bg * ((cols - len(cells)) * _SIZE * scale)
+        for y in range(_SIZE):
+            if not cells:
+                line = blank_row
+            else:
+                line = b"".join(
+                    b"".join((fg if ch == "#" else bg) * scale for ch in bitmap[y])
+                    for bitmap, fg in cells
+                ) + pad
+            out.extend([line] * scale)
+    return _png(cols * _SIZE * scale, len(screen.rows) * _SIZE * scale, out)
+
+
+def screen_file_bytes(screen: Screen) -> bytes:
+    """The screen as a PNG no larger than ``MAX_SCREEN_BYTES``: rendered at
+    the usual scale, then smaller until it fits. Raises ValueError when it
+    cannot fit. CPU-bound: call it off the event loop."""
+    scale = screen_scale(screen)
+    while scale >= 1:
+        data = screen_png(screen, scale)
+        if len(data) <= MAX_SCREEN_BYTES:
+            return data
+        scale //= 2
+    raise ValueError("screen too large to post")
 
 
 # ── The bot's own set (application emoji) ─────────────────────────────────
