@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.31.1] - 2026-12-18
+
+- fix: a report drafted in AI chat can still be filed publicly when the AI looked something up in a public repository while drafting. Reading a repository that is not public keeps the report private.
+- fix: a large PETSCII picture (for example 80x50) is drawn as an image instead of being attached as a file.
+
+https://claude.ai/code/session_01XJ1CDXJhZa32qEHPJF6UmU
+
 ## [0.31.0] - 2026-12-18
 
 - PETSCII pictures can now be any size. By default the bot draws a full Commodore 64 screen (40 by 25 tiles) and posts it as an image.
