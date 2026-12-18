@@ -288,8 +288,11 @@ class TestReportVisibility:
         assert (await storage.get_active_draft_for_user(1, 2, "p", include_submitting=True))["id"] == did
         assert await storage.get_active_draft_for_user(1, 3, include_submitting=True) is None
         assert await storage.get_active_draft_for_user(9, 2, include_submitting=True) is None
-        # An active draft comes first.
+        # An active draft comes first, even when the held one is newer.
         other = await storage.create_report_draft(guild_id=1, user_id=2, project="p")
+        async with storage.get_connection() as db:
+            await db.execute("UPDATE report_drafts SET updated_at = '9999-01-01T00:00:00Z' WHERE id = ?", (did,))
+            await db.commit()
         assert (await storage.get_active_draft_for_user(1, 2, include_submitting=True))["id"] == other
 
     @pytest.mark.asyncio

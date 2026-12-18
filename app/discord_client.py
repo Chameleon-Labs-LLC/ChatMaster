@@ -22240,7 +22240,9 @@ class BBSBot(commands.Bot):
             await message.reply(msg, mention_author=False)
             return
 
-        await self._maybe_log_and_notify_report_start(message, draft)
+        # A message on a draft that is being filed does not start an interview.
+        if draft.get("status") != "submitting":
+            await self._maybe_log_and_notify_report_start(message, draft)
 
         if has_control_word(content_lower, "done", "submit", "file it", "that's all", "thats all"):
             # Show submission preview with buttons
@@ -22330,6 +22332,18 @@ class BBSBot(commands.Bot):
                 return
 
             # Refresh draft
+            draft = await self.storage.get_report_draft(draft["id"])
+        elif draft.get("status") == "submitting":
+            # Nothing to save, but the report may have been filed: ask a
+            # follow-up only once the Submit has handed the draft back.
+            async def is_open() -> bool:
+                return ((await self.storage.get_report_draft(draft["id"])) or {}).get("status") == "active"
+
+            if not await self._draft_write_after_submit(draft["id"], is_open):
+                await self._reply_draft_edit_not_saved(
+                    message, draft, attachments_saved=attachments_saved,
+                )
+                return
             draft = await self.storage.get_report_draft(draft["id"])
 
         # Generate follow-up question
@@ -22589,20 +22603,26 @@ class BBSBot(commands.Bot):
         """Drop the user's pending read in this guild. True if there was one."""
         return self._suggestion_seeds().pop((guild_id, user_id), None) is not None
 
-    def _routable_draft(self, draft):
+    async def _draft_for_message(self, guild_id: int, user_id: int) -> dict | None:
         """The draft a message may be routed to. A draft held in submitting
         takes its owner's messages only while this process has a Submit in
         flight for it; one left in submitting by a restart is no one's, and
         its owner's messages go to ordinary chat."""
-        if (draft and draft.get("status") == "submitting"
-                and draft["id"] not in self._interview_submit_events()):
-            warned = self.__dict__.setdefault("_orphan_submitting_warned", set())
-            if draft["id"] not in warned:
-                warned.add(draft["id"])
-                log.warning("Report draft %s is held in submitting with no Submit running "
-                            "(left over from a restart?); not routing messages to it", draft["id"])
-            return None
-        return draft
+        draft = None
+        for _ in range(3):
+            draft = await self.storage.get_active_draft_for_user(
+                guild_id, user_id, include_submitting=True)
+            if (not draft or draft.get("status") != "submitting"
+                    or draft["id"] in self._interview_submit_events()):
+                return draft
+            # No Submit holds it now, but one may have ended during the read
+            # and handed the draft back: read again before calling it orphaned.
+        warned = self.__dict__.setdefault("_orphan_submitting_warned", set())
+        if draft["id"] not in warned:
+            warned.add(draft["id"])
+            log.warning("Report draft %s is held in submitting with no Submit running "
+                        "(left over from a restart?); not routing messages to it", draft["id"])
+        return None
 
     def _interview_submit_events(self) -> dict:
         events = getattr(self, "_interview_submit_done", None)
@@ -24253,9 +24273,7 @@ class BBSBot(commands.Bot):
                 # A draft a Submit holds still takes its owner's messages:
                 # they wait for the Submit and land if it hands the draft
                 # back (#35, #53), instead of going to ordinary chat.
-                active_draft = self._routable_draft(await self.storage.get_active_draft_for_user(
-                    message.guild.id, message.author.id, include_submitting=True,
-                ))
+                active_draft = await self._draft_for_message(message.guild.id, message.author.id)
                 if active_draft:
                     from app.report_interview import interview_should_capture
                     # Only in the draft's own channel and while it is recent;
