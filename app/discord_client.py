@@ -872,6 +872,17 @@ class _Session:
             self.report_attachments = self.report_attachments[-REPORT_ATTACHMENTS_MAX:]
             self._prune_offered()
 
+    def note_report_image_instruction(self, author_id: int, content: str) -> None:
+        """Record a report turn's instruction about images, in order: an
+        exclusion ("don't include the screenshot") sets the author's flag,
+        a later inclusion ("actually, include it after all") clears it."""
+        from app.attachment_memory import report_excludes_attachment, report_includes_attachment
+
+        if report_excludes_attachment(content):
+            self.report_excluded.add(author_id)
+        elif report_includes_attachment(content):
+            self.report_excluded.discard(author_id)
+
     def keep_report_images_for_retry(self, author_id: int | None) -> None:
         """A report failed before it was filed and report mode ends: the
         images posted for it stay eligible for the retry, as if offered,
@@ -24370,18 +24381,10 @@ class BBSBot(commands.Bot):
                 # If session is already in report mode, flag all messages as report context
                 if s.in_report:
                     is_report_context = True
-                    from app.attachment_memory import (
-                        report_excludes_attachment, report_includes_attachment,
-                    )
-
                     # "Don't include the screenshot" holds for the rest of
                     # this report, judged on the full message (history keeps
                     # a shortened copy) and kept by user id.
-                    if report_excludes_attachment(content):
-                        s.report_excluded.add(message.author.id)
-                    elif report_includes_attachment(content):
-                        # "Include the screenshot after all."
-                        s.report_excluded.discard(message.author.id)
+                    s.note_report_image_instruction(message.author.id, content)
                 # Stage images from every turn, not only once report mode is
                 # detected: a conversation can turn into a report ("can you
                 # file this?") after the screenshots were shared (issue #39).

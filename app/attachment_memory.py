@@ -85,7 +85,7 @@ REPORT_REFERENCE_PATTERNS = [
     # ("about this please") and a line break still end the phrase.
     r"\b(about|showing|shows)\s+(it|them)\b",
     r"\b(about|showing|shows)\s+(this|that|these|those)\b"
-    r"(?![ \t]+(?!(?:please|to|for|now|too|again|thanks)\b)[a-z])",
+    r"(?![ \t]+(?!(?:one|please|to|for|now|too|again|thanks)\b)[a-z])",
     rf"\b(this|that|these|those|my)\s+{_IMAGE_NOUN}\b",
     rf"\b{_IMAGE_NOUN}\s+(above|earlier|before|i\s+(sent|posted|shared|uploaded|attached))\b",
     rf"\b(see|attached|as\s+shown\s+in)\s+(the\s+)?{_IMAGE_NOUN}\b",
@@ -98,17 +98,19 @@ REPORT_REFERENCE_PATTERNS = [
 # softener ("please", "just", "actually", "ok"). "Remove images" there is a
 # request; "the app crashes when I remove images" is a bug description.
 _CLAUSE_START = r"(?:^|[.!?,;:\n]\s*|\b(?:please|just|actually|ok|okay|and|but|so)\s+)"
+_EXCLUDE_VERB = r"(?:include|attach|add|send|keep|file|use|post|upload)\b"
 REPORT_EXCLUSION_PATTERNS = [
     # A request not to add images: "don't include", "please don't attach",
     # "let's not include", "I don't want to include", "no need to add",
     # "rather not attach". The negation sits right before the verb, so "I
     # could not upload photos" or "don't forget to include" is not one.
-    r"(?:\b(?:i|we)\s+)?(?:\bdon['\u2019]?t|\bdo\s+not)(?:\s+(?:want|need)\s+to)?\s+"
-    r"(?:include|attach|add|send|keep|file)\b"
-    rf"(\W+\w+){{0,3}}?\W+{_IMAGE_NOUN}\b",
-    r"\b(?:let['\u2019]?s\s+not|no\s+need\s+to|rather\s+not|never)\s+"
-    r"(?:include|attach|add|send|keep|file)\b"
-    rf"(\W+\w+){{0,3}}?\W+{_IMAGE_NOUN}\b",
+    # The "don't" must open a request or follow I/we/please, so "users who
+    # don't upload photos get an error" is a bug description, not one.
+    r"(?:" + _CLAUSE_START + r"|\b(?:i|we|please)\s+)"
+    r"(?:don['\u2019]?t|do\s+not|never)(?:\s+(?:want|need)\s+to)?\s+"
+    + _EXCLUDE_VERB + rf"(\W+\w+){{0,3}}?\W+{_IMAGE_NOUN}\b",
+    r"\b(?:let['\u2019]?s\s+not|no\s+need\s+to|rather\s+not)\s+"
+    + _EXCLUDE_VERB + rf"(\W+\w+){{0,3}}?\W+{_IMAGE_NOUN}\b",
     rf"\bwithout\s+(any\s+|the\s+|my\s+|those\s+|these\s+)?{_IMAGE_NOUN}\b",
     rf"\bexcluding\s+(the\s+|any\s+|my\s+|all\s+|those\s+|these\s+)?{_IMAGE_NOUN}\b",
     _CLAUSE_START + r"(?:exclude|leave\s+out|skip|ignore|omit|drop|remove)\s+"
@@ -132,7 +134,7 @@ REPORT_OFFER_PATTERNS = [
 def report_excludes_attachment(content: str) -> bool:
     """True when report text says to leave images out ("don't include the
     screenshot", "without images"): then no image goes on the report."""
-    text = (content or "").lower()
+    text = _without_list_items((content or "").lower())
     return any(re.search(p, text) for p in REPORT_EXCLUSION_PATTERNS)
 
 
@@ -150,7 +152,8 @@ def report_references_attachment(content: str) -> bool:
 # request, and no negation may come before it, so "I can't attach images"
 # or "it doesn't keep images" (bug descriptions) undo nothing.
 REPORT_INCLUSION_PATTERN = (
-    _CLAUSE_START + r"(?:go\s+ahead\s+and\s+)?(include|attach|add|keep|use)\s+"
+    r"(?:^|[.!?;:]\s*|\b(?:please|actually|ok|okay|yes)\b[\s,]*)"
+    r"(?:go\s+ahead\s+and\s+)?(include|attach|add|keep|use)\s+"
     r"(the\s+|my\s+|that\s+|this\s+|those\s+|these\s+|them\s+)?"
     rf"{_IMAGE_NOUN}\b"
 )
@@ -161,15 +164,36 @@ _NEGATION_BEFORE_VERB = (
 )
 
 
+_LIST_ITEM = re.compile(r"(?:\d+[.)]|[-*\u2022])\s")
+
+
+def _without_list_items(text: str) -> str:
+    """The text with its numbered or bulleted lines (reproduction steps such
+    as "2. remove images") left out."""
+    return "\n".join(
+        line for line in text.split("\n") if not _LIST_ITEM.match(line.strip() + " ")
+    )
+
+
 def report_includes_attachment(content: str) -> bool:
     """True when a message asks for images on the report ("include the
     screenshot"), with no exclusion in the same message."""
     text = (content or "").lower()
     if not text or report_excludes_attachment(text):
         return False
-    if re.search(_NEGATION_BEFORE_VERB, text):
-        return False
-    return bool(re.search(REPORT_INCLUSION_PATTERN, text))
+    # Judge each sentence on its own: a negation in an earlier sentence ("it
+    # isn't working. Actually, include the screenshot") does not cancel a
+    # request, and a numbered or bulleted step ("2. attach images") is a
+    # reproduction step, not a request.
+    for clause in re.split(r"[.!?;\n]+(?:\s|$)|\n", _without_list_items(text)):
+        clause = clause.strip()
+        if not clause:
+            continue
+        if re.search(_NEGATION_BEFORE_VERB, clause):
+            continue
+        if re.search(REPORT_INCLUSION_PATTERN, clause):
+            return True
+    return False
 
 
 def report_offers_attachment(content: str) -> bool:

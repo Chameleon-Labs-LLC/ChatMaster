@@ -261,8 +261,11 @@ def test_quick_report_does_not_take_the_window_on_a_reference():
 
 
 def test_quick_flag_reaches_report_images():
+    import time
+
     s = _session()
-    s.add_report_attachments([_att(1)], author_id=ME)
+    # Staged a minute ago, so a coarse clock cannot make it look new.
+    s.add_report_attachments([_att(1)], author_id=ME, now=time.time() - 60)
     message = SimpleNamespace(guild=None, author=SimpleNamespace(id=ME, name="me"))
     text = "quick bug for CM. see the screenshot above"
     assert _ids(dc._report_image_args(s, message, text)["session_attachments"]) == [1]
@@ -302,7 +305,11 @@ def test_later_inclusion_wins_over_an_exclusion_still_in_history():
     excl = {"role": "user", "content": "me: don't include the screenshot"}
     s.history = [excl, {"role": "user", "content": "me: actually, include the screenshot after all"}]
     s.report_start_turn = excl
-    # The handler set the flag on the exclusion and cleared it on the inclusion.
+    # Each report turn goes through the handler's instruction step, in order.
+    s.note_report_image_instruction(ME, "don't include the screenshot")
+    assert ME in s.report_excluded
+    s.note_report_image_instruction(ME, "actually, include the screenshot after all")
+    assert ME not in s.report_excluded
     message = SimpleNamespace(guild=None, author=SimpleNamespace(id=ME, name="me"))
     args = dc._report_image_args(s, message, "ok, file it")
     assert _ids(args["session_attachments"]) == [1]
@@ -395,3 +402,41 @@ def test_bug_text_with_an_inclusion_verb_does_not_undo_an_exclusion(text):
     from app.attachment_memory import report_includes_attachment
 
     assert report_includes_attachment(text) is False
+
+
+
+# ------------------------------------------------ CL PR Reviewer re-review of #67
+
+
+@pytest.mark.parametrize("text", [
+    "don't use the screenshot", "don't post the image", "don't upload the screenshots",
+    "never include the photo",
+])
+def test_request_verbs_restored_with_a_subject_guard(text):
+    assert report_excludes_attachment(text) is True
+
+
+@pytest.mark.parametrize("text, included", [
+    ("1. open chat\n2. attach images\n3. it freezes", False),
+    ("open settings, attach images, tap send", False),
+    ("it isn't working. actually, include the screenshot", True),
+])
+def test_inclusion_is_judged_per_sentence_and_skips_steps(text, included):
+    from app.attachment_memory import report_includes_attachment
+
+    assert report_includes_attachment(text) is included
+
+
+def test_a_numbered_step_is_not_an_exclusion():
+    assert report_excludes_attachment("1. open chat\n2. remove images\n3. it freezes") is False
+
+
+def test_about_this_one_is_a_reference():
+    assert report_references_attachment("file a bug about this one") is True
+
+
+def test_bug_text_does_not_change_the_flag():
+    s = _session(in_report=True, report_started_at=NOW - 30)
+    s.note_report_image_instruction(ME, "don't include the screenshot")
+    s.note_report_image_instruction(ME, "the app freezes when I attach the screenshot")
+    assert ME in s.report_excluded
