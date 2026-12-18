@@ -93,6 +93,17 @@
 - When several grants apply, the highest level wins (`full` over `filtered`)
 - `/repo status` shows how many users, roles and channels hold a grant, and sends a bot administrator the list privately
 
+### 1.2b-i Reviewing Access to Private Repositories (bot administrator)
+```
+/repo audit
+/repo audit repo_url:owner/private-repo user:@someone
+```
+- Records each access decision on a private repository through the bot (info, file, search, symbols): allowed ✅ or denied 🚫, with the repository, the file or query, and the reason for a denial. ✅ means the bot was allowed to read it, not that the read itself succeeded
+- Shows the newest 10 matching entries; `limit` sets how many are counted (up to 100). To see older ones, narrow with `repo_url` or `user`
+- Public repositories are not recorded
+- In a server it shows that server's entries; in a direct message, only global repositories' entries
+- Level: bot administrator
+
 ### 1.2c Reviewing Spam Bursts Caught Without an Alert Channel (moderator)
 
 **[SCREEN: Run `/antispam channel channel:#mod-alerts`]**

@@ -23,6 +23,26 @@ def _optional_id(value: Any) -> int:
     return int(value)
 
 
+VALID_COMMAND_SCOPES = ("guild", "global")
+
+
+def command_scope_problem(scope: Any, guild_id: Any) -> str | None:
+    """Why this command scope and guild id cannot be used, or None.
+
+    A server-only bot must never be published to every server by a config
+    slip, so guild scope without a guild id is an error, not a quiet
+    fallback to global (public issue 48)."""
+    normalized = str(scope or "guild").strip().lower()
+    if normalized not in VALID_COMMAND_SCOPES:
+        return (f"discord.command_scope {scope!r} is not 'guild' or 'global'; "
+                "refusing to start rather than publish commands to every server")
+    if normalized == "guild" and not guild_id:
+        return ("discord.command_scope is 'guild' but discord.guild_id is not set; "
+                "set discord.guild_id, or set command_scope: global "
+                "(or start with --scope global) to publish commands to every server")
+    return None
+
+
 def _report_categories(value: Any) -> list[str]:
     """``create_for_categories`` as a list. The retired "other" is read as
     "suggestion" (general feedback is filed as one now), as project rows are."""
@@ -677,7 +697,7 @@ class AppConfig:
                 help_moderator_role_id=help_moderator_role_id,
                 private_category_id=_optional_id(d.get("private_category_id")),
                 welcome_channel_id=_optional_id(d.get("welcome_channel_id")),
-                command_scope=str(d.get("command_scope", "guild")),
+                command_scope=str(d.get("command_scope") or "guild").strip().lower(),
                 ansi_key_name=str(d.get("ansi_key_name", "ansi")),
                 bot_command_bridge=BotCommandBridgeSettings(
                     enabled=bool(d.get("bot_command_bridge", {}).get("enabled", False)),
