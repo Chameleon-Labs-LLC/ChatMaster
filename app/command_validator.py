@@ -14,6 +14,7 @@ AVAILABLE_COMMANDS: Set[str] = {
     "bbs_admin contest_create", "bbs_admin contest_edit", "bbs_admin contest_end",
     "bbs_admin contest_create_goal", "bbs_admin recurring_create",
     "bbs_admin recurring_list", "bbs_admin recurring_delete",
+    "bbs_admin petscii_install", "bbs_admin petscii_list",
     # Misc
     "quote", "be", "search", "claude", "register", "context",
     # Polls & Voting

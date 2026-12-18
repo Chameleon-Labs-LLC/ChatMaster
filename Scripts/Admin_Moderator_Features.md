@@ -106,6 +106,19 @@
 - Re-clones the repository and rebuilds its index from the current content
 - Use it when the Access field of `/repo status` (or `/repo index`) reads "Treated as private: the indexed commit is not public on GitHub" (the result the last visibility check recorded, for example after a force-push), or when a search or file read was refused with advice to rebuild
 
+### 1.4 Adding PETSCII Tile Emoji (admin)
+```
+/bbs_admin petscii_install codes:a0-af
+/bbs_admin petscii_install codes:0x7b $7D a9s mode:both
+/bbs_admin petscii_list
+```
+- Adds Commodore 64 PETSCII graphic tiles to the server as custom emoji, named `petscii_a0`, `petscii_a9s` and so on
+- Codes are hex, with or without `0x` or `$`, single or as ranges; `s` marks the lower case set; `all` takes every tile
+- First shows a preview: the tiles, their names, anything skipped (not a graphic, a duplicate, already installed), and "Creates 12 emoji. This server has 31 of 50 static slots free." Nothing is created until you press **Install**
+- If the request needs more slots than are free, only the first tiles that fit are created
+- Needs the bot's **Create Expressions** permission; the bot never edits or deletes existing emoji
+- Admins only (Administrator or Manage Expressions). ChatMaster draws with its own copy of every tile whether or not a server installs any
+
 ---
 
 ## SECTION 2: KEY MANAGEMENT SYSTEM (4 minutes)

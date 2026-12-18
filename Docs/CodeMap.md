@@ -32,6 +32,7 @@
 - **Memory Manager**: `app/memory_manager.py:99` — `MemoryManager` session memory
 - **Multi-LLM Pool**: `app/multi_llm_pool.py:30` — `MultiLLMPool` personality orchestrator
 - **Command Validation**: `app/command_validator.py:6` — `AVAILABLE_COMMANDS`
+- **PETSCII Tiles**: `app/petscii.py` — tile catalogue, code parser, PNG tiles, `{p:xx}` placeholder expansion, app-emoji sync, `InstallView` for `/bbs_admin petscii_install`
 
 ## Visual Architecture Overview
 

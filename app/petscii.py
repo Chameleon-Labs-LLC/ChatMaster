@@ -1,0 +1,781 @@
+"""PETSCII tiles as Discord emoji (private tracker issue 163).
+
+The Commodore 64's graphic characters, drawn here as our own 8x8 bitmaps
+(not copied from any character ROM) and turned into 128x128 PNG emoji.
+
+Pure module: no Discord calls except in ``sync_app_emoji``, which takes the
+client as an argument. Everything else is unit-testable without Discord.
+
+Names: ``petscii_xx`` for the upper case/graphics set, ``petscii_xxs`` for
+the four tiles that look different in the lower case set. ``xx`` is
+lower-case hex.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+import struct
+import zlib
+from dataclasses import dataclass, field
+from types import SimpleNamespace
+from typing import Iterable
+
+log = logging.getLogger(__name__)
+
+# C64 default screen: light blue glyph on blue.
+FG = (0x6C, 0x5E, 0xB5)
+BG = (0x35, 0x28, 0x79)
+TILE_PX = 128
+MAX_ROW_TILES = 8
+# An expanded tile is about 33 characters (<:petscii_a0: + a 19-digit id + >),
+# so a full 8-tile row is about 265; 6 rows plus a personality line fit in
+# Discord's 2,000-character message.
+MAX_PICTURE_ROWS = 6
+_SIZE = 8
+
+
+# ── Bitmap helpers ────────────────────────────────────────────────────────
+
+def _grid(fn) -> tuple[str, ...]:
+    return tuple("".join("#" if fn(r, c) else "." for c in range(_SIZE)) for r in range(_SIZE))
+
+
+def _rows(*rows: int) -> tuple[str, ...]:
+    return _grid(lambda r, c: r in rows)
+
+
+def _cols(*cols: int) -> tuple[str, ...]:
+    return _grid(lambda r, c: c in cols)
+
+
+def _union(*bitmaps: tuple[str, ...]) -> tuple[str, ...]:
+    return tuple(
+        "".join("#" if any(b[r][c] == "#" for b in bitmaps) else "." for c in range(_SIZE))
+        for r in range(_SIZE)
+    )
+
+
+_H = _rows(3, 4)          # box-drawing horizontal, centred
+_V = _cols(3, 4)          # box-drawing vertical, centred
+_UP = _grid(lambda r, c: r <= 4 and c in (3, 4))
+_DOWN = _grid(lambda r, c: r >= 3 and c in (3, 4))
+_LEFT = _grid(lambda r, c: c <= 4 and r in (3, 4))
+_RIGHT = _grid(lambda r, c: c >= 3 and r in (3, 4))
+_CHECKER = _grid(lambda r, c: (r + c) % 2 == 0)
+
+
+def _lit(*rows: str) -> tuple[str, ...]:
+    assert len(rows) == _SIZE and all(len(r) == _SIZE for r in rows)
+    return tuple(rows)
+
+
+# ── The catalogue ─────────────────────────────────────────────────────────
+
+@dataclass(frozen=True)
+class Tile:
+    code: int
+    shifted: bool
+    description: str
+    bitmap: tuple[str, ...]
+
+    @property
+    def key(self) -> str:
+        return f"{self.code:02x}{'s' if self.shifted else ''}"
+
+    @property
+    def name(self) -> str:
+        return f"petscii_{self.key}"
+
+    @property
+    def placeholder(self) -> str:
+        return "{p:" + self.key + "}"
+
+
+_UNSHIFTED: dict[int, tuple[str, tuple[str, ...]]] = {
+    0x60: ("horizontal line, centre", _H),
+    0x61: ("spade suit", _lit("...##...", "..####..", ".######.", "########",
+                              "########", "...##...", "..####..", "........")),
+    0x62: ("vertical line, just left of centre", _cols(3)),
+    0x63: ("horizontal line, just above centre", _rows(3)),
+    0x64: ("horizontal line, upper third", _rows(2)),
+    0x65: ("horizontal line, near top", _rows(1)),
+    0x66: ("horizontal line, lower third", _rows(5)),
+    0x67: ("vertical line, left third", _cols(2)),
+    0x68: ("vertical line, right third", _cols(5)),
+    0x69: ("rounded corner joining left and down", _lit(
+        "........", "........", "........", "######..", "#######.",
+        ".....##.", "....##..", "...##...")),
+    0x6A: ("rounded corner joining up and right", _lit(
+        "...##...", "...##...", "...###..", "....####", ".....###",
+        "........", "........", "........")),
+    0x6B: ("rounded corner joining up and left", _lit(
+        "...##...", "...##...", "..###...", "####....", "###.....",
+        "........", "........", "........")),
+    0x6C: ("corner: left edge and bottom edge", _union(_cols(0), _rows(7))),
+    0x6D: ("diagonal line, top-left to bottom-right", _grid(lambda r, c: c in (r, r + 1))),
+    0x6E: ("diagonal line, bottom-left to top-right", _grid(lambda r, c: c in (7 - r, 6 - r))),
+    0x6F: ("corner: left edge and top edge", _union(_cols(0), _rows(0))),
+    0x70: ("corner: right edge and top edge", _union(_cols(7), _rows(0))),
+    0x71: ("filled circle", _lit("........", "..####..", ".######.", ".######.",
+                                 ".######.", ".######.", "..####..", "........")),
+    0x72: ("horizontal line, near bottom", _rows(6)),
+    0x73: ("heart suit", _lit(".##..##.", "########", "########", "########",
+                              ".######.", "..####..", "...##...", "........")),
+    0x74: ("vertical line, near left", _cols(1)),
+    0x75: ("rounded corner joining right and down", _lit(
+        "........", "........", "........", "..######", ".#######",
+        ".##.....", "..##....", "...##...")),
+    0x76: ("diagonal cross", _grid(lambda r, c: c in (r, 7 - r))),
+    0x77: ("hollow circle", _lit("........", "..####..", ".##..##.", ".#....#.",
+                                 ".#....#.", ".##..##.", "..####..", "........")),
+    0x78: ("club suit", _lit("...##...", "..####..", "..####..", "##.##.##",
+                             "########", "##.##.##", "...##...", "..####..")),
+    0x79: ("vertical line, near right", _cols(6)),
+    0x7A: ("diamond suit", _lit("...##...", "..####..", ".######.", "########",
+                                ".######.", "..####..", "...##...", "........")),
+    0x7B: ("box cross", _union(_H, _V)),
+    0x7C: ("left half checkerboard", _grid(lambda r, c: c < 4 and (r + c) % 2 == 0)),
+    0x7D: ("vertical line, centre", _V),
+    0x7E: ("pi", _lit("........", "........", ".######.", "#.#..#..",
+                      "..#..#..", "..#..#..", ".##..##.", "........")),
+    0x7F: ("triangle filling the upper-right half", _grid(lambda r, c: c >= r)),
+    0xA0: ("blank (background colour)", _rows()),
+    0xA1: ("left half block", _cols(0, 1, 2, 3)),
+    0xA2: ("lower half block", _rows(4, 5, 6, 7)),
+    0xA3: ("top edge line", _rows(0)),
+    0xA4: ("bottom edge line", _rows(7)),
+    0xA5: ("left edge line", _cols(0)),
+    0xA6: ("checkerboard (medium shade)", _CHECKER),
+    0xA7: ("right edge line", _cols(7)),
+    0xA8: ("lower half checkerboard", _grid(lambda r, c: r >= 4 and (r + c) % 2 == 0)),
+    0xA9: ("triangle filling the upper-left half", _grid(lambda r, c: c <= 7 - r)),
+    0xAA: ("right quarter block", _cols(6, 7)),
+    0xAB: ("box tee pointing right (vertical and right)", _union(_V, _RIGHT)),
+    0xAC: ("lower-right quarter square", _grid(lambda r, c: r >= 4 and c >= 4)),
+    0xAD: ("box corner up and right", _union(_UP, _RIGHT)),
+    0xAE: ("box corner down and left", _union(_DOWN, _LEFT)),
+    0xAF: ("lower quarter block", _rows(6, 7)),
+    0xB0: ("box corner down and right", _union(_DOWN, _RIGHT)),
+    0xB1: ("box tee pointing up (horizontal and up)", _union(_H, _UP)),
+    0xB2: ("box tee pointing down (horizontal and down)", _union(_H, _DOWN)),
+    0xB3: ("box tee pointing left (vertical and left)", _union(_V, _LEFT)),
+    0xB4: ("left quarter block", _cols(0, 1)),
+    0xB5: ("left three-eighths block", _cols(0, 1, 2)),
+    0xB6: ("right three-eighths block", _cols(5, 6, 7)),
+    0xB7: ("upper quarter block", _rows(0, 1)),
+    0xB8: ("upper three-eighths block", _rows(0, 1, 2)),
+    0xB9: ("lower three-eighths block", _rows(5, 6, 7)),
+    0xBA: ("corner: right edge and bottom edge", _union(_cols(7), _rows(7))),
+    0xBB: ("lower-left quarter square", _grid(lambda r, c: r >= 4 and c < 4)),
+    0xBC: ("upper-right quarter square", _grid(lambda r, c: r < 4 and c >= 4)),
+    0xBD: ("box corner up and left", _union(_UP, _LEFT)),
+    0xBE: ("upper-left quarter square", _grid(lambda r, c: r < 4 and c < 4)),
+    0xBF: ("upper-left and lower-right quarter squares",
+           _grid(lambda r, c: (r < 4) == (c < 4))),
+}
+
+# Shifted (lower case) set: only the graphics that look different there.
+_SHIFTED: dict[int, tuple[str, tuple[str, ...]]] = {
+    0x7E: ("inverse checkerboard", _grid(lambda r, c: (r + c) % 2 == 1)),
+    0x7F: ("diagonal stripes, top-left to bottom-right", _grid(lambda r, c: (c - r) % 4 in (0, 1))),
+    0xA9: ("diagonal stripes, top-right to bottom-left", _grid(lambda r, c: (c + r) % 4 in (0, 1))),
+    0xBA: ("check mark", _lit("........", ".......#", "......##", ".....##.",
+                              "#...##..", "##.##...", ".###....", "..#.....")),
+}
+
+CATALOGUE: dict[str, Tile] = {}
+for _code, (_desc, _bmp) in _UNSHIFTED.items():
+    _t = Tile(_code, False, _desc, _bmp)
+    CATALOGUE[_t.name] = _t
+for _code, (_desc, _bmp) in _SHIFTED.items():
+    _t = Tile(_code, True, _desc, _bmp)
+    CATALOGUE[_t.name] = _t
+_BY_KEY: dict[str, Tile] = {t.key: t for t in CATALOGUE.values()}
+
+
+def canonical(code: int, shifted: bool) -> tuple[int, bool] | None:
+    """Resolve PETSCII aliases to the catalogue's code, or None if not a graphic.
+
+    ``$C0-$DF`` repeat ``$60-$7F``; ``$E0-$FE`` repeat ``$A0-$BE``; ``$FF``
+    repeats ``$7E``. In shifted mode, ``$61-$7A`` are letters.
+    """
+    if 0xC0 <= code <= 0xDF:
+        code -= 0x60
+    elif 0xE0 <= code <= 0xFE:
+        code -= 0x40
+    elif code == 0xFF:
+        code = 0x7E
+    if not (0x60 <= code <= 0x7F or 0xA0 <= code <= 0xBF):
+        return None
+    if shifted:
+        if code in _SHIFTED:
+            return code, True
+        if 0x61 <= code <= 0x7A:
+            return None
+        return code, False  # looks the same in both sets
+    return code, False
+
+
+# ── Parsing install requests ──────────────────────────────────────────────
+
+@dataclass
+class SpecResult:
+    tiles: list[Tile] = field(default_factory=list)
+    skipped: list[tuple[str, str]] = field(default_factory=list)
+
+
+_HEX = r"(?:0x|\$)?([0-9a-f]{1,2})"
+_TOKEN_RE = re.compile(rf"^{_HEX}(?:-{_HEX})?(s?)$", re.IGNORECASE)
+MAX_SPEC_TOKENS = 64
+
+
+def parse_codes(spec: str, mode: str = "unshifted") -> SpecResult:
+    """Parse ``a0``, ``0xA0``, ``$A0``, ranges ``a0-af``, ``a9s``, or ``all``.
+
+    Never raises. Tiles come back once each, in code order; anything that
+    isn't a tile is listed in ``skipped`` with a reason.
+    """
+    mode = (mode or "unshifted").lower()
+    if mode not in ("unshifted", "shifted", "both"):
+        mode = "unshifted"
+    result = SpecResult()
+    chosen: dict[str, Tile] = {}
+    alias_notes: list[tuple[str, str]] = []
+    tokens = [t for t in re.split(r"[\s,]+", (spec or "").strip()) if t]
+    if not tokens:
+        result.skipped.append(("", "no codes given"))
+        return result
+    if len(tokens) > MAX_SPEC_TOKENS:
+        result.skipped.append((f"{len(tokens) - MAX_SPEC_TOKENS} more", "too many codes in one request"))
+        tokens = tokens[:MAX_SPEC_TOKENS]
+
+    def want(code: int, token_shifted: bool) -> list[bool]:
+        if token_shifted:
+            return [True]
+        return {"unshifted": [False], "shifted": [True], "both": [False, True]}[mode]
+
+    for token in tokens:
+        if token.lower() == "all":
+            for t in CATALOGUE.values():
+                if (mode == "both") or (t.shifted == (mode == "shifted")) or (
+                    mode == "shifted" and not t.shifted and canonical(t.code, True) == (t.code, False)
+                ):
+                    chosen.setdefault(t.name, t)
+            continue
+        m = _TOKEN_RE.match(token)
+        if not m:
+            result.skipped.append((token, "not a hex code"))
+            continue
+        lo = int(m.group(1), 16)
+        hi = int(m.group(2), 16) if m.group(2) else lo
+        if lo > hi:
+            lo, hi = hi, lo
+        token_shifted = bool(m.group(3))
+        found_any = False
+        for code in range(lo, hi + 1):
+            for shifted in want(code, token_shifted):
+                canon = canonical(code, shifted)
+                if canon is None:
+                    continue
+                tile = _BY_KEY[f"{canon[0]:02x}{'s' if canon[1] else ''}"]
+                found_any = True
+                if lo == hi and canon[0] != code:
+                    alias_notes.append((token, f"same tile as {tile.key}"))
+                chosen.setdefault(tile.name, tile)
+        if not found_any:
+            result.skipped.append((token, "not a graphic character"))
+    result.tiles = sorted(chosen.values(), key=lambda t: (t.code, t.shifted))
+    result.skipped.extend(alias_notes)
+    return result
+
+
+# ── PNG output (no Pillow) ────────────────────────────────────────────────
+
+def _png(width: int, height: int, rows: Iterable[bytes]) -> bytes:
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+
+    raw = b"".join(b"\x00" + row for row in rows)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(raw, 9))
+        + chunk(b"IEND", b"")
+    )
+
+
+def _bitmap_rows(bitmap: tuple[str, ...], scale: int) -> list[bytes]:
+    fg, bg = bytes(FG), bytes(BG)
+    out = []
+    for line in bitmap:
+        row = b"".join((fg if ch == "#" else bg) * scale for ch in line)
+        out.extend([row] * scale)
+    return out
+
+
+def tile_png(tile: Tile) -> bytes:
+    """The tile as a 128x128 opaque PNG."""
+    return _png(TILE_PX, TILE_PX, _bitmap_rows(tile.bitmap, TILE_PX // _SIZE))
+
+
+def contact_sheet_png(tiles: list[Tile], per_row: int = 8) -> bytes:
+    """A grid of the tiles, 64x64 per cell, in the given order."""
+    per_row = max(1, per_row)
+    cell = 64
+    tiles = tiles or [CATALOGUE["petscii_a0"]]
+    cols = min(per_row, len(tiles))
+    nrows = -(-len(tiles) // per_row)
+    blank = bytes(BG) * cell
+    rows: list[bytes] = []
+    for gr in range(nrows):
+        group = tiles[gr * per_row:(gr + 1) * per_row]
+        rendered = [_bitmap_rows(t.bitmap, cell // _SIZE) for t in group]
+        for y in range(cell):
+            rows.append(b"".join(r[y] for r in rendered) + blank * (cols - len(group)))
+    return _png(cols * cell, nrows * cell, rows)
+
+
+# ── Using tiles in replies ────────────────────────────────────────────────
+
+# Plain "ASCII art" is left out: it belongs in a code block, where tiles
+# cannot render. "draw" counts only as a request for a picture, never in
+# "draw a conclusion" or "draw a card".
+_WANTS_RE = re.compile(
+    r"\b(petscii|commodore|c-?64|c-?128|vic-?20|ansi\s+art|pixel\s+art|block\s+graphics|"
+    r"draw\s+(?:me|us)\s+(?:a|an|some)\b|"
+    r"(?:draw|make|do)\s+(?:me\s+|us\s+)?(?:a|an|some)\s+(?:little\s+|small\s+)?"
+    r"(?:picture|drawing|sketch|image|icon)s?\b)",
+    re.IGNORECASE,
+)
+
+
+def wants_petscii(text: str) -> bool:
+    """True when a message is about PETSCII, Commodore graphics or drawing."""
+    return bool(_WANTS_RE.search(text or ""))
+
+
+def petscii_prompt(available: Iterable[str] | None = None) -> str:
+    """The tile list for the system prompt: placeholders, never emoji ids.
+
+    ``available`` limits the list to tile names the bot can actually send;
+    None lists the whole catalogue.
+    """
+    names = set(available) if available is not None else set(CATALOGUE)
+    lines = [
+        "PETSCII TILES: you can draw with Commodore 64 PETSCII graphic tiles. "
+        "Write a tile as its placeholder, e.g. {p:a0}; it is shown as a square "
+        "emoji tile (light blue on blue). Rules: one picture row per line; at most "
+        f"{MAX_ROW_TILES} tiles per row; no spaces between tiles in a row; never put "
+        "tiles inside a code block (they would not render); keep pictures small, "
+        f"at most {MAX_PICTURE_ROWS} rows (one Discord message holds about "
+        f"{MAX_PICTURE_ROWS * MAX_ROW_TILES} tiles). Use {{p:a0}} for empty background if it is listed. Tiles:",
+    ]
+    lines.extend(f"{t.placeholder} {t.description}" for t in CATALOGUE.values() if t.name in names)
+    return "\n".join(lines)
+
+
+def installed_tiles(emojis: Iterable[object]) -> dict[str, object]:
+    """PETSCII tiles among a set of emoji, by name. Non-tiles are ignored."""
+    out: dict[str, object] = {}
+    for e in emojis or ():
+        name = getattr(e, "name", None)
+        if name in CATALOGUE and getattr(e, "id", None):
+            out[name] = e
+    return out
+
+
+def usable_tiles(emojis: Iterable[object]) -> dict[str, object]:
+    """Installed tiles the bot can send: available and not role-restricted.
+
+    A tile limited to some roles, or unavailable after a server loses its
+    boosts, renders as plain text; the bot's own copy is used instead.
+    """
+    return {
+        name: e for name, e in installed_tiles(emojis).items()
+        if getattr(e, "available", True) is not False and not getattr(e, "roles", None)
+    }
+
+
+_PLACEHOLDER_RE = re.compile(r"\{p:([0-9a-f]{2}s?)\}", re.IGNORECASE)
+_FENCE_RE = re.compile(r"(```.*?```|`[^`\n]*`)", re.DOTALL)
+_RAW_TILE_RE = re.compile(r"<a?:(petscii_[0-9a-f]{2}s?):(\d+)>")
+
+
+def _token(emoji: object) -> str:
+    prefix = "a" if getattr(emoji, "animated", False) else ""
+    return f"<{prefix}:{emoji.name}:{emoji.id}>"
+
+
+def expand_placeholders(text: str, guild_tiles: dict, app_tiles: dict) -> str:
+    """Turn ``{p:xx}`` into emoji: the server's own tile first, else the bot's.
+
+    Placeholders for unknown or unavailable tiles are removed, rows are cut
+    to ``MAX_ROW_TILES`` tiles, and raw ``<:petscii_..:id>`` tokens whose id
+    is not a real tile the bot can use are stripped.
+    """
+    if not text:
+        return text
+    guild_tiles = guild_tiles or {}
+    app_tiles = app_tiles or {}
+    known_ids = {str(getattr(e, "id", "")) for e in list(guild_tiles.values()) + list(app_tiles.values())}
+
+    def line_sub(line: str) -> str:
+        count = 0
+
+        def repl(m: re.Match) -> str:
+            nonlocal count
+            name = "petscii_" + m.group(1).lower()
+            emoji = guild_tiles.get(name) or app_tiles.get(name)
+            if emoji is None or count >= MAX_ROW_TILES:
+                return ""
+            count += 1
+            return _token(emoji)
+
+        return _PLACEHOLDER_RE.sub(repl, line)
+
+    def expand(segment: str) -> str:
+        if "{p:" in segment.lower():
+            segment = "\n".join(line_sub(line) for line in segment.split("\n"))
+        return _RAW_TILE_RE.sub(lambda m: m.group(0) if m.group(2) in known_ids else "", segment)
+
+    # Code spans and blocks are left exactly as written.
+    parts = _FENCE_RE.split(text)
+    return "".join(part if i % 2 else expand(part) for i, part in enumerate(parts))
+
+
+CUT_NOTE = "(picture cut short)"
+
+
+def _cut_point(line: str, limit: int) -> int:
+    """Where to cut an overlong line: never inside a ``<:petscii_..:id>`` tile."""
+    for m in _RAW_TILE_RE.finditer(line):
+        if m.start() < limit < m.end():
+            return m.start() or limit
+    space = line.rfind(" ", 0, limit)
+    return space + 1 if space > limit // 2 else limit
+
+
+def _mostly_picture(lines: list[str]) -> bool:
+    filled = [ln for ln in lines if ln.strip()]
+    rows = sum(1 for ln in filled if "<:petscii_" in ln or "<a:petscii_" in ln)
+    return bool(filled) and rows * 2 >= len(filled)
+
+
+def split_picture(text: str, limit: int = 2000, max_messages: int | None = 3) -> list[str]:
+    """Split a reply that contains tiles only at line ends.
+
+    The ``max_messages`` cap applies only when most lines are picture rows,
+    so a runaway picture stops early; a long explanation that holds a
+    small picture is sent in full, as any other long reply is.
+    """
+    lines = text.split("\n")
+    if not _mostly_picture(lines):
+        max_messages = None
+    chunks: list[str] = []
+    current = ""
+    for line in lines:
+        while len(line) > limit:  # a single overlong line (not a picture row)
+            if current:
+                chunks.append(current)
+                current = ""
+            cut = _cut_point(line, limit)
+            chunks.append(line[:cut])
+            line = line[cut:]
+        candidate = f"{current}\n{line}" if current else line
+        if len(candidate) > limit:
+            chunks.append(current)
+            current = line
+        else:
+            current = candidate
+    if current:
+        chunks.append(current)
+    if max_messages is not None and len(chunks) > max_messages:
+        chunks = chunks[:max_messages]
+        last = chunks[-1]
+        room = limit - len(CUT_NOTE) - 1
+        if len(last) > room:
+            last = last[:last.rfind("\n", 0, room)] if "\n" in last[:room] else last[:room]
+        chunks[-1] = f"{last}\n{CUT_NOTE}"
+    return [c for c in chunks if c.strip()]
+
+
+# ── The bot's own set (application emoji) ─────────────────────────────────
+
+UPLOAD_PAUSE_SECONDS = 1.0
+
+
+async def sync_app_emoji(client, *, pause: float = UPLOAD_PAUSE_SECONDS) -> dict[str, object]:
+    """Upload any missing catalogue tile as an application emoji.
+
+    Returns name -> emoji for every tile the bot owns afterwards. Never
+    raises: a failure is logged and the bot keeps running without the
+    missing tiles.
+    """
+    try:
+        existing = await client.fetch_application_emojis()
+    except Exception:
+        log.error("PETSCII: could not list application emoji", exc_info=True)
+        return {}
+    owned = installed_tiles(existing)
+    missing = [t for name, t in CATALOGUE.items() if name not in owned]
+    created = failed = 0
+    for i, tile in enumerate(missing):
+        if i and pause:
+            await asyncio.sleep(pause)
+        try:
+            emoji = await client.create_application_emoji(name=tile.name, image=tile_png(tile))
+        except Exception:
+            failed += 1
+            log.error("PETSCII: could not create application emoji %s", tile.name, exc_info=True)
+            continue
+        owned[tile.name] = emoji
+        created += 1
+    log.info("PETSCII: %d application tiles available (%d created, %d failed)",
+             len(owned), created, failed)
+    return owned
+
+
+# ── Installing into a server ──────────────────────────────────────────────
+
+@dataclass
+class InstallPlan:
+    create: list[Tile]
+    over_limit: list[Tile]
+    skipped: list[tuple[str, str]]
+    free_slots: int
+    limit: int
+
+
+def plan_install(spec: SpecResult, installed_names: set[str], emoji_limit: int,
+                 static_in_use: int) -> InstallPlan:
+    """Which tiles to create: new ones, first in code order, up to free slots."""
+    free = max(0, emoji_limit - static_in_use)
+    skipped = list(spec.skipped)
+    new: list[Tile] = []
+    for t in spec.tiles:
+        if t.name in installed_names:
+            skipped.append((t.key, "already installed"))
+        else:
+            new.append(t)
+    return InstallPlan(new[:free], new[free:], skipped, free, emoji_limit)
+
+
+def _names(tiles: list[Tile], cap: int = 40) -> str:
+    shown = ", ".join(f"`{t.name}`" for t in tiles[:cap])
+    return shown + (f" and {len(tiles) - cap} more" if len(tiles) > cap else "")
+
+
+def preview_text(plan: InstallPlan) -> str:
+    """The install preview: what will be created, what is skipped, slots."""
+    n = len(plan.create)
+    lines = [
+        f"Creates {n} emoji. This server has {plan.free_slots} of {plan.limit} static slots free."
+    ]
+    if plan.create:
+        lines.append(f"Will create: {_names(plan.create)}")
+    if plan.over_limit:
+        lines.append(
+            f"Not enough slots for {len(plan.over_limit)} more: {_names(plan.over_limit)}"
+        )
+    if plan.skipped:
+        shown = "; ".join(f"{tok or '(empty)'}: {why}" for tok, why in plan.skipped[:20])
+        more = f" (+{len(plan.skipped) - 20} more)" if len(plan.skipped) > 20 else ""
+        lines.append(f"Skipped: {shown}{more}")
+    if not plan.create:
+        lines.append("Nothing to create.")
+    else:
+        lines.append("Press **Install** to create them, or **Cancel**.")
+    return "\n".join(lines)
+
+
+def can_create_emoji(guild) -> bool:
+    """Whether the bot may create emoji in this server."""
+    perms = getattr(getattr(guild, "me", None), "guild_permissions", None)
+    return bool(perms and (getattr(perms, "create_expressions", False)
+                           or getattr(perms, "manage_expressions", False)))
+
+
+PERMISSION_HELP = (
+    "I need the **Create Expressions** permission in this server to add emoji. "
+    "Grant it to my role in Server Settings → Roles, then run the command again."
+)
+
+
+def guild_plan(guild, spec: SpecResult) -> InstallPlan:
+    """Plan an install against the server as it is right now."""
+    emojis = list(getattr(guild, "emojis", None) or [])
+    static_in_use = sum(1 for e in emojis if not getattr(e, "animated", False))
+    installed = set(installed_tiles(emojis))
+    return plan_install(spec, installed, int(getattr(guild, "emoji_limit", 50) or 50), static_in_use)
+
+
+_INSTALL_LOCKS: dict[int, asyncio.Lock] = {}
+
+
+async def install_into_guild(guild, tiles: list[Tile], *, reason: str,
+                             pause: float = UPLOAD_PAUSE_SECONDS) -> str:
+    """One install per server at a time (see ``_install_locked``)."""
+    lock = _INSTALL_LOCKS.setdefault(getattr(guild, "id", 0), asyncio.Lock())
+    async with lock:
+        return await _install_locked(guild, tiles, reason=reason, pause=pause)
+
+
+async def _fresh_emojis(guild) -> list:
+    """The server's emoji from Discord now; the cache can lag a creation."""
+    fetch = getattr(guild, "fetch_emojis", None)
+    if fetch is not None:
+        try:
+            return list(await fetch())
+        except Exception:
+            log.warning("PETSCII: could not fetch emoji for guild %s; using cache",
+                        getattr(guild, "id", "?"))
+    return list(getattr(guild, "emojis", None) or [])
+
+
+async def _install_locked(guild, tiles: list[Tile], *, reason: str, pause: float) -> str:
+    """Create the tiles the server still lacks and has room for; report it.
+
+    Re-checks permission and free slots first, because both can change
+    between the preview and the button press. Never edits or deletes any
+    existing emoji.
+    """
+    if not can_create_emoji(guild):
+        return PERMISSION_HELP
+    emojis = await _fresh_emojis(guild)
+    plan = guild_plan(SimpleNamespace(emojis=emojis, emoji_limit=getattr(guild, "emoji_limit", 50)),
+                      SpecResult(tiles=list(tiles)))
+    created: list[str] = []
+    failed: list[str] = []
+    for i, tile in enumerate(plan.create):
+        if i and pause:
+            await asyncio.sleep(pause)
+        try:
+            await guild.create_custom_emoji(name=tile.name, image=tile_png(tile), reason=reason)
+        except Exception as exc:
+            failed.append(tile.name)
+            log.error("PETSCII: could not create %s in guild %s: %s",
+                      tile.name, getattr(guild, "id", "?"), type(exc).__name__)
+            if "Forbidden" in type(exc).__name__:
+                break  # permission removed mid-install: the rest would fail too
+            continue
+        created.append(tile.name)
+    lines = [f"Created {len(created)} PETSCII emoji."]
+    if created:
+        lines.append(_names([CATALOGUE[n] for n in created]))
+    already = [tok for tok, why in plan.skipped if why == "already installed"]
+    if already:
+        lines.append(f"Already installed: {len(already)}.")
+    if plan.over_limit:
+        lines.append(f"Not created, no free slots: {_names(plan.over_limit)}")
+    if failed:
+        lines.append(f"Failed: {', '.join(f'`{n}`' for n in failed)}. Run the command again to retry.")
+    not_tried = [t.name for t in plan.create if t.name not in created and t.name not in failed]
+    if not_tried:
+        lines.append(f"Stopped before: {len(not_tried)} more.")
+    return "\n".join(lines)
+
+
+def list_text(guild, app_tile_count: int) -> str:
+    """What ``/bbs_admin petscii_list`` shows."""
+    have = installed_tiles(getattr(guild, "emojis", None) or [])
+    tiles = sorted((CATALOGUE[n] for n in have), key=lambda t: (t.code, t.shifted))
+    lines = [f"This server has {len(tiles)} of {len(CATALOGUE)} PETSCII tiles as emoji."]
+    if tiles:
+        lines.append(_names(tiles, cap=70))
+    else:
+        lines.append("Add some with `/bbs_admin petscii_install`.")
+    if app_tile_count:
+        lines.append(f"I also have my own set of {app_tile_count} tiles, which I use for drawing "
+                     "in any server; members can only use the ones installed here.")
+    else:
+        lines.append("My own tile set is not loaded right now, so I draw only with the tiles installed here.")
+    return "\n".join(lines)
+
+
+try:  # The view needs discord.py; the pure helpers above do not.
+    import discord
+except ImportError:  # pragma: no cover
+    discord = None
+
+if discord is not None:
+
+    class InstallView(discord.ui.View):
+        """Install / Cancel under a preview; only the requester can press."""
+
+        def __init__(self, requester_id: int, tiles: list[Tile], *, timeout: float = 300,
+                     authorize=None):
+            super().__init__(timeout=timeout)
+            self.requester_id = requester_id
+            # Re-checked at press time: the requester may have lost admin
+            # rights since the preview.
+            self.authorize = authorize
+            self.tiles = list(tiles)
+            self.pause = UPLOAD_PAUSE_SECONDS
+            # Set by the caller after sending, so a timeout can disable the
+            # buttons instead of leaving ones that fail when pressed.
+            self.message = None
+
+        async def on_timeout(self) -> None:
+            self._disable()
+            if self.message is None:
+                return
+            try:
+                await self.message.edit(
+                    content="This preview expired. Nothing was created. Run the command again to install.",
+                    view=None, attachments=[])
+            except Exception:
+                log.warning("PETSCII: could not mark an expired install preview", exc_info=True)
+
+        async def _refuse_others(self, interaction) -> bool:
+            if interaction.user.id == self.requester_id:
+                return False
+            await interaction.response.send_message(
+                "Only the admin who asked for this preview can use these buttons.", ephemeral=True
+            )
+            return True
+
+        def _disable(self) -> None:
+            for child in self.children:
+                child.disabled = True
+
+        @discord.ui.button(label="Install", style=discord.ButtonStyle.success)
+        async def install(self, interaction, button):
+            if await self._refuse_others(interaction):
+                return
+            if self.authorize is not None and not self.authorize(interaction):
+                await interaction.response.send_message(
+                    "You no longer have permission to add emoji here.", ephemeral=True)
+                return
+            self._disable()
+            self.stop()
+            await interaction.response.edit_message(
+                content=f"Installing {len(self.tiles)} PETSCII emoji…", view=self
+            )
+            name = getattr(interaction.user, "display_name", None) or getattr(interaction.user, "name", "an admin")
+            report = await install_into_guild(
+                interaction.guild, self.tiles,
+                reason=f"PETSCII tiles requested by {name}"[:512], pause=self.pause,
+            )
+            try:
+                await interaction.edit_original_response(content=report, view=None, attachments=[])
+            except Exception:
+                # The interaction token lasts 15 minutes; a long install
+                # reports in the channel instead.
+                channel = getattr(interaction, "channel", None)
+                try:
+                    if channel is None:
+                        raise RuntimeError("no channel")
+                    await channel.send(report[:2000])
+                except Exception:
+                    log.error("PETSCII: install report could not be delivered: %s",
+                              report.replace("\n", " | ")[:500], exc_info=True)
+
+        @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
+        async def cancel(self, interaction, button):
+            if await self._refuse_others(interaction):
+                return
+            self._disable()
+            self.stop()
+            await interaction.response.edit_message(content="Cancelled. Nothing was created.",
+                                                    view=None, attachments=[])
