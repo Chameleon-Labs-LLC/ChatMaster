@@ -19941,7 +19941,7 @@ class BBSBot(commands.Bot):
         # heal that outlives storage (#132 review).
         self._repo_visibility_heal_closed = True
         await self._stop_repo_visibility_heal()
-        sync_task = self._petscii_sync_task
+        sync_task = getattr(self, "_petscii_sync_task", None)
         if sync_task and not sync_task.done():
             sync_task.cancel()
             try:
