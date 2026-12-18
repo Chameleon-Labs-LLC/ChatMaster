@@ -110,6 +110,24 @@
 
 "If a spam burst was caught while no usable alert channel was set, the accounts were timed out but nobody saw a review message. Setting the alert channel with `/antispam channel` now posts those earlier incidents there, up to 10 per run, with the usual Ban and Dismiss buttons. `/antispam status` shows how many are still waiting."
 
+### 1.2d Suspicious Posters (moderator)
+
+**[SCREEN: Run `/antispam suspicious state:on`]**
+
+"Some accounts join, post 'looking for developers' or 'need a partner in the US' across channels and over days, and never answer anyone who asks for details. With suspicious-poster alerts on, the bot scores posts that look like recruiting or a business offer, or repeat an earlier post, with the decision model. A post that reads like a scam, comes from someone who never replies to anyone, or looks automated counts as an offense. The alert channel gets a notice with the post, links, the reasons and the offense count, plus Dismiss, Timeout and Kick buttons. The poster is never told."
+
+```
+/antispam suspicious state:on
+/antispam suspicious_action action:timeout offenses:3 duration_hours:24
+/antispam suspicious_action action:kick offenses:5
+/antispam suspicious_action action:none
+```
+- Off by default; it needs an alert channel (`/antispam channel`) and a working decision model
+- `timeout` is temporary and ends on its own (at most 672 hours, 28 days); `kick` removes the member, who can rejoin with an invite; bans stay a moderator's decision
+- An offense counts for 30 days; a dismissed flag does not count
+- The same post is checked at most once a day; moderators, admins and trusted bots are never checked
+- `/antispam status` shows the setting, and warns about a missing Kick Members permission when the action is kick
+
 ### 1.3 Rebuilding a Repository Index (moderator)
 ```
 /repo index repo_url:owner/repo rebuild:True

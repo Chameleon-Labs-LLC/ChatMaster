@@ -119,6 +119,11 @@ def is_repeat(posts: list[PostRecord], rec: PostRecord, *,
     return False
 
 
+def similar_post(a: PostRecord, b: PostRecord, threshold: float = REPEAT_SIMILARITY) -> bool:
+    """Whether two posts carry the same text, near enough."""
+    return similar(a.fingerprint, b.fingerprint) >= threshold
+
+
 QUESTIONS: dict[str, Question] = {
     "solicitation": Question(
         "Is the latest post recruiting people or offering a job, partnership or business deal?"),
