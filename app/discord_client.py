@@ -24489,6 +24489,11 @@ class BBSBot(commands.Bot):
             else:
                 current_history_turn = {"role": "user", "content": history_content}
             s.history.append(current_history_turn)
+            if s.in_report:
+                # Before any await: in a thread's shared session another
+                # member's turn is now in the report's history, and no
+                # concurrent turn may read that history unmarked.
+                note_report_turn_author(s, message.author.id)
             if group_ctx_entry is not None:
                 # Now in this user's lane history: keep it out of their group context
                 from app.group_context import mark_in_lane

@@ -95,6 +95,14 @@ def test_report_turn_with_no_known_starter_latches():
     assert s.report_shared_context is True
 
 
+def test_combined_exposures_latch_and_group_context_never_clears():
+    s = _session()
+    note_report_turn_exposure(s, report_turn=True, group_context=True, attachments=True)
+    assert s.report_shared_context is True
+    note_report_turn_exposure(s, report_turn=True, group_context=False)
+    assert s.report_shared_context is True
+
+
 def test_clean_report_turn_does_not_latch():
     s = _session()
     note_report_turn_exposure(s, report_turn=True, tool_names=["create_report", "web_search"])

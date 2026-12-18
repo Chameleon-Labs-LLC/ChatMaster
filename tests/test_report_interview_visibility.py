@@ -900,6 +900,8 @@ async def test_chat_tool_confirmed_in_a_thread_is_screened(env):
     interaction = await chat_confirmed(env, in_thread=True, consent="public")
 
     assert len(model.calls) == 1 and len(consent_messages(interaction)) == 1
+    (url, _), = [p for p in env.session.posts if "/issues" in p[0]]
+    assert url == f"https://api.github.com/repos/{PUBLIC_REPO}/issues"
     rows = await report_rows(env.store)
     assert [r[2:] for r in rows] == [("public", "consented")]
 
@@ -927,6 +929,8 @@ async def test_chat_tool_confirmed_in_a_group_context_channel_is_screened(env):
     interaction = await chat_confirmed(env, consent="public")
 
     assert len(model.calls) == 1 and len(consent_messages(interaction)) == 1
+    (url, _), = [p for p in env.session.posts if "/issues" in p[0]]
+    assert url == f"https://api.github.com/repos/{PUBLIC_REPO}/issues"
     rows = await report_rows(env.store)
     assert [r[2:] for r in rows] == [("public", "consented")]
 
@@ -940,6 +944,21 @@ async def test_chat_tool_global_group_context_is_screened(env):
     assert len(consent_messages(interaction)) == 1
     rows = await report_rows(env.store)
     assert [r[2:] for r in rows] == [("public", "consented")]
+
+
+async def test_chat_tool_in_a_thread_with_shared_context_stays_private(env):
+    """Another member's turn in the thread marks the report shared: private,
+    and the decision model never sees it."""
+    await add_target(env.store, public=True)
+    model = FakeModel()
+    env.bot.decision_model = model
+    interaction = await chat_confirmed(env, in_thread=True, shared_context=True)
+
+    assert model.calls == [] and consent_messages(interaction) == []
+    (url, _), = [p for p in env.session.posts if "/issues" in p[0]]
+    assert url == f"https://api.github.com/repos/{PRIVATE_REPO}/issues"
+    rows = await report_rows(env.store)
+    assert [r[2:] for r in rows] == [("private", "thread_source")]
 
 
 async def test_chat_tool_consent_timeout_files_nothing(env):

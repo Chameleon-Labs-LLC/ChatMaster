@@ -56,7 +56,7 @@ Some projects have a public GitHub repository and post reports there in redacted
 
 - anything with an attachment or screenshot
 - reports sent in a DM
-- a report converted from a thread, a report the AI chat drafts in a thread or in a channel with group context, or after searching messages, attachments or code (its draft may hold other people's words), and a quick AI report (`quick error for …`), which has no Confirm step to ask you through
+- a report converted from a thread, a report the AI chat drafts when other people's words reached the draft (someone else took part in the report in a thread, other members' recent messages were shared with the AI in a channel with group context, or the AI searched messages, attachments or code), and a quick AI report (`quick error for …`), which has no Confirm step to ask you through
 - the **Security** label
 - a report you chose to file privately
 - a report that contains something that looks like a token, key or password, an email address, a Discord invite link, or a Discord user, role or channel mention
