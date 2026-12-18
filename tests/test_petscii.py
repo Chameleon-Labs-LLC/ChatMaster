@@ -141,6 +141,7 @@ def test_wants_petscii_true(text):
 
 
 @pytest.mark.parametrize("text", ["what's the weather", "it was a draw", "drawers", "",
+                                  "how do I make pixel art in Aseprite?",
                                   "let's draw a conclusion", "draw a card", "drawing the line",
                                   "ascii art of a cat"])
 def test_wants_petscii_false(text):
@@ -300,13 +301,16 @@ async def test_install_partial_failure_reported():
     assert "Created 2 PETSCII emoji." in report and "Failed: `petscii_a1`" in report
 
 
+def _http_error(cls, status, code):
+    return cls(SimpleNamespace(status=status, reason="x"), {"code": code, "message": "x"})
+
+
 @pytest.mark.asyncio
 async def test_install_stops_when_permission_removed_midway():
-    class Forbidden(Exception):
-        pass
+    import discord
 
     def create(name, image, reason):
-        raise Forbidden()
+        raise _http_error(discord.Forbidden, 403, 50013)
 
     g = _guild(create=create)
     report = await P.install_into_guild(g, P.parse_codes("a0-a3").tiles, reason="r", pause=0)
@@ -503,3 +507,48 @@ async def test_report_fallback_failure_is_logged(caplog):
     await view.install.callback(it)
     assert "install report could not be delivered" in caplog.text
     assert "Created 1 PETSCII emoji." in caplog.text
+
+
+# ── Post-merge review (PR 68) ─────────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_install_stops_when_the_server_fills_up():
+    import discord
+
+    def create(name, image, reason):
+        raise _http_error(discord.HTTPException, 400, P.MAX_EMOJI_REACHED)
+
+    g = _guild(create=create)
+    report = await P.install_into_guild(g, P.parse_codes("a0-a3").tiles, reason="r", pause=0)
+    assert g.create_custom_emoji.call_count == 1
+    assert "Stopped before: 3 more." in report
+
+
+@pytest.mark.asyncio
+async def test_other_errors_do_not_stop_the_install():
+    import discord
+
+    def create(name, image, reason):
+        raise _http_error(discord.HTTPException, 400, 50035)  # invalid form body
+
+    g = _guild(create=create)
+    await P.install_into_guild(g, P.parse_codes("a0-a2").tiles, reason="r", pause=0)
+    assert g.create_custom_emoji.call_count == 3
+
+
+def test_compact_tiles_round_trips_placeholders():
+    app = {"petscii_a0": _emoji("petscii_a0", 1234567890123456789),
+           "petscii_7es": _emoji("petscii_7es", 2234567890123456789)}
+    text = "A house:\n{p:a0}{p:7es}\n`<:petscii_a0:1>` stays"
+    shown = P.expand_placeholders(text, {}, app)
+    assert "<:petscii_a0:1234567890123456789>" in shown
+    assert P.compact_tiles(shown) == "A house:\n{p:a0}{p:7es}\n`<:petscii_a0:1>` stays"
+    assert P.compact_tiles("no tiles here") == "no tiles here"
+    assert P.compact_tiles("<:PETSCII_A0:5>") == "{p:a0}"
+
+
+def test_has_tile_token_sees_static_and_animated_tiles():
+    assert P.has_tile_token("x <:petscii_a0:1> y")
+    assert P.has_tile_token("<a:petscii_7es:2>")
+    assert not P.has_tile_token("<:other:3> {p:a0}")
+    assert not P.has_tile_token("")

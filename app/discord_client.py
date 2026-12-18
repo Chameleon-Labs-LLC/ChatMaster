@@ -26011,12 +26011,16 @@ class BBSBot(commands.Bot):
             if reply and repo_read_notice:
                 reply = f"{reply}\n\n{REPO_READ_FAILED_FOOTER}"
 
+            # History and stored messages keep tiles as {p:xx}: shorter, and
+            # the model keeps writing placeholders (issue 163).
+            stored_reply = petscii.compact_tiles(reply) if reply else reply
+
             # Send response and append to history
             if reply or file_requests:
                 # Truncate reply for history to prevent memory bloat
                 if reply:
                     max_history_len = max(100, int(getattr(self.cfg.llm, 'max_history_chars', 4000)))
-                    history_reply = (reply[:max_history_len-1] + "…") if len(reply) > max_history_len else reply
+                    history_reply = (stored_reply[:max_history_len-1] + "…") if len(stored_reply) > max_history_len else stored_reply
                     s.history.append({"role": "assistant", "content": history_reply})
                     if len(s.history) > SESSION_HISTORY_MAX:
                         s.history = s.history[-SESSION_HISTORY_MAX:]
@@ -26031,7 +26035,7 @@ class BBSBot(commands.Bot):
                             ctx.messages,
                             user_id=self.user.id if self.user else 0,
                             username=bot_name,
-                            content=reply,
+                            content=stored_reply,
                             timestamp=time.monotonic(),
                             buffer_size=getattr(self.cfg.llm, 'group_context_buffer_size', 30),
                             # Marks a bot reply: left out of this user's group
@@ -26075,17 +26079,40 @@ class BBSBot(commands.Bot):
                             timing_info += f", LLM {llm_time:.2f}s_"
                             response_text += timing_info
 
-                        # A tile reply over Discord's limit goes straight to
-                        # the line-end split below rather than through a
-                        # rejected send (issue 163).
-                        if len(response_text) > 2000 and "<:petscii_" in response_text:
-                            raise ValueError("tile reply over 2,000 characters; splitting at line ends")
-
-                        reply_msg = await self._send_chat_response(
-                            message,
-                            response_text,
-                            mention_allowlisted_bot=mention_allowlisted_bot,
-                        )
+                        # A tile reply over Discord's limit is sent in parts,
+                        # split only at line ends, here on the normal path so
+                        # generated files and the footer still go out
+                        # (issue 163, post-merge review).
+                        if len(response_text) > 2000 and petscii.has_tile_token(response_text):
+                            parts = petscii.split_picture(response_text, 2000)
+                            reply_msg = await self._send_chat_response(
+                                message,
+                                parts[0],
+                                mention_allowlisted_bot=mention_allowlisted_bot,
+                            )
+                            # The first part is out: a failed later part
+                            # stops here, so the fallback never sends the
+                            # whole reply again.
+                            for n, part in enumerate(parts[1:], start=2):
+                                try:
+                                    await message.channel.send(part)
+                                except discord.Forbidden as e:
+                                    # Permission lost mid-reply (#120): the rest
+                                    # would only raise 403 again.
+                                    self._note_lost_send_permission(message, s, e)
+                                    break
+                                except Exception:
+                                    log.warning(
+                                        "Tile reply part %d of %d not sent; the rest is dropped",
+                                        n, len(parts), exc_info=True,
+                                    )
+                                    break
+                        else:
+                            reply_msg = await self._send_chat_response(
+                                message,
+                                response_text,
+                                mention_allowlisted_bot=mention_allowlisted_bot,
+                            )
                         if mention_allowlisted_bot:
                             self._consume_allowlisted_bot_conversation_turn(s)
     
@@ -26105,7 +26132,7 @@ class BBSBot(commands.Bot):
                                 user_id=message.author.id,
                                 scope_id=scope_id,
                                 channel_id=message.channel.id,
-                                reply=reply,
+                                reply=stored_reply,
                                 reply_message_id=reply_msg.id if reply_msg else None,
                                 is_report_context=is_report_context,
                                 conversation_id=conversation_id,
@@ -26179,7 +26206,7 @@ class BBSBot(commands.Bot):
                                         user_id=message.author.id,
                                         scope_id=scope_id,
                                         channel_id=message.channel.id,
-                                        reply=reply,
+                                        reply=stored_reply,
                                         reply_message_id=last_msg.id if last_msg else None,
                                         is_report_context=is_report_context,
                                         conversation_id=conversation_id,
