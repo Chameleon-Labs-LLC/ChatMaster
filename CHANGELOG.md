@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.30.2] - 2026-12-18
+
+- AI chat reports written in a thread or in a channel with group context can be filed publicly again: the decision model screens them and the reporter approves the public text.
+- Such a report still files privately when other members' messages, or the bot's replies to other members, reached the draft.
+
 ## [0.30.1] - 2026-12-18
 
 - A long PETSCII picture no longer drops a file the bot made in the same reply.
