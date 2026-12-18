@@ -226,13 +226,16 @@ def note_report_turn_exposure(
 ) -> None:
     """Latch ``session.report_shared_context`` for a report turn that took in
     content that is not the reporter's own words: attachment contents (sent
-    or recalled from memory), other members' group-context messages, the
-    legacy path (no record of the tools it ran), or a tool outside
-    ``REPORT_PUBLIC_SAFE_TOOLS``. Fail closed: the mark stays until a new
+    or recalled from memory), the legacy path (no record of the tools it
+    ran), or a tool outside ``REPORT_PUBLIC_SAFE_TOOLS``. Fail closed: the mark stays until a new
     report starts, and that report is never filed publicly (#44)."""
     if not report_turn:
         return
-    if (attachments or group_context or legacy_path
+    # ``group_context`` (other members' recent chat messages) does not latch:
+    # such a draft is screened by the decision model, which asks whether the
+    # report quotes another person, and the reporter approves the exact
+    # public text before anything is posted.
+    if (attachments or legacy_path
             or report_turn_shares_context(tool_names, report_turn=True)):
         session.report_shared_context = True
 
@@ -4249,17 +4252,13 @@ class BBSBot(commands.Bot):
                 else self._sessions.get(_session_key)
             )
             _origin_report_start = _origin_session.report_start_turn if _origin_session else None
-            # Shared context: a thread has one session shared by everyone in
-            # it, and a channel with group context feeds other members' recent
-            # messages into each turn, so the draft may carry their words.
-            # Like /report from_thread it is never filed publicly
-            # (``thread_source``).
-            _from_thread = shared_context or getattr(_session_key, "thread_id", None) is not None
-            if not _from_thread:
-                # A failed read counts as shared: keep the report private.
-                _from_thread = await self._group_context_active(
-                    message, _session_key, fail_closed=True,
-                )
+            # Shared context (a non-report turn, attachment contents, a tool
+            # that reads other people's content): never filed publicly
+            # (``thread_source``). A thread's shared session and a channel
+            # with group context do not count: there the draft may carry
+            # other members' words, so the decision model screens it and the
+            # reporter approves the exact public text first.
+            _from_thread = shared_context
 
             # Where the full report would go now, so Confirm can tell when an
             # admin moved the project while the preview was open (#18). Only

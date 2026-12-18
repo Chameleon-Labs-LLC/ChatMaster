@@ -890,59 +890,55 @@ async def test_without_images_button_only_when_images_are_listed(env, attachment
     assert "Confirm" in labels and "Cancel" in labels
 
 
-async def test_chat_tool_confirmed_in_a_thread_stays_private(env):
-    """A thread's session is shared, so its draft may carry other members'
-    words: like /report from_thread it is never public (cl-pr-reviewer, #51)."""
+async def test_chat_tool_confirmed_in_a_thread_is_screened(env):
+    """A thread's draft is screened by the decision model and offered to the
+    reporter, who approves the exact public text, instead of being private
+    without screening."""
     await add_target(env.store, public=True)
     model = FakeModel()
     env.bot.decision_model = model
+    interaction = await chat_confirmed(env, in_thread=True, consent="public")
+
+    assert len(model.calls) == 1 and len(consent_messages(interaction)) == 1
+    rows = await report_rows(env.store)
+    assert [r[2:] for r in rows] == [("public", "consented")]
+
+
+async def test_chat_tool_in_a_thread_flagged_by_the_model_stays_private(env):
+    await add_target(env.store, public=True)
+    env.bot.decision_model = FakeModel({"personal_data": 0.01, "secret": 0.01, "others_content": 0.5, "security_issue": 0.01})
     interaction = await chat_confirmed(env, in_thread=True)
 
-    assert model.calls == [] and consent_messages(interaction) == []
+    assert consent_messages(interaction) == []
     (url, _), = [p for p in env.session.posts if "/issues" in p[0]]
     assert url == f"https://api.github.com/repos/{PRIVATE_REPO}/issues"
     rows = await report_rows(env.store)
-    assert [r[2:] for r in rows] == [("private", "thread_source")]
+    assert [r[2:] for r in rows] == [("private", "model_flagged")]
 
 
-async def test_chat_tool_confirmed_in_a_group_context_channel_stays_private(env):
-    """Group context feeds other members' recent messages into each turn, so
-    the draft may carry their words: never public (council, #51)."""
+async def test_chat_tool_confirmed_in_a_group_context_channel_is_screened(env):
+    """Group context no longer makes a report private by itself: the model
+    screens the draft and the reporter is asked."""
     await add_target(env.store, public=True)
     await env.store.set_group_context_channel(GUILD, 100, True)
     model = FakeModel()
     env.bot.decision_model = model
-    interaction = await chat_confirmed(env)
+    interaction = await chat_confirmed(env, consent="public")
 
-    assert model.calls == [] and consent_messages(interaction) == []
+    assert len(model.calls) == 1 and len(consent_messages(interaction)) == 1
     rows = await report_rows(env.store)
-    assert [r[2:] for r in rows] == [("private", "thread_source")]
+    assert [r[2:] for r in rows] == [("public", "consented")]
 
 
-async def test_chat_tool_group_context_read_failure_stays_private(env):
-    """An unreadable group-context setting counts as shared: private."""
-    await add_target(env.store, public=True)
-    model = FakeModel()
-    env.bot.decision_model = model
-    env.monkeypatch.setattr(
-        env.store, "is_group_context_channel", AsyncMock(side_effect=RuntimeError("db")),
-    )
-    interaction = await chat_confirmed(env)
-
-    assert model.calls == [] and consent_messages(interaction) == []
-    rows = await report_rows(env.store)
-    assert [r[2:] for r in rows] == [("private", "thread_source")]
-
-
-async def test_chat_tool_global_group_context_stays_private(env):
+async def test_chat_tool_global_group_context_is_screened(env):
     await add_target(env.store, public=True)
     env.bot.decision_model = FakeModel()
     env.bot.cfg.llm.group_context_enabled = True
-    interaction = await chat_confirmed(env)
+    interaction = await chat_confirmed(env, consent="public")
 
-    assert consent_messages(interaction) == []
+    assert len(consent_messages(interaction)) == 1
     rows = await report_rows(env.store)
-    assert [r[2:] for r in rows] == [("private", "thread_source")]
+    assert [r[2:] for r in rows] == [("public", "consented")]
 
 
 async def test_chat_tool_consent_timeout_files_nothing(env):

@@ -67,7 +67,6 @@ def _session():
 
 @pytest.mark.parametrize("exposure", [
     {"attachments": True},
-    {"group_context": True},
     {"legacy_path": True},
     {"tool_names": ["search_channel_messages"]},
 ])
@@ -75,6 +74,14 @@ def test_report_turn_exposure_latches(exposure):
     s = _session()
     note_report_turn_exposure(s, report_turn=True, **exposure)
     assert s.report_shared_context is True
+
+
+def test_group_context_alone_does_not_latch():
+    """Other members' chat messages are screened by the decision model
+    instead of making the report private outright."""
+    s = _session()
+    note_report_turn_exposure(s, report_turn=True, group_context=True)
+    assert s.report_shared_context is False
 
 
 def test_clean_report_turn_does_not_latch():
@@ -85,7 +92,7 @@ def test_clean_report_turn_does_not_latch():
 
 def test_mark_sticks_across_later_clean_turns():
     s = _session()
-    note_report_turn_exposure(s, report_turn=True, group_context=True)
+    note_report_turn_exposure(s, report_turn=True, attachments=True)
     note_report_turn_exposure(s, report_turn=True, tool_names=["create_report"])
     assert s.report_shared_context is True
 
