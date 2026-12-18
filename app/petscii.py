@@ -28,6 +28,10 @@ FG = (0x6C, 0x5E, 0xB5)
 BG = (0x35, 0x28, 0x79)
 TILE_PX = 128
 MAX_ROW_TILES = 8
+# An expanded tile is about 33 characters (<:petscii_a0: + a 19-digit id + >),
+# so a full 8-tile row is about 265; 6 rows plus a personality line fit in
+# Discord's 2,000-character message.
+MAX_PICTURE_ROWS = 6
 _SIZE = 8
 
 
@@ -334,9 +338,14 @@ def contact_sheet_png(tiles: list[Tile], per_row: int = 8) -> bytes:
 
 # ── Using tiles in replies ────────────────────────────────────────────────
 
+# Plain "ASCII art" is left out: it belongs in a code block, where tiles
+# cannot render. "draw" counts only as a request for a picture, never in
+# "draw a conclusion" or "draw a card".
 _WANTS_RE = re.compile(
-    r"\b(petscii|commodore|c-?64|c-?128|vic-?20|ascii\s+art|ansi\s+art|pixel\s+art|"
-    r"block\s+graphics|draw(?:ing)?\s+(?:me\s+|us\s+)?(?:a|an|some|the|my)\b)",
+    r"\b(petscii|commodore|c-?64|c-?128|vic-?20|ansi\s+art|pixel\s+art|block\s+graphics|"
+    r"draw\s+(?:me|us)\s+(?:a|an|some)\b|"
+    r"(?:draw|make|do)\s+(?:me\s+|us\s+)?(?:a|an|some)\s+(?:little\s+|small\s+)?"
+    r"(?:picture|drawing|sketch|image|icon)s?\b)",
     re.IGNORECASE,
 )
 
@@ -358,8 +367,9 @@ def petscii_prompt(available: Iterable[str] | None = None) -> str:
         "Write a tile as its placeholder, e.g. {p:a0}; it is shown as a square "
         "emoji tile (light blue on blue). Rules: one picture row per line; at most "
         f"{MAX_ROW_TILES} tiles per row; no spaces between tiles in a row; never put "
-        "tiles inside a code block (they would not render); keep pictures small "
-        "(about 8 rows). Use {p:a0} for empty background if it is listed. Tiles:",
+        "tiles inside a code block (they would not render); keep pictures small, "
+        f"at most {MAX_PICTURE_ROWS} rows (one Discord message holds about "
+        f"{MAX_PICTURE_ROWS * MAX_ROW_TILES} tiles). Use {{p:a0}} for empty background if it is listed. Tiles:",
     ]
     lines.extend(f"{t.placeholder} {t.description}" for t in CATALOGUE.values() if t.name in names)
     return "\n".join(lines)
@@ -437,17 +447,41 @@ def expand_placeholders(text: str, guild_tiles: dict, app_tiles: dict) -> str:
 CUT_NOTE = "(picture cut short)"
 
 
-def split_picture(text: str, limit: int = 2000, max_messages: int = 3) -> list[str]:
-    """Split a reply that contains tiles only at line ends."""
+def _cut_point(line: str, limit: int) -> int:
+    """Where to cut an overlong line: never inside a ``<:petscii_..:id>`` tile."""
+    for m in _RAW_TILE_RE.finditer(line):
+        if m.start() < limit < m.end():
+            return m.start() or limit
+    space = line.rfind(" ", 0, limit)
+    return space + 1 if space > limit // 2 else limit
+
+
+def _mostly_picture(lines: list[str]) -> bool:
+    filled = [ln for ln in lines if ln.strip()]
+    rows = sum(1 for ln in filled if "<:petscii_" in ln or "<a:petscii_" in ln)
+    return bool(filled) and rows * 2 >= len(filled)
+
+
+def split_picture(text: str, limit: int = 2000, max_messages: int | None = 3) -> list[str]:
+    """Split a reply that contains tiles only at line ends.
+
+    The ``max_messages`` cap applies only when most lines are picture rows,
+    so a runaway picture stops early; a long explanation that holds a
+    small picture is sent in full, as any other long reply is.
+    """
+    lines = text.split("\n")
+    if not _mostly_picture(lines):
+        max_messages = None
     chunks: list[str] = []
     current = ""
-    for line in text.split("\n"):
+    for line in lines:
         while len(line) > limit:  # a single overlong line (not a picture row)
             if current:
                 chunks.append(current)
                 current = ""
-            chunks.append(line[:limit])
-            line = line[limit:]
+            cut = _cut_point(line, limit)
+            chunks.append(line[:cut])
+            line = line[cut:]
         candidate = f"{current}\n{line}" if current else line
         if len(candidate) > limit:
             chunks.append(current)
@@ -456,7 +490,7 @@ def split_picture(text: str, limit: int = 2000, max_messages: int = 3) -> list[s
             current = candidate
     if current:
         chunks.append(current)
-    if len(chunks) > max_messages:
+    if max_messages is not None and len(chunks) > max_messages:
         chunks = chunks[:max_messages]
         last = chunks[-1]
         room = limit - len(CUT_NOTE) - 1
@@ -678,6 +712,20 @@ if discord is not None:
             self.authorize = authorize
             self.tiles = list(tiles)
             self.pause = UPLOAD_PAUSE_SECONDS
+            # Set by the caller after sending, so a timeout can disable the
+            # buttons instead of leaving ones that fail when pressed.
+            self.message = None
+
+        async def on_timeout(self) -> None:
+            self._disable()
+            if self.message is None:
+                return
+            try:
+                await self.message.edit(
+                    content="This preview expired. Nothing was created. Run the command again to install.",
+                    view=None, attachments=[])
+            except Exception:
+                log.warning("PETSCII: could not mark an expired install preview", exc_info=True)
 
         async def _refuse_others(self, interaction) -> bool:
             if interaction.user.id == self.requester_id:
@@ -715,8 +763,13 @@ if discord is not None:
                 # The interaction token lasts 15 minutes; a long install
                 # reports in the channel instead.
                 channel = getattr(interaction, "channel", None)
-                if channel is not None:
+                try:
+                    if channel is None:
+                        raise RuntimeError("no channel")
                     await channel.send(report[:2000])
+                except Exception:
+                    log.error("PETSCII: install report could not be delivered: %s",
+                              report.replace("\n", " | ")[:500], exc_info=True)
 
         @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
         async def cancel(self, interaction, button):

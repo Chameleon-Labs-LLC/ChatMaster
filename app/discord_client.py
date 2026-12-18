@@ -10336,6 +10336,12 @@ class BBSBot(commands.Bot):
 
         # ── PETSCII tiles (issue 163) ─────────────────────────────────────
         def _may_manage_petscii(interaction: discord.Interaction) -> bool:
+            # Server Administrator, Manage Expressions (who can already add
+            # emoji by hand), or a bot admin. Under /emulate, the emulated
+            # role decides, as for the other bbs_admin commands.
+            if interaction.user.id in self.emulation_state:
+                is_admin, _ = self.get_effective_permissions(interaction.user.id, interaction)
+                return is_admin
             perms = getattr(interaction.user, "guild_permissions", None)
             return bool(
                 (perms and (perms.administrator or getattr(perms, "manage_expressions", False)))
@@ -10376,6 +10382,11 @@ class BBSBot(commands.Bot):
                                  filename="petscii_preview.png")
             await interaction.response.send_message(
                 _sanitize(text)[:2000], file=sheet, view=view, ephemeral=True)
+            try:
+                view.message = await interaction.original_response()
+            except Exception:
+                log.warning("PETSCII: no handle on the install preview; its buttons stay until pressed",
+                            exc_info=True)
 
         @bbs_admin_group.command(name="petscii_list",
                                  description="List the PETSCII tile emoji this server has (admin only)")
@@ -19658,15 +19669,15 @@ class BBSBot(commands.Bot):
                             "feedback will queue locally and deliver once the secret is configured")
         # Issue #128: re-check repos whose GitHub visibility was never verified
         # (once per process, in the background; never blocks startup)
+        if self._repo_visibility_heal_task is None:
+            self._repo_visibility_heal_task = asyncio.create_task(
+                self._heal_repo_visibility(), name="repo-visibility-heal"
+            )
         # Issue 163: upload any missing PETSCII tile as an application emoji
         # (once per process, in the background; never blocks startup).
         if self._petscii_sync_task is None:
             self._petscii_sync_task = asyncio.create_task(
                 self._sync_petscii_tiles(), name="petscii-sync"
-            )
-        if self._repo_visibility_heal_task is None:
-            self._repo_visibility_heal_task = asyncio.create_task(
-                self._heal_repo_visibility(), name="repo-visibility-heal"
             )
         # The config fallback's private repository is checked once, in the
         # background (never blocks startup); the result is only logged.
@@ -25951,10 +25962,6 @@ class BBSBot(commands.Bot):
                     is_excluded_channel=is_excluded_channel,
                 )
 
-            # A text reply written after every repository read failed carries
-            # a fixed notice, whatever the model wrote. It caveats text only:
-            # a turn that ends in silence, a reaction or a report preview has
-            # no text to caveat, so it gets no notice.
             # Issue 163: PETSCII placeholders become real tiles (the server's
             # own first, else the bot's); invented tiles are dropped.
             if reply:
@@ -25964,6 +25971,10 @@ class BBSBot(commands.Bot):
                     self._petscii_app_tiles,
                 )
 
+            # A text reply written after every repository read failed carries
+            # a fixed notice, whatever the model wrote. It caveats text only:
+            # a turn that ends in silence, a reaction or a report preview has
+            # no text to caveat, so it gets no notice.
             if reply and repo_read_notice:
                 reply = f"{reply}\n\n{REPO_READ_FAILED_FOOTER}"
 
@@ -26031,6 +26042,12 @@ class BBSBot(commands.Bot):
                             timing_info += f", LLM {llm_time:.2f}s_"
                             response_text += timing_info
 
+                        # A tile reply over Discord's limit goes straight to
+                        # the line-end split below rather than through a
+                        # rejected send (issue 163).
+                        if len(response_text) > 2000 and "<:petscii_" in response_text:
+                            raise ValueError("tile reply over 2,000 characters; splitting at line ends")
+
                         reply_msg = await self._send_chat_response(
                             message,
                             response_text,
@@ -26091,8 +26108,9 @@ class BBSBot(commands.Bot):
                     # fallback would only raise again. No return: the crisis
                     # step below still runs (it must not depend on this send).
                     self._note_lost_send_permission(message, s, e)
-                except Exception:
+                except Exception as send_err:
                     # Fallback: split long messages if necessary
+                    log.info("Reply sent in parts after the single send did not go through: %s", send_err)
                     try:
                             # Tile pictures split only at line ends (issue 163)
                             chunks = (petscii.split_picture(reply, 1900)

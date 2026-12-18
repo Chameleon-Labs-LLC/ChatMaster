@@ -134,12 +134,15 @@ def test_contact_sheet_size():
 # ── Prompt and replies ────────────────────────────────────────────────────
 
 @pytest.mark.parametrize("text", ["draw a house in petscii", "commodore 64 graphics",
-                                  "c64 art please", "ascii art of a cat", "Draw me a robot"])
+                                  "c64 art please", "Draw me a robot",
+                                  "draw a picture of a cat", "make me a little drawing"])
 def test_wants_petscii_true(text):
     assert P.wants_petscii(text)
 
 
-@pytest.mark.parametrize("text", ["what's the weather", "it was a draw", "drawers", ""])
+@pytest.mark.parametrize("text", ["what's the weather", "it was a draw", "drawers", "",
+                                  "let's draw a conclusion", "draw a card", "drawing the line",
+                                  "ascii art of a cat"])
 def test_wants_petscii_false(text):
     assert not P.wants_petscii(text)
 
@@ -315,6 +318,8 @@ def test_never_touches_other_emoji():
     # The module has no code path that edits or deletes an emoji.
     import inspect
     src = inspect.getsource(P)
+    # The one edit allowed is the preview message's own (on timeout).
+    src = src.replace("self.message.edit(", "", 1)
     assert ".delete(" not in src and ".edit(" not in src
 
 
@@ -437,3 +442,64 @@ async def test_concurrent_installs_do_not_duplicate():
                          P.install_into_guild(g, tiles, reason="r", pause=0))
     names = [c.kwargs["name"] for c in g.create_custom_emoji.call_args_list]
     assert sorted(names) == ["petscii_a0", "petscii_a1", "petscii_a2"]
+
+
+# ── Review fixes (cl-pr-reviewer on PR 68) ────────────────────────────────
+
+_REAL_ID = 1234567890123456789  # Discord snowflakes are 19 digits now
+
+
+def test_full_size_picture_fits_one_message():
+    app = {"petscii_a0": _emoji("petscii_a0", _REAL_ID)}
+    rows = "\n".join(["{p:a0}" * P.MAX_ROW_TILES] * P.MAX_PICTURE_ROWS)
+    out = P.expand_placeholders(rows, {}, app)
+    with_prefix = "🎭 _(Some Personality Name)_\n" + out
+    assert len(with_prefix) <= 2000
+    assert P.split_picture(with_prefix) == [with_prefix]
+
+
+def test_prompt_states_the_row_limit():
+    assert f"at most {P.MAX_PICTURE_ROWS} rows" in P.petscii_prompt()
+
+
+def test_long_text_with_a_small_picture_is_sent_in_full():
+    row = f"<:petscii_a0:{_REAL_ID}>" * 4
+    prose = [f"Paragraph {i}: " + "words " * 60 for i in range(40)]  # ~15k chars
+    text = "\n".join(prose[:20] + [row, row] + prose[20:])
+    parts = P.split_picture(text, limit=1900)
+    assert len(parts) > 3
+    assert P.CUT_NOTE not in "\n".join(parts)
+    assert "\n".join(parts) == text
+    assert all(len(p) <= 1900 for p in parts)
+
+
+def test_overlong_line_never_cut_inside_a_tile():
+    token = f"<:petscii_a0:{_REAL_ID}>"
+    line = "x" * 1985 + token + " tail"
+    parts = P.split_picture(line, limit=2000)
+    assert parts[0] == "x" * 1985
+    assert parts[1].startswith(token)
+
+
+@pytest.mark.asyncio
+async def test_preview_timeout_disables_buttons():
+    view = P.InstallView(5, P.parse_codes("a0").tiles)
+    await view.on_timeout()  # no message yet: nothing to edit, no error
+    view.message = SimpleNamespace(edit=AsyncMock())
+    await view.on_timeout()
+    assert all(child.disabled for child in view.children)
+    kwargs = view.message.edit.call_args.kwargs
+    assert "expired" in kwargs["content"] and kwargs["view"] is None
+
+
+@pytest.mark.asyncio
+async def test_report_fallback_failure_is_logged(caplog):
+    g = _guild(create=lambda name, image, reason: _emoji(name, 1))
+    view = P.InstallView(5, P.parse_codes("a0").tiles)
+    view.pause = 0
+    it = _interaction(5, g)
+    it.edit_original_response = AsyncMock(side_effect=RuntimeError("Unknown Webhook"))
+    it.channel.send = AsyncMock(side_effect=RuntimeError("Missing Access"))
+    await view.install.callback(it)
+    assert "install report could not be delivered" in caplog.text
+    assert "Created 1 PETSCII emoji." in caplog.text

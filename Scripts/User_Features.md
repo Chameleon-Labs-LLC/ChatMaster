@@ -130,6 +130,11 @@
 - Until you choose, the bot-wide default applies
 - Level: user
 
+**PETSCII pictures:** ask the bot to draw something "in PETSCII" (or Commodore 64 style), e.g. `@ChatMaster draw me a house in PETSCII`
+- The bot draws a small picture, up to 6 rows of 8 tiles, out of PETSCII tile emoji
+- Works in every server; a server's own `petscii_xx` emoji are used when an admin has installed them
+- Level: user
+
 ---
 
 ## SECTION 3: AI PERSONALITIES (4 minutes)

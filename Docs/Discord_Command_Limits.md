@@ -3,7 +3,7 @@
 Tracks ChatMaster's slash-command usage against Discord's hard API limits, so we
 know how much headroom remains before a new command won't register.
 
-**Last audited:** 2026-08-04
+**Last audited:** 2026-12-18
 
 ## Current usage
 
@@ -19,7 +19,7 @@ The 69 top-level slots break down as:
 - **20** command groups (`app_commands.Group`), each counting as **one**
   top-level command no matter how many subcommands it contains
 
-That's how 178 total commands (per `app/command_validator.py`'s
+That's how 180 total commands (per `app/command_validator.py`'s
 `AVAILABLE_COMMANDS`) fit in 69 slots.
 
 ### Subcommands per group (2026-08-04)
