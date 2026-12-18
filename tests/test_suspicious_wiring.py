@@ -513,3 +513,48 @@ async def test_export_includes_this_guilds_offenses_only(bot):
         guild_id=2, user_id=10, fingerprint="x", score=.9, reasons=["scam"], jump_urls=[], snippet="s")
     data = await bot.storage.export_guild_data(GUILD)
     assert data["tables"]["suspicious_offenses"]["count"] == 1
+
+
+# --- CodeRabbit follow-ups -------------------------------------------------------
+
+async def test_unknown_outcome_is_never_reopened(bot):
+    m = _member(kick_exc=discord.HTTPException(MagicMock(status=503), "unavailable"))
+    view, oid = await _alerted_offense(bot, m)
+    inter = _interaction(_guild({10: m}))
+    await view.kick_btn.callback(inter)
+    assert (await bot.storage.get_suspicious_offense(oid, GUILD))["status"] == "actioned"
+    assert view.kick_btn.disabled and not view.dismiss_btn.disabled
+    await view.kick_btn.callback(_interaction(_guild({10: m})))
+    assert m.kick.await_count == 1
+
+
+async def test_cancelled_action_leaves_a_dismissable_offense(bot):
+    import asyncio
+    m = _member(kick_exc=asyncio.CancelledError())
+    view, oid = await _alerted_offense(bot, m)
+    with pytest.raises(asyncio.CancelledError):
+        await view.kick_btn.callback(_interaction(_guild({10: m})))
+    assert (await bot.storage.get_suspicious_offense(oid, GUILD))["status"] == "actioned"
+    await view.dismiss_btn.callback(_interaction(_guild({10: m})))
+    assert (await bot.storage.get_suspicious_offense(oid, GUILD))["status"] == "dismissed"
+
+
+async def test_unremovable_unrecorded_alert_logs_its_ids(bot, caplog):
+    import app.discord_client as dc
+    sent_msgs = []
+    real_send = bot.alert.send
+
+    async def send(**kw):
+        msg = await real_send(**kw)
+        msg.delete = AsyncMock(side_effect=discord.HTTPException(MagicMock(status=500), "no"))
+        sent_msgs.append(msg)
+        return msg
+    bot.alert.send = send
+    bot.storage.set_suspicious_alert_message = AsyncMock(side_effect=RuntimeError("disk"))
+    real_sleep = dc.asyncio.sleep
+    dc.asyncio.sleep = AsyncMock()
+    try:
+        await _post(bot, _guild({}), _member(), "Looking for developers, DM me")
+    finally:
+        dc.asyncio.sleep = real_sleep
+    assert f"channel {ALERT}, message {sent_msgs[0].id}" in caplog.text

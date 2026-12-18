@@ -1097,13 +1097,16 @@ class SuspiciousPosterView(discord.ui.View):
                 self.offense_id, gid, ("open",), "acting", interaction.user.id):
             await self._tell(interaction, "This alert was already handled, or an action is in progress.")
             return
-        done, detail = await self.client._apply_suspicious_action(
-            interaction.guild, off["user_id"], action, settings.duration_hours,
-            reason=f"Suspicious poster: {action} by moderator", actor=interaction.user)
-        await self.client._finish_suspicious_claim(
-            self.offense_id, gid, "actioned" if done else "open", interaction.user.id)
-        if not done:
+        outcome, detail = await self.client._act_on_claimed_offense(
+            self.offense_id, interaction.guild, off["user_id"], action, settings.duration_hours,
+            reason=f"Suspicious poster: {action} by moderator", by_id=interaction.user.id,
+            actor=interaction.user)
+        if outcome is False:
             await self._tell(interaction, f"Could not {action} <@{off['user_id']}>: {detail}")
+            return
+        if outcome is None:
+            await self._show(interaction, "actioned",
+                             f"⚠ {action.capitalize()} by {interaction.user.mention}: {detail}.")
             return
         await self._show(interaction, "actioned", f"{detail} by {interaction.user.mention}.")
 
@@ -2075,13 +2078,16 @@ class BBSBot(commands.Bot):
         if not await self.storage.transition_suspicious_offense(
                 offense_id, guild.id, ("open",), "acting", bot_id):
             return  # a moderator got to it first
-        done, detail = await self._apply_suspicious_action(
-            guild, author.id, action, settings.duration_hours,
-            reason=f"Suspicious poster: {count} offenses (automatic {action})")
-        status = "actioned" if done else "open"
-        await self._finish_suspicious_claim(offense_id, guild.id, status, bot_id)
-        note = (f"🤖 {detail} automatically (offense {count} of {settings.offenses})." if done
-                else f"⚠ Automatic {action} failed: {detail}")
+        outcome, detail = await self._act_on_claimed_offense(
+            offense_id, guild, author.id, action, settings.duration_hours,
+            reason=f"Suspicious poster: {count} offenses (automatic {action})", by_id=bot_id)
+        status = "open" if outcome is False else "actioned"
+        if outcome:
+            note = f"🤖 {detail} automatically (offense {count} of {settings.offenses})."
+        elif outcome is None:
+            note = f"⚠ Automatic {action}: {detail}"
+        else:
+            note = f"⚠ Automatic {action} failed: {detail}"
         try:
             await sent.edit(embed=self._suspicious_embed(author.id, count, settings, reasons, text, links, note),
                             view=SuspiciousPosterView(self, offense_id, status))
@@ -2103,8 +2109,29 @@ class BBSBot(commands.Bot):
         try:
             await sent.delete()
         except Exception:
-            log.exception("suspicious: could not remove the unrecorded alert for offense %s", offense_id)
+            # Left for a moderator to delete by hand: its buttons will not
+            # survive a restart, and its offense does not count.
+            log.exception("suspicious: unrecorded alert for offense %s is still posted and could not "
+                          "be removed: channel %s, message %s; delete it by hand",
+                          offense_id, channel_id, getattr(sent, "id", "?"))
         return False
+
+    async def _act_on_claimed_offense(self, offense_id: int, guild, user_id: int, action: str,
+                                      duration_hours: int, *, reason: str, by_id: int,
+                                      actor=None) -> tuple[bool | None, str]:
+        """Run an action on an offense already claimed ('acting') and record the
+        outcome. Only a certain "not applied" reopens it; an unknown outcome,
+        or a cancellation mid-request, marks it 'actioned' (possibly done), so
+        it is never acted on twice and Dismiss still works."""
+        try:
+            outcome, detail = await self._apply_suspicious_action(
+                guild, user_id, action, duration_hours, reason=reason, actor=actor)
+        except asyncio.CancelledError:
+            await asyncio.shield(self._finish_suspicious_claim(offense_id, guild.id, "actioned", by_id))
+            raise
+        status = "open" if outcome is False else "actioned"
+        await self._finish_suspicious_claim(offense_id, guild.id, status, by_id)
+        return outcome, detail
 
     async def _finish_suspicious_claim(self, offense_id: int, guild_id: int, status: str, by_id: int) -> None:
         """Move a claimed ('acting') offense to its outcome, retrying the write.
@@ -2122,8 +2149,10 @@ class BBSBot(commands.Bot):
 
     async def _apply_suspicious_action(self, guild, user_id: int, action: str,
                                        duration_hours: int, *, reason: str,
-                                       actor=None) -> tuple[bool, str]:
-        """Time out or kick a member. Returns (done, what happened or why not).
+                                       actor=None) -> tuple[bool | None, str]:
+        """Time out or kick a member. Returns (outcome, what happened or why not):
+        True when applied, False when certainly not applied, None when Discord
+        may or may not have applied it (a timeout or server error).
         With `actor` (a moderator pressing a button), the member's highest role
         must be below the actor's, as Discord requires of the actor directly;
         the automatic action is bound by the bot's own roles."""
@@ -2158,9 +2187,15 @@ class BBSBot(commands.Bot):
             log.warning("suspicious: no permission to %s member %s in guild %s", action, user_id, guild.id)
             need = "Moderate Members" if action == "timeout" else "Kick Members"
             return False, f"I lack the {need} permission, or the member's role is above mine"
+        except discord.NotFound:
+            log.info("suspicious: %s skipped; member %s left guild %s", action, user_id, guild.id)
+            return False, "the member is no longer in the server"
         except Exception:
-            log.exception("suspicious: %s failed for member %s in guild %s", action, user_id, guild.id)
-            return False, "Discord refused the request (see the log)"
+            # A timeout or server error: Discord may have applied it anyway.
+            log.exception("suspicious: %s for member %s in guild %s has an unknown outcome",
+                          action, user_id, guild.id)
+            return None, (f"the {action} request failed and may or may not have been applied; "
+                          "check the member in Discord")
         return False, f"unknown action {action}"
 
     def _spam_discord_ts(self, dt) -> str:
