@@ -413,6 +413,7 @@
 /llm_history user:@TestUser start:2025-01-01 end:2025-01-31
 ```
 - Filter by date range
+- A reply built from a private repository shows as `[Hidden: built from a private repository you cannot read]` unless you are a bot admin or hold a grant on that repository directly or through a role (moderator level; a channel grant does not count)
 
 ### 7.3 Exporting History
 **Commands to demonstrate:**

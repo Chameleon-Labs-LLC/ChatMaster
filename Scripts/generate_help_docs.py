@@ -186,7 +186,7 @@ def build_help_entries() -> tuple[dict, set]:
     _add_help(
         name="llm history",
         description="Show LLM message history for a user (mods only).",
-        long="Moderators and admins can view recent LLM prompts and replies for a specific user with optional date filters.",
+        long="Moderators and admins can view recent LLM prompts and replies for a specific user with optional date filters. A reply built from a private repository is hidden unless you are a bot admin or hold a grant on that repository yourself or through a role (a channel grant does not count).",
         usages=["/llm history user:@someone", "/llm history user:@someone limit:100"],
         category="AI",
         requires_manage_roles=True,
@@ -197,7 +197,7 @@ def build_help_entries() -> tuple[dict, set]:
     _add_help(
         name="llm export",
         description="Export LLM history for a user to CSV (mods only).",
-        long="Exports a CSV containing LLM prompts and replies for the selected user, with optional date filters.",
+        long="Exports a CSV containing LLM prompts and replies for the selected user, with optional date filters. A reply built from a private repository is hidden unless you are a bot admin or hold a grant on that repository yourself or through a role (a channel grant does not count).",
         usages=["/llm export user:@someone", "/llm export user:@someone limit:500"],
         category="AI",
         requires_manage_roles=True,

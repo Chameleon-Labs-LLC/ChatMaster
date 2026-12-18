@@ -14,6 +14,7 @@ Both permission paths (``app.tools.authorize_indexed_repo`` and
 """
 from __future__ import annotations
 
+import json
 import logging
 from dataclasses import dataclass
 from typing import Any, Iterable, Optional
@@ -155,3 +156,67 @@ async def requester_from_channel(discord_channel: Any, user_id: Any) -> RepoRequ
     return RepoRequester(
         user_id=uid, guild_id=str(guild.id), role_ids=roles, channel_ids=tuple(channels),
     )
+
+
+# --- Marks on stored replies (issue 42) ------------------------------------
+#
+# A reply stored in llm_messages after a restricted repository was read in its
+# session carries marks: one (repo_index row id, GitHub id, level) per
+# repository. /llm history and /llm export show a marked reply only to a
+# viewer who could read every repository it names at that level.
+
+# A mark that could not be read back. No viewer passes it but a bot admin.
+UNKNOWN_MARK: tuple = (0, 0, "full")
+
+
+def encode_restricted_marks(marks: Any) -> Optional[str]:
+    """The JSON stored for ``marks`` (an iterable of (repo_id, github_id,
+    level)), or None when there are none."""
+    if not marks:
+        return None
+    items = sorted({(int(r), int(g), str(lv)) for r, g, lv in marks})
+    return json.dumps(
+        [{"repo_id": r, "github_id": g, "level": lv} for r, g, lv in items],
+        separators=(",", ":"),
+    )
+
+
+def decode_restricted_marks(text: Any) -> frozenset:
+    """The marks stored in ``text``. Empty for an unmarked row; a value that
+    cannot be read gives UNKNOWN_MARK, so the row stays hidden (fail closed)."""
+    if text is None or text == "":
+        return frozenset()
+    try:
+        items = json.loads(text)
+        out = set()
+        for item in items:
+            repo_id, gh_id, level = item["repo_id"], item["github_id"], item["level"]
+            if (
+                not isinstance(repo_id, int) or isinstance(repo_id, bool)
+                or not isinstance(gh_id, int) or isinstance(gh_id, bool)
+                or level not in _LEVEL_RANK
+            ):
+                return frozenset({UNKNOWN_MARK})
+            out.add((repo_id, gh_id, level))
+        return frozenset(out) if out else frozenset({UNKNOWN_MARK})
+    except Exception:
+        return frozenset({UNKNOWN_MARK})
+
+
+def level_covers(held: Optional[str], needed: str) -> bool:
+    """True when a grant at ``held`` may read content produced under ``needed``."""
+    return _LEVEL_RANK.get(held or "", 0) >= _LEVEL_RANK.get(needed, 3)
+
+
+def viewer_requester(member: Any, guild: Any) -> RepoRequester:
+    """The facts a history viewer is checked against: their user id and roles
+    only. A channel grant is left out on purpose: running the command in a
+    granted channel must not open another member's private answers (#42)."""
+    uid = str(getattr(member, "id", "")) or None
+    if guild is None:
+        return RepoRequester(user_id=uid)
+    roles = frozenset(
+        int(r.id) for r in (getattr(member, "roles", None) or [])
+        if int(r.id) != int(guild.id)
+    )
+    return RepoRequester(user_id=uid, guild_id=str(guild.id), role_ids=roles)

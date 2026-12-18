@@ -267,6 +267,8 @@ This displays recent AI conversations for the specified user with timestamps, ch
 
 Downloads conversation history as a CSV file for record-keeping or analysis.
 
+**Replies built from private repositories:** when a member's conversation read a private (restricted) repository, the bot's replies in that conversation are marked. `/llm history` and `/llm export` show a marked reply only to a bot admin, or to a viewer who holds a current grant on every repository it names, at the same level or higher, given to them directly or to one of their roles. A channel grant does not count here. Anyone else sees `[Hidden: built from a private repository you cannot read]` in its place, with the time, channel and role kept. The number hidden is recorded with the audit-log entry. Replies stored before this check existed (before the release that added it) carry no mark and are shown as before.
+
 ---
 
 #### News Management
