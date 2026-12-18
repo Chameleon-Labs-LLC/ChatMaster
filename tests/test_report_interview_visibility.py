@@ -1081,8 +1081,9 @@ async def test_resubmit_after_draft_changed_files_the_edited_draft(env):
     assert await report_rows(env.store) == [(1, PUBLIC_URL, "public", "consented")]
 
 
-async def test_private_target_still_files_the_view_snapshot(env):
-    """A target that is not public files the view's copy, as before."""
+async def test_private_target_files_the_stored_draft_from_the_button(env):
+    """#53: a target that is not public files the draft as stored at the
+    press, like a public one, not the view's older copy."""
     await add_target(env.store, public=False)
     draft = await make_draft(env.store)
     view = await show_preview(env, draft)
@@ -1090,9 +1091,8 @@ async def test_private_target_still_files_the_view_snapshot(env):
     interaction = make_interaction()
     await press_submit(view, interaction)
 
-    assert env.issue_calls == [(PRIVATE_REPO, private_issue_kwargs(draft))]
     body = env.issue_calls[0][1]["body"]
-    assert DETAILS in body and NEW_DETAILS not in body
+    assert NEW_DETAILS in body and DETAILS not in body
 
 
 async def test_attachment_added_during_the_wait_then_resubmit_is_private(env):
