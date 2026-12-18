@@ -11,10 +11,6 @@ from app.time_utils import utcnow, now_iso
 _last_draft_stamp = ""
 
 
-# "No version condition" for a draft write (None is a real updated_at value).
-_ANY_DRAFT_STAMP = object()
-
-
 def _draft_stamp() -> str:
     """``now_iso()`` for a report draft's ``updated_at``, strictly later than
     the last one this process wrote, so two writes within one clock tick
@@ -3177,6 +3173,9 @@ class Storage:
 
         The 'fields' parameter is MERGED with existing fields, not replaced.
         Only an active draft is written; returns False when nothing was saved.
+        With ``expected_updated_at`` the write also requires that the draft
+        was not written since that stamp was read (#53), in the same
+        statement, so a check made on that copy still holds when it lands.
         A falsy 'fields' value (None or {}) is a no-op: it is dropped so it can
         neither raise on the merge nor wipe the stored fields.
         """
@@ -3184,10 +3183,8 @@ class Storage:
         if not kwargs:
             return False
 
-        # A replayed edit passes the updated_at it checked: the write lands
-        # only on that version, never over a newer change (#53).
-        if_updated_at = kwargs.pop("if_updated_at", _ANY_DRAFT_STAMP)
         increment_messages = bool(kwargs.pop("increment_messages", False))
+        expected_updated_at = kwargs.pop("expected_updated_at", _UNSET)
 
         # Nothing to merge -> drop it entirely (never clears existing fields)
         if "fields" in kwargs and not kwargs["fields"]:
@@ -3245,11 +3242,13 @@ class Storage:
             # Only an active draft takes a write. Once Submit has claimed the
             # draft (or it was filed or abandoned) a late edit would be saved
             # but never filed, so it is refused and the caller tells the user.
-            where = "WHERE id = ? AND status = 'active'"
-            if if_updated_at is not _ANY_DRAFT_STAMP:
-                where += " AND updated_at IS ?"
-                values.append(if_updated_at)
-            query = f"UPDATE report_drafts SET {', '.join(updates)} {where}"
+            query = (
+                f"UPDATE report_drafts SET {', '.join(updates)} "
+                "WHERE id = ? AND status = 'active'"
+            )
+            if expected_updated_at is not _UNSET:
+                query += " AND updated_at IS ?"
+                values.append(expected_updated_at)
             cur = await db.execute(query, tuple(values))
             await db.commit()
             return cur.rowcount > 0
@@ -3342,15 +3341,11 @@ class Storage:
         url: str,
         discord_url: str,
         ai_description: str | None = None,
-        *,
-        if_updated_at: object = None,
     ) -> bool:
         """Add an attachment to an active report draft.
 
         Returns False when nothing was saved: the draft is gone or is no
         longer active (it is being submitted, was filed, or was abandoned).
-        With ``if_updated_at`` it saves only while the draft's ``updated_at``
-        is still that value (a replayed edit, #53).
         """
         import json
         async with self.get_connection() as db:
@@ -3373,18 +3368,11 @@ class Storage:
                 "added_at": now,
             })
 
-            if if_updated_at is None:
-                cur = await db.execute(
-                    "UPDATE report_drafts SET attachments = ?, updated_at = ? "
-                    "WHERE id = ? AND status = 'active'",
-                    (json.dumps(attachments), now, draft_id),
-                )
-            else:
-                cur = await db.execute(
-                    "UPDATE report_drafts SET attachments = ?, updated_at = ? "
-                    "WHERE id = ? AND status = 'active' AND updated_at = ?",
-                    (json.dumps(attachments), now, draft_id, if_updated_at),
-                )
+            cur = await db.execute(
+                "UPDATE report_drafts SET attachments = ?, updated_at = ? "
+                "WHERE id = ? AND status = 'active'",
+                (json.dumps(attachments), now, draft_id),
+            )
             await db.commit()
             return cur.rowcount > 0
 
@@ -8236,7 +8224,8 @@ class Storage:
         repo_id: Optional[int] = None,
         user_id: Optional[str] = None,
         guild_id: Optional[str] = None,
-        limit: int = 100
+        limit: int = 100,
+        global_only: bool = False,
     ) -> List[dict]:
         """Get audit log entries.
 
@@ -8245,6 +8234,9 @@ class Storage:
             user_id: Filter by user ID (None for all)
             guild_id: Filter by guild ID (None for all)
             limit: Maximum number of entries to return
+            global_only: Only rows with no guild (direct-message reads of
+                global repositories). A caller with no guild must pass it,
+                or the query spans every server.
 
         Returns:
             List of audit log entries
@@ -8254,26 +8246,29 @@ class Storage:
             params = []
 
             if repo_id is not None:
-                conditions.append("repo_id = ?")
+                conditions.append("a.repo_id = ?")
                 params.append(repo_id)
 
             if user_id is not None:
-                conditions.append("user_id = ?")
+                conditions.append("a.user_id = ?")
                 params.append(user_id)
 
             if guild_id is not None:
-                conditions.append("guild_id = ?")
+                conditions.append("a.guild_id = ?")
                 params.append(guild_id)
+            elif global_only:
+                conditions.append("a.guild_id IS NULL")
 
             where_clause = "WHERE " + " AND ".join(conditions) if conditions else ""
             params.append(limit)
 
             query = f"""
-                SELECT id, repo_id, user_id, guild_id, query_text, query_type,
-                       blocked, block_reason, results_count, timestamp
-                FROM repo_audit_log
+                SELECT a.id, a.repo_id, a.user_id, a.guild_id, a.query_text, a.query_type,
+                       a.blocked, a.block_reason, a.results_count, a.timestamp, r.repo_url
+                FROM repo_audit_log a
+                LEFT JOIN repo_index r ON r.id = a.repo_id
                 {where_clause}
-                ORDER BY timestamp DESC
+                ORDER BY a.timestamp DESC
                 LIMIT ?
             """
 
@@ -8290,7 +8285,9 @@ class Storage:
                         'blocked': bool(row[6]),
                         'block_reason': row[7],
                         'results_count': row[8],
-                        'timestamp': row[9]
+                        'timestamp': row[9],
+                        # The index's URL now, shown with each entry.
+                        'repo_url': row[10],
                     }
                     for row in rows
                 ]

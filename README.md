@@ -1,6 +1,6 @@
 # ChatMaster
 
-**Version 0.29.0**
+**Version 0.31.2**
 
 A Discord bot that combines retro BBS features, private channel management, and an AI chatbot with multiple personalities.
 
@@ -40,7 +40,7 @@ A Discord bot that combines retro BBS features, private channel management, and 
   - `discord.guild_id`: your server ID.
   - `discord.access_role_id`: the role that controls access to the private area. The bot uses this for `/toggleaccess` and channel visibility.
   - `discord.private_category_id` (optional): the default category for created private channels. You can also set this at runtime with `/private set_category`.
-  - `discord.command_scope`: `guild` (fast updates while testing) or `global`.
+  - `discord.command_scope`: `guild` (fast updates while testing) or `global`. `guild` needs `discord.guild_id`; without one the bot stops at startup with an error instead of publishing its commands to every server. Run `python main.py --scope global` to publish globally on purpose.
   - Tip: enable Developer Mode in Discord → right‑click server/role/category → Copy ID.
 
 - Discord role & category permissions

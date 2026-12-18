@@ -79,7 +79,7 @@ def test_forbidden_is_handled_quietly_at_every_send_boundary():
     import inspect
 
     src = inspect.getsource(BBSBot.on_message)
-    assert src.count("except discord.Forbidden as e:") == 4
+    assert src.count("except discord.Forbidden as e:") == 5
     for marker in ("Natural language search failed", "LLM error for user", "Fallback: split long messages"):
         generic = src.index(marker)
         assert src.rfind("except discord.Forbidden as e:", 0, generic) != -1, marker

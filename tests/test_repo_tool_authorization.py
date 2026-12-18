@@ -495,3 +495,130 @@ class TestUpdateThreadStatusAuthorization:
         )
         assert result.status == "success"
         assert storage.updates == [("555", {"status": "closed", "summary": "done"})]
+
+
+# ===================================================================
+# Repository tool results say whether they read public repositories only
+# ===================================================================
+
+
+class TestPublicRepoReadMark:
+    async def _run(self, monkeypatch, repo_url, *, fail=False):
+        import app.tools as tools
+
+        async def fake_search(repo_url, *a, guild_id=None, user_id=None, requester=None, **k):
+            await authorize_indexed_repo(repo_url, guild_id=guild_id, user_id=user_id, requester=requester)
+            if fail:
+                raise ToolExecutionError("search failed")
+            return "results"
+
+        monkeypatch.setattr(tools, "search_repository", fake_search)
+        registry = get_pipeline_registry()
+        ctx = ToolContext(guild_id=1, user_id=42)
+        return await registry.execute("search_codebase", {"repo_url": repo_url, "query": "x"}, ctx)
+
+    @pytest.mark.asyncio
+    async def test_public_row_is_marked(self, auth_db, monkeypatch):
+        await _insert_repo(auth_db, "https://github.com/owner/pub", "owner", "pub")
+        result = await self._run(monkeypatch, "owner/pub")
+        assert result.status == "success" and result.metadata == {"public_repo_read": True}
+
+    @pytest.mark.asyncio
+    async def test_failed_public_read_is_not_marked(self, auth_db, monkeypatch):
+        await _insert_repo(auth_db, "https://github.com/owner/pub", "owner", "pub")
+        result = await self._run(monkeypatch, "owner/pub", fail=True)
+        assert result.status == "error" and not (result.metadata or {}).get("public_repo_read")
+
+    @pytest.mark.asyncio
+    async def test_restricted_row_is_not_marked_even_when_allowed(self, auth_db, monkeypatch):
+        import app.tools as tools
+
+        await _insert_repo(
+            auth_db, "https://github.com/owner/priv", "owner", "priv",
+            guild_id="1", is_private=True, access_level="private",
+        )
+
+        async def allow(*a, **k):
+            return None
+
+        monkeypatch.setattr(tools, "_authorize_restricted", allow)
+        result = await self._run(monkeypatch, "owner/priv")
+        assert result.status == "success" and result.metadata == {"public_repo_read": False}
+
+    @pytest.mark.asyncio
+    async def test_unindexed_repo_is_not_marked(self, auth_db, monkeypatch):
+        result = await self._run(monkeypatch, "owner/nope")
+        assert result.status == "error" and not (result.metadata or {}).get("public_repo_read")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("tool,func,args", [
+        ("fetch_github_repo", "fetch_github_info", {"repo_url": "owner/pub"}),
+        ("get_file_content", "get_github_file_content", {"repo_url": "owner/pub", "file_path": "a.py"}),
+        ("list_symbols", "list_repository_symbols", {"repo_url": "owner/pub"}),
+    ])
+    async def test_every_repository_tool_carries_the_mark(self, auth_db, monkeypatch, tool, func, args):
+        import app.tools as tools
+
+        await _insert_repo(auth_db, "https://github.com/owner/pub", "owner", "pub")
+
+        async def fake(repo_url, *a, guild_id=None, user_id=None, requester=None, **k):
+            await authorize_indexed_repo(repo_url, guild_id=guild_id, user_id=user_id, requester=requester)
+            return "ok"
+
+        monkeypatch.setattr(tools, func, fake)
+        result = await get_pipeline_registry().execute(tool, args, ToolContext(guild_id=1, user_id=42))
+        assert result.status == "success" and result.metadata == {"public_repo_read": True}
+
+    @pytest.mark.asyncio
+    async def test_row_that_is_not_private_but_not_public_level_is_not_marked(self, auth_db, monkeypatch):
+        import app.tools as tools
+
+        await _insert_repo(
+            auth_db, "https://github.com/owner/odd", "owner", "odd",
+            guild_id="1", is_private=False, access_level="restricted",
+        )
+
+        async def allow(*a, **k):
+            return None
+
+        monkeypatch.setattr(tools, "_authorize_restricted", allow)
+        result = await self._run(monkeypatch, "owner/odd")
+        assert result.metadata == {"public_repo_read": False}
+
+    @pytest.mark.asyncio
+    async def test_restricted_guild_row_shadows_a_public_global_row(self, auth_db, monkeypatch):
+        import app.tools as tools
+
+        await _insert_repo(auth_db, "https://github.com/owner/both", "owner", "both")
+        await _insert_repo(
+            auth_db, "https://github.com/owner/both", "owner", "both",
+            guild_id="1", is_private=True, access_level="private",
+        )
+
+        async def allow(*a, **k):
+            return None
+
+        monkeypatch.setattr(tools, "_authorize_restricted", allow)
+        result = await self._run(monkeypatch, "owner/both")
+        assert result.metadata == {"public_repo_read": False}
+
+    @pytest.mark.asyncio
+    async def test_no_authorization_and_mixed_reads_are_not_public(self):
+        import app.tools as tools
+
+        async def no_auth():
+            return "x"
+
+        async def mixed():
+            tools._repo_reads.get().extend([True, False])
+            return "x"
+
+        async def boom():
+            tools._repo_reads.get().append(True)
+            raise ValueError("unexpected")
+
+        assert (await tools._repo_tool_result(no_auth())).metadata == {"public_repo_read": False}
+        assert (await tools._repo_tool_result(mixed())).metadata == {"public_repo_read": False}
+        with pytest.raises(ValueError):
+            await tools._repo_tool_result(boom())
+        assert tools._repo_reads.get() is None  # reset even after an unexpected error

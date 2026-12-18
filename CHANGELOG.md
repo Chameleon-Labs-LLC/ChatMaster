@@ -7,6 +7,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.31.2] - 2026-12-18
+
+- fix: when GitHub created the issue for a report but saving its link failed, ChatMaster no longer says the report failed.
+- fix: a PETSCII picture asked for at 80x50 is drawn at that size.
+- fix: Submit on a report draft files your latest saved edits on every project, and an edit sent during a Submit can no longer overwrite a later correction.
+
+https://claude.ai/code/session_01XJ1CDXJhZa32qEHPJF6UmU
+
+## [0.31.1] - 2026-12-18
+
+- fix: a report drafted in AI chat can still be filed publicly when the AI looked something up in a public repository while drafting. Reading a repository that is not public keeps the report private.
+- fix: a large PETSCII picture (for example 80x50) is drawn as an image instead of being attached as a file.
+
+https://claude.ai/code/session_01XJ1CDXJhZa32qEHPJF6UmU
+
+## [0.31.0] - 2026-12-18
+
+- PETSCII pictures can now be any size. By default the bot draws a full Commodore 64 screen (40 by 25 tiles) and posts it as an image.
+- PETSCII pictures can use all 16 Commodore 64 colours.
+
+## [0.30.2] - 2026-12-18
+
+- AI chat reports written in a thread or in a channel with group context can be filed publicly again: the decision model screens them and the reporter approves the public text.
+- Such a report still files privately when other members' messages, or the bot's replies to other members, reached the draft.
+
+## [0.30.1] - 2026-12-18
+
+- A long PETSCII picture no longer drops a file the bot made in the same reply.
+- Adding PETSCII emoji stops right away when the server runs out of emoji slots.
+- Asking about "pixel art" no longer makes the bot answer in PETSCII tiles.
+
+## [0.30.0] - 2026-12-18
+
+- ChatMaster knows its version. Ask the bot, or run `/time`.
+
+## [0.29.1] - 2026-12-18
+
+- `/repo audit` now lists access to private repositories (allowed and denied), with the repository on each entry. Before, it never had any entries.
+- `/admin_resync_commands` re-publishes commands without removing them first. Before, it could leave the bot with no commands until a restart.
+- A bot set to server-only commands without a server ID now stops at startup with a clear error, instead of publishing its commands to every server.
+
 ## [0.29.0] - 2026-12-18
 
 - The bot can draw small Commodore 64-style PETSCII pictures out of tile emoji. Ask it to draw something "in PETSCII".

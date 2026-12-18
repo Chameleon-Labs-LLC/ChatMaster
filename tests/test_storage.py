@@ -293,25 +293,6 @@ class TestReportVisibility:
         assert (await storage.get_active_draft_for_user(1, 2, include_submitting=True))["id"] == other
 
     @pytest.mark.asyncio
-    async def test_draft_writes_can_be_tied_to_a_version(self, storage):
-        """#53: a replayed edit lands only on the version it checked."""
-        did = await storage.create_report_draft(guild_id=1, user_id=2)
-        seen = (await storage.get_report_draft(did))["updated_at"]
-        assert await storage.update_report_draft(did, title="Newer")  # a later correction
-        assert not await storage.update_report_draft(did, title="Older", if_updated_at=seen)
-        assert not await storage.add_draft_attachment(
-            did, filename="a.png", url="u", discord_url="u", if_updated_at=seen,
-        )
-        draft = await storage.get_report_draft(did)
-        assert draft["title"] == "Newer" and draft["attachments"] == []
-        now = draft["updated_at"]
-        assert await storage.add_draft_attachment(
-            did, filename="a.png", url="u", discord_url="u", if_updated_at=now,
-        )
-        now = (await storage.get_report_draft(did))["updated_at"]
-        assert await storage.update_report_draft(did, title="Latest", if_updated_at=now)
-
-    @pytest.mark.asyncio
     async def test_draft_from_thread_flag(self, storage):
         did = await storage.create_report_draft(guild_id=1, user_id=2)
         assert (await storage.get_report_draft(did))["from_thread"] is False

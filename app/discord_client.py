@@ -67,6 +67,7 @@ from app.compliance import (
     ComplianceMetrics
 )
 from app.time_utils import utcnow, now_iso, to_discord_timestamp, parse_stored_timestamp, format_timestamp
+from app.version import VERSION as CHATMASTER_VERSION
 from app.thinking_phrases import get_thinking_phrase, format_thinking_message
 from app.thinking_settings import clamp_delay, default_thinking, resolve_thinking
 from app.tool_progress import record_tool_lookup
@@ -123,6 +124,7 @@ from app.prompt_tools import (
     indexed_repos_context,
     REPO_LIST_UNAVAILABLE_CONTEXT,
     REPO_READ_FAILED_FOOTER,
+    REPO_TOOLS,
     repo_read_failed,
     personality_roster_context,
     tool_switch_targets,
@@ -210,7 +212,9 @@ def history_recall_request(content: str, *, report_turn: bool) -> tuple[bool, bo
 # Tools whose results hold nobody else's words: a report drafted with only
 # these may be offered publicly. Every other tool (channel, thread and
 # support searches, attachments, repository reads, MCP tools) can put other
-# members' messages or private code into the draft (#44).
+# members' messages or private code into the draft (#44). One exemption: a
+# repository read that took in verified public repositories only
+# (``report_exposing_tool_names``).
 REPORT_PUBLIC_SAFE_TOOLS = frozenset({"create_report", "web_search"})
 
 
@@ -225,15 +229,83 @@ def note_report_turn_exposure(
 ) -> None:
     """Latch ``session.report_shared_context`` for a report turn that took in
     content that is not the reporter's own words: attachment contents (sent
-    or recalled from memory), other members' group-context messages, the
-    legacy path (no record of the tools it ran), or a tool outside
-    ``REPORT_PUBLIC_SAFE_TOOLS``. Fail closed: the mark stays until a new
+    or recalled from memory), other members' group-context messages (only
+    when some were actually fed to the turn), the legacy path (no record of
+    the tools it ran), or a tool outside ``REPORT_PUBLIC_SAFE_TOOLS`` (the
+    caller leaves out reads of public repositories only, see
+    ``report_exposing_tool_names``). Fail closed: the mark stays until a new
     report starts, and that report is never filed publicly (#44)."""
     if not report_turn:
         return
-    if (attachments or group_context or legacy_path
-            or report_turn_shares_context(tool_names, report_turn=True)):
+    exposing = [n for n in tool_names if n not in REPORT_PUBLIC_SAFE_TOOLS]
+    if attachments or group_context or legacy_path or exposing:
+        if not getattr(session, "report_shared_context", False):
+            # Names only: says why a report will be filed privately.
+            log.info(
+                "Report turn took in shared context (attachments=%s, group_context=%s, "
+                "legacy_path=%s, tools=%s): the report stays private",
+                attachments, group_context, legacy_path, ",".join(exposing) or "none",
+            )
         session.report_shared_context = True
+
+
+def _log_unstored_issue_link(report_id: int, url: str, writing: "asyncio.Future") -> None:
+    """Log a filed report's link when the write its caller stopped waiting
+    for did not store it (#77). Reading the result also keeps asyncio from
+    reporting a never-retrieved exception."""
+    if writing.cancelled():
+        error = None
+    else:
+        error = writing.exception()
+        if error is None:
+            return
+    log.error(
+        "Report %s: issue %s was filed but its link could not be stored on the report row",
+        report_id, url, exc_info=error)
+
+
+def _draft_changed_under(stored: dict, read_against: dict | None, changes: dict | None) -> bool:
+    """Whether the title or a field an edit would set differs, in the stored
+    draft, from the copy the edit was worked out from (#53). False without
+    that copy. The draft's status is not looked at: a draft a second Submit
+    holds is compared as well."""
+    if not read_against or not changes:
+        return False
+    # The description is not compared: most messages rewrite it, so two
+    # messages held by one Submit would always drop the second.
+    if "title" in changes and stored.get("title") != read_against.get("title"):
+        return True
+    old, now = read_against.get("fields") or {}, stored.get("fields") or {}
+    return any(now.get(key) != old.get(key) for key in (changes.get("fields") or {}))
+
+
+def note_report_turn_author(session, author_id: int) -> None:
+    """Latch ``session.report_shared_context`` when a report turn comes from
+    someone other than the member who started the report. A thread has one
+    session for everyone in it, so their turn puts their words into the
+    draft; an unknown starter counts as someone else (fail closed)."""
+    if getattr(session, "report_starter_id", None) != author_id:
+        session.report_shared_context = True
+
+
+# Repository reads that stay eligible for a public report when the call
+# read verified public repositories only (``ToolCallRecord.public_repo_read``).
+REPORT_PUBLIC_REPO_TOOLS = frozenset(REPO_TOOLS)
+
+
+def report_exposing_tool_names(tool_calls) -> list[str]:
+    """The tools of a report turn that count against a public report: every
+    call except a repository read that took in public repositories only.
+    Public code is nobody's private words; a read of a restricted
+    repository, or a failed read, still counts."""
+    return [
+        r.name for r in tool_calls
+        if not (
+            r.name in REPORT_PUBLIC_REPO_TOOLS
+            and getattr(r, "result_status", None) == "success"
+            and getattr(r, "public_repo_read", False) is True
+        )
+    ]
 
 
 def report_turn_shares_context(tool_names, *, report_turn: bool) -> bool:
@@ -468,17 +540,6 @@ INTERVIEW_FILING_STOPPED_NOTE = (
 # ``_submit_interview_draft(expected_updated_at=...)``: claim whatever the
 # draft's version (as before).
 _ANY_DRAFT_VERSION = object()
-
-# How many Submits in a row a refused draft edit waits out before giving up.
-_DRAFT_WRITE_MAX_WAITS = 3
-
-
-def _draft_content(draft: dict) -> tuple:
-    """What a draft edit can change, to tell whether anything wrote it."""
-    return tuple(
-        json.dumps(draft.get(key), sort_keys=True, default=str)
-        for key in ("project", "category", "title", "description", "fields", "attachments")
-    )
 
 
 class InterviewSubmitResult(NamedTuple):
@@ -831,9 +892,13 @@ class _Session:
     # for ChatMaster") keep the details gathered earlier in the report.
     report_start_turn: dict | None = None
     # A turn of the current report could have seen other people's content
-    # (a tool outside REPORT_PUBLIC_SAFE_TOOLS): its report is never filed
+    # (a tool outside REPORT_PUBLIC_SAFE_TOOLS, other than a read of public
+    # repositories only): its report is never filed
     # publicly. Reset when a new report starts.
     report_shared_context: bool = False
+    # Who started the current report. In a thread the session is shared, so
+    # a report turn from anyone else marks the report as shared context.
+    report_starter_id: int | None = None
     # Images posted in this session, staged for a chat report (issue #39) as
     # (time.time(), author_id, attachment). In memory only: offered on the
     # poster's next report, dropped when a report is confirmed or cancelled.
@@ -1418,6 +1483,7 @@ class BBSBot(commands.Bot):
         self._log_report_target_config()
 
         self.report_automation = getattr(cfg, "report_automation", None)
+        self._log_report_automation_config()
 
         # Compliance systems (SB-243, AB-489, EU AI Act, etc.)
         self.ai_disclosure: AIDisclosureManager | None = None
@@ -3245,15 +3311,15 @@ class BBSBot(commands.Bot):
         return build_group_context_text(ctx.messages, current_user_id, current_username)
 
     async def _group_context_active(
-        self, message: discord.Message, key, *, fail_closed: bool = False,
+        self, message: discord.Message, key,
     ) -> bool:
         """Whether shared group context applies to this message.
 
         Channel lanes only: threads already share one session, and DMs have
         one person. On when the operator enables it for every channel
         (llm.group_context_enabled) or a moderator turns it on for this
-        channel with /channel group_context. A failed read gives False, or
-        True with ``fail_closed`` (a report's privacy check).
+        channel with /channel group_context. A failed read gives False: no
+        group context is then fed to the turn.
         """
         if not message.guild or key.user_id == 0 or key.thread_id:
             return False
@@ -3263,7 +3329,7 @@ class BBSBot(commands.Bot):
             return await self.storage.is_group_context_channel(message.guild.id, message.channel.id)
         except Exception:
             log.warning("Failed to read group-context setting for channel %s", message.channel.id, exc_info=True)
-            return fail_closed
+            return False
 
     async def _get_indexed_repos_context(
         self,
@@ -3577,6 +3643,37 @@ class BBSBot(commands.Bot):
             getattr(message.channel, "id", "?"), message.author.id, exc,
         )
         self._leave_report_mode_after_llm_failure(s, message.author.id)
+
+    async def _send_petscii_screens(self, message, screens, s=None) -> None:
+        """Post each PETSCII screen of a reply as a PNG image (ops issue 165).
+
+        Rendering is CPU work, so it runs off the event loop. A screen that
+        cannot be rendered or posted gets a short notice; once ChatMaster may
+        no longer post there, the rest is skipped quietly (#120).
+        """
+        for n, screen in enumerate(screens, start=1):
+            notice = None
+            try:
+                data = await asyncio.to_thread(petscii.screen_file_bytes, screen)
+                await message.channel.send(
+                    file=discord.File(io.BytesIO(data), filename=f"petscii_{screen.size_text}_{n}.png"),
+                )
+            except discord.Forbidden as e:
+                log.warning("PETSCII screen not sent: no permission in channel %s", message.channel.id)
+                if s is not None:
+                    self._note_lost_send_permission(message, s, e)
+                return
+            except ValueError:
+                log.warning("PETSCII screen %s is too large to post as one image", screen.size_text)
+                notice = f"⚠️ That PETSCII picture ({screen.size_text}) is too large to post as one image."
+            except Exception:
+                log.warning("PETSCII screen %d of %d not sent", n, len(screens), exc_info=True)
+                notice = f"⚠️ The PETSCII picture ({screen.size_text}) could not be posted."
+            if notice:
+                try:
+                    await message.channel.send(notice)
+                except Exception:
+                    log.warning("PETSCII notice not sent", exc_info=True)
 
     async def _send_generated_files(self, message, file_requests) -> None:
         """Post files the model generated after its reply.
@@ -4115,7 +4212,8 @@ class BBSBot(commands.Bot):
             shared_context: The draft may hold other people's content
                 (``report_turn_shares_context``), so it is never filed
                 publicly (``thread_source``). True unless the caller knows
-                the draft came only from the reporter's own report turns.
+                the draft came only from the reporter's own report turns
+                (in a thread: no one else took a turn in the report).
 
         Returns:
             Formatted string with creation result (empty if handled via reply)
@@ -4258,17 +4356,14 @@ class BBSBot(commands.Bot):
                 else self._sessions.get(_session_key)
             )
             _origin_report_start = _origin_session.report_start_turn if _origin_session else None
-            # Shared context: a thread has one session shared by everyone in
-            # it, and a channel with group context feeds other members' recent
-            # messages into each turn, so the draft may carry their words.
-            # Like /report from_thread it is never filed publicly
-            # (``thread_source``).
-            _from_thread = shared_context or getattr(_session_key, "thread_id", None) is not None
-            if not _from_thread:
-                # A failed read counts as shared: keep the report private.
-                _from_thread = await self._group_context_active(
-                    message, _session_key, fail_closed=True,
-                )
+            # Shared context: the draft took in content that is not the
+            # reporter's own (a non-report turn, attachment contents, a tool
+            # that reads other people's content, group-context messages
+            # from other members, or another member's turn in a thread).
+            # Never filed publicly (``thread_source``). Being in a thread or
+            # in a channel with group context is not enough by itself: a
+            # reporter nobody else spoke around is screened like any other.
+            _from_thread = shared_context
 
             # Where the full report would go now, so Confirm can tell when an
             # admin moved the project while the preview was open (#18). Only
@@ -4898,8 +4993,15 @@ class BBSBot(commands.Bot):
         except Exception as e:
             log.warning(f"Model cache pre-warm failed (autocomplete may be slow on first use): {e}")
 
-        scope = (self.cfg.discord.command_scope or "guild").lower()
-        use_guild_scope = (scope == "guild") and bool(self.cfg.discord.guild_id)
+        # Backstop for any caller that skips main.py's check: never fall
+        # back to a global sync from guild scope (public issue 48).
+        from app.config import command_scope_problem
+        problem = command_scope_problem(self.cfg.discord.command_scope, self.cfg.discord.guild_id)
+        if problem:
+            log.error(problem)
+            raise RuntimeError(problem)
+        scope = (self.cfg.discord.command_scope or "guild").strip().lower()
+        use_guild_scope = scope == "guild"
         log.info("Command scope: %s, use_guild_scope: %s", scope, use_guild_scope)
         # Repo tool advice for a global row names a direct message only when
         # commands are offered there (#132 review).
@@ -5453,7 +5555,7 @@ class BBSBot(commands.Bot):
         # Admin command to clear and resync commands (fixes duplicates)
         deco_resync = self.tree.command(
             name="admin_resync_commands",
-            description="Clear and resync all bot commands (admin only)",
+            description="Re-publish bot commands in the configured scope (admin only)",
         )
 
         @deco_resync
@@ -5467,56 +5569,17 @@ class BBSBot(commands.Bot):
             try:
                 log.info("Admin requested command resync by user_id=%s", interaction.user.id)
 
-                # Clear all commands (both global and guild)
-                self.tree.clear_commands(guild=None)
-
-                # If we have a guild ID, clear guild commands too
-                guild_obj = None
-                if self.cfg.discord.guild_id:
-                    guild_obj = discord.Object(id=self.cfg.discord.guild_id)
-                    self.tree.clear_commands(guild=guild_obj)
-
-                # Force Discord to remove old commands by syncing empty set
-                await self.tree.sync()
-                if guild_obj:
-                    await self.tree.sync(guild=guild_obj)
-
-                # Small delay to ensure Discord processes the clear
-                await asyncio.sleep(2)
-
-                # Re-add existing commands (already registered, just need to re-sync)
-                # Get all commands before clearing
-                commands_list = list(self.tree.walk_commands())
-
-                # Clear the command tree
-                self.tree.clear_commands(guild=None)
-                if guild_obj:
-                    self.tree.clear_commands(guild=guild_obj)
-
-                # Re-add commands in sorted order
-                for cmd in sorted(commands_list, key=lambda x: x.name.lower()):
-                    self.tree.add_command(cmd)
-
-                # Get the right sync scope
-                use_guild_scope = hasattr(self, 'command_scope') and self.command_scope == 'guild'
-
-                # Sync the commands
-                if use_guild_scope and guild_obj:
-                    self.tree.copy_global_to(guild=guild_obj)
-                    synced = await self.tree.sync(guild=guild_obj)
-                    result_text = f"✅ Cleared and resynced {len(synced)} commands to guild scope. Duplicates should be gone!"
-                    await interaction.followup.send(result_text, ephemeral=True)
-                else:
-                    synced = await self.tree.sync()
-                    result_text = f"✅ Cleared and resynced {len(synced)} commands globally. Duplicates should be gone!"
-                    await interaction.followup.send(result_text, ephemeral=True)
+                count, scope = await self._resync_commands()
+                where = "to guild scope" if scope == "guild" else "globally"
+                result_text = f"✅ Resynced {count} commands {where}. Duplicates should be gone!"
+                await interaction.followup.send(result_text, ephemeral=True)
 
                 await self._maybe_mirror_for_hermes(
                     interaction=interaction,
                     command_name="admin_resync_commands",
                     rendered_text=result_text,
                 )
-                log.info("Command resync complete - %d commands synced", len(synced))
+                log.info("Command resync complete - %d commands synced", count)
 
             except Exception as e:
                 log.exception("Failed to resync commands")
@@ -5530,15 +5593,15 @@ class BBSBot(commands.Bot):
 
         _add_help(
             name="admin_resync_commands",
-            description="Clear and resync all bot commands (admin only).",
+            description="Re-publish bot commands in the configured scope (admin only).",
             long=(
-                "Clears all registered commands and re-syncs them with Discord. "
+                "Re-publishes the bot's commands in the configured scope. "
                 "Use this to fix duplicate commands or sync issues.\n\n"
                 "**What it does:**\n"
-                "1. Clears all bot commands from Discord\n"
-                "2. Re-registers all commands\n"
-                "3. Syncs them back to Discord\n\n"
-                "This may take a few seconds to complete."
+                "1. Syncs every command to the configured scope (this server, or every server)\n"
+                "2. Removes the bot's commands from the other scope, where duplicates come from\n\n"
+                "Commands stay available throughout. With server scope and no server id "
+                "set, it stops with an error instead of publishing to every server."
             ),
             usages=["/admin_resync_commands"],
             category="Administration",
@@ -6301,7 +6364,7 @@ class BBSBot(commands.Bot):
                     if filing is not None:
                         github_url, cap_notice, issue_client = filing.url, filing.cap_notice, filing.client
                         if github_url:
-                            await self.storage.update_report_github_url(rid, github_url)
+                            await self._record_issue_url(rid, github_url)
                     else:
                         # Only a declined consent files nothing here.
                         declined = True
@@ -11798,7 +11861,7 @@ class BBSBot(commands.Bot):
             category="AI",
         )
 
-        @self.tree.command(name="time", description="Show server time and uptime")
+        @self.tree.command(name="time", description="Show server time, uptime and version")
         async def time_cmd(interaction: discord.Interaction):
             # Server time (UTC)
             now = utcnow()
@@ -11821,13 +11884,14 @@ class BBSBot(commands.Bot):
 
             msg = (
                 f"🕐 **Server Time:** {server_time}\n"
-                f"⏱️ **Bot Uptime:** {uptime_str}"
+                f"⏱️ **Bot Uptime:** {uptime_str}\n"
+                f"ℹ️ **Version:** ChatMaster v{CHATMASTER_VERSION}"
             )
             await interaction.response.send_message(msg, ephemeral=False)
         _add_help(
             name="time",
-            description="Show current server time and bot uptime.",
-            long="Classic BBS utility showing server time (UTC) and approximate bot uptime since last restart.",
+            description="Show current server time, bot uptime and version.",
+            long="Classic BBS utility showing server time (UTC), approximate bot uptime since last restart, and the ChatMaster version running.",
             usages=["/time"],
             category="BBS",
         )
@@ -15667,6 +15731,10 @@ class BBSBot(commands.Bot):
 
             if repo_url:
                 repo_info = await self.storage.get_repository_by_url(repo_url, guild_id)
+                if not repo_info and guild_id is not None:
+                    # A global repository read from this server: its rows
+                    # are still filtered to this server below.
+                    repo_info = await self.storage.get_repository_by_url(repo_url, None)
                 if not repo_info:
                     await interaction.followup.send(f"❌ Repository `{repo_url}` is not indexed.", ephemeral=True)
                     return
@@ -15675,11 +15743,14 @@ class BBSBot(commands.Bot):
             user_id = str(user.id) if user else None
 
             # Get audit log entries
+            # In a direct message only global rows: no server's log leaks
+            # into another place (ops #140 follow-up).
             logs = await self.storage.get_repo_audit_log(
                 repo_id=repo_id,
                 user_id=user_id,
                 guild_id=guild_id,
-                limit=min(limit, 100)
+                limit=max(1, min(limit, 100)),
+                global_only=guild_id is None,
             )
 
             if not logs:
@@ -15700,19 +15771,30 @@ class BBSBot(commands.Bot):
             # Show first 10 entries in detail
             for i, entry in enumerate(logs[:10]):
                 blocked_marker = "🚫" if entry['blocked'] else "✅"
-                user_mention = f"<@{entry['user_id']}>"
+                user_mention = (
+                    f"<@{entry['user_id']}>" if str(entry.get('user_id') or '').isdigit()
+                    else "unknown requester"
+                )
                 timestamp = entry['timestamp'][:19]  # Trim to YYYY-MM-DD HH:MM:SS
 
+                query_text = (entry['query_text'] or '').replace('`', "'")
+                query_shown = (f"`{query_text[:50]}…`" if len(query_text) > 50
+                               else f"`{query_text}`" if query_text else "—")
+                repo_line = (
+                    "" if repo_url else
+                    f"Repository: `{(entry.get('repo_url') or 'removed index').removeprefix('https://github.com/')}`\n"
+                )
                 field_value = (
                     f"{blocked_marker} **{entry['query_type']}**\n"
+                    f"{repo_line}"
                     f"User: {user_mention}\n"
-                    f"Query: `{entry['query_text'][:50]}...`\n"
+                    f"Query: {query_shown}\n"
                     f"Time: {timestamp}"
                 )
 
                 if entry['blocked']:
-                    field_value += f"\nReason: {entry['block_reason']}"
-                else:
+                    field_value += f"\nReason: {(entry['block_reason'] or 'not recorded')[:300]}"
+                elif entry['results_count']:
                     field_value += f"\nResults: {entry['results_count']}"
 
                 embed.add_field(
@@ -15722,7 +15804,10 @@ class BBSBot(commands.Bot):
                 )
 
             if len(logs) > 10:
-                embed.set_footer(text=f"Showing 10 of {len(logs)} entries")
+                embed.set_footer(
+                    text=f"Showing the newest 10 of {len(logs)} entries. "
+                    "Narrow with repo_url or user to see others."
+                )
 
             await interaction.followup.send(embed=embed, ephemeral=True)
 
@@ -19651,7 +19736,7 @@ class BBSBot(commands.Bot):
         self._petscii_app_tiles = await petscii.sync_app_emoji(self)
 
     async def on_ready(self):
-        log.info("Bot connected as %s", self.user)
+        log.info("Bot connected as %s (ChatMaster v%s)", self.user, CHATMASTER_VERSION)
         # Track bot start time for uptime calculations
         if self._start_time is None:
             self._start_time = utcnow()
@@ -19881,7 +19966,7 @@ class BBSBot(commands.Bot):
         # heal that outlives storage (#132 review).
         self._repo_visibility_heal_closed = True
         await self._stop_repo_visibility_heal()
-        sync_task = self._petscii_sync_task
+        sync_task = getattr(self, "_petscii_sync_task", None)
         if sync_task and not sync_task.done():
             sync_task.cancel()
             try:
@@ -21212,6 +21297,47 @@ class BBSBot(commands.Bot):
             project, key[0],
         )
 
+    async def _resync_commands(self) -> tuple[int, str]:
+        """Re-publish the command tree in the configured scope; (count, scope).
+
+        Duplicates come from the same commands registered both globally and
+        on the server, so the other scope is emptied and the configured one
+        re-synced with the full set; commands are never synced empty in the
+        scope users rely on (public issue 48: this used to read the command
+        list after clearing it, publishing nothing until a restart).
+        """
+        from app.config import command_scope_problem
+        problem = command_scope_problem(self.cfg.discord.command_scope, self.cfg.discord.guild_id)
+        if problem:
+            raise RuntimeError(problem)
+        scope = (self.cfg.discord.command_scope or "guild").strip().lower()
+        if scope == "guild":
+            guild_obj = discord.Object(id=self.cfg.discord.guild_id)
+            if not self.tree.get_commands(guild=guild_obj):
+                # Commands still global (startup never copied them).
+                self.tree.copy_global_to(guild=guild_obj)
+            synced = await self.tree.sync(guild=guild_obj)
+            self.tree.clear_commands(guild=None)
+            await self.tree.sync()
+        else:
+            synced = await self.tree.sync()
+            if self.cfg.discord.guild_id:
+                guild_obj = discord.Object(id=self.cfg.discord.guild_id)
+                self.tree.clear_commands(guild=guild_obj)
+                await self.tree.sync(guild=guild_obj)
+        return len(synced), scope
+
+    def _log_report_automation_config(self) -> None:
+        """Warn once at startup when report starts are recorded but never relayed."""
+        ra = getattr(self, "report_automation", None)
+        if ra and ra.enabled and not ra.relay_channel_id:
+            extra = (" (relay_thread_id is set, but the relay also needs relay_channel_id)"
+                     if ra.relay_thread_id else "")
+            log.warning(
+                "report_automation.enabled is true but relay_channel_id is not set%s: "
+                "report starts are recorded and not relayed", extra,
+            )
+
     def _log_report_target_config(self) -> None:
         """Startup check of the config fallback target (no network).
 
@@ -21619,6 +21745,53 @@ class BBSBot(commands.Bot):
         except Exception:
             log.exception("Report %s: could not store the issue link after a cancel", report_id)
 
+    async def _record_issue_url(self, report_id: int, url: str) -> bool:
+        """Store a filed report's issue link on its row, best effort (#77).
+
+        The issue already exists on GitHub, so failed bookkeeping must never
+        turn the filing into "Failed to create report": the write is
+        shielded, tried three times, and a final failure is logged with the
+        link so the row can be repaired. Only a cancel is re-raised; a write
+        still running then is left to finish, and the link is logged if it
+        fails or was never started."""
+        for attempt in range(3):
+            writing = asyncio.ensure_future(self.storage.update_report_github_url(report_id, url))
+            try:
+                await asyncio.shield(writing)
+                return True
+            except asyncio.CancelledError:
+                if writing.done():
+                    _log_unstored_issue_link(report_id, url, writing)
+                else:
+                    # asyncio holds only a weak reference to a task: keep it
+                    # until it ends, so it cannot be collected unfinished.
+                    detached = self.__dict__.setdefault("_detached_issue_link_writes", set())
+                    detached.add(writing)
+
+                    def _done(done, report_id=report_id, url=url):
+                        detached.discard(done)
+                        _log_unstored_issue_link(report_id, url, done)
+
+                    writing.add_done_callback(_done)
+                raise
+            except Exception:
+                if attempt == 2:
+                    log.exception(
+                        "Report %s: issue %s was filed but its link could not be stored on the report row",
+                        report_id, url)
+                    break
+                log.warning(
+                    "Report %s: storing the link to issue %s failed, trying again",
+                    report_id, url, exc_info=True)
+                try:
+                    await asyncio.sleep(0.5 * (attempt + 1))
+                except asyncio.CancelledError:
+                    log.error(
+                        "Report %s: issue %s was filed but its link was not stored on the report row "
+                        "(cancelled before the next try)", report_id, url)
+                    raise
+        return False
+
     async def _resolve_and_file_locked(
         self,
         *,
@@ -21807,9 +21980,9 @@ class BBSBot(commands.Bot):
         rules, then the decision model) and, when eligible, the reporter is
         asked before anything is posted publicly (#44). Without it (the quick
         path, which has no Confirm) there is no one to ask, so nothing is
-        filed publicly (``no_consent``). ``from_thread`` marks a report drafted
-        with shared context (a thread's shared session, or a channel with
-        group context): never public (``thread_source``). Both of
+        filed publicly (``no_consent``). ``from_thread`` marks a report whose
+        draft took in content that is not the reporter's own
+        (``report_shared_context``): never public (``thread_source``). Both of
         the tool's branches call this.
         Returns the filing (None when the reporter declined), whether the
         target is marked public, a line for the reply (None when it needs
@@ -21859,7 +22032,7 @@ class BBSBot(commands.Bot):
             from_thread=from_thread,
         )
         if filing is not None and filing.url:
-            await self.storage.update_report_github_url(report_id, filing.url)
+            await self._record_issue_url(report_id, filing.url)
         return filing, target.public, note, show_link
 
     async def _post_public_report_note(
@@ -22101,13 +22274,12 @@ class BBSBot(commands.Bot):
 
                 if not await self._draft_write_after_submit(
                     draft["id"],
-                    lambda att=att, ai_desc=ai_desc, if_updated_at=None: self.storage.add_draft_attachment(
+                    lambda att=att, ai_desc=ai_desc: self.storage.add_draft_attachment(
                         draft["id"],
                         filename=att.filename,
                         url=att.url,
                         discord_url=att.url,
                         ai_description=ai_desc,
-                        if_updated_at=if_updated_at,
                     ),
                 ):
                     await self._reply_draft_edit_not_saved(
@@ -22140,19 +22312,17 @@ class BBSBot(commands.Bot):
                 else:
                     structured_fields[key] = value
 
-            def update(if_updated_at=None):
-                guard = {} if if_updated_at is None else {"if_updated_at": if_updated_at}
-                return self.storage.update_report_draft(
+            if not await self._draft_write_after_submit(
+                draft["id"],
+                lambda **only_if: self.storage.update_report_draft(
                     draft["id"],
                     **core_fields,
                     fields=structured_fields if structured_fields else None,
                     increment_messages=True,
-                    **guard,
-                )
-
-            if not await self._draft_write_after_submit(
-                draft["id"],
-                update,
+                    **only_if,
+                ),
+                read_against=draft,
+                changes=dict(core_fields, fields=structured_fields),
             ):
                 await self._reply_draft_edit_not_saved(
                     message, draft, attachments_saved=attachments_saved,
@@ -22281,9 +22451,7 @@ class BBSBot(commands.Bot):
 
         The draft as stored at the press is what is screened, shown and
         filed, on every target: the view's copy may predate edits made since
-        (for example after an earlier Cancel, or a message that landed once
-        a Submit handed the draft back). The claim succeeds only while the
-        stored draft is unchanged (#53).
+        (for example after an earlier Cancel, or a Submit that filed nothing).
         """
 
         if str(draft.get("user_id")) != str(interaction.user.id):
@@ -22301,17 +22469,6 @@ class BBSBot(commands.Bot):
             decision = None
             expected_updated_at = _ANY_DRAFT_VERSION
             try:
-                # The draft as stored now is what is screened, shown and
-                # filed: the view's copy can predate an edit saved since
-                # (#53). The claim below succeeds only while it is unchanged.
-                before = await self.storage.get_report_draft(draft["id"])
-                if before is None or before.get("status") != "active":
-                    return InterviewSubmitResult(
-                        "ℹ️ This report draft was already submitted or closed.", False,
-                    )
-                from_thread, has_attachment = self._interview_draft_flags(draft, before)
-                draft = dict(before, from_thread=from_thread)
-                expected_updated_at = before.get("updated_at")
                 project = draft.get("project")
                 repo_config = (
                     await self.storage.get_report_repo(draft["guild_id"], project) if project else None
@@ -22320,6 +22477,18 @@ class BBSBot(commands.Bot):
                     await self._report_target(draft["guild_id"], project, row=repo_config)
                     if repo_config and repo_config[4] else None
                 )
+                # The stored draft is what is filed, on every target: the
+                # view's copy may predate edits saved since its preview (#53).
+                before = await self.storage.get_report_draft(draft["id"])
+                if before is None or before.get("status") != "active":
+                    return InterviewSubmitResult(
+                        "ℹ️ This report draft was already submitted or closed.", False,
+                    )
+                from_thread, has_attachment = self._interview_draft_flags(draft, before)
+                draft = dict(before, from_thread=from_thread)
+                # The claim succeeds only if the draft is still the one read
+                # (and, on a fileable target, screened) here.
+                expected_updated_at = before.get("updated_at")
                 if _report_target_fileable(target):
                     ref = f"draft {draft['id']}"
                     visibility, reason, probabilities = await self._decide_report(
@@ -22441,63 +22610,63 @@ class BBSBot(commands.Bot):
             events = self._interview_submit_done = {}
         return events
 
-    async def _draft_write_after_submit(self, draft_id: int, write) -> bool:
+    async def _draft_write_after_submit(
+        self, draft_id: int, write, *, read_against: dict | None = None, changes: dict | None = None,
+    ) -> bool:
         """Run a draft write; if it is refused while Submit holds the draft,
-        wait for that Submit to end and try again (#35, #53).
+        wait for that Submit to end and try again (#35).
 
-        A retry lands only if the Submit filed nothing and handed the draft
-        back: storage refuses a write to a draft that is not active, so
+        A later try lands only if the Submit filed nothing and handed the
+        draft back: storage refuses a write to a draft that is not active, so
         nothing is added to a report that was filed, and the Submit in flight
-        files what it had claimed. It waits again when a second Submit has
-        claimed the draft meanwhile, up to ``_DRAFT_WRITE_MAX_WAITS`` times.
-        It does not replay over a change seen after it was refused (a later
-        message or correction): that change is newer than this edit. Its
-        baseline is the first read after the refusal, so a change that lands
-        in the two awaits between the refusal and that read is not seen as
-        newer; that window is narrow and is accepted. Two messages refused
-        during one Submit both wait; the first to replay lands, and the
-        other, seeing a change, is dropped and its sender told so. The
-        replay passes the ``updated_at`` it checked, and storage writes only
-        to that version, so nothing can land between the check and the write.
+        files what it had claimed. A second Submit press that claims the
+        draft before the retry is waited for as well, up to three presses
+        (#53).
 
-        ``write`` takes an optional ``if_updated_at`` keyword for that.
+        ``read_against`` is the draft copy the write was worked out from and
+        ``changes`` what it would set (``title``, ``description``, ``fields``).
+        With both, a retry is dropped when its title or one of its fields was
+        changed meanwhile, so a replayed edit never overwrites a later
+        correction (#53). The retry is then called as
+        ``write(expected_updated_at=stamp)`` with the stamp of the copy that
+        was compared, and must pass it to storage: comparing and writing are
+        one step, and a write that lost to another one is compared again.
+        Only retries are compared. The first try is the message's own edit,
+        and two messages read at the same time are last-write-wins as before.
         """
         if await write():
             return True
-        refused_content = None
-        waits = 0
-        for _ in range(2 * _DRAFT_WRITE_MAX_WAITS + 2):
-            # The event first: a Submit that ends between the two reads is
-            # then seen as a handed-back draft, not as a Submit with no event.
+        guarded = bool(read_against and changes)
+        waited, presses = None, 0
+        for _ in range(12):
             submit_done = self._interview_submit_events().get(draft_id)
             try:
-                current = await self.storage.get_report_draft(draft_id)
+                stored = await self.storage.get_report_draft(draft_id) or {}
             except Exception:
-                log.exception("Could not read draft %s", draft_id)
+                log.exception("Could not read the status of draft %s", draft_id)
                 return False
-            if current is None:
+            status = stored.get("status")
+            if status not in ("active", "submitting"):
                 return False
-            content = _draft_content(current)
-            if refused_content is None:
-                refused_content = content
-            elif content != refused_content:
-                log.info("Draft %s changed after an edit was refused; not replaying it", draft_id)
+            # Compared whoever holds the draft: a correction that landed
+            # between two Submit presses must drop this edit too.
+            if _draft_changed_under(stored, read_against, changes):
+                log.info("Draft %s: a replayed edit was dropped, the draft changed meanwhile", draft_id)
                 return False
-            status = current.get("status")
             if status == "submitting":
                 # Wait only for a Submit that holds the draft, not for one
-                # still asking its reporter where the report may go.
-                if submit_done is None or waits >= _DRAFT_WRITE_MAX_WAITS:
+                # still asking its reporter where the report may go; and not
+                # twice for the same Submit, which then filed the report.
+                if submit_done is None or submit_done is waited or presses >= 3:
                     return False
-                waits += 1
                 await submit_done.wait()
+                waited, presses = submit_done, presses + 1
                 continue
-            if status != "active":
-                return False
-            # Active: the Submit handed the draft back, perhaps before this
-            # looked. Refused again means another Submit claimed it first,
-            # or something wrote it since the check (the next look sees it).
-            if await write(if_updated_at=current.get("updated_at")):
+            # Active: the Submit handed the draft back, perhaps before this looked.
+            if guarded and "updated_at" in stored:
+                if await write(expected_updated_at=stored["updated_at"]):
+                    return True
+            elif await write():
                 return True
         return False
 
@@ -24524,6 +24693,11 @@ class BBSBot(commands.Bot):
             else:
                 current_history_turn = {"role": "user", "content": history_content}
             s.history.append(current_history_turn)
+            if s.in_report:
+                # Before any await: in a thread's shared session another
+                # member's turn is now in the report's history, and no
+                # concurrent turn may read that history unmarked.
+                note_report_turn_author(s, message.author.id)
             if group_ctx_entry is not None:
                 # Now in this user's lane history: keep it out of their group context
                 from app.group_context import mark_in_lane
@@ -24566,6 +24740,7 @@ class BBSBot(commands.Bot):
                     if not continues_active_report:
                         s.report_start_turn = current_history_turn
                         s.report_shared_context = False
+                        s.report_starter_id = message.author.id
                         # Images staged from now on belong to this report;
                         # earlier ones only as report_images() decides.
                         s.report_started_at = time.time()
@@ -24573,6 +24748,7 @@ class BBSBot(commands.Bot):
                 # If session is already in report mode, flag all messages as report context
                 if s.in_report:
                     is_report_context = True
+                    note_report_turn_author(s, message.author.id)
                     # "Don't include the screenshot" holds for the rest of
                     # this report, judged on the full message (history keeps
                     # a shortened copy) and kept by user id.
@@ -24711,7 +24887,7 @@ class BBSBot(commands.Bot):
                     # table (global + guild rows, /be order), never a literal list.
                     personality_roster = await self._personality_roster_rows(guild_id)
                     self_awareness = (
-                        f"You are {bot_name}, a Discord bot. "
+                        f"You are {bot_name}, a Discord bot running ChatMaster version {CHATMASTER_VERSION}. "
                         + personality_roster_context(personality_roster, personality_name) + " "
                         "The bot supports BBS-style commands, private channels, user keys, and retro theming. "
                         "You have full conversation context - reference earlier messages when relevant. "
@@ -24757,12 +24933,37 @@ class BBSBot(commands.Bot):
                     if bbs_hint:
                         extras.append(bbs_hint)
 
-                    # Issue 163: PETSCII tiles, only when the message asks for them
-                    if petscii.wants_petscii(content):
-                        _tiles = set(self._petscii_app_tiles) | set(
-                            petscii.usable_tiles(getattr(message.guild, "emojis", None) or []))
-                        if _tiles:
-                            extras.append(petscii.petscii_prompt(_tiles))
+                    # Issue 163: PETSCII tiles, when the message asks for them
+                    # or a recent reply drew a picture, so "make it 80x50" or
+                    # "make the sky darker" can redraw (ops 165). A screen is
+                    # an image and needs no emoji, so the whole catalogue is
+                    # offered; emoji matter only for small inline pictures.
+                    petscii_turn = petscii.wants_petscii(content) or any(
+                        t.get("role") == "assistant" and petscii.mentions_picture(str(t.get("content") or ""))
+                        for t in s.history[-6:]
+                    )
+                    # The larger output budget is for a turn that asks for a
+                    # picture, or follows straight after one (a redraw), not
+                    # for every turn while a picture is still in history.
+                    petscii_budget = None
+                    if petscii.wants_petscii(content) or (
+                        s.history[-2:-1]
+                        and s.history[-2].get("role") == "assistant"
+                        and petscii.mentions_picture(str(s.history[-2].get("content") or ""))
+                    ):
+                        petscii_budget = petscii.PICTURE_OUTPUT_TOKENS
+                    if petscii_turn:
+                        # "80x50 fits" is only said when the output cap of
+                        # every model that may answer this turn holds one
+                        # (some models write 8k or 16k): the report model in a
+                        # report turn, and the personality's model, which is
+                        # also the fallback.
+                        answering = {personality_model_override}
+                        if is_report_context and self.cfg.llm.report_model:
+                            answering.add(self.cfg.llm.report_model)
+                        rooms = [self.llm_client.bounded_output_tokens(petscii_budget, m) for m in answering]
+                        extras.append(petscii.petscii_prompt(full_screen_fits=all(
+                            r and r >= petscii.PICTURE_OUTPUT_TOKENS for r in rooms)))
     
                     # Inject group conversation context (shared channel buffer)
                     # Holds only other people's messages: this user's own turns are
@@ -25323,9 +25524,14 @@ class BBSBot(commands.Bot):
                             messages_to_send,
                         )
     
+                        # A 40x25 screen is several thousand output tokens, more
+                        # than the usual reply budget: a picture turn gets a
+                        # larger, bounded one so its last rows are not cut.
                         llm_kwargs = self.llm_client.build_llm_kwargs(
                             model_override=chat_model_override,
                             user_msgs=user_msgs,
+                            max_tokens=self.llm_client.bounded_output_tokens(
+                                petscii_budget, chat_model_override),
                         )
     
                         loop = AgentLoop(
@@ -25344,6 +25550,8 @@ class BBSBot(commands.Bot):
                             fallback_llm_kwargs = self.llm_client.build_llm_kwargs(
                                 model_override=personality_model_override,
                                 user_msgs=user_msgs,
+                                max_tokens=self.llm_client.bounded_output_tokens(
+                                    petscii_budget, personality_model_override),
                             )
 
                         loop_result = await loop.run(
@@ -25362,7 +25570,7 @@ class BBSBot(commands.Bot):
                         # this report's draft: never public (#44).
                         note_report_turn_exposure(
                             s, report_turn=is_report_context,
-                            tool_names=[r.name for r in loop_result.tool_calls_made],
+                            tool_names=report_exposing_tool_names(loop_result.tool_calls_made),
                         )
                         if repo_read_failed(loop_result.tool_calls_made):
                             # Every repository read this turn failed. The
@@ -25519,6 +25727,9 @@ class BBSBot(commands.Bot):
                                 enable_search=personality_enable_search,
                                 enable_tools=personality_enable_tools,
                                 model_override=model_override,
+                                # A picture turn gets the same room as on the tool path.
+                                max_tokens=self.llm_client.bounded_output_tokens(
+                                    petscii_budget, model_override),
                             )
 
                         def _effective_model(override):
@@ -26042,7 +26253,11 @@ class BBSBot(commands.Bot):
 
             # Issue 163: PETSCII placeholders become real tiles (the server's
             # own first, else the bot's); invented tiles are dropped.
+            # Ops issue 165: a picture larger than a small inline one, or in
+            # colour, leaves the text here and is posted as an image below.
+            petscii_screens: list = []
             if reply:
+                reply, petscii_screens = petscii.extract_screens(reply)
                 reply = petscii.expand_placeholders(
                     reply,
                     petscii.usable_tiles(getattr(message.guild, "emojis", None) or []),
@@ -26056,12 +26271,16 @@ class BBSBot(commands.Bot):
             if reply and repo_read_notice:
                 reply = f"{reply}\n\n{REPO_READ_FAILED_FOOTER}"
 
+            # History and stored messages keep tiles as {p:xx}: shorter, and
+            # the model keeps writing placeholders (issue 163).
+            stored_reply = petscii.compact_tiles(reply) if reply else reply
+
             # Send response and append to history
             if reply or file_requests:
                 # Truncate reply for history to prevent memory bloat
                 if reply:
                     max_history_len = max(100, int(getattr(self.cfg.llm, 'max_history_chars', 4000)))
-                    history_reply = (reply[:max_history_len-1] + "…") if len(reply) > max_history_len else reply
+                    history_reply = (stored_reply[:max_history_len-1] + "…") if len(stored_reply) > max_history_len else stored_reply
                     s.history.append({"role": "assistant", "content": history_reply})
                     if len(s.history) > SESSION_HISTORY_MAX:
                         s.history = s.history[-SESSION_HISTORY_MAX:]
@@ -26076,7 +26295,7 @@ class BBSBot(commands.Bot):
                             ctx.messages,
                             user_id=self.user.id if self.user else 0,
                             username=bot_name,
-                            content=reply,
+                            content=stored_reply,
                             timestamp=time.monotonic(),
                             buffer_size=getattr(self.cfg.llm, 'group_context_buffer_size', 30),
                             # Marks a bot reply: left out of this user's group
@@ -26120,23 +26339,51 @@ class BBSBot(commands.Bot):
                             timing_info += f", LLM {llm_time:.2f}s_"
                             response_text += timing_info
 
-                        # A tile reply over Discord's limit goes straight to
-                        # the line-end split below rather than through a
-                        # rejected send (issue 163).
-                        if len(response_text) > 2000 and "<:petscii_" in response_text:
-                            raise ValueError("tile reply over 2,000 characters; splitting at line ends")
-
-                        reply_msg = await self._send_chat_response(
-                            message,
-                            response_text,
-                            mention_allowlisted_bot=mention_allowlisted_bot,
-                        )
+                        # A tile reply over Discord's limit is sent in parts,
+                        # split only at line ends, here on the normal path so
+                        # generated files and the footer still go out
+                        # (issue 163, post-merge review).
+                        if len(response_text) > 2000 and petscii.has_tile_token(response_text):
+                            parts = petscii.split_picture(response_text, 2000)
+                            reply_msg = await self._send_chat_response(
+                                message,
+                                parts[0],
+                                mention_allowlisted_bot=mention_allowlisted_bot,
+                            )
+                            # The first part is out: a failed later part
+                            # stops here, so the fallback never sends the
+                            # whole reply again.
+                            for n, part in enumerate(parts[1:], start=2):
+                                try:
+                                    await message.channel.send(part)
+                                except discord.Forbidden as e:
+                                    # Permission lost mid-reply (#120): the rest
+                                    # would only raise 403 again.
+                                    self._note_lost_send_permission(message, s, e)
+                                    break
+                                except Exception:
+                                    log.warning(
+                                        "Tile reply part %d of %d not sent; the rest is dropped",
+                                        n, len(parts), exc_info=True,
+                                    )
+                                    break
+                        else:
+                            reply_msg = await self._send_chat_response(
+                                message,
+                                response_text,
+                                mention_allowlisted_bot=mention_allowlisted_bot,
+                            )
                         if mention_allowlisted_bot:
                             self._consume_allowlisted_bot_conversation_turn(s)
     
                     # Send file attachments if LLM generated any (native tool calling)
                     if file_requests:
                         await self._send_generated_files(message, file_requests)
+                    if petscii_screens:
+                        # Emptied first: the chunk fallback below sends any
+                        # screens still listed, and never a second time.
+                        _screens, petscii_screens = petscii_screens, []
+                        await self._send_petscii_screens(message, _screens, s)
                     if s.session_id is not None:
                         try:
                             await self.storage.incr_llm_bot_reply(s.session_id)
@@ -26150,7 +26397,7 @@ class BBSBot(commands.Bot):
                                 user_id=message.author.id,
                                 scope_id=scope_id,
                                 channel_id=message.channel.id,
-                                reply=reply,
+                                reply=stored_reply,
                                 reply_message_id=reply_msg.id if reply_msg else None,
                                 is_report_context=is_report_context,
                                 conversation_id=conversation_id,
@@ -26210,6 +26457,12 @@ class BBSBot(commands.Bot):
                                 else:
                                     last_msg = await message.channel.send(chunk)
 
+                            # The single send failed before the pictures went
+                            # out: they follow the text here (ops 165).
+                            if petscii_screens:
+                                _screens, petscii_screens = petscii_screens, []
+                                await self._send_petscii_screens(message, _screens, s)
+
                             if s.session_id is not None:
                                 try:
                                     await self.storage.incr_llm_bot_reply(s.session_id)
@@ -26224,7 +26477,7 @@ class BBSBot(commands.Bot):
                                         user_id=message.author.id,
                                         scope_id=scope_id,
                                         channel_id=message.channel.id,
-                                        reply=reply,
+                                        reply=stored_reply,
                                         reply_message_id=last_msg.id if last_msg else None,
                                         is_report_context=is_report_context,
                                         conversation_id=conversation_id,

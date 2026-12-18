@@ -141,6 +141,7 @@ def test_wants_petscii_true(text):
 
 
 @pytest.mark.parametrize("text", ["what's the weather", "it was a draw", "drawers", "",
+                                  "how do I make pixel art in Aseprite?",
                                   "let's draw a conclusion", "draw a card", "drawing the line",
                                   "ascii art of a cat"])
 def test_wants_petscii_false(text):
@@ -151,7 +152,7 @@ def test_prompt_lists_placeholders_not_ids():
     p = P.petscii_prompt()
     assert "{p:a0}" in p and "{p:a9s}" in p
     assert "<:" not in p
-    assert "at most 8 tiles per row" in p
+    assert "6 rows of 8 tiles" in p
     assert "code block" in p
 
 
@@ -300,13 +301,16 @@ async def test_install_partial_failure_reported():
     assert "Created 2 PETSCII emoji." in report and "Failed: `petscii_a1`" in report
 
 
+def _http_error(cls, status, code):
+    return cls(SimpleNamespace(status=status, reason="x"), {"code": code, "message": "x"})
+
+
 @pytest.mark.asyncio
 async def test_install_stops_when_permission_removed_midway():
-    class Forbidden(Exception):
-        pass
+    import discord
 
     def create(name, image, reason):
-        raise Forbidden()
+        raise _http_error(discord.Forbidden, 403, 50013)
 
     g = _guild(create=create)
     report = await P.install_into_guild(g, P.parse_codes("a0-a3").tiles, reason="r", pause=0)
@@ -458,8 +462,11 @@ def test_full_size_picture_fits_one_message():
     assert P.split_picture(with_prefix) == [with_prefix]
 
 
-def test_prompt_states_the_row_limit():
-    assert f"at most {P.MAX_PICTURE_ROWS} rows" in P.petscii_prompt()
+def test_prompt_states_the_small_picture_size_and_the_screen_default():
+    p = P.petscii_prompt()
+    assert f"up to {P.MAX_PICTURE_ROWS} rows of {P.MAX_ROW_TILES} tiles" in p
+    assert "40 tiles wide and 25 rows" in p
+    assert "e light blue" in p and "0 black" in p and "{bg:N}" in p
 
 
 def test_long_text_with_a_small_picture_is_sent_in_full():
@@ -503,3 +510,343 @@ async def test_report_fallback_failure_is_logged(caplog):
     await view.install.callback(it)
     assert "install report could not be delivered" in caplog.text
     assert "Created 1 PETSCII emoji." in caplog.text
+
+
+# ── Post-merge review (PR 68) ─────────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_install_stops_when_the_server_fills_up():
+    import discord
+
+    def create(name, image, reason):
+        raise _http_error(discord.HTTPException, 400, P.MAX_EMOJI_REACHED)
+
+    g = _guild(create=create)
+    report = await P.install_into_guild(g, P.parse_codes("a0-a3").tiles, reason="r", pause=0)
+    assert g.create_custom_emoji.call_count == 1
+    assert "Stopped before: 3 more." in report
+
+
+@pytest.mark.asyncio
+async def test_other_errors_do_not_stop_the_install():
+    import discord
+
+    def create(name, image, reason):
+        raise _http_error(discord.HTTPException, 400, 50035)  # invalid form body
+
+    g = _guild(create=create)
+    await P.install_into_guild(g, P.parse_codes("a0-a2").tiles, reason="r", pause=0)
+    assert g.create_custom_emoji.call_count == 3
+
+
+def test_compact_tiles_round_trips_placeholders():
+    app = {"petscii_a0": _emoji("petscii_a0", 1234567890123456789),
+           "petscii_7es": _emoji("petscii_7es", 2234567890123456789)}
+    text = "A house:\n{p:a0}{p:7es}\n`<:petscii_a0:1>` stays"
+    shown = P.expand_placeholders(text, {}, app)
+    assert "<:petscii_a0:1234567890123456789>" in shown
+    assert P.compact_tiles(shown) == "A house:\n{p:a0}{p:7es}\n`<:petscii_a0:1>` stays"
+    assert P.compact_tiles("no tiles here") == "no tiles here"
+    assert P.compact_tiles("<:PETSCII_A0:5>") == "{p:a0}"
+
+
+def test_has_tile_token_sees_static_and_animated_tiles():
+    assert P.has_tile_token("x <:petscii_a0:1> y")
+    assert P.has_tile_token("<a:petscii_7es:2>")
+    assert not P.has_tile_token("<:other:3> {p:a0}")
+    assert not P.has_tile_token("")
+
+
+# ── Screens: any size, in colour, as one image (ops issue 165) ────────────
+
+def _png_size(data):
+    assert data[:8] == b"\x89PNG\r\n\x1a\n"
+    return struct.unpack(">II", data[16:24])
+
+
+def _png_pixels(data):
+    """Decode the PNG written by ``_png`` (8-bit RGB, filter 0 on every row)."""
+    width, height = _png_size(data)
+    start = data.index(b"IDAT") + 4
+    length = struct.unpack(">I", data[start - 8:start - 4])[0]
+    raw = zlib.decompress(data[start:start + length])
+    stride = 1 + width * 3
+    return [raw[y * stride + 1:(y + 1) * stride] for y in range(height)]
+
+
+def _row(n, colour=""):
+    return ("{p:a0" + colour + "}") * n
+
+
+def test_small_plain_picture_is_not_a_screen():
+    text = "Here:\n" + "\n".join([_row(P.MAX_ROW_TILES)] * P.MAX_PICTURE_ROWS)
+    assert P.extract_screens(text) == (text, [])
+
+
+def test_c64_size_picture_becomes_a_screen_with_a_caption():
+    text = "Look:\n" + "\n".join([_row(40)] * 25) + "\nDone."
+    out, screens = P.extract_screens(text)
+    assert out == "Look:\n🖼️ PETSCII picture, 40x25 (image below)\nDone."
+    (screen,) = screens
+    assert (screen.cols, len(screen.rows)) == (P.SCREEN_COLS, P.SCREEN_ROWS)
+    assert screen.background == P.DEFAULT_BG
+    assert set(c for row in screen.rows for _, c in row) == {P.DEFAULT_FG}
+
+
+@pytest.mark.parametrize("text", [
+    "{p:a9:7}{p:a0}",              # colour on one tile
+    "{bg:0}\n{p:a9}{p:a0}",        # background line
+    _row(P.MAX_ROW_TILES + 1),     # too wide for inline
+])
+def test_colour_or_size_makes_a_small_picture_a_screen(text):
+    out, screens = P.extract_screens(text)
+    assert len(screens) == 1 and "{p:" not in out and "{bg:" not in out
+
+
+def test_any_size_is_taken_whole():
+    out, (screen,) = P.extract_screens("\n".join([_row(160)] * 100))
+    assert screen.size_text == "160x100"
+    assert _png_size(P.screen_png(screen)) == (160 * 8, 100 * 8)
+
+
+def test_screen_in_a_code_block_is_left_alone():
+    text = "```\n" + "\n".join([_row(40)] * 25) + "\n```"
+    assert P.extract_screens(text) == (text, [])
+
+
+def test_bg_line_without_a_picture_stays_as_text():
+    text = "{bg:2}\nno picture here"
+    assert P.extract_screens(text) == (text, [])
+
+
+def test_two_screens_and_the_cap():
+    block = "\n".join([_row(9)] * 2)
+    out, screens = P.extract_screens(f"{block}\nand\n{block}")
+    assert len(screens) == 2 and out.count("PETSCII picture, 9x2") == 2
+    many = "\nx\n".join([block] * (P.MAX_SCREENS_PER_REPLY + 1))
+    out, screens = P.extract_screens(many)
+    assert len(screens) == P.MAX_SCREENS_PER_REPLY and out.count("{p:a0}") == 18
+
+
+def test_screen_png_draws_colours_background_and_padding():
+    # A tile whose top row is fully lit, in white, then a blank tile.
+    lit = next(t for t in P.CATALOGUE.values() if all(set(r) == {"#"} for r in t.bitmap[:1]))
+    text = "{bg:0}\n{p:" + lit.key + ":1}{p:a0}\n{p:a0:2}"
+    _, (screen,) = P.extract_screens(text)
+    data = P.screen_png(screen, 1)
+    assert _png_size(data) == (16, 16)
+    rows = _png_pixels(data)
+    white, black = bytes(P.C64_COLOURS[1][1]), bytes(P.C64_COLOURS[0][1])
+    assert rows[0][:3] == white          # top-left dot of the lit tile, in its colour
+    assert rows[0][8 * 3:9 * 3] == black  # the blank tile shows the background
+    assert rows[8] == black * 16          # short second row is padded with background
+
+
+def test_unknown_tile_is_drawn_as_background():
+    screen = P.Screen(rows=((("ff", 1),),), background=2)
+    assert set(_png_pixels(P.screen_png(screen, 1))) == {bytes(P.C64_COLOURS[2][1]) * 8}
+
+
+def test_screen_scale_and_limits():
+    c64 = P.Screen(rows=tuple(tuple(("a0", 14) for _ in range(40)) for _ in range(25)))
+    assert P.screen_scale(c64) == 4 and _png_size(P.screen_file_bytes(c64)) == (1280, 800)
+    wide = P.Screen(rows=(tuple(("a0", 14) for _ in range(512)),))
+    assert P.screen_scale(wide) == 1
+    too_wide = P.Screen(rows=(tuple(("a0", 14) for _ in range(513)),))
+    assert P.screen_scale(too_wide) == 0
+    with pytest.raises(ValueError):
+        P.screen_file_bytes(too_wide)
+
+
+def test_oversized_file_is_scaled_down(monkeypatch):
+    screen = P.Screen(rows=tuple(tuple(("7f", 14) for _ in range(40)) for _ in range(25)))
+    full = len(P.screen_png(screen, 4))
+    monkeypatch.setattr(P, "MAX_SCREEN_BYTES", full - 1)
+    assert _png_size(P.screen_file_bytes(screen)) == (640, 400)
+    monkeypatch.setattr(P, "MAX_SCREEN_BYTES", 10)
+    with pytest.raises(ValueError):
+        P.screen_file_bytes(screen)
+
+
+def test_inline_expansion_ignores_a_colour_digit():
+    app = {"petscii_a0": _emoji("petscii_a0", _REAL_ID)}
+    assert P.expand_placeholders("{p:a0:7}", {}, app) == f"<:petscii_a0:{_REAL_ID}>"
+
+
+async def test_send_screens_posts_one_png_each_and_a_notice_when_too_large():
+    import discord
+    from app.discord_client import BBSBot
+
+    channel = SimpleNamespace(id=1, send=AsyncMock())
+    message = SimpleNamespace(channel=channel)
+    ok = P.Screen(rows=((("a0", 1),) * 9,))
+    too_big = P.Screen(rows=(tuple(("a0", 14) for _ in range(513)),))
+    await BBSBot._send_petscii_screens(SimpleNamespace(), message, [ok, too_big])
+
+    first, second = channel.send.await_args_list
+    sent = first.kwargs["file"]
+    assert isinstance(sent, discord.File) and sent.filename == "petscii_9x1_1.png"
+    assert sent.fp.read()[:4] == b"\x89PNG"
+    assert "too large" in second.args[0] and "513x1" in second.args[0]
+
+
+async def test_send_screens_stops_quietly_without_permission():
+    import discord
+    from app.discord_client import BBSBot
+
+    forbidden = discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "no")
+    channel = SimpleNamespace(id=1, send=AsyncMock(side_effect=forbidden))
+    screen = P.Screen(rows=((("a0", 1),) * 9,))
+    await BBSBot._send_petscii_screens(SimpleNamespace(), SimpleNamespace(channel=channel), [screen, screen])
+    assert channel.send.await_count == 1
+
+    # With the session, the lost permission is recorded like any other send (#120).
+    noted = []
+    bot = SimpleNamespace(_note_lost_send_permission=lambda m, s, e: noted.append((s, e)))
+    await BBSBot._send_petscii_screens(bot, SimpleNamespace(channel=channel), [screen], "session")
+    assert noted == [("session", forbidden)]
+
+
+# ── Council findings on the screens PR ────────────────────────────────────
+
+@pytest.mark.parametrize("text", [
+    "Use `tile` {p:a9:7}",                       # inline code before a tile
+    "{p:a9:7} `yellow triangle`",                # inline code after a tile
+    "``{p:a9:7}``",                              # double backticks
+    "Tile {p:a9:7} is yellow",                   # words around a tile
+    "```\n" + "{p:a0}" * 9,                      # a fence left unclosed
+    "~~~\n{bg:0}\n{p:a9:7}\n~~~",                # a tilde fence
+    "{bg:2}\nno picture here, but {p:a0} later",  # bg line with no picture after it
+    "{p:a0:16}",                                 # past the 16 colours
+    "see ```x``` here\n```\n" + "{p:a0}" * 9,     # one-line span, then an unclosed fence
+    "{p:a0:g}",                                  # not a hex colour
+])
+def test_extract_leaves_everything_that_is_not_a_whole_line_picture(text):
+    assert P.extract_screens(text) == (text, [])
+
+
+def test_seven_rows_of_one_tile_is_a_screen_and_uppercase_is_read():
+    out, (screen,) = P.extract_screens("\n".join(["{P:A0}"] * (P.MAX_PICTURE_ROWS + 1)))
+    assert screen.size_text == "1x7" and out == P.screen_caption(screen)
+    _, (coloured,) = P.extract_screens("{BG:F}\n{P:A9:E}")
+    assert coloured.background == 15 and coloured.rows == ((("a9", 14),),)
+
+
+def test_small_inline_picture_and_a_screen_in_one_reply():
+    small = "{p:a0}{p:a9}"
+    text = f"small:\n{small}\n\nbig:\n" + "\n".join(["{p:a0}" * 40] * 25)
+    out, screens = P.extract_screens(text)
+    assert len(screens) == 1 and small in out and out.count("PETSCII picture") == 1
+
+
+def test_blank_line_splits_a_picture_in_two():
+    block = "\n".join(["{p:a0}" * 9] * 2)
+    _, screens = P.extract_screens(f"{block}\n\n{block}")
+    assert [s.size_text for s in screens] == ["9x2", "9x2"]
+
+
+def test_empty_screen_and_explicit_scale_past_the_bound_are_refused():
+    empty = P.Screen(rows=((),))
+    assert P.screen_scale(empty) == 0
+    with pytest.raises(ValueError):
+        P.screen_png(empty)
+    wide = P.Screen(rows=(tuple(("a0", 14) for _ in range(512)),))
+    assert _png_size(P.screen_png(wide)) == (4096, 8)
+    with pytest.raises(ValueError):
+        P.screen_png(wide, 2)
+    with pytest.raises(ValueError):
+        P.screen_png(P.Screen(rows=(tuple(("a0", 14) for _ in range(513)),)), 1)
+
+
+def test_prompt_draws_only_on_request():
+    p = P.petscii_prompt()
+    assert "Draw only when the user asks for a picture" in p
+
+
+def test_mentions_picture():
+    screen = P.Screen(rows=((("a0", 14),) * 40,) * 25)
+    assert P.mentions_picture(P.screen_caption(screen))
+    assert P.mentions_picture("here {P:a0}")
+    assert not P.mentions_picture("The Commodore 64 came out in 1982.") and not P.mentions_picture("")
+
+
+async def test_send_screens_continues_after_a_failed_upload_with_a_notice():
+    from app.discord_client import BBSBot
+
+    sent = []
+
+    async def send(*args, **kwargs):
+        sent.append((args, kwargs))
+        if len(sent) == 1:
+            raise RuntimeError("upload failed")
+
+    channel = SimpleNamespace(id=1, send=send)
+    screen = P.Screen(rows=((("a0", 1),) * 9,))
+    await BBSBot._send_petscii_screens(SimpleNamespace(), SimpleNamespace(channel=channel), [screen, screen])
+    assert "file" in sent[0][1]                      # first upload, which failed
+    assert "could not be posted" in sent[1][0][0]    # its notice
+    assert sent[2][1]["file"].filename == "petscii_9x1_2.png"
+
+
+# ── Reviewer findings: decimal colours, cut-off pictures, one-line fences ──
+
+def test_colours_ten_to_fifteen_may_be_written_in_decimal():
+    text = "{bg:11}\n" + "{p:a0:14}{p:a0:e}{p:a0:10}{p:a0:1}"
+    rest, screens = P.extract_screens(text)
+    assert rest == P.screen_caption(screens[0])
+    assert screens[0].background == 11
+    assert [c for _, c in screens[0].rows[0]] == [14, 14, 10, 1]
+    assert P.expand_placeholders("{p:a0:14}x", {}, {}) == "x"
+
+
+@pytest.mark.parametrize("tail", ["{p:a0}{p:a", "{p:a0:1}{p:a0:", "{", "{p:a0}{bg"])
+def test_a_last_row_cut_off_mid_placeholder_is_dropped_with_a_note(tail):
+    rows = "\n".join(["{p:a0}" * 40] * 7)
+    rest, screens = P.extract_screens(f"Here:\n{rows}\n{tail}")
+    assert screens[0].size_text == "40x7"
+    assert rest == f"Here:\n{P.screen_caption(screens[0])}\n{P.CUT_NOTE}"
+
+
+def test_text_after_a_screen_is_kept_unless_it_is_a_cut_row():
+    rows = "\n".join(["{p:a0}" * 40] * 7)
+    for tail in ("Done {like this", "{p:a0} and words", ""):
+        rest, screens = P.extract_screens(f"{rows}\n{tail}")
+        assert rest == f"{P.screen_caption(screens[0])}\n{tail}"
+
+
+def test_a_one_line_code_span_does_not_open_a_fence():
+    rows = "\n".join(["{p:a0}" * 40] * 7)
+    rest, screens = P.extract_screens(f"```{{p:a0}}```\n{rows}")
+    assert len(screens) == 1 and rest.startswith("```{p:a0}```\n" + P.CAPTION_PREFIX)
+
+
+def test_prompt_covers_size_limits_and_the_caption_prefix_is_stable():
+    p = P.petscii_prompt(full_screen_fits=True)
+    assert "largest that does" in p and "80x50 (4,000 tiles) fits in one reply" in p
+    # Without the room for one (a model that writes 8k or 16k tokens, or a
+    # turn with no picture budget) the claim is not made.
+    small = P.petscii_prompt()
+    assert "fits in one reply" not in small and "largest that does, complete" in small
+    # History gating (mentions_picture) reads this prefix from earlier replies.
+    assert P.CAPTION_PREFIX == "🖼️ PETSCII picture, "
+
+
+def test_picture_output_budget_is_bounded():
+    from app.llm_client import LLMClient
+
+    client = LLMClient.__new__(LLMClient)
+    client._max_tokens = 4096
+    client._model_config = SimpleNamespace(max_output_tokens=16000)
+    assert client.bounded_output_tokens(None) is None
+    assert client.bounded_output_tokens(P.PICTURE_OUTPUT_TOKENS) == 16000
+    client._model_config = SimpleNamespace(max_output_tokens=128000)
+    assert client.bounded_output_tokens(P.PICTURE_OUTPUT_TOKENS) == 32000
+    client._max_tokens = 64000
+    assert client.bounded_output_tokens(P.PICTURE_OUTPUT_TOKENS) == 64000
+
+
+def test_prompt_keeps_a_picture_in_the_reply_not_in_a_file():
+    # A live 80x50 request came back as an HTML attachment (v0.31.0).
+    p = P.petscii_prompt()
+    assert "in the reply itself" in p and "never use a file tool" in p
+    assert "Never put a PETSCII picture in a file" in p and "still uses the file tool" in p

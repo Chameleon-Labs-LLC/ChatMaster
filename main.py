@@ -8,7 +8,7 @@ import asyncio, sys, logging, argparse, os, threading
 os.environ.setdefault("LITELLM_MODE", "PRODUCTION")
 
 from app.logging_setup import setup_logging
-from app.config import AppConfig
+from app.config import AppConfig, command_scope_problem
 from app.discord_client import start_discord_bot
 
 
@@ -26,7 +26,8 @@ async def amain(scope_override: str | None = None) -> int:
         cfg.discord.command_scope = scope_override
     setup_logging(cfg.app.log_path)
     # Log basic config context without secrets
-    logging.info("Starting ChatMaster (scope=%s, guild_id=%s)", cfg.discord.command_scope, cfg.discord.guild_id)
+    from app.version import VERSION
+    logging.info("Starting ChatMaster v%s (scope=%s, guild_id=%s)", VERSION, cfg.discord.command_scope, cfg.discord.guild_id)
 
     # Initialize LLM thread pool for multi-LLM support
     try:
@@ -72,6 +73,13 @@ async def amain(scope_override: str | None = None) -> int:
 
     if not cfg.discord.token:
         logging.error("Discord token missing; cannot run bot.")
+        return 1
+
+    # After --scope: `--scope global` is the deliberate way to run with no
+    # guild id (public issue 48).
+    problem = command_scope_problem(cfg.discord.command_scope, cfg.discord.guild_id)
+    if problem:
+        logging.error(problem)
         return 1
 
     # Set asyncio exception handler to log unexpected errors

@@ -236,6 +236,20 @@ class LLMClient:
         user_msgs = [m for m in messages if m.get("role") != "system"]
         return sys_msgs, user_msgs
 
+    def bounded_output_tokens(
+        self, budget: Optional[int], model_override: Optional[str] = None,
+    ) -> Optional[int]:
+        """An output-token cap for a turn that needs more room than usual.
+
+        ``None`` for no budget, so the normal cap applies. Otherwise the
+        budget, never below the normal cap and never above what the model
+        can write.
+        """
+        if budget is None:
+            return None
+        config = get_model_config(resolve_model_name(model_override)) if model_override else self._model_config
+        return min(max(budget, self._max_tokens), config.max_output_tokens)
+
     def build_llm_kwargs(
         self,
         model_override: Optional[str] = None,

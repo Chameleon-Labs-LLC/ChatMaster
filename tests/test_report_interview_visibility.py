@@ -733,33 +733,19 @@ async def test_thread_conversion_is_private(env, contributors):
     assert_no_private_repo(note)
 
 
-async def test_private_target_files_the_stored_draft_not_the_view_copy(env):
-    """#53: an edit saved after the preview was built is in the filed report."""
-    await add_target(env.store, public=False)
-    env.bot.decision_model = FakeModel()
-    view_copy = await make_draft(env.store)
-    await env.store.update_report_draft(view_copy["id"], description="Edited after the preview")
-    result = await env.bot._submit_interview_with_consent(make_interaction(), view_copy)
-
-    assert result.draft_open is False
-    body = env.issue_calls[0][1]["body"]
-    assert "Edited after the preview" in body and DETAILS not in body
-
-
 async def test_private_target_edit_during_the_claim_keeps_the_draft_open(env):
     """#53: the claim is conditional on every target, so an edit that lands
     between the read and the claim leaves the draft open."""
     await add_target(env.store, public=False)
     env.bot.decision_model = FakeModel()
     draft = await make_draft(env.store)
-    real_get_repo = env.store.get_report_repo
+    real_claim = env.store.claim_draft_if_unchanged
 
-    async def get_repo(*args, **kwargs):
+    async def claim(*args, **kwargs):
         await env.store.update_report_draft(draft["id"], description="Landed mid-submit")
-        env.store.get_report_repo = real_get_repo
-        return await real_get_repo(*args, **kwargs)
+        return await real_claim(*args, **kwargs)
 
-    env.store.get_report_repo = get_repo
+    env.store.claim_draft_if_unchanged = claim
     result = await env.bot._submit_interview_with_consent(make_interaction(), draft)
 
     assert result == dc.InterviewSubmitResult(dc.INTERVIEW_DRAFT_CHANGED_NOTE, True)
@@ -924,57 +910,73 @@ async def test_without_images_button_only_when_images_are_listed(env, attachment
     assert "Confirm" in labels and "Cancel" in labels
 
 
-async def test_chat_tool_confirmed_in_a_thread_stays_private(env):
-    """A thread's session is shared, so its draft may carry other members'
-    words: like /report from_thread it is never public (cl-pr-reviewer, #51)."""
+async def test_chat_tool_confirmed_in_a_thread_is_screened(env):
+    """A thread's draft is screened by the decision model and offered to the
+    reporter, who approves the exact public text, instead of being private
+    without screening."""
     await add_target(env.store, public=True)
     model = FakeModel()
     env.bot.decision_model = model
+    interaction = await chat_confirmed(env, in_thread=True, consent="public")
+
+    assert len(model.calls) == 1 and len(consent_messages(interaction)) == 1
+    (url, _), = [p for p in env.session.posts if "/issues" in p[0]]
+    assert url == f"https://api.github.com/repos/{PUBLIC_REPO}/issues"
+    rows = await report_rows(env.store)
+    assert [r[2:] for r in rows] == [("public", "consented")]
+
+
+async def test_chat_tool_in_a_thread_flagged_by_the_model_stays_private(env):
+    await add_target(env.store, public=True)
+    env.bot.decision_model = FakeModel({"personal_data": 0.01, "secret": 0.01, "others_content": 0.5, "security_issue": 0.01})
     interaction = await chat_confirmed(env, in_thread=True)
 
-    assert model.calls == [] and consent_messages(interaction) == []
+    assert consent_messages(interaction) == []
     (url, _), = [p for p in env.session.posts if "/issues" in p[0]]
     assert url == f"https://api.github.com/repos/{PRIVATE_REPO}/issues"
     rows = await report_rows(env.store)
-    assert [r[2:] for r in rows] == [("private", "thread_source")]
+    assert [r[2:] for r in rows] == [("private", "model_flagged")]
 
 
-async def test_chat_tool_confirmed_in_a_group_context_channel_stays_private(env):
-    """Group context feeds other members' recent messages into each turn, so
-    the draft may carry their words: never public (council, #51)."""
+async def test_chat_tool_confirmed_in_a_group_context_channel_is_screened(env):
+    """A channel with group context on does not make a report private by
+    itself: when no other member's messages reached the draft, the model
+    screens it and the reporter is asked."""
     await add_target(env.store, public=True)
     await env.store.set_group_context_channel(GUILD, 100, True)
     model = FakeModel()
     env.bot.decision_model = model
-    interaction = await chat_confirmed(env)
+    interaction = await chat_confirmed(env, consent="public")
 
-    assert model.calls == [] and consent_messages(interaction) == []
+    assert len(model.calls) == 1 and len(consent_messages(interaction)) == 1
+    (url, _), = [p for p in env.session.posts if "/issues" in p[0]]
+    assert url == f"https://api.github.com/repos/{PUBLIC_REPO}/issues"
     rows = await report_rows(env.store)
-    assert [r[2:] for r in rows] == [("private", "thread_source")]
+    assert [r[2:] for r in rows] == [("public", "consented")]
 
 
-async def test_chat_tool_group_context_read_failure_stays_private(env):
-    """An unreadable group-context setting counts as shared: private."""
-    await add_target(env.store, public=True)
-    model = FakeModel()
-    env.bot.decision_model = model
-    env.monkeypatch.setattr(
-        env.store, "is_group_context_channel", AsyncMock(side_effect=RuntimeError("db")),
-    )
-    interaction = await chat_confirmed(env)
-
-    assert model.calls == [] and consent_messages(interaction) == []
-    rows = await report_rows(env.store)
-    assert [r[2:] for r in rows] == [("private", "thread_source")]
-
-
-async def test_chat_tool_global_group_context_stays_private(env):
+async def test_chat_tool_global_group_context_is_screened(env):
     await add_target(env.store, public=True)
     env.bot.decision_model = FakeModel()
     env.bot.cfg.llm.group_context_enabled = True
-    interaction = await chat_confirmed(env)
+    interaction = await chat_confirmed(env, consent="public")
 
-    assert consent_messages(interaction) == []
+    assert len(consent_messages(interaction)) == 1
+    rows = await report_rows(env.store)
+    assert [r[2:] for r in rows] == [("public", "consented")]
+
+
+async def test_chat_tool_in_a_thread_with_shared_context_stays_private(env):
+    """Another member's turn in the thread marks the report shared: private,
+    and the decision model never sees it."""
+    await add_target(env.store, public=True)
+    model = FakeModel()
+    env.bot.decision_model = model
+    interaction = await chat_confirmed(env, in_thread=True, shared_context=True)
+
+    assert model.calls == [] and consent_messages(interaction) == []
+    (url, _), = [p for p in env.session.posts if "/issues" in p[0]]
+    assert url == f"https://api.github.com/repos/{PRIVATE_REPO}/issues"
     rows = await report_rows(env.store)
     assert [r[2:] for r in rows] == [("private", "thread_source")]
 
@@ -1081,9 +1083,9 @@ async def test_resubmit_after_draft_changed_files_the_edited_draft(env):
     assert await report_rows(env.store) == [(1, PUBLIC_URL, "public", "consented")]
 
 
-async def test_private_target_files_the_stored_draft_from_the_button(env):
-    """#53: a target that is not public files the draft as stored at the
-    press, like a public one, not the view's older copy."""
+async def test_private_target_files_the_stored_draft_not_the_view_snapshot(env):
+    """#53: an edit saved after the preview is filed on a target that is not
+    public too, as on a public one."""
     await add_target(env.store, public=False)
     draft = await make_draft(env.store)
     view = await show_preview(env, draft)
@@ -1091,8 +1093,9 @@ async def test_private_target_files_the_stored_draft_from_the_button(env):
     interaction = make_interaction()
     await press_submit(view, interaction)
 
-    body = env.issue_calls[0][1]["body"]
-    assert NEW_DETAILS in body and DETAILS not in body
+    (repo, kwargs), = env.issue_calls
+    assert repo == PRIVATE_REPO
+    assert NEW_DETAILS in kwargs["body"] and DETAILS not in kwargs["body"]
 
 
 async def test_attachment_added_during_the_wait_then_resubmit_is_private(env):
@@ -2060,14 +2063,21 @@ async def test_failed_submit_keeps_the_row_when_the_draft_cannot_be_retried(env)
     await add_target(env.store, public=False)
     draft = await make_draft(env.store)
     view = await show_preview(env, draft)
-    env.monkeypatch.setattr(dc, "_REPORT_FILING_LOCK_TIMEOUT", 0.01)
+    # Long enough to reach the GitHub step on a slow disk (the test failed on
+    # Windows at 0.01 s); the write below also finishes if the timeout fires.
+    env.monkeypatch.setattr(dc, "_REPORT_FILING_LOCK_TIMEOUT", 0.5)
     never = asyncio.Event()
 
     async def stuck(*args, **kwargs):
-        await env.store.create_report_draft(
+        write = asyncio.ensure_future(env.store.create_report_draft(
             guild_id=draft["guild_id"], user_id=draft["user_id"],
             channel_id=draft["channel_id"], project=draft["project"], category="error",
-        )
+        ))
+        try:
+            await asyncio.shield(write)
+        except asyncio.CancelledError:
+            await write
+            raise
         await never.wait()
 
     env.monkeypatch.setattr(report_filing, "create_capped_issue", stuck)
@@ -2095,7 +2105,8 @@ async def test_failed_submit_keeps_the_row_of_a_capped_report(env):
     await add_target(env.store, public=False)
     draft = await make_draft(env.store)
     view = await show_preview(env, draft)
-    env.monkeypatch.setattr(dc, "_REPORT_FILING_LOCK_TIMEOUT", 0.01)
+    # Long enough to reach the GitHub step on a slow disk (see above).
+    env.monkeypatch.setattr(dc, "_REPORT_FILING_LOCK_TIMEOUT", 0.5)
     never = asyncio.Event()
 
     async def capped_then_stuck(*args, outcome=None, **kwargs):

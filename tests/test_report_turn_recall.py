@@ -58,7 +58,7 @@ def test_report_turn_with_another_tool_is_shared(tool):
 
 from types import SimpleNamespace  # noqa: E402
 
-from app.discord_client import note_report_turn_exposure  # noqa: E402
+from app.discord_client import note_report_turn_author, note_report_turn_exposure  # noqa: E402
 
 
 def _session():
@@ -77,6 +77,32 @@ def test_report_turn_exposure_latches(exposure):
     assert s.report_shared_context is True
 
 
+def test_report_turn_from_another_member_latches():
+    """A thread's session is shared: a report turn from anyone but the
+    member who started the report puts their words in the draft."""
+    s = SimpleNamespace(report_shared_context=False, report_starter_id=1)
+    note_report_turn_author(s, 1)
+    assert s.report_shared_context is False
+    note_report_turn_author(s, 2)
+    assert s.report_shared_context is True
+    note_report_turn_author(s, 1)
+    assert s.report_shared_context is True
+
+
+def test_report_turn_with_no_known_starter_latches():
+    s = SimpleNamespace(report_shared_context=False, report_starter_id=None)
+    note_report_turn_author(s, 1)
+    assert s.report_shared_context is True
+
+
+def test_combined_exposures_latch_and_group_context_never_clears():
+    s = _session()
+    note_report_turn_exposure(s, report_turn=True, group_context=True, attachments=True)
+    assert s.report_shared_context is True
+    note_report_turn_exposure(s, report_turn=True, group_context=False)
+    assert s.report_shared_context is True
+
+
 def test_clean_report_turn_does_not_latch():
     s = _session()
     note_report_turn_exposure(s, report_turn=True, tool_names=["create_report", "web_search"])
@@ -85,7 +111,7 @@ def test_clean_report_turn_does_not_latch():
 
 def test_mark_sticks_across_later_clean_turns():
     s = _session()
-    note_report_turn_exposure(s, report_turn=True, group_context=True)
+    note_report_turn_exposure(s, report_turn=True, attachments=True)
     note_report_turn_exposure(s, report_turn=True, tool_names=["create_report"])
     assert s.report_shared_context is True
 
@@ -94,3 +120,42 @@ def test_non_report_turn_leaves_the_mark_alone():
     s = _session()
     note_report_turn_exposure(s, report_turn=False, attachments=True, legacy_path=True)
     assert s.report_shared_context is False
+
+
+# ── A code search of a public repository keeps a report eligible ──────────
+
+from app.discord_client import report_exposing_tool_names  # noqa: E402
+from app.tool_pipeline import ToolCallRecord  # noqa: E402
+
+
+def _call(name, public=False, status="success"):
+    return ToolCallRecord(name=name, arguments={}, result_status=status, duration_ms=1.0, public_repo_read=public)
+
+
+def test_public_repo_reads_do_not_count_against_a_public_report():
+    calls = [_call("search_codebase", public=True), _call("get_file_content", public=True), _call("create_report")]
+    s = SimpleNamespace(report_shared_context=False)
+    note_report_turn_exposure(s, report_turn=True, tool_names=report_exposing_tool_names(calls))
+    assert s.report_shared_context is False
+
+
+@pytest.mark.parametrize("calls", [
+    [_call("search_codebase", public=False)],                       # restricted or failed read
+    [_call("search_codebase", public=True), _call("list_symbols")],  # one restricted read among public ones
+    [_call("search_channel_messages", public=True)],                # the flag means nothing on other tools
+    [_call("read_attachment_content")],
+    [_call("search_codebase", public=True, status="error")],        # a failed read never counts as public
+])
+def test_other_reads_still_keep_a_report_private(calls):
+    s = SimpleNamespace(report_shared_context=False)
+    note_report_turn_exposure(s, report_turn=True, tool_names=report_exposing_tool_names(calls))
+    assert s.report_shared_context is True
+
+
+def test_the_reason_a_report_goes_private_is_logged_once(caplog):
+    s = SimpleNamespace(report_shared_context=False)
+    with caplog.at_level("INFO"):
+        note_report_turn_exposure(s, report_turn=True, tool_names=["create_report", "search_channel_messages"])
+        note_report_turn_exposure(s, report_turn=True, attachments=True)
+    lines = [r.getMessage() for r in caplog.records if "shared context" in r.getMessage()]
+    assert len(lines) == 1 and "tools=search_channel_messages" in lines[0]

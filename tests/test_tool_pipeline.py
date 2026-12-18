@@ -318,6 +318,35 @@ class TestAgentLoop:
         assert result.deferred_actions == []
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("status,metadata,expected", [
+        ("success", {"public_repo_read": True}, True),
+        ("success", {"public_repo_read": False}, False),
+        ("success", None, False),
+        ("error", {"public_repo_read": True}, False),
+    ])
+    async def test_agent_loop_records_a_public_repo_read(self, status, metadata, expected):
+        """The handler's mark reaches the audit record, for a success only."""
+        reg = ToolRegistry()
+
+        @reg.register(name="search_codebase", description="d",
+                      parameters={"type": "object", "properties": {}})
+        async def search(*, ctx: ToolContext) -> ToolResult:
+            return ToolResult(content="x", status=status, metadata=metadata)
+
+        mock_llm = MagicMock()
+        mock_llm.acompletion = AsyncMock(side_effect=[
+            _make_litellm_response(
+                tool_calls=[_make_tool_call("search_codebase", {}, "call_1")],
+                finish_reason="tool_calls",
+            ),
+            _make_litellm_response(content="done"),
+        ])
+        result = await AgentLoop(registry=reg, litellm_client=mock_llm).run(
+            messages=[{"role": "user", "content": "q"}], model="gpt-4"
+        )
+        assert result.tool_calls_made[0].public_repo_read is expected
+
+    @pytest.mark.asyncio
     async def test_agent_loop_single_tool_round(self):
         """LLM calls one tool, gets result, then returns text."""
         reg = _build_registry_with_echo()
