@@ -185,6 +185,15 @@ class ChannelSearchRequest:
         self.search_type = search_type  # "keyword" or "semantic" (prep for Phase 3)
 
 
+def _report_label_choices() -> str:
+    from app.github_issues import label_choices_text
+
+    return label_choices_text()
+
+
+_REPORT_LABEL_CHOICES = _report_label_choices()
+
+
 class ReportCreationRequest:
     """Container for report creation requests that need Discord context (guild_id, user_id)."""
     def __init__(self, project: str, category: str, title: str, details: str,
@@ -194,7 +203,12 @@ class ReportCreationRequest:
         self.category = report_category(category)
         self.title = title[:200]  # Truncate to 200 chars
         self.details = details[:3000]  # Truncate to 3000 chars
-        self.extra_labels = extra_labels  # Optional user-selected labels (e.g., priority)
+        # Optional user-selected labels (e.g., priority). The model supplies
+        # these: keep only labels a user may pick, so a typo or an internal
+        # label ("test", "wontfix") is never created or applied.
+        from app.github_issues import resolve_labels
+
+        self.extra_labels = resolve_labels(extra_labels) or None
 
 
 async def web_search(query: str, max_results: int = 3) -> List[str]:
@@ -2063,7 +2077,11 @@ def get_pipeline_registry() -> ToolRegistry:
                 "extra_labels": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "Optional extra labels to apply (e.g., priority labels).",
+                    "description": (
+                        "Optional labels the user asked for, e.g. a priority. "
+                        + _REPORT_LABEL_CHOICES
+                        + " If the user asks which labels exist, list these."
+                    ),
                 },
             },
             "required": ["project", "category", "title", "details"],

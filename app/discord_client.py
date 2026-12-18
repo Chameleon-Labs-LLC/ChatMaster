@@ -6388,7 +6388,7 @@ class BBSBot(commands.Bot):
         _add_help(
             name="report",
             description="Report an error or suggest a feature.",
-            long="Submit bug reports and suggestions to admins.",
+            long="Submit bug reports and suggestions to admins. To report in chat, mention the bot in at least three sentences: the type and project, a title, then the details. For example: `@ChatMaster suggest for ChatMaster. Dark mode for /help. The help page is too bright at night; add a dark theme toggle at the top of the page.` (also `new bug for …` or `bug in …`). Say where in the app a feature should go. Add a label in words or codes: `label low priority` = `label P3`, `label critical` = `label P0`. `/report labels` lists them all.",
             usages=["/report project", "/report start", "/report user"],
             category="Reports",
         )
