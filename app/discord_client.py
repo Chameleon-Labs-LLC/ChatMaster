@@ -2130,7 +2130,9 @@ class BBSBot(commands.Bot):
             await asyncio.shield(self._finish_suspicious_claim(offense_id, guild.id, "actioned", by_id))
             raise
         status = "open" if outcome is False else "actioned"
-        await self._finish_suspicious_claim(offense_id, guild.id, status, by_id)
+        # Shielded: once Discord has answered, a cancellation must not leave
+        # the offense in 'acting'. The write finishes; the request is not repeated.
+        await asyncio.shield(self._finish_suspicious_claim(offense_id, guild.id, status, by_id))
         return outcome, detail
 
     async def _finish_suspicious_claim(self, offense_id: int, guild_id: int, status: str, by_id: int) -> None:

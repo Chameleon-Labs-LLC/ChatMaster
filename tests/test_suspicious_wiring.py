@@ -558,3 +558,26 @@ async def test_unremovable_unrecorded_alert_logs_its_ids(bot, caplog):
     finally:
         dc.asyncio.sleep = real_sleep
     assert f"channel {ALERT}, message {sent_msgs[0].id}" in caplog.text
+
+
+async def test_cancel_during_finalisation_still_records_the_outcome(bot):
+    import asyncio
+    m = _member()
+    view, oid = await _alerted_offense(bot, m)
+    real = bot.storage.transition_suspicious_offense
+    writing = asyncio.Event()
+
+    async def slow(offense_id, guild_id, from_statuses, to_status, by):
+        if from_statuses == ("acting",):
+            writing.set()
+            await asyncio.sleep(0.2)
+        return await real(offense_id, guild_id, from_statuses, to_status, by)
+    bot.storage.transition_suspicious_offense = slow
+    task = asyncio.create_task(view.kick_btn.callback(_interaction(_guild({10: m}))))
+    await asyncio.wait_for(writing.wait(), 5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await asyncio.sleep(0.5)  # the shielded write finishes on its own
+    assert (await real.__self__.get_suspicious_offense(oid, GUILD))["status"] == "actioned"
+    m.kick.assert_awaited_once()
