@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.28.2] - 2026-12-17
+
+- Add a label to a chat report in words or codes: "label low priority" is the same as "label P3".
+- Chat reports apply only real report labels; anything else is ignored.
+- `/help report` explains how to write a report in chat.
+
 ## [0.28.1] - 2026-12-17
 
 - An AI chat report no longer picks up an unrelated screenshot posted earlier in the chat; say "don't include the screenshot" to leave images out, or press **Confirm without images** on the preview.
