@@ -118,8 +118,8 @@ def build_help_entries() -> tuple[dict, set]:
 
     _add_help(
         name="time",
-        description="Show server time and uptime.",
-        long="Displays current server time and how long the bot has been running.",
+        description="Show server time, uptime and version.",
+        long="Displays current server time, how long the bot has been running, and the ChatMaster version running.",
         usages=["/time"],
         category="General",
         ephemeral=True,
