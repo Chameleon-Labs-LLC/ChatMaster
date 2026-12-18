@@ -171,6 +171,8 @@ def resolve_labels(labels) -> list[str]:
     if isinstance(labels, str):
         labels = [labels]
     elif not isinstance(labels, (list, tuple)):
+        if labels is not None:
+            logger.info("Report labels left out (not a list): %s", type(labels).__name__)
         labels = []
     out: list[str] = []
     dropped: list[str] = []
@@ -182,7 +184,8 @@ def resolve_labels(labels) -> list[str]:
             out.append(label)
     if dropped:
         # So "my label wasn't applied" can be traced.
-        logger.info("Report labels left out (not user-selectable): %s", dropped)
+        logger.info("Report labels left out (not user-selectable): %s%s",
+                    dropped[:10], f" and {len(dropped) - 10} more" if len(dropped) > 10 else "")
     return out
 
 

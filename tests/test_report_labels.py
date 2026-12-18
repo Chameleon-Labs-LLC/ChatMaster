@@ -64,3 +64,9 @@ def test_dropped_labels_are_logged(caplog):
     with caplog.at_level("INFO", logger="app.github_issues"):
         resolve_labels(["bug", "wontfix"])
     assert "wontfix" in caplog.text
+
+
+def test_non_list_labels_are_logged(caplog):
+    with caplog.at_level("INFO", logger="app.github_issues"):
+        resolve_labels({"a": 1})
+    assert "not a list" in caplog.text

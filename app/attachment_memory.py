@@ -80,7 +80,12 @@ class AttachmentRef:
 _IMAGE_NOUN = r"(screenshots?|screen\s*shots?|images?|pictures?|photos?|pics?|attachments?|screencaps?)"
 REPORT_REFERENCE_PATTERNS = [
     r"\b(file|report|submit|attach|include|add|send|post)\s+(this|that|it|these|those|them)\b",
-    r"\b(about|showing|shows)\s+(this|that|it|these|those)\b(?!\s+[a-z])",
+    # "about it", "about this." -- but not "about this feature": a noun
+    # after a demonstrative names something else. A few trailing words
+    # ("about this please") and a line break still end the phrase.
+    r"\b(about|showing|shows)\s+(it|them)\b",
+    r"\b(about|showing|shows)\s+(this|that|these|those)\b"
+    r"(?![ \t]+(?!(?:please|to|for|now|too|again|thanks)\b)[a-z])",
     rf"\b(this|that|these|those|my)\s+{_IMAGE_NOUN}\b",
     rf"\b{_IMAGE_NOUN}\s+(above|earlier|before|i\s+(sent|posted|shared|uploaded|attached))\b",
     rf"\b(see|attached|as\s+shown\s+in)\s+(the\s+)?{_IMAGE_NOUN}\b",
@@ -89,14 +94,24 @@ REPORT_REFERENCE_PATTERNS = [
 # please": an explicit exclusion outweighs any reference. Each pattern
 # needs an exclusion construction, so a bug description such as "no images
 # load" is not one. Straight and curly apostrophes both count.
+# Where a request can begin: the start of the text or of a clause, or a
+# softener ("please", "just", "actually", "ok"). "Remove images" there is a
+# request; "the app crashes when I remove images" is a bug description.
+_CLAUSE_START = r"(?:^|[.!?,;:\n]\s*|\b(?:please|just|actually|ok|okay|and|but|so)\s+)"
 REPORT_EXCLUSION_PATTERNS = [
-    # "don't include", "let's not attach", "I don't want to include", "no
-    # need to add": a negation up to two words before the verb.
-    r"(\bdon['\u2019]?t|\bdo\s+not|\bnever|\bnot|\bno\s+need\s+to)\s+(\w+\s+){0,2}?"
-    r"(include|attach|add|send|use|post|file|upload)\b"
+    # A request not to add images: "don't include", "please don't attach",
+    # "let's not include", "I don't want to include", "no need to add",
+    # "rather not attach". The negation sits right before the verb, so "I
+    # could not upload photos" or "don't forget to include" is not one.
+    r"(?:\b(?:i|we)\s+)?(?:\bdon['\u2019]?t|\bdo\s+not)(?:\s+(?:want|need)\s+to)?\s+"
+    r"(?:include|attach|add|send|keep|file)\b"
+    rf"(\W+\w+){{0,3}}?\W+{_IMAGE_NOUN}\b",
+    r"\b(?:let['\u2019]?s\s+not|no\s+need\s+to|rather\s+not|never)\s+"
+    r"(?:include|attach|add|send|keep|file)\b"
     rf"(\W+\w+){{0,3}}?\W+{_IMAGE_NOUN}\b",
     rf"\bwithout\s+(any\s+|the\s+|my\s+|those\s+|these\s+)?{_IMAGE_NOUN}\b",
-    r"\b(exclude|excluding|leave\s+out|skip|ignore|omit|drop|remove)\s+"
+    rf"\bexcluding\s+(the\s+|any\s+|my\s+|all\s+|those\s+|these\s+)?{_IMAGE_NOUN}\b",
+    _CLAUSE_START + r"(?:exclude|leave\s+out|skip|ignore|omit|drop|remove)\s+"
     rf"(the\s+|any\s+|my\s+|all\s+|those\s+|these\s+)?{_IMAGE_NOUN}\b",
     rf"\bno\s+{_IMAGE_NOUN}\s*(please|attached|included|needed|[.,!;)]|$)",
 ]
@@ -130,10 +145,19 @@ def report_references_attachment(content: str) -> bool:
     return any(re.search(p, text) for p in REPORT_REFERENCE_PATTERNS)
 
 
-# "include the screenshot after all": undoes an earlier exclusion.
+# "include the screenshot after all", "actually, add the images", "please
+# attach the photo": undoes an earlier exclusion. The verb must begin a
+# request, and no negation may come before it, so "I can't attach images"
+# or "it doesn't keep images" (bug descriptions) undo nothing.
 REPORT_INCLUSION_PATTERN = (
-    r"\b(include|attach|add|keep|use)\s+(the\s+|my\s+|that\s+|this\s+|those\s+|these\s+)?"
+    _CLAUSE_START + r"(?:go\s+ahead\s+and\s+)?(include|attach|add|keep|use)\s+"
+    r"(the\s+|my\s+|that\s+|this\s+|those\s+|these\s+|them\s+)?"
     rf"{_IMAGE_NOUN}\b"
+)
+_NEGATION_BEFORE_VERB = (
+    r"\b(?:not|never|cannot|unable\s+to|no\s+need\s+to|"
+    r"(?:can|won|don|doesn|didn|isn|wasn|shouldn|couldn|wouldn)['\u2019]?t)\b"
+    r"(?:\W+\w+){0,3}?\W+(?:include|attach|add|keep|use)\b"
 )
 
 
@@ -142,6 +166,8 @@ def report_includes_attachment(content: str) -> bool:
     screenshot"), with no exclusion in the same message."""
     text = (content or "").lower()
     if not text or report_excludes_attachment(text):
+        return False
+    if re.search(_NEGATION_BEFORE_VERB, text):
         return False
     return bool(re.search(REPORT_INCLUSION_PATTERN, text))
 

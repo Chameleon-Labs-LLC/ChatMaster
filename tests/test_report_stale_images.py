@@ -158,7 +158,12 @@ def test_exclusion_wins_over_every_rule(text):
     s.add_report_attachments([_att(1)], author_id=ME, now=NOW - 60, offered=True)
     s.add_report_attachments([_att(2)], author_id=ME, now=NOW - 10)   # during it
     assert report_excludes_attachment(text)
+    # The handler sets the reporter's flag on such a turn.
+    s.report_excluded.add(ME)
     assert s.report_images(ME, text, now=NOW) == []
+    # The caller's decision (flag plus current message) also wins.
+    s.report_excluded.clear()
+    assert s.report_images(ME, text, now=NOW, excluded=True) == []
 
 
 def test_exclusion_also_leaves_out_the_requests_own_images():
@@ -323,3 +328,61 @@ def test_negated_inclusion_is_an_exclusion(text):
 
     assert report_excludes_attachment(text) is True
     assert report_includes_attachment(text) is False
+
+
+# ------------------------------------------------ CL PR Reviewer / CodeRabbit on #67
+
+
+@pytest.mark.parametrize("text", [
+    "I could not upload photos to my gallery", "the bot did not send the image",
+    "it does not let me add images", "it will not attach the screenshot",
+    "don't forget to include the screenshot", "the app crashes when I remove images",
+    "users who don't upload photos get an error",
+    "suggestion: add an option to skip images in previews",
+])
+def test_bug_descriptions_are_not_exclusions(text):
+    assert report_excludes_attachment(text) is False
+
+
+@pytest.mark.parametrize("text", [
+    "please don't attach the photo", "rather not attach the photo",
+    "just skip the screenshot", "remove the images", "don't keep the screenshot",
+])
+def test_request_forms_are_exclusions(text):
+    assert report_excludes_attachment(text) is True
+
+
+@pytest.mark.parametrize("text, included", [
+    ("actually, include the screenshot after all", True),
+    ("please attach the photo", True), ("go ahead and include the images", True),
+    ("keep the screenshot", True),
+    ("I can't attach images in DMs", False), ("the app won't let me add photos", False),
+    ("it doesn't keep images after restart", False), ("unable to use my pictures", False),
+    ("don't keep the screenshot", False), ("the bot should add images to replies", False),
+])
+def test_inclusion_needs_a_request_without_negation(text, included):
+    from app.attachment_memory import report_includes_attachment
+
+    assert report_includes_attachment(text) is included
+
+
+@pytest.mark.parametrize("text, refers", [
+    ("file a bug about it please", True), ("about this please", True),
+    ("report a bug about this feature", False),
+])
+def test_about_phrases(text, refers):
+    assert report_references_attachment(text) is refers
+
+
+def test_report_images_never_rescans_history_for_an_exclusion():
+    s = _session(in_report=True, report_started_at=NOW - 30)
+    s.add_report_attachments([_att(1)], author_id=ME, now=NOW - 10)
+    assert _ids(s.report_images(ME, "don't include the screenshot. ok file it", now=NOW)) == [1]
+
+
+def test_both_quick_call_sites_pass_the_quick_flag():
+    import inspect
+
+    source = inspect.getsource(dc)
+    assert source.count("_report_image_args(s, message, content, quick=is_quick_report)") == 2
+    assert source.count("skip_confirmation=is_quick_report") == 2

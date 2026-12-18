@@ -660,12 +660,13 @@ def _report_image_args(s: "_Session", message, content: str, *, quick: bool = Fa
     reporter's own words in this report), and whether the request's own
     images count.
 
+    An exclusion (the reporter's flag, set and cleared turn by turn, or the
+    current message) empties the staged images; the request's own images
+    are left out only when the request itself excludes them.
+
     A quick report (quick=True) has no preview, so it takes only images
     posted since the report began, offered ones and its own, never the
-    whole window on a reference. The request's own images are left out only
-    when the request itself says so: an exclusion said earlier, or a bug
-    text that reads like one, does not drop a screenshot attached to the
-    filing message."""
+    whole window on a reference."""
     from app.attachment_memory import report_excludes_attachment
 
     text = report_user_text(
@@ -918,10 +919,13 @@ class _Session:
         screenshot above"), every one staged in the window. An earlier,
         unrelated screenshot is left off. Outside report mode the report
         begins now; the request's own images come with the message."""
-        from app.attachment_memory import report_excludes_attachment, report_references_attachment
+        from app.attachment_memory import report_references_attachment
 
+        # Exclusions are decided in order by the caller (the reporter's flag
+        # plus the current message); here only the flag counts, never an
+        # exclusion still sitting in earlier report text.
         if excluded is None:
-            excluded = author_id in self.report_excluded or report_excludes_attachment(report_text)
+            excluded = author_id in self.report_excluded
         if excluded:
             # "don't include the screenshot": none, whatever else applies.
             return []
