@@ -14813,6 +14813,19 @@ class BBSBot(commands.Bot):
                                 for r in rows
                             ]
 
+                    # Model usage attributed to them (token counts, no content)
+                    async with db.execute(
+                        "SELECT created_at, scope_id, feature, model, total_tokens, cost_usd "
+                        "FROM llm_usage WHERE user_id = ? ORDER BY created_at DESC LIMIT 1000",
+                        (str(user_id),)
+                    ) as cur:
+                        rows = await cur.fetchall()
+                        data_export['data']['model_usage'] = [
+                            {'timestamp': r[0], 'server_id': r[1], 'feature': r[2], 'model': r[3],
+                             'tokens': r[4], 'estimated_cost_usd': r[5]}
+                            for r in rows
+                        ]
+
                 # Create JSON file
                 import json
                 json_data = json.dumps(data_export, indent=2)
@@ -14827,7 +14840,8 @@ class BBSBot(commands.Bot):
                     "Here's your personal data in JSON format. This includes:\n"
                     "• Profile information\n"
                     "• Recent messages (last 500)\n"
-                    "• Active keys/capabilities\n\n"
+                    "• Active keys/capabilities\n"
+                    "• Model usage tied to you (last 1000 calls, no content)\n\n"
                     "⚠️ This file contains personal information. Keep it secure!",
                     file=discord.File(file_data, filename=f"chatmaster_data_{user_id}.json"),
                     ephemeral=True
