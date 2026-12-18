@@ -822,7 +822,7 @@ def test_a_one_line_code_span_does_not_open_a_fence():
 
 def test_prompt_covers_size_limits_and_the_caption_prefix_is_stable():
     p = P.petscii_prompt()
-    assert "largest that does" in p
+    assert "largest that does" in p and "80x50 (4,000 tiles) fits in one reply" in p
     # History gating (mentions_picture) reads this prefix from earlier replies.
     assert P.CAPTION_PREFIX == "🖼️ PETSCII picture, "
 

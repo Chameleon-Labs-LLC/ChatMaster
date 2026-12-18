@@ -150,3 +150,12 @@ def test_other_reads_still_keep_a_report_private(calls):
     s = SimpleNamespace(report_shared_context=False)
     note_report_turn_exposure(s, report_turn=True, tool_names=report_exposing_tool_names(calls))
     assert s.report_shared_context is True
+
+
+def test_the_reason_a_report_goes_private_is_logged_once(caplog):
+    s = SimpleNamespace(report_shared_context=False)
+    with caplog.at_level("INFO"):
+        note_report_turn_exposure(s, report_turn=True, tool_names=["create_report", "search_channel_messages"])
+        note_report_turn_exposure(s, report_turn=True, attachments=True)
+    lines = [r.getMessage() for r in caplog.records if "shared context" in r.getMessage()]
+    assert len(lines) == 1 and "tools=search_channel_messages" in lines[0]

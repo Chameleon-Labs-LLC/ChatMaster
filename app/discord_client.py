@@ -237,8 +237,15 @@ def note_report_turn_exposure(
     report starts, and that report is never filed publicly (#44)."""
     if not report_turn:
         return
-    if (attachments or group_context or legacy_path
-            or report_turn_shares_context(tool_names, report_turn=True)):
+    exposing = [n for n in tool_names if n not in REPORT_PUBLIC_SAFE_TOOLS]
+    if attachments or group_context or legacy_path or exposing:
+        if not getattr(session, "report_shared_context", False):
+            # Names only: says why a report will be filed privately.
+            log.info(
+                "Report turn took in shared context (attachments=%s, group_context=%s, "
+                "legacy_path=%s, tools=%s): the report stays private",
+                attachments, group_context, legacy_path, ",".join(exposing) or "none",
+            )
         session.report_shared_context = True
 
 
