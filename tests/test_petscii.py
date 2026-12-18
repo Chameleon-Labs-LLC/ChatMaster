@@ -248,3 +248,137 @@ def test_plan_install_skips_installed_and_full_server():
     full = P.plan_install(spec, set(), emoji_limit=50, static_in_use=50)
     assert full.create == [] and len(full.over_limit) == 2
     assert "Nothing to create." in P.preview_text(full)
+
+
+# ── Installing into a server ──────────────────────────────────────────────
+
+def _guild(*, can_create=True, emojis=(), limit=50, create=None):
+    perms = SimpleNamespace(create_expressions=can_create, manage_expressions=False)
+    return SimpleNamespace(
+        id=1, emojis=list(emojis), emoji_limit=limit,
+        me=SimpleNamespace(guild_permissions=perms),
+        create_custom_emoji=AsyncMock(side_effect=create),
+    )
+
+
+@pytest.mark.asyncio
+async def test_install_needs_permission():
+    g = _guild(can_create=False)
+    report = await P.install_into_guild(g, P.parse_codes("a0 a1").tiles, reason="r", pause=0)
+    assert report == P.PERMISSION_HELP
+    g.create_custom_emoji.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_install_creates_with_reason_and_rechecks_slots():
+    # 49 of 50 slots used now (the preview may have said more were free)
+    used = [_emoji(f"e{i}", i) for i in range(49)]
+    g = _guild(emojis=used + [_emoji("petscii_a0", 99)])
+    g.emojis = used[:48] + [_emoji("petscii_a0", 99)]  # 49 static in use
+    report = await P.install_into_guild(g, P.parse_codes("a0-a3").tiles, reason="PETSCII tiles requested by Pat", pause=0)
+    names = [c.kwargs["name"] for c in g.create_custom_emoji.call_args_list]
+    assert names == ["petscii_a1"]
+    assert all(c.kwargs["reason"] == "PETSCII tiles requested by Pat" for c in g.create_custom_emoji.call_args_list)
+    assert "Created 1 PETSCII emoji." in report
+    assert "Already installed: 1." in report
+    assert "no free slots" in report
+
+
+@pytest.mark.asyncio
+async def test_install_partial_failure_reported():
+    def create(name, image, reason):
+        if name == "petscii_a1":
+            raise RuntimeError("boom")
+        return _emoji(name, 7)
+
+    g = _guild(create=create)
+    report = await P.install_into_guild(g, P.parse_codes("a0-a2").tiles, reason="r", pause=0)
+    assert g.create_custom_emoji.call_count == 3
+    assert "Created 2 PETSCII emoji." in report and "Failed: `petscii_a1`" in report
+
+
+@pytest.mark.asyncio
+async def test_install_stops_when_permission_removed_midway():
+    class Forbidden(Exception):
+        pass
+
+    def create(name, image, reason):
+        raise Forbidden()
+
+    g = _guild(create=create)
+    report = await P.install_into_guild(g, P.parse_codes("a0-a3").tiles, reason="r", pause=0)
+    assert g.create_custom_emoji.call_count == 1
+    assert "Stopped before: 3 more." in report
+
+
+def test_never_touches_other_emoji():
+    # The module has no code path that edits or deletes an emoji.
+    import inspect
+    src = inspect.getsource(P)
+    assert ".delete(" not in src and ".edit(" not in src
+
+
+def test_list_text():
+    g = _guild(emojis=[_emoji("petscii_a1", 1), _emoji("petscii_a0", 2), _emoji("party", 3)])
+    text = P.list_text(g, 68)
+    assert "This server has 2 of 68 PETSCII tiles" in text
+    assert text.index("petscii_a0") < text.index("petscii_a1")
+    assert "my own set of 68 tiles" in text
+    assert "not loaded" in P.list_text(_guild(), 0)
+
+
+# ── The preview's buttons ─────────────────────────────────────────────────
+
+def _interaction(user_id, guild=None):
+    return SimpleNamespace(
+        user=SimpleNamespace(id=user_id, display_name="Pat"),
+        guild=guild,
+        channel=SimpleNamespace(send=AsyncMock()),
+        response=SimpleNamespace(send_message=AsyncMock(), edit_message=AsyncMock()),
+        edit_original_response=AsyncMock(),
+    )
+
+
+@pytest.mark.asyncio
+async def test_install_view_only_requester():
+    view = P.InstallView(5, P.parse_codes("a0").tiles)
+    other = _interaction(6, _guild())
+    await view.install.callback(other)
+    other.response.send_message.assert_awaited_once()
+    assert other.guild.create_custom_emoji.call_count == 0
+    await view.cancel.callback(other)
+    assert other.response.edit_message.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_install_view_installs_and_reports():
+    g = _guild(create=lambda name, image, reason: _emoji(name, 1))
+    view = P.InstallView(5, P.parse_codes("a0 a1").tiles)
+    view.pause = 0
+    it = _interaction(5, g)
+    await view.install.callback(it)
+    assert g.create_custom_emoji.call_count == 2
+    assert "requested by Pat" in g.create_custom_emoji.call_args.kwargs["reason"]
+    report = it.edit_original_response.call_args.kwargs["content"]
+    assert "Created 2 PETSCII emoji." in report
+
+
+@pytest.mark.asyncio
+async def test_install_view_falls_back_to_channel_after_token_expiry():
+    g = _guild(create=lambda name, image, reason: _emoji(name, 1))
+    view = P.InstallView(5, P.parse_codes("a0").tiles)
+    view.pause = 0
+    it = _interaction(5, g)
+    it.edit_original_response = AsyncMock(side_effect=RuntimeError("Unknown Webhook"))
+    await view.install.callback(it)
+    it.channel.send.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_cancel_creates_nothing():
+    g = _guild()
+    view = P.InstallView(5, P.parse_codes("a0").tiles)
+    it = _interaction(5, g)
+    await view.cancel.callback(it)
+    g.create_custom_emoji.assert_not_called()
+    assert "Nothing was created" in it.response.edit_message.call_args.kwargs["content"]

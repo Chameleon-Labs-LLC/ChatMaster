@@ -34,7 +34,7 @@ That's how 178 total commands (per `app/command_validator.py`'s
 | `channel` | 8 | | `key` | 4 |
 | `report_admin` | 8 | | `semantic` | 3 |
 | `personality` | 7 | | `memory` | 3 |
-| `bbs_admin` | 7 | | `antispam` | 3 |
+| `bbs_admin` | 9 | | `antispam` | 3 |
 | `repo` | 6 | | `data_admin` | 2 |
 
 (Group variable names in code are `<name>_group` and match the slash-command

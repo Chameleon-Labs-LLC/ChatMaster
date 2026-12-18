@@ -37,6 +37,7 @@ def _heal_clock() -> float:
 
 
 from app.storage import Storage
+from app import petscii
 from app.config import AppConfig
 from app.llm_client import LLMClient, LLMBlockedError
 import litellm.exceptions
@@ -1270,6 +1271,9 @@ class BBSBot(commands.Bot):
         self._start_time: datetime | None = None
         # One-shot background re-check of unverified repo visibility (#128)
         self._repo_visibility_heal_task: asyncio.Task | None = None
+        # Issue 163: the bot's own PETSCII tiles (application emoji), by name.
+        self._petscii_app_tiles: dict[str, object] = {}
+        self._petscii_sync_task: asyncio.Task | None = None
         # Set by close() before the heal is stopped: a /repo index wake that
         # arrives during shutdown starts no new heal (#132 review).
         self._repo_visibility_heal_closed = False
@@ -10330,6 +10334,62 @@ class BBSBot(commands.Bot):
                     ephemeral=True
                 )
 
+        # ── PETSCII tiles (issue 163) ─────────────────────────────────────
+        def _may_manage_petscii(interaction: discord.Interaction) -> bool:
+            perms = getattr(interaction.user, "guild_permissions", None)
+            return bool(
+                (perms and (perms.administrator or getattr(perms, "manage_expressions", False)))
+                or self._is_admin_user_real(interaction.user)
+            )
+
+        @bbs_admin_group.command(name="petscii_install",
+                                 description="Preview, then add PETSCII tile emoji to this server (admin only)")
+        @app_commands.describe(
+            codes="Hex codes or ranges: a0, 0xA0, $A0, a0-af, a9s, or all",
+            mode="Character set for codes without a trailing s (default: unshifted)",
+        )
+        @app_commands.choices(mode=[
+            app_commands.Choice(name="unshifted (upper case/graphics)", value="unshifted"),
+            app_commands.Choice(name="shifted (lower case)", value="shifted"),
+            app_commands.Choice(name="both", value="both"),
+        ])
+        async def petscii_install(interaction: discord.Interaction, codes: str,
+                                  mode: app_commands.Choice[str] | None = None):
+            if interaction.guild is None:
+                await interaction.response.send_message("Run this in a server.", ephemeral=True)
+                return
+            if not _may_manage_petscii(interaction):
+                await interaction.response.send_message(
+                    "Admins only (Administrator or Manage Expressions).", ephemeral=True)
+                return
+            spec = petscii.parse_codes(codes[:500], mode.value if mode else "unshifted")
+            plan = petscii.guild_plan(interaction.guild, spec)
+            text = petscii.preview_text(plan)
+            if not petscii.can_create_emoji(interaction.guild):
+                text += "\n\n" + petscii.PERMISSION_HELP
+            if not plan.create:
+                await interaction.response.send_message(_sanitize(text)[:2000], ephemeral=True)
+                return
+            view = petscii.InstallView(interaction.user.id, plan.create)
+            sheet = discord.File(io.BytesIO(petscii.contact_sheet_png(plan.create)),
+                                 filename="petscii_preview.png")
+            await interaction.response.send_message(
+                _sanitize(text)[:2000], file=sheet, view=view, ephemeral=True)
+
+        @bbs_admin_group.command(name="petscii_list",
+                                 description="List the PETSCII tile emoji this server has (admin only)")
+        async def petscii_list(interaction: discord.Interaction):
+            if interaction.guild is None:
+                await interaction.response.send_message("Run this in a server.", ephemeral=True)
+                return
+            if not _may_manage_petscii(interaction):
+                await interaction.response.send_message(
+                    "Admins only (Administrator or Manage Expressions).", ephemeral=True)
+                return
+            await interaction.response.send_message(
+                _sanitize(petscii.list_text(interaction.guild, len(self._petscii_app_tiles)))[:2000],
+                ephemeral=True)
+
         # Add consolidated help entry for /bbs group with all subcommands
         _add_help(
             name="bbs",
@@ -10381,7 +10441,9 @@ class BBSBot(commands.Bot):
                 "• `/bbs_admin contest_end <contest>` - End a contest and announce winners\n"
                 "• `/bbs_admin recurring_create <title> <desc> <frequency>` - Create an auto-recurring contest\n"
                 "• `/bbs_admin recurring_list` - List active recurring contests\n"
-                "• `/bbs_admin recurring_delete <id>` - Delete a recurring contest\n\n"
+                "• `/bbs_admin recurring_delete <id>` - Delete a recurring contest\n"
+                "• `/bbs_admin petscii_install <codes> [mode]` - Preview, then add PETSCII tile emoji (admin only)\n"
+                "• `/bbs_admin petscii_list` - List this server's PETSCII tile emoji (admin only)\n\n"
                 "**Contest Goal Types:**\n"
                 "• **Traditional** - Most commands wins (default)\n"
                 "• **First to ALL** 🎯 - First to use all user-level commands (auto-wins!)\n"
@@ -10575,6 +10637,28 @@ class BBSBot(commands.Bot):
             usages=["/bbs_admin recurring_delete recurring_id:1"],
             category="BBS",
             requires_manage_roles=True,
+            ephemeral=True,
+        )
+
+        _add_help(
+            name="bbs_admin petscii_install",
+            description="[Admin] Preview, then add PETSCII tile emoji to this server.",
+            long=(
+                "Add Commodore 64 PETSCII graphic tiles to this server as custom emoji, so members can use them too. Nothing is created until you press Install: first you see the tiles, their emoji names, what is skipped and how many of the server's emoji slots it uses.\n\n**codes:** hex codes or ranges, separated by spaces or commas: `a0`, `0xA0`, `$A0`, `a0-af`, `0xa0-0xaf`. Add `s` for the lower case set (`a9s`), or use `all`.\n**mode:** which character set codes without `s` use: unshifted (default), shifted, or both.\n\nThe full set is 68 tiles; a server without boosts has 50 emoji slots, so pick the ones you need. If there aren't enough free slots, only the first tiles that fit are created. Duplicate codes (`c0-df`, `e0-ff`) count as the tile they repeat. Needs the Create Expressions permission for the bot. Admins only (Administrator or Manage Expressions). ChatMaster always has its own copy of every tile for drawing."
+            ),
+            usages=["/bbs_admin petscii_install codes:a0-af", "/bbs_admin petscii_install codes:0x7b 0x7d a9s", "/bbs_admin petscii_install codes:all mode:both"],
+            category="Administration",
+            requires_administrator=True,
+            ephemeral=True,
+        )
+
+        _add_help(
+            name="bbs_admin petscii_list",
+            description="[Admin] List the PETSCII tile emoji this server has.",
+            long="Shows which PETSCII tiles are installed here as emoji, in code order. ChatMaster also has its own set it draws with in every server.",
+            usages=["/bbs_admin petscii_list"],
+            category="Administration",
+            requires_administrator=True,
             ephemeral=True,
         )
 
@@ -19540,6 +19624,9 @@ class BBSBot(commands.Bot):
 
         await self._register_pending_spam_views()
 
+    async def _sync_petscii_tiles(self) -> None:
+        self._petscii_app_tiles = await petscii.sync_app_emoji(self)
+
     async def on_ready(self):
         log.info("Bot connected as %s", self.user)
         # Track bot start time for uptime calculations
@@ -19570,6 +19657,12 @@ class BBSBot(commands.Bot):
                             "feedback will queue locally and deliver once the secret is configured")
         # Issue #128: re-check repos whose GitHub visibility was never verified
         # (once per process, in the background; never blocks startup)
+        # Issue 163: upload any missing PETSCII tile as an application emoji
+        # (once per process, in the background; never blocks startup).
+        if self._petscii_sync_task is None:
+            self._petscii_sync_task = asyncio.create_task(
+                self._sync_petscii_tiles(), name="petscii-sync"
+            )
         if self._repo_visibility_heal_task is None:
             self._repo_visibility_heal_task = asyncio.create_task(
                 self._heal_repo_visibility(), name="repo-visibility-heal"
@@ -24564,6 +24657,10 @@ class BBSBot(commands.Bot):
                     bbs_hint = self._bbs_hint(content)
                     if bbs_hint:
                         extras.append(bbs_hint)
+
+                    # Issue 163: PETSCII tiles, only when the message asks for them
+                    if petscii.wants_petscii(content):
+                        extras.append(petscii.petscii_prompt())
     
                     # Inject group conversation context (shared channel buffer)
                     # Holds only other people's messages: this user's own turns are
@@ -25845,6 +25942,15 @@ class BBSBot(commands.Bot):
             # a fixed notice, whatever the model wrote. It caveats text only:
             # a turn that ends in silence, a reaction or a report preview has
             # no text to caveat, so it gets no notice.
+            # Issue 163: PETSCII placeholders become real tiles (the server's
+            # own first, else the bot's); invented tiles are dropped.
+            if reply:
+                reply = petscii.expand_placeholders(
+                    reply,
+                    petscii.installed_tiles(getattr(message.guild, "emojis", None) or []),
+                    self._petscii_app_tiles,
+                )
+
             if reply and repo_read_notice:
                 reply = f"{reply}\n\n{REPO_READ_FAILED_FOOTER}"
 
@@ -25975,7 +26081,9 @@ class BBSBot(commands.Bot):
                 except Exception:
                     # Fallback: split long messages if necessary
                     try:
-                            chunks = _chunk(reply, 1900)
+                            # Tile pictures split only at line ends (issue 163)
+                            chunks = (petscii.split_picture(reply, 1900)
+                                      if "<:petscii_" in reply else _chunk(reply, 1900))
                             last_msg = None
                             mention_allowlisted_bot = bool(getattr(message.author, "bot", False) and s and s.bot_loop_enabled)
                             for i, chunk in enumerate(chunks):

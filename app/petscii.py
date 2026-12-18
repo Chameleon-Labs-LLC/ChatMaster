@@ -529,3 +529,144 @@ def preview_text(plan: InstallPlan) -> str:
     else:
         lines.append("Press **Install** to create them, or **Cancel**.")
     return "\n".join(lines)
+
+
+def can_create_emoji(guild) -> bool:
+    """Whether the bot may create emoji in this server."""
+    perms = getattr(getattr(guild, "me", None), "guild_permissions", None)
+    return bool(perms and (getattr(perms, "create_expressions", False)
+                           or getattr(perms, "manage_expressions", False)))
+
+
+PERMISSION_HELP = (
+    "I need the **Create Expressions** permission in this server to add emoji. "
+    "Grant it to my role in Server Settings → Roles, then run the command again."
+)
+
+
+def guild_plan(guild, spec: SpecResult) -> InstallPlan:
+    """Plan an install against the server as it is right now."""
+    emojis = list(getattr(guild, "emojis", None) or [])
+    static_in_use = sum(1 for e in emojis if not getattr(e, "animated", False))
+    installed = set(installed_tiles(emojis))
+    return plan_install(spec, installed, int(getattr(guild, "emoji_limit", 50) or 50), static_in_use)
+
+
+async def install_into_guild(guild, tiles: list[Tile], *, reason: str,
+                             pause: float = UPLOAD_PAUSE_SECONDS) -> str:
+    """Create the tiles the server still lacks and has room for; report it.
+
+    Re-checks permission and free slots first, because both can change
+    between the preview and the button press. Never edits or deletes any
+    existing emoji.
+    """
+    if not can_create_emoji(guild):
+        return PERMISSION_HELP
+    plan = guild_plan(guild, SpecResult(tiles=list(tiles)))
+    created: list[str] = []
+    failed: list[str] = []
+    for i, tile in enumerate(plan.create):
+        if i and pause:
+            await asyncio.sleep(pause)
+        try:
+            await guild.create_custom_emoji(name=tile.name, image=tile_png(tile), reason=reason)
+        except Exception as exc:
+            failed.append(tile.name)
+            log.error("PETSCII: could not create %s in guild %s: %s",
+                      tile.name, getattr(guild, "id", "?"), type(exc).__name__)
+            if "Forbidden" in type(exc).__name__:
+                break  # permission removed mid-install: the rest would fail too
+            continue
+        created.append(tile.name)
+    lines = [f"Created {len(created)} PETSCII emoji."]
+    if created:
+        lines.append(_names([CATALOGUE[n] for n in created]))
+    already = [tok for tok, why in plan.skipped if why == "already installed"]
+    if already:
+        lines.append(f"Already installed: {len(already)}.")
+    if plan.over_limit:
+        lines.append(f"Not created, no free slots: {_names(plan.over_limit)}")
+    if failed:
+        lines.append(f"Failed: {', '.join(f'`{n}`' for n in failed)}. Run the command again to retry.")
+    not_tried = [t.name for t in plan.create if t.name not in created and t.name not in failed]
+    if not_tried:
+        lines.append(f"Stopped before: {len(not_tried)} more.")
+    return "\n".join(lines)
+
+
+def list_text(guild, app_tile_count: int) -> str:
+    """What ``/bbs_admin petscii_list`` shows."""
+    have = installed_tiles(getattr(guild, "emojis", None) or [])
+    tiles = sorted((CATALOGUE[n] for n in have), key=lambda t: (t.code, t.shifted))
+    lines = [f"This server has {len(tiles)} of {len(CATALOGUE)} PETSCII tiles as emoji."]
+    if tiles:
+        lines.append(_names(tiles, cap=70))
+    else:
+        lines.append("Add some with `/bbs_admin petscii_install`.")
+    if app_tile_count:
+        lines.append(f"I also have my own set of {app_tile_count} tiles, which I use for drawing "
+                     "in any server; members can only use the ones installed here.")
+    else:
+        lines.append("My own tile set is not loaded right now, so I draw only with the tiles installed here.")
+    return "\n".join(lines)
+
+
+try:  # The view needs discord.py; the pure helpers above do not.
+    import discord
+except ImportError:  # pragma: no cover
+    discord = None
+
+if discord is not None:
+
+    class InstallView(discord.ui.View):
+        """Install / Cancel under a preview; only the requester can press."""
+
+        def __init__(self, requester_id: int, tiles: list[Tile], *, timeout: float = 300):
+            super().__init__(timeout=timeout)
+            self.requester_id = requester_id
+            self.tiles = list(tiles)
+            self.pause = UPLOAD_PAUSE_SECONDS
+
+        async def _refuse_others(self, interaction) -> bool:
+            if interaction.user.id == self.requester_id:
+                return False
+            await interaction.response.send_message(
+                "Only the admin who asked for this preview can use these buttons.", ephemeral=True
+            )
+            return True
+
+        def _disable(self) -> None:
+            for child in self.children:
+                child.disabled = True
+
+        @discord.ui.button(label="Install", style=discord.ButtonStyle.success)
+        async def install(self, interaction, button):
+            if await self._refuse_others(interaction):
+                return
+            self._disable()
+            self.stop()
+            await interaction.response.edit_message(
+                content=f"Installing {len(self.tiles)} PETSCII emoji…", view=self
+            )
+            name = getattr(interaction.user, "display_name", None) or getattr(interaction.user, "name", "an admin")
+            report = await install_into_guild(
+                interaction.guild, self.tiles,
+                reason=f"PETSCII tiles requested by {name}"[:512], pause=self.pause,
+            )
+            try:
+                await interaction.edit_original_response(content=report, view=None, attachments=[])
+            except Exception:
+                # The interaction token lasts 15 minutes; a long install
+                # reports in the channel instead.
+                channel = getattr(interaction, "channel", None)
+                if channel is not None:
+                    await channel.send(report[:2000])
+
+        @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
+        async def cancel(self, interaction, button):
+            if await self._refuse_others(interaction):
+                return
+            self._disable()
+            self.stop()
+            await interaction.response.edit_message(content="Cancelled. Nothing was created.",
+                                                    view=None, attachments=[])
