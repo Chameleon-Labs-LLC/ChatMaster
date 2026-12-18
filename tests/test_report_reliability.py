@@ -529,11 +529,19 @@ async def test_refused_edit_reply_says_what_part_of_the_message_was_saved():
 # ------------------------------- #35: an edit that arrives during a Submit
 def _bot_with_draft_status(status):
     bot = object.__new__(BBSBot)
-    state = {"status": status}
+    state = {"status": status, "title": "T"}
     bot.storage = SimpleNamespace(
-        get_report_draft=AsyncMock(side_effect=lambda _id: {"id": 5, "status": state["status"]}),
+        get_report_draft=AsyncMock(
+            side_effect=lambda _id: {"id": 5, "status": state["status"], "title": state["title"]},
+        ),
     )
     return bot, state
+
+
+async def _settle():
+    import asyncio
+    for _ in range(10):
+        await asyncio.sleep(0)
 
 
 @pytest.mark.asyncio
@@ -561,10 +569,12 @@ async def test_edit_refused_during_submit_stays_refused_when_the_report_was_file
     done = asyncio.Event()
     bot._interview_submit_events()[5] = done
     write = AsyncMock(return_value=False)
+    task = asyncio.create_task(bot._draft_write_after_submit(5, write))
+    await _settle()
+    state["status"] = "submitted"  # the Submit filed it
     done.set()
-    state["status"] = "submitting"
-    assert await bot._draft_write_after_submit(5, write) is False
-    assert write.await_count == 2
+    assert await task is False
+    assert write.await_count == 1  # no write is tried on a filed draft
 
 
 @pytest.mark.asyncio
@@ -594,6 +604,62 @@ async def test_refused_edit_with_no_submit_event_is_not_waited_for():
     write = AsyncMock(return_value=False)
     assert await bot._draft_write_after_submit(5, write) is False
     assert write.await_count == 1
+
+
+# ----------------------------- #53: replays across Submits and corrections
+@pytest.mark.asyncio
+async def test_refused_edit_waits_out_a_second_submit():
+    import asyncio
+
+    bot, state = _bot_with_draft_status("submitting")
+    events = bot._interview_submit_events()
+    first = events[5] = asyncio.Event()
+    write = AsyncMock(side_effect=lambda: state["status"] == "active")
+    task = asyncio.create_task(bot._draft_write_after_submit(5, write))
+    await _settle()
+    # The first Submit ends; a second press claims the draft before the retry.
+    second = events[5] = asyncio.Event()
+    first.set()
+    await _settle()
+    assert not task.done() and write.await_count == 1
+    state["status"] = "active"  # the second Submit hands it back too
+    second.set()
+    assert await task is True and write.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_refused_edit_is_not_replayed_over_a_later_change():
+    import asyncio
+
+    bot, state = _bot_with_draft_status("submitting")
+    done = bot._interview_submit_events()[5] = asyncio.Event()
+    write = AsyncMock(side_effect=lambda: state["status"] == "active")
+    task = asyncio.create_task(bot._draft_write_after_submit(5, write))
+    await _settle()
+    # Handed back, and a later message corrected the draft before this replay.
+    state.update(status="active", title="Corrected later")
+    done.set()
+    assert await task is False and write.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_refused_edit_stops_waiting_after_a_few_submits():
+    import asyncio
+
+    bot, _ = _bot_with_draft_status("submitting")
+    events = bot._interview_submit_events()
+    write = AsyncMock(return_value=False)
+    ev = events[5] = asyncio.Event()
+    ev.set()  # every Submit ends at once, and another always holds the draft
+    assert await asyncio.wait_for(bot._draft_write_after_submit(5, write), 2) is False
+    assert write.await_count == 1
+
+
+def test_draft_content_ignores_status_and_stamps():
+    a = {"title": "T", "fields": {"b": 1, "a": 2}, "status": "active", "updated_at": "1"}
+    b = {"title": "T", "fields": {"a": 2, "b": 1}, "status": "submitting", "updated_at": "2"}
+    assert discord_client_module._draft_content(a) == discord_client_module._draft_content(b)
+    assert discord_client_module._draft_content(a) != discord_client_module._draft_content(dict(a, title="U"))
 
 
 # ------------------------- #34: /report abandon while a suggestion is read

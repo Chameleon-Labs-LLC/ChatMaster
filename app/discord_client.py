@@ -469,6 +469,17 @@ INTERVIEW_FILING_STOPPED_NOTE = (
 # draft's version (as before).
 _ANY_DRAFT_VERSION = object()
 
+# How many Submits in a row a refused draft edit waits out before giving up.
+_DRAFT_WRITE_MAX_WAITS = 3
+
+
+def _draft_content(draft: dict) -> tuple:
+    """What a draft edit can change, to tell whether anything wrote it."""
+    return tuple(
+        json.dumps(draft.get(key), sort_keys=True, default=str)
+        for key in ("project", "category", "title", "description", "fields", "attachments")
+    )
+
 
 class InterviewSubmitResult(NamedTuple):
     """What an interview Submit press did."""
@@ -22049,6 +22060,10 @@ class BBSBot(commands.Bot):
         await self._maybe_log_and_notify_report_start(message, draft)
 
         if has_control_word(content_lower, "done", "submit", "file it", "that's all", "thats all"):
+            if draft.get("status") == "submitting":
+                # A Submit holds it now: a second preview would only race it.
+                await message.reply(INTERVIEW_SUBMIT_PENDING_NOTE, mention_author=False)
+                return
             # Show submission preview with buttons
             await self._show_interview_submit_preview(message, draft)
             return
@@ -22252,10 +22267,11 @@ class BBSBot(commands.Bot):
         while deciding submits nothing and leaves the draft open, so a
         restart during the wait loses nothing. Both Submit views call this.
 
-        On a target marked public, the draft as stored at the press is what
-        is screened, shown and filed: the view's copy may predate edits made
-        since (for example after an earlier Cancel). Otherwise the view's
-        copy is filed, as before.
+        The draft as stored at the press is what is screened, shown and
+        filed, on every target: the view's copy may predate edits made since
+        (for example after an earlier Cancel, or a message that landed once
+        a Submit handed the draft back). The claim succeeds only while the
+        stored draft is unchanged (#53).
         """
 
         if str(draft.get("user_id")) != str(interaction.user.id):
@@ -22273,6 +22289,17 @@ class BBSBot(commands.Bot):
             decision = None
             expected_updated_at = _ANY_DRAFT_VERSION
             try:
+                # The draft as stored now is what is screened, shown and
+                # filed: the view's copy can predate an edit saved since
+                # (#53). The claim below succeeds only while it is unchanged.
+                before = await self.storage.get_report_draft(draft["id"])
+                if before is None or before.get("status") != "active":
+                    return InterviewSubmitResult(
+                        "ℹ️ This report draft was already submitted or closed.", False,
+                    )
+                from_thread, has_attachment = self._interview_draft_flags(draft, before)
+                draft = dict(before, from_thread=from_thread)
+                expected_updated_at = before.get("updated_at")
                 project = draft.get("project")
                 repo_config = (
                     await self.storage.get_report_repo(draft["guild_id"], project) if project else None
@@ -22282,14 +22309,6 @@ class BBSBot(commands.Bot):
                     if repo_config and repo_config[4] else None
                 )
                 if _report_target_fileable(target):
-                    before = await self.storage.get_report_draft(draft["id"])
-                    if before is None or before.get("status") != "active":
-                        return InterviewSubmitResult(
-                            "ℹ️ This report draft was already submitted or closed.", False,
-                        )
-                    from_thread, has_attachment = self._interview_draft_flags(draft, before)
-                    if target.public:
-                        draft = dict(before, from_thread=from_thread)
                     ref = f"draft {draft['id']}"
                     visibility, reason, probabilities = await self._decide_report(
                         interaction,
@@ -22325,9 +22344,6 @@ class BBSBot(commands.Bot):
                             )
                             return InterviewSubmitResult(INTERVIEW_DRAFT_CHANGED_NOTE, True)
                     decision = (target, visibility, reason, probabilities)
-                    # The claim succeeds only if the draft is still the one
-                    # read (and screened) above.
-                    expected_updated_at = before.get("updated_at")
             except Exception:
                 # Nothing is saved or claimed yet: leave the draft open.
                 log.error(
@@ -22400,31 +22416,51 @@ class BBSBot(commands.Bot):
 
     async def _draft_write_after_submit(self, draft_id: int, write) -> bool:
         """Run a draft write; if it is refused while Submit holds the draft,
-        wait for that Submit to end and try once more (#35).
+        wait for that Submit to end and try again (#35, #53).
 
-        The second try lands only if the Submit filed nothing and handed the
-        draft back: storage refuses a write to a draft that is not active, so
+        A retry lands only if the Submit filed nothing and handed the draft
+        back: storage refuses a write to a draft that is not active, so
         nothing is added to a report that was filed, and the Submit in flight
-        files what it had claimed.
+        files what it had claimed. It waits again when a second Submit has
+        claimed the draft meanwhile, up to ``_DRAFT_WRITE_MAX_WAITS`` times.
+        It never replays over a change made since it was refused (a later
+        message or correction): that change is newer than this edit.
         """
         if await write():
             return True
-        submit_done = self._interview_submit_events().get(draft_id)
-        try:
-            status = (await self.storage.get_report_draft(draft_id) or {}).get("status")
-        except Exception:
-            log.exception("Could not read the status of draft %s", draft_id)
-            return False
-        if status == "submitting":
-            # Wait only for a Submit that holds the draft, not for one still
-            # asking its reporter where the report may go.
-            if submit_done is None:
+        refused_content = None
+        waits = 0
+        for _ in range(2 * _DRAFT_WRITE_MAX_WAITS + 2):
+            try:
+                current = await self.storage.get_report_draft(draft_id)
+            except Exception:
+                log.exception("Could not read draft %s", draft_id)
                 return False
-            await submit_done.wait()
-        elif status != "active":
-            return False
-        # Active: the Submit handed the draft back, perhaps before this looked.
-        return await write()
+            if current is None:
+                return False
+            content = _draft_content(current)
+            if refused_content is None:
+                refused_content = content
+            elif content != refused_content:
+                log.info("Draft %s changed after an edit was refused; not replaying it", draft_id)
+                return False
+            status = current.get("status")
+            if status == "submitting":
+                # Wait only for a Submit that holds the draft, not for one
+                # still asking its reporter where the report may go.
+                submit_done = self._interview_submit_events().get(draft_id)
+                if submit_done is None or waits >= _DRAFT_WRITE_MAX_WAITS:
+                    return False
+                waits += 1
+                await submit_done.wait()
+                continue
+            if status != "active":
+                return False
+            # Active: the Submit handed the draft back, perhaps before this
+            # looked. Refused again means another Submit claimed it first.
+            if await write():
+                return True
+        return False
 
     async def _submit_interview_draft(
         self,
@@ -24006,8 +24042,11 @@ class BBSBot(commands.Bot):
         # ════════════════════════════════════════════════════════════════════
         if message.guild:
             try:
+                # A draft a Submit holds still takes its owner's messages:
+                # they wait for the Submit and land if it hands the draft
+                # back (#35, #53), instead of going to ordinary chat.
                 active_draft = await self.storage.get_active_draft_for_user(
-                    message.guild.id, message.author.id
+                    message.guild.id, message.author.id, include_submitting=True,
                 )
                 if active_draft:
                     from app.report_interview import interview_should_capture

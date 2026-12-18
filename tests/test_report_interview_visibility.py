@@ -733,6 +733,40 @@ async def test_thread_conversion_is_private(env, contributors):
     assert_no_private_repo(note)
 
 
+async def test_private_target_files_the_stored_draft_not_the_view_copy(env):
+    """#53: an edit saved after the preview was built is in the filed report."""
+    await add_target(env.store, public=False)
+    env.bot.decision_model = FakeModel()
+    view_copy = await make_draft(env.store)
+    await env.store.update_report_draft(view_copy["id"], description="Edited after the preview")
+    result = await env.bot._submit_interview_with_consent(make_interaction(), view_copy)
+
+    assert result.draft_open is False
+    body = env.issue_calls[0][1]["body"]
+    assert "Edited after the preview" in body and DETAILS not in body
+
+
+async def test_private_target_edit_during_the_claim_keeps_the_draft_open(env):
+    """#53: the claim is conditional on every target, so an edit that lands
+    between the read and the claim leaves the draft open."""
+    await add_target(env.store, public=False)
+    env.bot.decision_model = FakeModel()
+    draft = await make_draft(env.store)
+    real_get_repo = env.store.get_report_repo
+
+    async def get_repo(*args, **kwargs):
+        await env.store.update_report_draft(draft["id"], description="Landed mid-submit")
+        env.store.get_report_repo = real_get_repo
+        return await real_get_repo(*args, **kwargs)
+
+    env.store.get_report_repo = get_repo
+    result = await env.bot._submit_interview_with_consent(make_interaction(), draft)
+
+    assert result == dc.InterviewSubmitResult(dc.INTERVIEW_DRAFT_CHANGED_NOTE, True)
+    assert env.issue_calls == []
+    assert (await env.store.get_report_draft(draft["id"]))["status"] == "active"
+
+
 async def test_thread_flag_is_read_from_storage(env):
     """A stale draft snapshot without the flag still files a thread draft privately."""
     await add_target(env.store, public=True)
