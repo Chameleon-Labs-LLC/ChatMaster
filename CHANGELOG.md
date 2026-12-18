@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.31.2] - 2026-12-18
+
+- fix: when GitHub created the issue for a report but saving its link failed, ChatMaster no longer says the report failed.
+- fix: a PETSCII picture asked for at 80x50 is drawn at that size.
+- fix: Submit on a report draft files your latest saved edits on every project, and an edit sent during a Submit can no longer overwrite a later correction.
+
+https://claude.ai/code/session_01XJ1CDXJhZa32qEHPJF6UmU
+
 ## [0.31.1] - 2026-12-18
 
 - fix: a report drafted in AI chat can still be filed publicly when the AI looked something up in a public repository while drafting. Reading a repository that is not public keeps the report private.
