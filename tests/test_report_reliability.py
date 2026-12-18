@@ -851,11 +851,14 @@ async def test_link_write_that_finishes_after_a_cancel_logs_nothing(caplog):
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
+    # The unfinished write is held strongly until it ends.
+    assert len(bot._detached_issue_link_writes) == 1
     with caplog.at_level("ERROR", logger="app.discord_client"):
         release.set()
         for _ in range(5):
             await asyncio.sleep(0)
     assert stored == ["https://x/issues/9"] and not caplog.records
+    assert not bot._detached_issue_link_writes
 
 
 async def test_link_is_logged_when_cancelled_between_tries(caplog):

@@ -21763,8 +21763,16 @@ class BBSBot(commands.Bot):
                 if writing.done():
                     _log_unstored_issue_link(report_id, url, writing)
                 else:
-                    writing.add_done_callback(
-                        lambda done: _log_unstored_issue_link(report_id, url, done))
+                    # asyncio holds only a weak reference to a task: keep it
+                    # until it ends, so it cannot be collected unfinished.
+                    detached = self.__dict__.setdefault("_detached_issue_link_writes", set())
+                    detached.add(writing)
+
+                    def _done(done, report_id=report_id, url=url):
+                        detached.discard(done)
+                        _log_unstored_issue_link(report_id, url, done)
+
+                    writing.add_done_callback(_done)
                 raise
             except Exception:
                 if attempt == 2:
@@ -24917,12 +24925,17 @@ class BBSBot(commands.Bot):
                     ):
                         petscii_budget = petscii.PICTURE_OUTPUT_TOKENS
                     if petscii_turn:
-                        # "80x50 fits" is only said when this turn's output
-                        # cap really holds one (some models write 8k or 16k).
-                        room = self.llm_client.bounded_output_tokens(
-                            petscii_budget, personality_model_override)
-                        extras.append(petscii.petscii_prompt(
-                            full_screen_fits=bool(room and room >= petscii.PICTURE_OUTPUT_TOKENS)))
+                        # "80x50 fits" is only said when the output cap of
+                        # every model that may answer this turn holds one
+                        # (some models write 8k or 16k): the report model in a
+                        # report turn, and the personality's model, which is
+                        # also the fallback.
+                        answering = {personality_model_override}
+                        if is_report_context and self.cfg.llm.report_model:
+                            answering.add(self.cfg.llm.report_model)
+                        rooms = [self.llm_client.bounded_output_tokens(petscii_budget, m) for m in answering]
+                        extras.append(petscii.petscii_prompt(full_screen_fits=all(
+                            r and r >= petscii.PICTURE_OUTPUT_TOKENS for r in rooms)))
     
                     # Inject group conversation context (shared channel buffer)
                     # Holds only other people's messages: this user's own turns are
@@ -25686,6 +25699,9 @@ class BBSBot(commands.Bot):
                                 enable_search=personality_enable_search,
                                 enable_tools=personality_enable_tools,
                                 model_override=model_override,
+                                # A picture turn gets the same room as on the tool path.
+                                max_tokens=self.llm_client.bounded_output_tokens(
+                                    petscii_budget, model_override),
                             )
 
                         def _effective_model(override):
