@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.29.0] - 2026-12-18
+
+- The bot can draw small Commodore 64-style PETSCII pictures out of tile emoji. Ask it to draw something "in PETSCII".
+- New admin command `/bbs_admin petscii_install`. It adds any PETSCII tiles you pick (single codes or ranges) to your server as emoji, after showing a preview and waiting for your approval.
+- New admin command `/bbs_admin petscii_list`. It shows which PETSCII tiles your server has.
+
+AI-Model: claude-opus-5-5
+
 ## [0.28.3] - 2026-12-17
 
 - A quick AI report no longer picks up earlier screenshots just because the report mentions an image.
