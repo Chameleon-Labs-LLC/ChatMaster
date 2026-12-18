@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.29.1] - 2026-12-18
+
+- `/repo audit` now lists access to private repositories (allowed and denied), with the repository on each entry. Before, it never had any entries.
+- `/admin_resync_commands` re-publishes commands without removing them first. Before, it could leave the bot with no commands until a restart.
+- A bot set to server-only commands without a server ID now stops at startup with a clear error, instead of publishing its commands to every server.
+
 ## [0.29.0] - 2026-12-18
 
 - The bot can draw small Commodore 64-style PETSCII pictures out of tile emoji. Ask it to draw something "in PETSCII".

@@ -8212,7 +8212,8 @@ class Storage:
         repo_id: Optional[int] = None,
         user_id: Optional[str] = None,
         guild_id: Optional[str] = None,
-        limit: int = 100
+        limit: int = 100,
+        global_only: bool = False,
     ) -> List[dict]:
         """Get audit log entries.
 
@@ -8221,6 +8222,9 @@ class Storage:
             user_id: Filter by user ID (None for all)
             guild_id: Filter by guild ID (None for all)
             limit: Maximum number of entries to return
+            global_only: Only rows with no guild (direct-message reads of
+                global repositories). A caller with no guild must pass it,
+                or the query spans every server.
 
         Returns:
             List of audit log entries
@@ -8230,26 +8234,29 @@ class Storage:
             params = []
 
             if repo_id is not None:
-                conditions.append("repo_id = ?")
+                conditions.append("a.repo_id = ?")
                 params.append(repo_id)
 
             if user_id is not None:
-                conditions.append("user_id = ?")
+                conditions.append("a.user_id = ?")
                 params.append(user_id)
 
             if guild_id is not None:
-                conditions.append("guild_id = ?")
+                conditions.append("a.guild_id = ?")
                 params.append(guild_id)
+            elif global_only:
+                conditions.append("a.guild_id IS NULL")
 
             where_clause = "WHERE " + " AND ".join(conditions) if conditions else ""
             params.append(limit)
 
             query = f"""
-                SELECT id, repo_id, user_id, guild_id, query_text, query_type,
-                       blocked, block_reason, results_count, timestamp
-                FROM repo_audit_log
+                SELECT a.id, a.repo_id, a.user_id, a.guild_id, a.query_text, a.query_type,
+                       a.blocked, a.block_reason, a.results_count, a.timestamp, r.repo_url
+                FROM repo_audit_log a
+                LEFT JOIN repo_index r ON r.id = a.repo_id
                 {where_clause}
-                ORDER BY timestamp DESC
+                ORDER BY a.timestamp DESC
                 LIMIT ?
             """
 
@@ -8266,7 +8273,9 @@ class Storage:
                         'blocked': bool(row[6]),
                         'block_reason': row[7],
                         'results_count': row[8],
-                        'timestamp': row[9]
+                        'timestamp': row[9],
+                        # The index's URL now, shown with each entry.
+                        'repo_url': row[10],
                     }
                     for row in rows
                 ]

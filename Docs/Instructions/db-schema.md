@@ -77,6 +77,11 @@ Most tables include a `guild_id` column to separate data:
   `channel:<id>` (`app/repo_access.py`). A role or channel grant is written
   only in the guild that owns the repository row and is matched only for a
   request from that guild, against the requester's live roles and channel.
+- `repo_audit_log` carries the requester's `guild_id` (NULL for a direct
+  message). It is written for every allowed or denied tool read of a
+  restricted repository (`authorize_indexed_repo` in `app/tools.py`).
+  `Storage.get_repo_audit_log` treats `guild_id=None` as "no filter", so a
+  caller with no guild passes `global_only=True` (as `/repo audit` does).
 
 ### Isolated by scope_id
 Tables using `scope_id` (equivalent to guild_id):
