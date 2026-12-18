@@ -728,3 +728,35 @@ def test_a_second_suggestion_read_replaces_the_first():
     second = bot._begin_suggestion_seed(1, 7)
     assert bot._finish_suggestion_seed(1, 7, first) is False
     assert bot._finish_suggestion_seed(1, 7, second) is True
+
+
+# ---------------------------------------------------------------------------
+# A draft left in "submitting" by a restart is not routed to (#53 review)
+# ---------------------------------------------------------------------------
+
+def _routing_bot():
+    from app.discord_client import BBSBot
+    return object.__new__(BBSBot)
+
+
+def test_held_draft_with_live_submit_is_routed():
+    import asyncio
+    bot = _routing_bot()
+    bot._interview_submit_events()[5] = asyncio.Event()
+    draft = {"id": 5, "status": "submitting"}
+    assert bot._routable_draft(draft) is draft
+
+
+def test_orphaned_submitting_draft_is_not_routed(caplog):
+    bot = _routing_bot()
+    draft = {"id": 6, "status": "submitting"}
+    assert bot._routable_draft(draft) is None
+    assert bot._routable_draft(draft) is None
+    assert caplog.text.count("held in submitting with no Submit running") == 1
+
+
+def test_active_draft_is_routed_without_a_submit():
+    bot = _routing_bot()
+    draft = {"id": 7, "status": "active"}
+    assert bot._routable_draft(draft) is draft
+    assert bot._routable_draft(None) is None

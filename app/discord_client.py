@@ -22420,6 +22420,21 @@ class BBSBot(commands.Bot):
         """Drop the user's pending read in this guild. True if there was one."""
         return self._suggestion_seeds().pop((guild_id, user_id), None) is not None
 
+    def _routable_draft(self, draft):
+        """The draft a message may be routed to. A draft held in submitting
+        takes its owner's messages only while this process has a Submit in
+        flight for it; one left in submitting by a restart is no one's, and
+        its owner's messages go to ordinary chat."""
+        if (draft and draft.get("status") == "submitting"
+                and draft["id"] not in self._interview_submit_events()):
+            warned = self.__dict__.setdefault("_orphan_submitting_warned", set())
+            if draft["id"] not in warned:
+                warned.add(draft["id"])
+                log.warning("Report draft %s is held in submitting with no Submit running "
+                            "(left over from a restart?); not routing messages to it", draft["id"])
+            return None
+        return draft
+
     def _interview_submit_events(self) -> dict:
         events = getattr(self, "_interview_submit_done", None)
         if events is None:
@@ -22435,8 +22450,13 @@ class BBSBot(commands.Bot):
         nothing is added to a report that was filed, and the Submit in flight
         files what it had claimed. It waits again when a second Submit has
         claimed the draft meanwhile, up to ``_DRAFT_WRITE_MAX_WAITS`` times.
-        It never replays over a change made since it was refused (a later
-        message or correction): that change is newer than this edit. The
+        It does not replay over a change seen after it was refused (a later
+        message or correction): that change is newer than this edit. Its
+        baseline is the first read after the refusal, so a change that lands
+        in the two awaits between the refusal and that read is not seen as
+        newer; that window is narrow and is accepted. Two messages refused
+        during one Submit both wait; the first to replay lands, and the
+        other, seeing a change, is dropped and its sender told so. The
         replay passes the ``updated_at`` it checked, and storage writes only
         to that version, so nothing can land between the check and the write.
 
@@ -24064,9 +24084,9 @@ class BBSBot(commands.Bot):
                 # A draft a Submit holds still takes its owner's messages:
                 # they wait for the Submit and land if it hands the draft
                 # back (#35, #53), instead of going to ordinary chat.
-                active_draft = await self.storage.get_active_draft_for_user(
+                active_draft = self._routable_draft(await self.storage.get_active_draft_for_user(
                     message.guild.id, message.author.id, include_submitting=True,
-                )
+                ))
                 if active_draft:
                     from app.report_interview import interview_should_capture
                     # Only in the draft's own channel and while it is recent;
