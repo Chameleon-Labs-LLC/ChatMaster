@@ -1,0 +1,250 @@
+"""PETSCII tiles (private tracker issue 163)."""
+import re
+import struct
+import zlib
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+from app import petscii as P
+
+
+def _emoji(name, id_, animated=False):
+    return SimpleNamespace(name=name, id=id_, animated=animated)
+
+
+# ── Catalogue ─────────────────────────────────────────────────────────────
+
+def test_catalogue_integrity():
+    for name, t in P.CATALOGUE.items():
+        assert name == t.name
+        assert re.fullmatch(r"petscii_[0-9a-f]{2}s?", name)
+        assert 2 <= len(name) <= 32
+        assert len(t.bitmap) == 8 and all(len(r) == 8 and set(r) <= {"#", "."} for r in t.bitmap)
+        assert t.description
+    unshifted = [t for t in P.CATALOGUE.values() if not t.shifted]
+    shifted = sorted(t.key for t in P.CATALOGUE.values() if t.shifted)
+    assert len(unshifted) == 64
+    assert shifted == ["7es", "7fs", "a9s", "bas"]
+    assert len(P.CATALOGUE) == 68
+
+
+def test_bitmaps_are_distinct():
+    seen = {}
+    for t in P.CATALOGUE.values():
+        assert t.bitmap not in seen, f"{t.name} draws the same as {seen.get(t.bitmap)}"
+        seen[t.bitmap] = t.name
+
+
+# ── Parsing ───────────────────────────────────────────────────────────────
+
+def _names(res):
+    return [t.name for t in res.tiles]
+
+
+@pytest.mark.parametrize("spec", ["a0", "0xA0", "$a0", "A0", "0XA0"])
+def test_parse_single_forms(spec):
+    assert _names(P.parse_codes(spec)) == ["petscii_a0"]
+
+
+@pytest.mark.parametrize("spec", ["a0-a3", "0xa0-0xa3", "$A0-$A3", "a3-a0"])
+def test_parse_ranges(spec):
+    assert _names(P.parse_codes(spec)) == ["petscii_a0", "petscii_a1", "petscii_a2", "petscii_a3"]
+
+
+def test_parse_shifted_suffix_and_all():
+    assert _names(P.parse_codes("a9s")) == ["petscii_a9s"]
+    assert len(P.parse_codes("all").tiles) == 64
+    assert len(P.parse_codes("all", mode="both").tiles) == 68
+
+
+def test_parse_aliases_and_skips():
+    res = P.parse_codes("e1, a1 41 zz a1")
+    assert _names(res) == ["petscii_a1"]
+    assert ("e1", "same tile as a1") in res.skipped
+    assert ("41", "not a graphic character") in res.skipped
+    assert ("zz", "not a hex code") in res.skipped
+    assert _names(P.parse_codes("ff")) == ["petscii_7e"]
+    assert _names(P.parse_codes("c0")) == ["petscii_60"]
+
+
+def test_parse_both_modes():
+    assert _names(P.parse_codes("a9", mode="both")) == ["petscii_a9", "petscii_a9s"]
+    # a1 looks the same in both sets: one tile, no error
+    res = P.parse_codes("a1", mode="both")
+    assert _names(res) == ["petscii_a1"] and not res.skipped
+    # shifted-mode letters are not graphics
+    assert P.parse_codes("61", mode="shifted").skipped == [("61", "not a graphic character")]
+
+
+def test_parse_junk_never_raises():
+    for spec in ["", "   ", ",,,", "0x", "$", "a0-", "-a0", "00-ff", "g1", "a0s-a3", "1" * 500]:
+        P.parse_codes(spec)
+    assert P.parse_codes("").skipped == [("", "no codes given")]
+    big = P.parse_codes("00-ff")
+    assert len(big.tiles) == 64
+
+
+def test_parse_token_limit():
+    res = P.parse_codes(" ".join(["a0"] * 100))
+    assert _names(res) == ["petscii_a0"]
+    assert any(why == "too many codes in one request" for _, why in res.skipped)
+
+
+# ── PNG ───────────────────────────────────────────────────────────────────
+
+def _decode(png):
+    assert png[:8] == b"\x89PNG\r\n\x1a\n"
+    w, h = struct.unpack(">II", png[16:24])
+    pos, idat = 8, b""
+    while pos < len(png):
+        length = struct.unpack(">I", png[pos:pos + 4])[0]
+        kind = png[pos + 4:pos + 8]
+        data = png[pos + 8:pos + 8 + length]
+        crc = struct.unpack(">I", png[pos + 8 + length:pos + 12 + length])[0]
+        assert crc == zlib.crc32(kind + data) & 0xFFFFFFFF
+        if kind == b"IDAT":
+            idat += data
+        pos += 12 + length
+    return w, h, zlib.decompress(idat)
+
+
+def test_png_valid():
+    png = P.tile_png(P.CATALOGUE["petscii_7b"])
+    w, h, raw = _decode(png)
+    assert (w, h) == (128, 128)
+    assert len(png) < 256 * 1024
+    assert len(raw) == 128 * (1 + 128 * 3)
+    pixels = set()
+    for y in range(128):
+        row = raw[y * 385 + 1:(y + 1) * 385]
+        pixels |= {row[i:i + 3] for i in range(0, len(row), 3)}
+    assert pixels == {bytes(P.FG), bytes(P.BG)}
+
+
+def test_contact_sheet_size():
+    tiles = list(P.CATALOGUE.values())[:10]
+    w, h, _ = _decode(P.contact_sheet_png(tiles, per_row=8))
+    assert (w, h) == (512, 128)
+    w, h, _ = _decode(P.contact_sheet_png(tiles[:3]))
+    assert (w, h) == (192, 64)
+
+
+# ── Prompt and replies ────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("text", ["draw a house in petscii", "commodore 64 graphics",
+                                  "c64 art please", "ascii art of a cat", "Draw me a robot"])
+def test_wants_petscii_true(text):
+    assert P.wants_petscii(text)
+
+
+@pytest.mark.parametrize("text", ["what's the weather", "it was a draw", "drawers", ""])
+def test_wants_petscii_false(text):
+    assert not P.wants_petscii(text)
+
+
+def test_prompt_lists_placeholders_not_ids():
+    p = P.petscii_prompt()
+    assert "{p:a0}" in p and "{p:a9s}" in p
+    assert "<:" not in p
+    assert "at most 8 tiles per row" in p
+    assert "code block" in p
+
+
+def test_expand_prefers_guild_then_app():
+    guild = {"petscii_a0": _emoji("petscii_a0", 1)}
+    app = {"petscii_a0": _emoji("petscii_a0", 2), "petscii_a1": _emoji("petscii_a1", 3)}
+    assert P.expand_placeholders("{p:a0}{p:A1}", guild, app) == "<:petscii_a0:1><:petscii_a1:3>"
+
+
+def test_expand_drops_unknown_and_fake_ids():
+    app = {"petscii_a0": _emoji("petscii_a0", 2)}
+    assert P.expand_placeholders("{p:zz}x{p:a9s}", {}, {}) == "x"
+    assert P.expand_placeholders("{p:a9s}x", {}, {}) == "x"
+    assert P.expand_placeholders("a <:petscii_a0:999> b", {}, app) == "a  b"
+    assert P.expand_placeholders("a <:petscii_a0:2> b", {}, app) == "a <:petscii_a0:2> b"
+    assert P.expand_placeholders("hi <:party:42>", {}, app) == "hi <:party:42>"
+
+
+def test_rows_capped():
+    app = {"petscii_a0": _emoji("petscii_a0", 2)}
+    out = P.expand_placeholders("{p:a0}" * 10 + "\n" + "{p:a0}" * 2, {}, app)
+    first, second = out.split("\n")
+    assert first.count("<:petscii_a0:2>") == 8
+    assert second.count("<:petscii_a0:2>") == 2
+
+
+def test_split_picture():
+    row = "<:petscii_a0:123456789012345678>" * 8
+    text = "\n".join([row] * 30)  # ~7.7k chars: 4 messages, cut to 3
+    parts = P.split_picture(text, limit=2000, max_messages=3)
+    assert len(parts) <= 3
+    for part in parts:
+        assert len(part) <= 2000
+        for line in part.split("\n"):
+            assert line == row or line == P.CUT_NOTE
+    assert parts[-1].endswith(P.CUT_NOTE)
+    short = P.split_picture("hello\n" + row)
+    assert short == ["hello\n" + row]
+
+
+# ── Application emoji sync ────────────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_sync_creates_only_missing():
+    client = SimpleNamespace(
+        fetch_application_emojis=AsyncMock(return_value=[_emoji("petscii_a0", 1), _emoji("other", 2)]),
+        create_application_emoji=AsyncMock(side_effect=lambda name, image: _emoji(name, 100)),
+    )
+    owned = await P.sync_app_emoji(client, pause=0)
+    assert set(owned) == set(P.CATALOGUE)
+    created = [c.kwargs["name"] for c in client.create_application_emoji.call_args_list]
+    assert "petscii_a0" not in created and len(created) == 67 == len(set(created))
+
+
+@pytest.mark.asyncio
+async def test_sync_failure_is_logged_not_raised(caplog):
+    client = SimpleNamespace(fetch_application_emojis=AsyncMock(side_effect=RuntimeError("no")),
+                             create_application_emoji=AsyncMock())
+    assert await P.sync_app_emoji(client, pause=0) == {}
+    assert any(r.levelname == "ERROR" for r in caplog.records)
+    client.create_application_emoji.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_sync_create_failure_continues():
+    def create(name, image):
+        if name == "petscii_a1":
+            raise RuntimeError("rate limited")
+        return _emoji(name, 5)
+
+    client = SimpleNamespace(fetch_application_emojis=AsyncMock(return_value=[]),
+                             create_application_emoji=AsyncMock(side_effect=create))
+    owned = await P.sync_app_emoji(client, pause=0)
+    assert "petscii_a1" not in owned and len(owned) == 67
+
+
+# ── Install planning ──────────────────────────────────────────────────────
+
+def test_plan_install_slots():
+    spec = P.parse_codes("a0-ab")
+    plan = P.plan_install(spec, set(), emoji_limit=50, static_in_use=19)
+    assert len(plan.create) == 12 and plan.free_slots == 31
+    assert "Creates 12 emoji. This server has 31 of 50 static slots free." in P.preview_text(plan)
+    spec = P.parse_codes("all")
+    plan = P.plan_install(spec, set(), emoji_limit=50, static_in_use=19)
+    assert len(plan.create) == 31 and len(plan.over_limit) == 33
+    text = P.preview_text(plan)
+    assert "Creates 31 emoji" in text and "Not enough slots for 33 more" in text
+    assert [t.code for t in plan.create] == sorted(t.code for t in plan.create)
+
+
+def test_plan_install_skips_installed_and_full_server():
+    spec = P.parse_codes("a0 a1")
+    plan = P.plan_install(spec, {"petscii_a0"}, emoji_limit=50, static_in_use=10)
+    assert [t.name for t in plan.create] == ["petscii_a1"]
+    assert ("a0", "already installed") in plan.skipped
+    full = P.plan_install(spec, set(), emoji_limit=50, static_in_use=50)
+    assert full.create == [] and len(full.over_limit) == 2
+    assert "Nothing to create." in P.preview_text(full)
