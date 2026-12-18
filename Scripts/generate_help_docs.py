@@ -1544,6 +1544,28 @@ def build_help_entries() -> tuple[dict, set]:
     )
 
     _add_help(
+        name="bbs_admin petscii_install",
+        description="[Admin] Preview, then add PETSCII tile emoji to this server.",
+        long=(
+            "Add Commodore 64 PETSCII graphic tiles to this server as custom emoji, so members can use them too. Nothing is created until you press Install: first you see the tiles, their emoji names, what is skipped and how many of the server's emoji slots it uses.\n\n**codes:** hex codes or ranges, separated by spaces or commas: `a0`, `0xA0`, `$A0`, `a0-af`, `0xa0-0xaf`. Add `s` for the lower case set (`a9s`), or use `all`.\n**mode:** which character set codes without `s` use: unshifted (default), shifted, or both.\n\nThe full set is 68 tiles; a server without boosts has 50 emoji slots, so pick the ones you need. If there aren't enough free slots, only the first tiles that fit are created. Duplicate codes (`c0-df`, `e0-ff`) count as the tile they repeat. Needs the Create Expressions permission for the bot. Admins only (Administrator or Manage Expressions). ChatMaster always has its own copy of every tile for drawing."
+        ),
+        usages=["/bbs_admin petscii_install codes:a0-af", "/bbs_admin petscii_install codes:0x7b 0x7d a9s", "/bbs_admin petscii_install codes:all mode:both"],
+        category="Administration",
+        requires_administrator=True,
+        ephemeral=True,
+    )
+
+    _add_help(
+        name="bbs_admin petscii_list",
+        description="[Admin] List the PETSCII tile emoji this server has.",
+        long="Shows which PETSCII tiles are installed here as emoji, in code order. ChatMaster also has its own set it draws with in every server.",
+        usages=["/bbs_admin petscii_list"],
+        category="Administration",
+        requires_administrator=True,
+        ephemeral=True,
+    )
+
+    _add_help(
         name="register",
         description="Register as a ChameleonLabs customer.",
         long="Register your email to become a verified customer and receive special access.",
@@ -1701,7 +1723,9 @@ def build_help_entries() -> tuple[dict, set]:
             "* `/bbs_admin contest_end <contest>` - End a contest and announce winners\n"
             "* `/bbs_admin recurring_create <title> <desc> <frequency>` - Create an auto-recurring contest\n"
             "* `/bbs_admin recurring_list` - List active recurring contests\n"
-            "* `/bbs_admin recurring_delete <id>` - Delete a recurring contest\n\n"
+            "* `/bbs_admin recurring_delete <id>` - Delete a recurring contest\n"
+            "* `/bbs_admin petscii_install <codes> [mode]` - Preview, then add PETSCII tile emoji (admin only)\n"
+            "* `/bbs_admin petscii_list` - List this server's PETSCII tile emoji (admin only)\n\n"
             "**Contest Goal Types:**\n"
             "* **Traditional** - Most commands wins (default)\n"
             "* **First to ALL** - First to use all user-level commands (auto-wins!)\n"
