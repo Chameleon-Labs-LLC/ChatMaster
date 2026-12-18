@@ -3581,6 +3581,37 @@ class BBSBot(commands.Bot):
         )
         self._leave_report_mode_after_llm_failure(s, message.author.id)
 
+    async def _send_petscii_screens(self, message, screens, s=None) -> None:
+        """Post each PETSCII screen of a reply as a PNG image (ops issue 165).
+
+        Rendering is CPU work, so it runs off the event loop. A screen that
+        cannot be rendered or posted gets a short notice; once ChatMaster may
+        no longer post there, the rest is skipped quietly (#120).
+        """
+        for n, screen in enumerate(screens, start=1):
+            notice = None
+            try:
+                data = await asyncio.to_thread(petscii.screen_file_bytes, screen)
+                await message.channel.send(
+                    file=discord.File(io.BytesIO(data), filename=f"petscii_{screen.size_text}_{n}.png"),
+                )
+            except discord.Forbidden as e:
+                log.warning("PETSCII screen not sent: no permission in channel %s", message.channel.id)
+                if s is not None:
+                    self._note_lost_send_permission(message, s, e)
+                return
+            except ValueError:
+                log.warning("PETSCII screen %s is too large to post as one image", screen.size_text)
+                notice = f"⚠️ That PETSCII picture ({screen.size_text}) is too large to post as one image."
+            except Exception:
+                log.warning("PETSCII screen %d of %d not sent", n, len(screens), exc_info=True)
+                notice = f"⚠️ The PETSCII picture ({screen.size_text}) could not be posted."
+            if notice:
+                try:
+                    await message.channel.send(notice)
+                except Exception:
+                    log.warning("PETSCII notice not sent", exc_info=True)
+
     async def _send_generated_files(self, message, file_requests) -> None:
         """Post files the model generated after its reply.
 
@@ -24729,12 +24760,27 @@ class BBSBot(commands.Bot):
                     if bbs_hint:
                         extras.append(bbs_hint)
 
-                    # Issue 163: PETSCII tiles, only when the message asks for them
-                    if petscii.wants_petscii(content):
-                        _tiles = set(self._petscii_app_tiles) | set(
-                            petscii.usable_tiles(getattr(message.guild, "emojis", None) or []))
-                        if _tiles:
-                            extras.append(petscii.petscii_prompt(_tiles))
+                    # Issue 163: PETSCII tiles, when the message asks for them
+                    # or a recent reply drew a picture, so "make it 80x50" or
+                    # "make the sky darker" can redraw (ops 165). A screen is
+                    # an image and needs no emoji, so the whole catalogue is
+                    # offered; emoji matter only for small inline pictures.
+                    petscii_turn = petscii.wants_petscii(content) or any(
+                        t.get("role") == "assistant" and petscii.mentions_picture(str(t.get("content") or ""))
+                        for t in s.history[-6:]
+                    )
+                    if petscii_turn:
+                        extras.append(petscii.petscii_prompt())
+                    # The larger output budget is for a turn that asks for a
+                    # picture, or follows straight after one (a redraw), not
+                    # for every turn while a picture is still in history.
+                    petscii_budget = None
+                    if petscii.wants_petscii(content) or (
+                        s.history[-2:-1]
+                        and s.history[-2].get("role") == "assistant"
+                        and petscii.mentions_picture(str(s.history[-2].get("content") or ""))
+                    ):
+                        petscii_budget = petscii.PICTURE_OUTPUT_TOKENS
     
                     # Inject group conversation context (shared channel buffer)
                     # Holds only other people's messages: this user's own turns are
@@ -25295,9 +25341,14 @@ class BBSBot(commands.Bot):
                             messages_to_send,
                         )
     
+                        # A 40x25 screen is several thousand output tokens, more
+                        # than the usual reply budget: a picture turn gets a
+                        # larger, bounded one so its last rows are not cut.
                         llm_kwargs = self.llm_client.build_llm_kwargs(
                             model_override=chat_model_override,
                             user_msgs=user_msgs,
+                            max_tokens=self.llm_client.bounded_output_tokens(
+                                petscii_budget, chat_model_override),
                         )
     
                         loop = AgentLoop(
@@ -25316,6 +25367,8 @@ class BBSBot(commands.Bot):
                             fallback_llm_kwargs = self.llm_client.build_llm_kwargs(
                                 model_override=personality_model_override,
                                 user_msgs=user_msgs,
+                                max_tokens=self.llm_client.bounded_output_tokens(
+                                    petscii_budget, personality_model_override),
                             )
 
                         loop_result = await loop.run(
@@ -26014,7 +26067,11 @@ class BBSBot(commands.Bot):
 
             # Issue 163: PETSCII placeholders become real tiles (the server's
             # own first, else the bot's); invented tiles are dropped.
+            # Ops issue 165: a picture larger than a small inline one, or in
+            # colour, leaves the text here and is posted as an image below.
+            petscii_screens: list = []
             if reply:
+                reply, petscii_screens = petscii.extract_screens(reply)
                 reply = petscii.expand_placeholders(
                     reply,
                     petscii.usable_tiles(getattr(message.guild, "emojis", None) or []),
@@ -26136,6 +26193,11 @@ class BBSBot(commands.Bot):
                     # Send file attachments if LLM generated any (native tool calling)
                     if file_requests:
                         await self._send_generated_files(message, file_requests)
+                    if petscii_screens:
+                        # Emptied first: the chunk fallback below sends any
+                        # screens still listed, and never a second time.
+                        _screens, petscii_screens = petscii_screens, []
+                        await self._send_petscii_screens(message, _screens, s)
                     if s.session_id is not None:
                         try:
                             await self.storage.incr_llm_bot_reply(s.session_id)
@@ -26208,6 +26270,12 @@ class BBSBot(commands.Bot):
                                         self._consume_allowlisted_bot_conversation_turn(s)
                                 else:
                                     last_msg = await message.channel.send(chunk)
+
+                            # The single send failed before the pictures went
+                            # out: they follow the text here (ops 165).
+                            if petscii_screens:
+                                _screens, petscii_screens = petscii_screens, []
+                                await self._send_petscii_screens(message, _screens, s)
 
                             if s.session_id is not None:
                                 try:

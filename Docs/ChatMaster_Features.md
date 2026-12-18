@@ -122,7 +122,7 @@ Classic bulletin board system commands:
 | `/plans` | See everyone's activities |
 | `/away BRB` | Set away status |
 
-**PETSCII tiles.** Ask ChatMaster to draw something in PETSCII and it answers with a small picture made of Commodore 64 graphic tiles, sent as emoji. It has its own copy of all 68 tiles and uses them in any server. Admins can also add tiles to their server so members can use them: `/bbs_admin petscii_install codes:a0-af` shows the tiles, their names and the emoji slots they use, and creates nothing until you press Install. `/bbs_admin petscii_list` shows what the server has.
+**PETSCII tiles.** Ask ChatMaster to draw something in PETSCII and it answers with a picture made of Commodore 64 graphic tiles. By default that is a full C64 screen (40 by 25 tiles) posted as an image; you can name any other size, and pictures can use all 16 C64 colours. A small picture, when you ask for one, is sent inline as emoji. It has its own copy of all 68 tiles and uses them in any server. Admins can also add tiles to their server so members can use them: `/bbs_admin petscii_install codes:a0-af` shows the tiles, their names and the emoji slots they use, and creates nothing until you press Install. `/bbs_admin petscii_list` shows what the server has.
 
 ### Contests & Achievements
 
