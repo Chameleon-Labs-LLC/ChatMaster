@@ -175,17 +175,17 @@ def resolve_labels(labels) -> list[str]:
             logger.info("Report labels left out (not a list): %s", type(labels).__name__)
         labels = []
     out: list[str] = []
-    dropped: list[str] = []
+    dropped = 0
     for item in labels:
         label = resolve_label(item) if isinstance(item, str) else None
         if label is None:
-            dropped.append(str(item)[:40])
+            dropped += 1
         elif label not in out:
             out.append(label)
     if dropped:
-        # So "my label wasn't applied" can be traced.
-        logger.info("Report labels left out (not user-selectable): %s%s",
-                    dropped[:10], f" and {len(dropped) - 10} more" if len(dropped) > 10 else "")
+        # So "my label wasn't applied" can be traced. A count only: the
+        # rejected text comes from the model and may quote the report.
+        logger.info("Report labels left out (not user-selectable): %d", dropped)
     return out
 
 

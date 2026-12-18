@@ -386,3 +386,12 @@ def test_both_quick_call_sites_pass_the_quick_flag():
     source = inspect.getsource(dc)
     assert source.count("_report_image_args(s, message, content, quick=is_quick_report)") == 2
     assert source.count("skip_confirmation=is_quick_report") == 2
+
+
+@pytest.mark.parametrize("text", [
+    "the app freezes when I attach the screenshot", "it crashes if you add images",
+])
+def test_bug_text_with_an_inclusion_verb_does_not_undo_an_exclusion(text):
+    from app.attachment_memory import report_includes_attachment
+
+    assert report_includes_attachment(text) is False

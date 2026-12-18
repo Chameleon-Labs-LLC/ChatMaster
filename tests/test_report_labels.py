@@ -62,8 +62,9 @@ def test_legacy_executor_keeps_requested_labels():
 
 def test_dropped_labels_are_logged(caplog):
     with caplog.at_level("INFO", logger="app.github_issues"):
-        resolve_labels(["bug", "wontfix"])
-    assert "wontfix" in caplog.text
+        resolve_labels(["bug", "wontfix", "private report text"])
+    assert "left out" in caplog.text and ": 2" in caplog.text
+    assert "wontfix" not in caplog.text and "private" not in caplog.text
 
 
 def test_non_list_labels_are_logged(caplog):
