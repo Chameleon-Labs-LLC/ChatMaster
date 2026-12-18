@@ -4664,6 +4664,20 @@ class Storage:
                 row = await cur.fetchone()
                 return int(row[0]) if row else 0
 
+    async def has_recent_suspicious_offense(
+        self, guild_id: int, user_id: int, fingerprint: str, hours: int = 24,
+    ) -> bool:
+        """Whether this member already has an offense for the same post (its
+        digest) in the last `hours` hours. Keeps duplicates out across restarts."""
+        cutoff = (utcnow() - timedelta(hours=hours)).isoformat().replace("+00:00", "Z")
+        async with self.get_connection() as db:
+            async with db.execute(
+                "SELECT 1 FROM suspicious_offenses WHERE guild_id=? AND user_id=? "
+                "AND fingerprint=? AND created_at >= ? LIMIT 1",
+                (str(guild_id), str(user_id), fingerprint, cutoff),
+            ) as cur:
+                return await cur.fetchone() is not None
+
     async def transition_suspicious_offense(
         self, offense_id: int, guild_id: int, from_statuses: tuple[str, ...],
         to_status: str, by_user_id: int,
@@ -4684,10 +4698,12 @@ class Storage:
 
     async def list_open_suspicious_offenses(self) -> list[dict]:
         """Offenses whose alert still has live buttons, for re-adding them at startup.
-        An offense left in 'acting' by a restart goes back to 'open' here."""
+        An offense left in 'acting' by a restart becomes 'actioned' here (outcome unknown)."""
         async with self.get_connection() as db:
-            # No action survives a restart, so a row still 'acting' never finished one.
-            await db.execute("UPDATE suspicious_offenses SET status='open' WHERE status='acting'")
+            # A row still 'acting' was mid-action when the bot stopped: Discord may
+            # or may not have applied it. Treat it as possibly done, so it is
+            # never offered for a second action; Dismiss still works.
+            await db.execute("UPDATE suspicious_offenses SET status='actioned' WHERE status='acting'")
             await db.commit()
             async with db.execute(
                 f"SELECT {self._SUSPICIOUS_COLS} FROM suspicious_offenses "
@@ -8716,6 +8732,7 @@ class Storage:
                 ("profiles", "guild_id"),
                 ("settings", "guild_id"),
                 ("user_keys", "guild_id"),
+                ("suspicious_offenses", "guild_id"),
                 ("user_plans", "guild_id"),
                 ("user_away", "guild_id"),
                 ("user_pages", "guild_id"),

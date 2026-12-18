@@ -56,8 +56,9 @@ on its own after a set number of offenses.
   activity as message IDs, channels, fingerprints, and timestamps. It
   also counts replies the member received and replies the member wrote,
   which is the engagement signal.
-- **A flag** happens when Jev's combined score reaches the threshold
-  (default 0.8). Each flag is one offense. The bot alerts the anti-spam
+- **A flag** happens when Jev's solicitation score is at least 0.6 and at
+  least one of the scam, avoids-engagement, or bot-like scores is at least
+  0.7. Each flag is one offense. The bot alerts the anti-spam
   alert channel (`/antispam channel`) with links to the posts, the reasons
   Jev gave, and the offense count. The alert has three buttons:
   **Dismiss** (not an offense; the count goes back down), **Timeout**,

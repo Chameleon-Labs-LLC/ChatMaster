@@ -1091,21 +1091,20 @@ class SuspiciousPosterView(discord.ui.View):
             return
         storage = self.client.storage
         gid = interaction.guild_id
+        # Everything that can fail before Discord is asked happens before the claim.
+        settings = await self.client._suspicious_settings(gid, fresh=True)
         if not await storage.transition_suspicious_offense(
                 self.offense_id, gid, ("open",), "acting", interaction.user.id):
             await self._tell(interaction, "This alert was already handled, or an action is in progress.")
             return
-        settings = await self.client._suspicious_settings(gid, fresh=True)
         done, detail = await self.client._apply_suspicious_action(
             interaction.guild, off["user_id"], action, settings.duration_hours,
-            reason=f"Suspicious poster: {action} by moderator")
+            reason=f"Suspicious poster: {action} by moderator", actor=interaction.user)
+        await self.client._finish_suspicious_claim(
+            self.offense_id, gid, "actioned" if done else "open", interaction.user.id)
         if not done:
-            await storage.transition_suspicious_offense(
-                self.offense_id, gid, ("acting",), "open", interaction.user.id)
             await self._tell(interaction, f"Could not {action} <@{off['user_id']}>: {detail}")
             return
-        await storage.transition_suspicious_offense(
-            self.offense_id, gid, ("acting",), "actioned", interaction.user.id)
         await self._show(interaction, "actioned", f"{detail} by {interaction.user.mention}.")
 
     @discord.ui.button(label="✋ Dismiss", style=discord.ButtonStyle.secondary)
@@ -1113,9 +1112,13 @@ class SuspiciousPosterView(discord.ui.View):
         off = await self._load(interaction)
         if off is None:
             return
-        if not await self.client.storage.transition_suspicious_offense(
+        # The member's lock, so a dismissal cannot land between the automatic
+        # action's recount and its claim.
+        async with self.client._suspicious_lock(interaction.guild_id, off["user_id"]):
+            dismissed = await self.client.storage.transition_suspicious_offense(
                 self.offense_id, interaction.guild_id, ("open", "actioned"), "dismissed",
-                interaction.user.id):
+                interaction.user.id)
+        if not dismissed:
             await self._tell(interaction, "This alert was already dismissed, or an action is in progress.")
             return
         note = (f"✋ Dismissed by {interaction.user.mention}; this flag no longer counts as an offense.")
@@ -1853,6 +1856,7 @@ class BBSBot(commands.Bot):
             st = {
                 "tracker": suspicious_mod.ActivityTracker(),
                 "settings": {},     # guild_id -> (monotonic time, SuspiciousSettings)
+                "generation": {},   # guild_id -> bumped on every settings change
                 "guard": {},        # (guild, user, fingerprint) -> monotonic expiry
                 "member_calls": {}, # (guild, user) -> monotonic time of the last call
                 "guild_calls": {},  # guild_id -> deque of monotonic call times
@@ -1866,15 +1870,23 @@ class BBSBot(commands.Bot):
     async def _suspicious_settings(self, guild_id: int, *, fresh: bool = False):
         st = self._suspicious_state()
         cached = st["settings"].get(guild_id)
-        now = time.monotonic()
-        if not fresh and cached and now - cached[0] < self._SUSPICIOUS_SETTINGS_TTL:
+        if not fresh and cached and time.monotonic() - cached[0] < self._SUSPICIOUS_SETTINGS_TTL:
             return cached[1]
+        generation = st["generation"].get(guild_id, 0)
         settings = await suspicious_mod.load_settings(self.storage, guild_id)
-        st["settings"][guild_id] = (now, settings)
+        # A change that landed while this read was running must not be undone
+        # by caching the older values this read may have seen.
+        if st["generation"].get(guild_id, 0) == generation:
+            st["settings"][guild_id] = (time.monotonic(), settings)
         return settings
 
     def _forget_suspicious_settings(self, guild_id: int) -> None:
-        self._suspicious_state()["settings"].pop(guild_id, None)
+        st = self._suspicious_state()
+        st["generation"][guild_id] = st["generation"].get(guild_id, 0) + 1
+        st["settings"].pop(guild_id, None)
+
+    def _suspicious_lock(self, guild_id: int, user_id: int) -> asyncio.Lock:
+        return self._suspicious_state()["locks"].setdefault((guild_id, user_id), asyncio.Lock())
 
     def _spawn_suspicious_check(self, message) -> None:
         """Run the check in the background: a Jev call must not hold up replies."""
@@ -1947,6 +1959,10 @@ class BBSBot(commands.Bot):
                                  at=message.created_at)
         if self._is_spam_exempt(author):
             return
+        # Excluded channels are private: nothing from them goes to the model
+        # or into an alert.
+        if await self.storage.is_channel_excluded(guild.id, message.channel.id):
+            return
         text = message.content or ""
         fp = fingerprint_parts(text, [], [])
         if not fp:
@@ -1958,6 +1974,9 @@ class BBSBot(commands.Bot):
             return
         key = (guild.id, author.id, suspicious_mod.offense_key(fp))
         if st["guard"].get(key, 0) > now_m:
+            return
+        if await self.storage.has_recent_suspicious_offense(guild.id, author.id, key[2]):
+            st["guard"][key] = now_m + self._SUSPICIOUS_GUARD_SECONDS
             return
         if not self._suspicious_call_allowed(guild.id, author.id, now_m):
             return
@@ -1974,8 +1993,7 @@ class BBSBot(commands.Bot):
         flagged, reasons = suspicious_mod.combine(answers)
         if not flagged:
             return
-        lock = st["locks"].setdefault((guild.id, author.id), asyncio.Lock())
-        async with lock:
+        async with self._suspicious_lock(guild.id, author.id):
             await self._record_suspicious_offense(guild, author, rec, posts, text, answers, reasons)
 
     async def _suspicious_alert_channel(self, guild):
@@ -2029,8 +2047,12 @@ class BBSBot(commands.Bot):
             log.warning("suspicious: no usable alert channel for guild %s; offense %s not posted, "
                         "not counted (set one with /antispam channel)", guild.id, offense_id)
             return
-        settings = await self._suspicious_settings(guild.id, fresh=True)
         count = await self.storage.count_suspicious_offenses(guild.id, author.id) + 1
+        settings = await self._suspicious_settings(guild.id, fresh=True)
+        if not settings.enabled:
+            log.info("suspicious: alerts were turned off for guild %s while offense %s was scored; "
+                     "not posted, not counted", guild.id, offense_id)
+            return
         embed = self._suspicious_embed(author.id, count, settings, reasons, text, links)
         try:
             sent = await channel.send(embed=embed, view=SuspiciousPosterView(self, offense_id),
@@ -2038,10 +2060,14 @@ class BBSBot(commands.Bot):
         except Exception:
             log.exception("suspicious: could not post alert for offense %s; it does not count", offense_id)
             return
-        await self.storage.set_suspicious_alert_message(offense_id, channel.id, sent.id)
+        if not await self._link_suspicious_alert(offense_id, channel.id, sent):
+            return
 
-        # The policy as it is now, not as it was before the model answered.
+        # The policy and the count as they are now: settings may have changed
+        # while the model answered, and a moderator may have dismissed another
+        # offense during the send (Dismiss takes this member's lock too).
         settings = await self._suspicious_settings(guild.id, fresh=True)
+        count = await self.storage.count_suspicious_offenses(guild.id, author.id)
         action = suspicious_mod.auto_action(count, settings.action, settings.offenses) if settings.enabled else None
         if not action:
             return
@@ -2053,7 +2079,7 @@ class BBSBot(commands.Bot):
             guild, author.id, action, settings.duration_hours,
             reason=f"Suspicious poster: {count} offenses (automatic {action})")
         status = "actioned" if done else "open"
-        await self.storage.transition_suspicious_offense(offense_id, guild.id, ("acting",), status, bot_id)
+        await self._finish_suspicious_claim(offense_id, guild.id, status, bot_id)
         note = (f"🤖 {detail} automatically (offense {count} of {settings.offenses})." if done
                 else f"⚠ Automatic {action} failed: {detail}")
         try:
@@ -2062,9 +2088,45 @@ class BBSBot(commands.Bot):
         except Exception:
             log.exception("suspicious: could not update alert for offense %s", offense_id)
 
+    async def _link_suspicious_alert(self, offense_id: int, channel_id: int, sent) -> bool:
+        """Record the posted alert's message on its offense. If storage keeps
+        failing, delete the alert: one whose buttons would not survive a
+        restart, on an offense that does not count, would mislead."""
+        for attempt in range(3):
+            try:
+                await self.storage.set_suspicious_alert_message(offense_id, channel_id, sent.id)
+                return True
+            except Exception:
+                log.exception("suspicious: could not record alert message for offense %s (try %d)",
+                              offense_id, attempt + 1)
+                await asyncio.sleep(0.5 * (attempt + 1))
+        try:
+            await sent.delete()
+        except Exception:
+            log.exception("suspicious: could not remove the unrecorded alert for offense %s", offense_id)
+        return False
+
+    async def _finish_suspicious_claim(self, offense_id: int, guild_id: int, status: str, by_id: int) -> None:
+        """Move a claimed ('acting') offense to its outcome, retrying the write.
+        If it still fails, the row stays 'acting' and startup marks it
+        'actioned' (outcome unknown), so it is never acted on twice."""
+        for attempt in range(3):
+            try:
+                await self.storage.transition_suspicious_offense(
+                    offense_id, guild_id, ("acting",), status, by_id)
+                return
+            except Exception:
+                log.exception("suspicious: could not record outcome %s for offense %s (try %d)",
+                              status, offense_id, attempt + 1)
+                await asyncio.sleep(0.5 * (attempt + 1))
+
     async def _apply_suspicious_action(self, guild, user_id: int, action: str,
-                                       duration_hours: int, *, reason: str) -> tuple[bool, str]:
-        """Time out or kick a member. Returns (done, what happened or why not)."""
+                                       duration_hours: int, *, reason: str,
+                                       actor=None) -> tuple[bool, str]:
+        """Time out or kick a member. Returns (done, what happened or why not).
+        With `actor` (a moderator pressing a button), the member's highest role
+        must be below the actor's, as Discord requires of the actor directly;
+        the automatic action is bound by the bot's own roles."""
         from datetime import timedelta
         member = guild.get_member(user_id)
         if member is None:
@@ -2078,6 +2140,11 @@ class BBSBot(commands.Bot):
         if self._is_spam_exempt(member):
             log.info("suspicious: %s skipped; member %s in guild %s is exempt", action, user_id, guild.id)
             return False, "the member is a moderator, an admin or a trusted bot"
+        if actor is not None and getattr(actor, "id", None) != getattr(guild, "owner_id", None):
+            actor_top = getattr(actor, "top_role", None)
+            member_top = getattr(member, "top_role", None)
+            if actor_top is None or (member_top is not None and not actor_top > member_top):
+                return False, "the member's highest role is not below yours"
         try:
             if action == "timeout":
                 if member.is_timed_out():

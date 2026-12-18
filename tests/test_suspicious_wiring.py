@@ -315,11 +315,11 @@ async def test_two_posts_at_once_act_only_once(bot):
 
 # --- the buttons ----------------------------------------------------------------
 
-def _interaction(guild, *, guild_id=GUILD, kick=True, moderate=True, uid=77):
+def _interaction(guild, *, guild_id=GUILD, kick=True, moderate=True, uid=77, top_role=10):
     perms = SimpleNamespace(kick_members=kick, moderate_members=moderate, administrator=False)
     return SimpleNamespace(
         guild=guild, guild_id=guild_id,
-        user=SimpleNamespace(id=uid, mention=f"<@{uid}>", guild_permissions=perms),
+        user=SimpleNamespace(id=uid, mention=f"<@{uid}>", guild_permissions=perms, top_role=top_role),
         response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock()),
         followup=SimpleNamespace(send=AsyncMock()),
         edit_original_response=AsyncMock(),
@@ -403,3 +403,113 @@ async def test_close_cancels_running_checks(bot):
     await asyncio.wait_for(started.wait(), 5)
     await bot._stop_suspicious_checks()
     assert not [t for t in bot._suspicious_state()["tasks"] if not t.done()]
+
+
+# --- CodeRabbit findings ----------------------------------------------------------
+
+async def test_moderator_cannot_kick_someone_ranked_at_or_above_them(bot):
+    m = _member()
+    m.top_role = 10
+    view, oid = await _alerted_offense(bot, m)
+    inter = _interaction(_guild({10: m}), top_role=10)
+    await view.kick_btn.callback(inter)
+    m.kick.assert_not_awaited()
+    assert "not below yours" in inter.followup.send.await_args.args[0]
+    assert (await bot.storage.get_suspicious_offense(oid, GUILD))["status"] == "open"
+
+
+async def test_excluded_channel_is_never_checked(bot):
+    await bot.storage.exclude_channel(GUILD, 7)
+    await _post(bot, _guild({}), _member(), "Looking for developers, DM me", channel=7)
+    assert bot.decision_model.calls == 0
+
+
+async def test_same_post_after_a_restart_is_not_flagged_again(bot):
+    g, m = _guild({}), _member()
+    await _post(bot, g, m, "Looking for developers, DM me")
+    bot.__dict__.pop("_suspicious")  # what a restart forgets
+    await _post(bot, g, m, "Looking for developers, DM me")
+    assert bot.decision_model.calls == 1 and len(bot.alert.sent) == 1
+
+
+async def test_alerts_turned_off_while_scoring_post_nothing(bot):
+    async def decide(state, questions):
+        await bot.storage.set_setting(GUILD, "suspicious_enabled", "off")
+        bot._forget_suspicious_settings(GUILD)
+        return dict(SCAMMY)
+    bot.decision_model.decide = decide
+    await _post(bot, _guild({}), _member(), "Looking for developers, DM me")
+    assert bot.alert.sent == []
+    assert await bot.storage.count_suspicious_offenses(GUILD, 10) == 0
+
+
+async def test_a_read_overlapping_a_change_does_not_cache_old_values(bot):
+    import asyncio
+    from app import suspicious as sm
+    real = sm.load_settings
+    gate = asyncio.Event()
+
+    async def slow_load(storage, gid):
+        result = await real(storage, gid)  # reads "on"
+        await gate.wait()
+        return result
+    sm.load_settings = slow_load
+    try:
+        reader = asyncio.create_task(bot._suspicious_settings(GUILD))
+        await asyncio.sleep(0.05)
+        await bot.storage.set_setting(GUILD, "suspicious_enabled", "off")
+        bot._forget_suspicious_settings(GUILD)
+        gate.set()
+        await reader
+    finally:
+        sm.load_settings = real
+    assert (await bot._suspicious_settings(GUILD)).enabled is False
+
+
+async def test_dismiss_during_the_alert_lowers_the_count_used_for_action(bot):
+    await bot.storage.set_setting(GUILD, "suspicious_policy", _policy("kick", 2))
+    m = _member()
+    g = _guild({10: m})
+    await _post(bot, g, m, "Looking for developers, DM me")
+    first_view = bot.alert.sent[0]["view"]
+    real_send = bot.alert.send
+
+    async def send_and_dismiss(**kw):
+        sent = await real_send(**kw)
+        # A moderator dismisses the first offense while the second alert posts.
+        await bot.storage.transition_suspicious_offense(
+            first_view.offense_id, GUILD, ("open",), "dismissed", 77)
+        return sent
+    bot.alert.send = send_and_dismiss
+    await _post(bot, g, m, "Need a partner in the US for business")
+    m.kick.assert_not_awaited()
+
+
+async def test_unrecordable_alert_is_removed(bot):
+    import app.discord_client as dc
+    sent_msgs = []
+    real_send = bot.alert.send
+
+    async def send(**kw):
+        msg = await real_send(**kw)
+        msg.delete = AsyncMock()
+        sent_msgs.append(msg)
+        return msg
+    bot.alert.send = send
+    bot.storage.set_suspicious_alert_message = AsyncMock(side_effect=RuntimeError("disk"))
+    real_sleep = dc.asyncio.sleep
+    dc.asyncio.sleep = AsyncMock()
+    try:
+        await _post(bot, _guild({}), _member(), "Looking for developers, DM me")
+    finally:
+        dc.asyncio.sleep = real_sleep
+    sent_msgs[0].delete.assert_awaited_once()
+    assert bot.storage.set_suspicious_alert_message.await_count == 3
+
+
+async def test_export_includes_this_guilds_offenses_only(bot):
+    await _post(bot, _guild({}), _member(), "Looking for developers, DM me")
+    await bot.storage.create_suspicious_offense(
+        guild_id=2, user_id=10, fingerprint="x", score=.9, reasons=["scam"], jump_urls=[], snippet="s")
+    data = await bot.storage.export_guild_data(GUILD)
+    assert data["tables"]["suspicious_offenses"]["count"] == 1

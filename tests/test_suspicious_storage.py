@@ -89,4 +89,12 @@ async def test_open_list_needs_an_alert_message_and_resets_acting(store):
     await store.transition_suspicious_offense(c, 1, ("open",), "acting", 99)
     await store.transition_suspicious_offense(d, 1, ("open",), "dismissed", 99)
     rows = {o["id"]: o["status"] for o in await store.list_open_suspicious_offenses()}
-    assert rows == {b: "open", c: "open"} and a not in rows
+    # A row left mid-action is treated as possibly done, never acted on twice.
+    assert rows == {b: "open", c: "actioned"} and a not in rows
+
+
+async def test_recent_offense_for_the_same_post(store):
+    await _offense(store)
+    assert await store.has_recent_suspicious_offense(1, 10, "looking for devs")
+    assert not await store.has_recent_suspicious_offense(1, 10, "other")
+    assert not await store.has_recent_suspicious_offense(2, 10, "looking for devs")
