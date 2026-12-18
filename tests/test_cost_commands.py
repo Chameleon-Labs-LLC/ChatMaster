@@ -1,0 +1,236 @@
+"""The real /llm cost and /llm cost_export callbacks (issue 10).
+
+The `llm` group is harvested by running BBSBot.setup_hook on a bare bot with a
+recording command tree (as in tests/test_report_admin_visibility.py). Storage is
+a real Storage, so the server scoping is the query's own.
+"""
+from __future__ import annotations
+
+import csv
+import io
+import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+from discord import app_commands
+
+from app.storage import Storage
+
+GUILD = 4242
+OTHER_GUILD = 5151
+BOT_ADMIN = 7
+SERVER_ADMIN = 8
+VIEWER = 9
+ROLE_VIEWER = 10
+MEMBER = 1001
+VIEWER_ROLE = 777
+
+_HARVEST: dict = {}
+
+
+async def _commands():
+    if _HARVEST:
+        return _HARVEST["bot"], _HARVEST["llm"]
+    import app.llm_models as llm_models
+    import app.model_registry as model_registry
+    from app.discord_client import BBSBot
+
+    class _Stop(Exception):
+        pass
+
+    class _Tree:
+        def __init__(self):
+            self.added = []
+
+        def add_command(self, command, guild=None):
+            self.added.append(command)
+
+        async def sync(self, *args, **kwargs):
+            raise _Stop()
+
+        def command(self, *args, **kwargs):
+            keep = {k: v for k, v in kwargs.items() if k in ("name", "description")}
+            return app_commands.command(**keep)
+
+        def __getattr__(self, name):
+            return MagicMock()
+
+    saved = (llm_models.ensure_loaded, model_registry.get_registry)
+    llm_models.ensure_loaded = lambda: None
+    model_registry.get_registry = lambda: None
+    try:
+        bot = object.__new__(BBSBot)
+        tree = _Tree()
+        bot._BotBase__tree = tree
+        bot.cfg = MagicMock()
+        bot.cfg.discord.command_scope = "global"
+        bot.cfg.discord.guild_id = None
+        bot.cfg.llm.admin_user_ids = []
+        bot.llm_client = None
+        try:
+            await bot.setup_hook()
+        except _Stop:
+            pass
+    finally:
+        llm_models.ensure_loaded, model_registry.get_registry = saved
+    group = next(c for c in tree.added if getattr(c, "name", None) == "llm")
+    _HARVEST.update(bot=bot, llm={c.name: c for c in group.commands})
+    return bot, _HARVEST["llm"]
+
+
+@pytest.fixture
+async def env(tmp_path):
+    bot, commands = await _commands()
+    storage = Storage(str(tmp_path / "cost.sqlite3"))
+    await storage.init()
+    bot.storage = storage
+    bot.cfg.llm.cost_audit_enabled = True
+    bot.cfg.llm.cost_audit_viewer_user_ids = [VIEWER]
+    bot.cfg.llm.cost_audit_viewer_role_ids = [VIEWER_ROLE]
+    bot.get_effective_permissions = lambda user_id, interaction=None: (user_id == BOT_ADMIN, False)
+    for scope, user, model, cost in (
+        (GUILD, MEMBER, "gpt-test", 0.25),
+        (GUILD, SERVER_ADMIN, "gpt-test", 0.5),
+        (GUILD, MEMBER, "mystery-model", None),
+        (OTHER_GUILD, MEMBER, "other-model", 4.0),
+    ):
+        await storage.record_llm_usage(
+            scope_id=scope, channel_id=55, user_id=user, feature="chat", provider="test",
+            model=model, prompt_tokens=100, completion_tokens=50, total_tokens=150,
+            cost_usd=cost, price_source="litellm" if cost is not None else None,
+        )
+    yield SimpleNamespace(bot=bot, cost=commands["cost"], export=commands["cost_export"], storage=storage)
+    await storage.close_all_connections()
+
+
+def _interaction(user_id, *, guild=GUILD, discord_admin=False, roles=()):
+    response = SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock(), is_done=lambda: False)
+    user = SimpleNamespace(
+        id=user_id,
+        guild_permissions=SimpleNamespace(administrator=discord_admin),
+        roles=[SimpleNamespace(id=r) for r in roles],
+    )
+    return SimpleNamespace(
+        user=user, guild=SimpleNamespace(id=guild) if guild else None,
+        channel_id=55, response=response, followup=SimpleNamespace(send=AsyncMock()),
+    )
+
+
+def _sent(interaction):
+    call = interaction.response.send_message.await_args
+    return call.args, call.kwargs
+
+
+def _followed(interaction):
+    """What the export sent after deferring."""
+    interaction.response.defer.assert_awaited_once()
+    call = interaction.followup.send.await_args
+    return call.args, call.kwargs
+
+
+async def _audit_rows(storage):
+    async with storage.get_connection() as db:
+        cur = await db.execute("SELECT user_id, scope_id, command, options_json FROM bot_interactions")
+        return await cur.fetchall()
+
+
+async def test_member_without_rights_is_refused_and_nothing_is_read(env):
+    inter = _interaction(MEMBER)
+    await env.cost.callback(inter)
+    args, kwargs = _sent(inter)
+    assert "Requires administrator" in args[0]
+    assert kwargs["ephemeral"] is True
+    assert await _audit_rows(env.storage) == []
+
+    inter = _interaction(MEMBER)
+    await env.export.callback(inter)
+    args, kwargs = _sent(inter)
+    assert "Requires administrator" in args[0]
+    assert "file" not in kwargs
+
+
+@pytest.mark.parametrize("user_id,kwargs", [
+    (BOT_ADMIN, {}),
+    (SERVER_ADMIN, {"discord_admin": True}),
+    (VIEWER, {}),
+    (ROLE_VIEWER, {"roles": (VIEWER_ROLE,)}),
+])
+async def test_admins_and_viewers_see_this_server_only(env, user_id, kwargs):
+    inter = _interaction(user_id, **kwargs)
+    await env.cost.callback(inter)
+    _, sent = _sent(inter)
+    assert sent["ephemeral"] is True
+    emb = sent["embed"]
+    assert "other-model" not in emb.description
+    assert "gpt-test" in emb.description
+    fields = {f.name: f.value for f in emb.fields}
+    assert fields["Calls"] == "3"
+    assert fields["Estimated cost"] == "$0.75"
+    assert "this server" in emb.footer.text
+    assert "1 calls used a model with no known price" in emb.footer.text
+
+
+async def test_dm_needs_bot_admin_and_then_covers_all_servers(env):
+    inter = _interaction(VIEWER, guild=None)
+    await env.cost.callback(inter)
+    args, _ = _sent(inter)
+    assert "bot admin" in args[0]
+
+    inter = _interaction(BOT_ADMIN, guild=None)
+    await env.cost.callback(inter)
+    _, sent = _sent(inter)
+    assert "other-model" in sent["embed"].description
+    assert "all servers" in sent["embed"].footer.text
+    rows = await _audit_rows(env.storage)
+    assert len(rows) == 1
+    assert json.loads(rows[0][3])["cross_scope"] is True
+
+
+async def test_turned_off_refuses_everyone(env):
+    env.bot.cfg.llm.cost_audit_enabled = False
+    inter = _interaction(BOT_ADMIN)
+    await env.cost.callback(inter)
+    args, _ = _sent(inter)
+    assert "turned off" in args[0]
+
+
+async def test_read_is_audit_logged_with_its_filters(env):
+    inter = _interaction(SERVER_ADMIN, discord_admin=True)
+    await env.cost.callback(inter, group_by="user", user=SimpleNamespace(id=MEMBER))
+    _, sent = _sent(inter)
+    assert f"<@{MEMBER}>" in sent["embed"].description
+    assert f"<@{SERVER_ADMIN}>" not in sent["embed"].description
+    rows = await _audit_rows(env.storage)
+    assert [(str(r[0]), str(r[1]), r[2]) for r in rows] == [(str(SERVER_ADMIN), str(GUILD), "llm cost")]
+    options = json.loads(rows[0][3])
+    assert options["group_by"] == "user" and options["user"] == MEMBER and options["cross_scope"] is False
+
+
+async def test_export_detail_holds_this_servers_calls_and_no_other(env):
+    inter = _interaction(VIEWER)
+    await env.export.callback(inter, detail=True)
+    _, sent = _followed(inter)
+    assert sent["ephemeral"] is True
+    assert sent["file"].filename == "llm_cost_calls.csv"
+    rows = list(csv.DictReader(io.StringIO(sent["file"].fp.read().decode("utf-8-sig"))))
+    assert len(rows) == 3
+    assert {r["server_id"] for r in rows} == {str(GUILD)}
+    assert {r["model"] for r in rows} == {"gpt-test", "mystery-model"}
+    audit = await _audit_rows(env.storage)
+    assert audit[0][2] == "llm cost_export" and json.loads(audit[0][3])["rows"] == 3
+
+
+async def test_export_totals_group_and_empty_period(env):
+    inter = _interaction(BOT_ADMIN)
+    await env.export.callback(inter, group_by="user")
+    _, sent = _followed(inter)
+    assert sent["file"].filename == "llm_cost_by_user.csv"
+    rows = list(csv.DictReader(io.StringIO(sent["file"].fp.read().decode("utf-8-sig"))))
+    assert {r["user"]: r["calls"] for r in rows} == {str(MEMBER): "2", str(SERVER_ADMIN): "1"}
+
+    inter = _interaction(BOT_ADMIN)
+    await env.export.callback(inter, start="2001-01-01", end="2001-01-31")
+    args, sent = _followed(inter)
+    assert "No model usage recorded" in args[0]
+    assert "file" not in sent

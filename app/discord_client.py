@@ -37,6 +37,7 @@ def _heal_clock() -> float:
 
 
 from app.storage import Storage
+from app import cost_audit
 from app import petscii
 from app.config import AppConfig
 from app.llm_client import LLMClient, LLMBlockedError
@@ -1308,6 +1309,8 @@ class BBSBot(commands.Bot):
             log.exception("LLM initialization failed; chatbot disabled.")
             self.llm_client = None
             self.llm_classifier = None
+
+        self._install_cost_audit()
 
         # Tool pipeline registry for agentic tool calling
         try:
@@ -4971,6 +4974,31 @@ class BBSBot(commands.Bot):
         log.info(f"Report created via {creation_method}: #{report_id} for {repo_name} by {user} with {len(valid_attachments)} attachments")
 
         return result
+
+    def _install_cost_audit(self) -> None:
+        """Count tokens and cost of every model call (issue 10), and tie the
+        calls of a slash command to the member who ran it."""
+        llm_cfg = getattr(self.cfg, "llm", None)
+        if self.llm_client is None or not getattr(llm_cfg, "cost_audit_enabled", False):
+            return
+        try:
+            if not cost_audit.install(self.storage):
+                return
+        except Exception:
+            log.exception("Cost auditing could not be set up; model calls are not counted")
+            return
+        tree_check = self.tree.interaction_check
+
+        async def _scoped_check(interaction: discord.Interaction) -> bool:
+            # Runs in the command's own task, before its callback.
+            cost_audit.set_usage_scope(
+                scope_id=interaction.guild_id, channel_id=interaction.channel_id,
+                user_id=interaction.user.id, feature="command",
+            )
+            return await tree_check(interaction)
+
+        self.tree.interaction_check = _scoped_check
+        log.info("Cost auditing is on: one usage row per model call")
 
     async def setup_hook(self):
         log.info("=== ChatMaster Bot Setup Starting ===")
@@ -14853,6 +14881,12 @@ class BBSBot(commands.Bot):
                     cur = await db.execute("DELETE FROM bot_interactions WHERE user_id = ?", (str(user_id),))
                     deleted_counts['interactions'] = cur.rowcount
 
+                    # Usage rows keep their totals but no longer point at the person.
+                    await db.execute(
+                        "UPDATE llm_usage SET user_id = '0', channel_id = '0' WHERE user_id = ?",
+                        (str(user_id),),
+                    )
+
                     # Delete profile
                     cur = await db.execute("DELETE FROM profiles WHERE user_id = ?", (str(user_id),))
                     deleted_counts['profile'] = cur.rowcount
@@ -18040,6 +18074,239 @@ class BBSBot(commands.Bot):
             requires_guild=False,
         )
 
+        # /llm cost and /llm cost_export: token and cost auditing (issue 10)
+        def _cost_period(start: str | None, end: str | None, days: int) -> tuple[str | None, str | None, str]:
+            """ISO bounds and a label. Dates are UTC; ``end`` is inclusive."""
+            from datetime import datetime, timedelta as _td
+
+            def _parse(text: str | None):
+                if not text:
+                    return None
+                try:
+                    return datetime.fromisoformat(text.strip())
+                except ValueError:
+                    return None
+
+            start_dt, end_dt = _parse(start), _parse(end)
+            if end_dt is not None and len((end or "").strip()) == 10:
+                end_dt = end_dt + _td(days=1)
+            if start_dt is None and end_dt is None:
+                days = max(1, min(3650, int(days)))
+                start_dt = utcnow().replace(tzinfo=None) - _td(days=days)
+                label = f"last {days} day{'s' if days != 1 else ''}"
+            else:
+                label = f"{(start or 'the beginning').strip()} to {(end or 'now').strip()}"
+            return (
+                start_dt.isoformat() if start_dt else None,
+                end_dt.isoformat() if end_dt else None,
+                label,
+            )
+
+        async def _cost_access(interaction: discord.Interaction) -> tuple[bool, int | None]:
+            """(allowed, scope). In a server the scope is that server; a bot
+            admin in a DM reads every server (scope None)."""
+            if not getattr(self.cfg.llm, "cost_audit_enabled", False):
+                await interaction.response.send_message(
+                    _ephemeral_msg("Cost auditing is turned off (`llm.cost_audit.enabled`)."), ephemeral=True)
+                return False, None
+            is_admin, _ = self.get_effective_permissions(interaction.user.id, interaction)
+            if interaction.guild is None:
+                if not is_admin:
+                    await interaction.response.send_message(
+                        _ephemeral_msg("Use this in a server. Costs across servers need bot admin authority."),
+                        ephemeral=True)
+                    return False, None
+                return True, None
+            perms = getattr(interaction.user, "guild_permissions", None)
+            allowed = cost_audit.can_view_costs(
+                is_bot_admin=is_admin,
+                is_discord_admin=bool(perms and perms.administrator),
+                user_id=interaction.user.id,
+                role_ids=[r.id for r in getattr(interaction.user, "roles", [])],
+                viewer_user_ids=getattr(self.cfg.llm, "cost_audit_viewer_user_ids", []) or [],
+                viewer_role_ids=getattr(self.cfg.llm, "cost_audit_viewer_role_ids", []) or [],
+            )
+            if not allowed:
+                await interaction.response.send_message(
+                    _ephemeral_msg("Requires administrator permissions or a cost viewer role."), ephemeral=True)
+            return allowed, interaction.guild.id
+
+        async def _audit_cost_read(interaction: discord.Interaction, command: str, options: dict) -> None:
+            import json
+            try:
+                await self.storage.log_bot_interaction(
+                    user_id=interaction.user.id,
+                    scope_id=interaction.guild.id if interaction.guild else 0,
+                    channel_id=interaction.channel_id,
+                    command=command,
+                    options_json=json.dumps(options),
+                    success=1,
+                )
+            except Exception:
+                log.exception("Failed to audit-log %s", command)
+
+        @llm_group.command(name="cost", description="Show token use and estimated cost (admins and cost viewers)")
+        @app_commands.describe(
+            group_by="How to group the totals",
+            days="Days back from now, when no start or end is given (default 30)",
+            start="Start date (YYYY-MM-DD, UTC)",
+            end="End date (YYYY-MM-DD, UTC, inclusive)",
+            user="Only this member",
+            model="Only this model (exact name as shown)",
+        )
+        @app_commands.choices(group_by=[app_commands.Choice(name=g, value=g) for g in cost_audit.GROUPINGS])
+        async def llm_cost_cmd(
+            interaction: discord.Interaction, group_by: str = "model", days: int = 30,
+            start: str | None = None, end: str | None = None,
+            user: discord.User | None = None, model: str | None = None,
+        ):
+            allowed, scope = await _cost_access(interaction)
+            if not allowed:
+                return
+            start_iso, end_iso, label = _cost_period(start, end, days)
+            filters = dict(
+                scope_id=scope, start=start_iso, end=end_iso,
+                user_id=user.id if user else None, model=(model or "").strip() or None,
+            )
+            totals = await self.storage.llm_usage_totals(**filters)
+            groups = await self.storage.llm_usage_summary(group_by=group_by, limit=15, **filters)
+            await _audit_cost_read(interaction, "llm cost", {
+                "group_by": group_by, "start": start_iso, "end": end_iso, "cross_scope": scope is None,
+                "user": user.id if user else None, "model": filters["model"],
+            })
+            calls, prompt, completion, total, cost, unpriced = totals
+            if not calls:
+                await interaction.response.send_message(
+                    _ephemeral_msg(f"No model usage recorded for {label}."), ephemeral=True)
+                return
+
+            def _key(value) -> str:
+                text = str(value)
+                if group_by == "user":
+                    return "(not tied to a user)" if text == "0" else f"<@{text}>"
+                if group_by == "channel":
+                    return "(no channel)" if text == "0" else f"<#{text}>"
+                return f"`{text}`"
+
+            lines = []
+            for key, g_calls, _p, _c, g_total, g_cost, g_unpriced in groups:
+                price = cost_audit.format_cost(g_cost)
+                if g_cost is not None and g_unpriced:
+                    price += f" (+{g_unpriced} unpriced)"
+                lines.append(
+                    f"{_key(key)}: {price}, {cost_audit.format_tokens(g_total)} tokens, {g_calls} calls")
+            where = "all servers" if scope is None else "this server"
+            emb = discord.Embed(
+                title=f"Model cost by {group_by}, {label}",
+                description=_sanitize("\n".join(lines))[:4000],
+                color=discord.Color.blurple(),
+            )
+            emb.add_field(name="Estimated cost", value=cost_audit.format_cost(cost), inline=True)
+            emb.add_field(name="Calls", value=f"{calls:,}", inline=True)
+            emb.add_field(
+                name="Tokens",
+                value=f"{cost_audit.format_tokens(total)} ({cost_audit.format_tokens(prompt)} in, "
+                      f"{cost_audit.format_tokens(completion)} out)",
+                inline=True,
+            )
+            note = f"Covers {where}. Costs are estimates from public list prices."
+            if unpriced:
+                note += f" {unpriced:,} calls used a model with no known price and count as $0."
+            emb.set_footer(text=note)
+            await interaction.response.send_message(embed=emb, ephemeral=True)
+
+        _add_help(
+            name="llm cost",
+            description="Show token use and estimated cost of model calls (admins and cost viewers).",
+            long="Shows how many tokens the bot's model calls used and what they cost, grouped by model, user, channel, feature or day, for the last 30 days or a date range. Covers every model call, including background ones. Costs are estimates from public list prices; a model with no known price is shown as unpriced. In a server it covers that server only; a bot admin can run it in a DM for all servers. Open to bot admins, server administrators and the users and roles listed under llm.cost_audit in the configuration. Every read is audit-logged. The reply is only visible to you.",
+            usages=["/llm cost", "/llm cost group_by:user days:7", "/llm cost group_by:day start:2026-12-01 end:2026-12-31", "/llm cost user:@someone"],
+            category="AI",
+            requires_administrator=True,
+            requires_guild=False,
+            ephemeral=True,
+            is_llm=True,
+        )
+
+        @llm_group.command(name="cost_export", description="Export token use and cost to CSV (admins and cost viewers)")
+        @app_commands.describe(
+            detail="One row per model call (True) or totals per group (False, default)",
+            group_by="Grouping for totals",
+            days="Days back from now, when no start or end is given (default 30)",
+            start="Start date (YYYY-MM-DD, UTC)",
+            end="End date (YYYY-MM-DD, UTC, inclusive)",
+            user="Only this member",
+            model="Only this model (exact name as shown)",
+        )
+        @app_commands.choices(group_by=[app_commands.Choice(name=g, value=g) for g in cost_audit.GROUPINGS])
+        async def llm_cost_export_cmd(
+            interaction: discord.Interaction, detail: bool = False, group_by: str = "model",
+            days: int = 30, start: str | None = None, end: str | None = None,
+            user: discord.User | None = None, model: str | None = None,
+        ):
+            allowed, scope = await _cost_access(interaction)
+            if not allowed:
+                return
+            # A large export can take longer to read than Discord waits.
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            start_iso, end_iso, label = _cost_period(start, end, days)
+            filters = dict(
+                scope_id=scope, start=start_iso, end=end_iso,
+                user_id=user.id if user else None, model=(model or "").strip() or None,
+            )
+            row_cap = 50000
+            if detail:
+                rows = await self.storage.llm_usage_rows(limit=row_cap, **filters)
+                header = ["created_at_utc", "server_id", "channel_id", "user_id", "feature", "provider", "model",
+                          "prompt_tokens", "completion_tokens", "cached_tokens", "reasoning_tokens",
+                          "total_tokens", "cost_usd", "price_source"]
+            else:
+                rows = await self.storage.llm_usage_summary(group_by=group_by, limit=row_cap, **filters)
+                header = [group_by, "calls", "prompt_tokens", "completion_tokens", "total_tokens",
+                          "cost_usd", "unpriced_calls"]
+            await _audit_cost_read(interaction, "llm cost_export", {
+                "detail": detail, "group_by": group_by, "start": start_iso, "end": end_iso,
+                "cross_scope": scope is None, "user": user.id if user else None,
+                "model": filters["model"], "rows": len(rows),
+            })
+            if not rows:
+                await interaction.followup.send(
+                    _ephemeral_msg(f"No model usage recorded for {label}."), ephemeral=True)
+                return
+            data = cost_audit.to_csv(header, rows)
+            if len(data) > 8 * 1024 * 1024:
+                await interaction.followup.send(
+                    _ephemeral_msg("That export is too large to attach. Use a shorter period or totals."),
+                    ephemeral=True)
+                return
+            note = f"Model usage for {label}, {len(rows):,} rows. Costs are estimates."
+            if len(rows) >= row_cap:
+                note += f" Only the newest {row_cap:,} rows fit; use a shorter period for the rest."
+            kind = "calls" if detail else f"by_{group_by}"
+            try:
+                await interaction.followup.send(
+                    content=note,
+                    file=discord.File(io.BytesIO(data), filename=f"llm_cost_{kind}.csv"),
+                    ephemeral=True,
+                )
+            except Exception:
+                log.exception("Could not send the cost export")
+                try:
+                    await interaction.followup.send(_ephemeral_msg("Could not export the CSV."), ephemeral=True)
+                except Exception:
+                    log.debug("Could not report the failed cost export", exc_info=True)
+
+        _add_help(
+            name="llm cost_export",
+            description="Export token use and estimated cost to a CSV file (admins and cost viewers).",
+            long="Sends a CSV of the bot's model usage: totals per model, user, channel, feature or day, or with detail:True one row per model call (time, channel, user, feature, model, token counts, estimated cost). Filter by date range, member or model. No message content is included. In a server it covers that server only; a bot admin can run it in a DM for all servers. Open to bot admins, server administrators and the users and roles listed under llm.cost_audit in the configuration. Every export is audit-logged. The reply is only visible to you.",
+            usages=["/llm cost_export", "/llm cost_export detail:True days:7", "/llm cost_export group_by:user start:2026-12-01 end:2026-12-31"],
+            category="AI",
+            requires_administrator=True,
+            requires_guild=False,
+            ephemeral=True,
+            is_llm=True,
+        )
+
         # /llm models: list available LLM models
         @llm_group.command(name="models", description="List available LLM models and their capabilities")
         @app_commands.describe(
@@ -20097,6 +20364,13 @@ class BBSBot(commands.Bot):
                 retention_days=retention_days,
                 anonymization_days=anonymization_days
             )
+            try:
+                usage_days = int(getattr(self.cfg.llm, "cost_audit_retention_days", 365))
+                removed = await self.storage.purge_old_llm_usage(usage_days)
+                if removed:
+                    log.info("Removed %d model usage rows older than %d days", removed, usage_days)
+            except Exception:
+                log.exception("Model usage cleanup failed")
 
             # Log results
             if 'error' in results:
@@ -23679,6 +23953,12 @@ class BBSBot(commands.Bot):
             log.exception("Failed to send empty-response notice")
 
     async def on_message(self, message: discord.Message):
+        # Each message is handled in its own task: every model call made for
+        # it (classifiers, context, the reply) is counted for its author.
+        cost_audit.set_usage_scope(
+            scope_id=message.guild.id if message.guild else 0,
+            channel_id=getattr(message.channel, "id", 0), user_id=message.author.id, feature="chat",
+        )
         # Ignore our own messages. Allow other bots only through the explicit bridge/stop path.
         mentioned = self._message_mentions_bot(message)
         bridge_cfg = getattr(self.cfg.discord, "bot_command_bridge", None)
@@ -25404,6 +25684,8 @@ class BBSBot(commands.Bot):
                     if is_report_context and self.cfg.llm.report_model:
                         report_model_override = self.cfg.llm.report_model
                         log.info(f"Using report model '{report_model_override}' for report conversation (user {message.author.id})")
+                    if is_report_context:
+                        cost_audit.set_usage_feature("report")
                     # Report override wins; otherwise the personality's model (may be a
                     # family ref like "gemini/flash" — resolved by build_llm_kwargs/complete).
                     chat_model_override = report_model_override or personality_model_override

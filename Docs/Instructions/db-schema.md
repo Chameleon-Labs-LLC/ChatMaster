@@ -15,6 +15,7 @@ The SQLite database (`bbs_app.sqlite3`) contains:
 - `llm_sessions`: Chat session tracking
 - `llm_messages`: Message history
 - `bot_interactions`: Command usage logs
+- `llm_usage`: Token counts and estimated cost per model call
 - `rate_limits`: Per-user per-guild rate limiting
 - `report_issue_log`: GitHub issues filed from reports, for the per-user and per-guild daily caps (`guild_id` is `'0'` for DMs)
 - `reports`: User reports; `visibility` (`public`/`private`) and `visibility_reason` record the decision about where the GitHub issue goes and why (`guild_id` scopes it). `visibility` is the decision, not proof of filing, and an empty `github_issue_url` does not prove that no issue was filed: after `filing_timeout`, or a filing that failed after GitHub was asked, the issue may exist on GitHub without a stored link. Reason codes:
@@ -87,6 +88,16 @@ Most tables include a `guild_id` column to separate data:
 Tables using `scope_id` (equivalent to guild_id):
 - `llm_sessions`, `llm_messages`, `bot_interactions`
 - `memories`, `user_preferences`
+- `llm_usage`: one row per model call (issue 10) with the server, channel,
+  user, feature (`chat`, `report`, `command`, `embedding`, `background`),
+  provider, model, token counts and litellm's cost estimate (`cost_usd` is
+  NULL for a model with no known price). No message content. A call made
+  outside a message or command is stored with scope, channel and user `0`.
+  Reads (`Storage.llm_usage_summary`, `llm_usage_totals`, `llm_usage_rows`)
+  filter on `scope_id`; `scope_id=None` reads every server and is used only
+  for a bot administrator in a direct message. `/privacy delete` sets a
+  user's rows to user and channel `0`; rows older than
+  `llm.cost_audit.retention_days` are deleted by the retention job.
 
 ### Isolated by channel_id
 Tables keyed by Discord channel (inherently guild-scoped):

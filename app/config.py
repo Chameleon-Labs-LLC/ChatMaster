@@ -275,6 +275,13 @@ class LLMSettings:
     # Progress message: list every tool call and result (True) or show one
     # line with a running count of lookups (False)
     show_tool_progress: bool = True
+    # Cost auditing (issue 10): one row of tokens and cost per model call.
+    # Bot admins and server administrators can always read it; these add
+    # more users and roles. Rows older than the retention are deleted.
+    cost_audit_enabled: bool = True
+    cost_audit_viewer_user_ids: list[int] = field(default_factory=list)
+    cost_audit_viewer_role_ids: list[int] = field(default_factory=list)
+    cost_audit_retention_days: int = 365
 
 @dataclass
 class AntiSpamSettings:
@@ -449,6 +456,37 @@ class ThreadOnAddressSettings:
     channel_ids: list[str]
     category_ids: list[str]
     reply_in_parent_on_create: bool
+
+def _cost_audit_settings(raw: object) -> dict:
+    """``llm.cost_audit`` as LLMSettings fields. A wrong type is logged and
+    the built-in default kept, so a typo cannot stop the bot."""
+    out: dict = {}
+    if raw is None:
+        return out
+    if not isinstance(raw, dict):
+        logging.getLogger(__name__).error("llm.cost_audit must be a mapping; using defaults")
+        return out
+    if "enabled" in raw:
+        if isinstance(raw["enabled"], bool):
+            out["cost_audit_enabled"] = raw["enabled"]
+        else:
+            logging.getLogger(__name__).error("llm.cost_audit.enabled must be true or false; using true")
+    for key in ("viewer_user_ids", "viewer_role_ids"):
+        if raw.get(key) is None:
+            continue
+        try:
+            out[f"cost_audit_{key}"] = [int(x) for x in raw[key]]
+        except (TypeError, ValueError):
+            logging.getLogger(__name__).error("llm.cost_audit.%s must be a list of ids; ignoring it", key)
+    days = raw.get("retention_days")
+    if days is not None:
+        if isinstance(days, int) and not isinstance(days, bool) and days >= 1:
+            out["cost_audit_retention_days"] = days
+        else:
+            logging.getLogger(__name__).error(
+                "llm.cost_audit.retention_days must be a whole number of days, 1 or more; using 365")
+    return out
+
 
 @dataclass
 class AppConfig:
@@ -760,6 +798,7 @@ class AppConfig:
                 channel_history_fetch_limit=int(l.get("channel_history_fetch_limit", 150)),
                 thinking_messages_enabled=_thinking_enabled(l.get("thinking_messages_enabled")),
                 thinking_delay_seconds=_thinking_delay(l.get("thinking_delay_seconds")),
+                **_cost_audit_settings(l.get("cost_audit")),
             ),
             compliance=compliance,
             chameleon_labs=chameleon_labs,

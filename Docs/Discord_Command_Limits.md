@@ -29,7 +29,7 @@ That's how 180 total commands (per `app/command_validator.py`'s
 | `report` | 11 | | `role` | 5 |
 | `bbs` | 11 | | `reports` | 5 |
 | `poll` | 9 | | `private` | 4 |
-| `llm` | 9 | | `privacy` | 4 |
+| `llm` | 11 | | `privacy` | 4 |
 | `multi_llm` | 8 | | `news` | 4 |
 | `channel` | 8 | | `key` | 4 |
 | `report_admin` | 8 | | `semantic` | 3 |

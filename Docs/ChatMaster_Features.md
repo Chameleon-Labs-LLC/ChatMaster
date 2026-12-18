@@ -261,6 +261,16 @@ GDPR-compliant data management:
 /privacy compliance    # View safety measures
 ```
 
+### Cost Auditing
+
+Every model call the bot makes is counted: tokens in and out, and an estimated cost from public list prices. No message content is stored with it.
+
+- `/llm cost` shows totals for the server grouped by model, user, channel, feature or day, for the last 30 days or a date range
+- `/llm cost_export` sends a CSV, as totals or one row per model call
+- Open to bot admins, server administrators, and extra users and roles the bot owner lists in the configuration
+- A model with no known price is shown as unpriced; its tokens are still counted
+- `/privacy delete` detaches your usage rows from you
+
 ## Configuration Options
 
 | Option | Description | Default |

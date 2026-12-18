@@ -250,6 +250,18 @@ llm:
   # shown. 0 removes the pause; the maximum is 10.
   thinking_delay_seconds: 1.0
 
+  # Cost auditing: one row of token counts and estimated cost for every model
+  # call (no message content). Read it with /llm cost and /llm cost_export.
+  # Bot admins and server administrators can always read it; list more
+  # users or roles here. Costs come from litellm's price table and are
+  # estimates; a model it does not know is shown as unpriced.
+  cost_audit:
+    enabled: true
+    viewer_user_ids: []
+    viewer_role_ids: []
+    # Days a usage row is kept.
+    retention_days: 365
+
   # ─────────────────────────────────────────────────────────────────────
   # Report Model (Cost Optimization)
   # ─────────────────────────────────────────────────────────────────────

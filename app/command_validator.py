@@ -41,6 +41,7 @@ AVAILABLE_COMMANDS: Set[str] = {
     # LLM (grouped)
     "hush", "be", "llm reset", "llm stats", "llm history", "llm export",
     "llm models", "llm models_search", "llm models_capabilities", "llm models_refresh", "llm upgrade",
+    "llm cost", "llm cost_export",
     # Reports (user)
     "report", "report project", "report start", "report resume", "report preview",
     "report pause", "report drafts", "report abandon", "report from-thread", "report labels", "report user",
@@ -219,7 +220,7 @@ def filter_unauthorized_commands(content: str, is_admin: bool = False, is_modera
         forbidden.extend([
             "personality create", "personality edit", "personality delete", "personality restore",
             "personality default",
-            "key grant", "key revoke", "asset_upload",
+            "key grant", "key revoke", "asset_upload", "llm cost", "llm cost_export",
             "private set_category", "private transfer", "multi_llm add", "multi_llm remove",
             "multi_llm channels", "multi_llm clear", "news edit", "news delete", "news list",
             "channel list_excluded", "channel list_included", "channel guide_generate",
@@ -325,7 +326,7 @@ def get_command_awareness_prompt(is_admin: bool = False, is_moderator: bool = Fa
         forbidden_commands.extend([
             "/personality create", "/personality edit", "/personality delete", "/personality restore",
             "/personality default",
-            "/key grant", "/key revoke", "/asset_upload",
+            "/key grant", "/key revoke", "/asset_upload", "/llm cost", "/llm cost_export",
             "/private set_category", "/private transfer", "/multi_llm add", "/multi_llm remove",
             "/multi_llm channels", "/multi_llm clear", "/news edit", "/news delete", "/news list",
             "/channel list_excluded", "/channel list_included",
