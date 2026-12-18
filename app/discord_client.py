@@ -22038,6 +22038,16 @@ class BBSBot(commands.Bot):
             await message.reply(text, mention_author=False)
             return
 
+        # A Submit holds this draft: a preview, pause or second Submit would
+        # describe it as open while it may be filed in a moment.
+        if draft.get("status") == "submitting" and (
+            (has_control_word(content_lower, "preview") and len(content_lower) < 20)
+            or has_control_word(content_lower, "pause", "save for later")
+            or has_control_word(content_lower, "done", "submit", "file it", "that's all", "thats all")
+        ):
+            await message.reply(INTERVIEW_SUBMIT_PENDING_NOTE, mention_author=False)
+            return
+
         if has_control_word(content_lower, "preview") and len(content_lower) < 20:
             preview = format_draft_preview(draft)
             await message.reply(preview, mention_author=False)
@@ -22060,10 +22070,6 @@ class BBSBot(commands.Bot):
         await self._maybe_log_and_notify_report_start(message, draft)
 
         if has_control_word(content_lower, "done", "submit", "file it", "that's all", "thats all"):
-            if draft.get("status") == "submitting":
-                # A Submit holds it now: a second preview would only race it.
-                await message.reply(INTERVIEW_SUBMIT_PENDING_NOTE, mention_author=False)
-                return
             # Show submission preview with buttons
             await self._show_interview_submit_preview(message, draft)
             return
@@ -22095,12 +22101,13 @@ class BBSBot(commands.Bot):
 
                 if not await self._draft_write_after_submit(
                     draft["id"],
-                    lambda att=att, ai_desc=ai_desc: self.storage.add_draft_attachment(
+                    lambda att=att, ai_desc=ai_desc, if_updated_at=None: self.storage.add_draft_attachment(
                         draft["id"],
                         filename=att.filename,
                         url=att.url,
                         discord_url=att.url,
                         ai_description=ai_desc,
+                        if_updated_at=if_updated_at,
                     ),
                 ):
                     await self._reply_draft_edit_not_saved(
@@ -22133,14 +22140,19 @@ class BBSBot(commands.Bot):
                 else:
                     structured_fields[key] = value
 
-            if not await self._draft_write_after_submit(
-                draft["id"],
-                lambda: self.storage.update_report_draft(
+            def update(if_updated_at=None):
+                guard = {} if if_updated_at is None else {"if_updated_at": if_updated_at}
+                return self.storage.update_report_draft(
                     draft["id"],
                     **core_fields,
                     fields=structured_fields if structured_fields else None,
                     increment_messages=True,
-                ),
+                    **guard,
+                )
+
+            if not await self._draft_write_after_submit(
+                draft["id"],
+                update,
             ):
                 await self._reply_draft_edit_not_saved(
                     message, draft, attachments_saved=attachments_saved,
@@ -22424,13 +22436,20 @@ class BBSBot(commands.Bot):
         files what it had claimed. It waits again when a second Submit has
         claimed the draft meanwhile, up to ``_DRAFT_WRITE_MAX_WAITS`` times.
         It never replays over a change made since it was refused (a later
-        message or correction): that change is newer than this edit.
+        message or correction): that change is newer than this edit. The
+        replay passes the ``updated_at`` it checked, and storage writes only
+        to that version, so nothing can land between the check and the write.
+
+        ``write`` takes an optional ``if_updated_at`` keyword for that.
         """
         if await write():
             return True
         refused_content = None
         waits = 0
         for _ in range(2 * _DRAFT_WRITE_MAX_WAITS + 2):
+            # The event first: a Submit that ends between the two reads is
+            # then seen as a handed-back draft, not as a Submit with no event.
+            submit_done = self._interview_submit_events().get(draft_id)
             try:
                 current = await self.storage.get_report_draft(draft_id)
             except Exception:
@@ -22448,7 +22467,6 @@ class BBSBot(commands.Bot):
             if status == "submitting":
                 # Wait only for a Submit that holds the draft, not for one
                 # still asking its reporter where the report may go.
-                submit_done = self._interview_submit_events().get(draft_id)
                 if submit_done is None or waits >= _DRAFT_WRITE_MAX_WAITS:
                     return False
                 waits += 1
@@ -22457,8 +22475,9 @@ class BBSBot(commands.Bot):
             if status != "active":
                 return False
             # Active: the Submit handed the draft back, perhaps before this
-            # looked. Refused again means another Submit claimed it first.
-            if await write():
+            # looked. Refused again means another Submit claimed it first,
+            # or something wrote it since the check (the next look sees it).
+            if await write(if_updated_at=current.get("updated_at")):
                 return True
         return False
 

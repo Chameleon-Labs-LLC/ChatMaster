@@ -551,7 +551,7 @@ async def test_edit_refused_during_submit_lands_when_the_draft_comes_back():
     bot, state = _bot_with_draft_status("submitting")
     done = asyncio.Event()
     bot._interview_submit_events()[5] = done
-    write = AsyncMock(side_effect=lambda: state["status"] == "active")
+    write = AsyncMock(side_effect=lambda **_: state["status"] == "active")
     task = asyncio.create_task(bot._draft_write_after_submit(5, write))
     for _ in range(5):
         await asyncio.sleep(0)
@@ -614,7 +614,7 @@ async def test_refused_edit_waits_out_a_second_submit():
     bot, state = _bot_with_draft_status("submitting")
     events = bot._interview_submit_events()
     first = events[5] = asyncio.Event()
-    write = AsyncMock(side_effect=lambda: state["status"] == "active")
+    write = AsyncMock(side_effect=lambda **_: state["status"] == "active")
     task = asyncio.create_task(bot._draft_write_after_submit(5, write))
     await _settle()
     # The first Submit ends; a second press claims the draft before the retry.
@@ -633,7 +633,7 @@ async def test_refused_edit_is_not_replayed_over_a_later_change():
 
     bot, state = _bot_with_draft_status("submitting")
     done = bot._interview_submit_events()[5] = asyncio.Event()
-    write = AsyncMock(side_effect=lambda: state["status"] == "active")
+    write = AsyncMock(side_effect=lambda **_: state["status"] == "active")
     task = asyncio.create_task(bot._draft_write_after_submit(5, write))
     await _settle()
     # Handed back, and a later message corrected the draft before this replay.
@@ -653,6 +653,48 @@ async def test_refused_edit_stops_waiting_after_a_few_submits():
     ev.set()  # every Submit ends at once, and another always holds the draft
     assert await asyncio.wait_for(bot._draft_write_after_submit(5, write), 2) is False
     assert write.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_replay_writes_only_to_the_version_it_checked():
+    bot, state = _bot_with_draft_status("active")
+    bot.storage.get_report_draft = AsyncMock(
+        return_value={"id": 5, "status": "active", "title": "T", "updated_at": "v2"},
+    )
+    write = AsyncMock(side_effect=[False, True])
+    assert await bot._draft_write_after_submit(5, write) is True
+    assert write.await_args_list[0].kwargs == {}
+    assert write.await_args_list[1].kwargs == {"if_updated_at": "v2"}
+
+
+@pytest.mark.asyncio
+async def test_a_submit_that_ends_between_the_reads_is_not_mistaken_for_none():
+    """The event is looked up before the draft: a Submit that releases in
+    between leaves an active draft, which is written."""
+    import asyncio
+
+    bot, state = _bot_with_draft_status("active")
+    ev = bot._interview_submit_events()[5] = asyncio.Event()
+
+    async def read(_id):
+        bot._interview_submit_events().pop(5, None)  # the Submit ends now
+        ev.set()
+        return {"id": 5, "status": state["status"], "title": "T"}
+
+    bot.storage.get_report_draft = AsyncMock(side_effect=read)
+    write = AsyncMock(side_effect=[False, True])
+    assert await bot._draft_write_after_submit(5, write) is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", ["submit", "done", "pause", "preview"])
+async def test_held_draft_control_words_get_the_pending_note(text):
+    bot = object.__new__(BBSBot)
+    message = SimpleNamespace(content=text, guild=SimpleNamespace(id=1), reply=AsyncMock())
+    await bot._handle_interview_message(message, {"id": 5, "status": "submitting"})
+    message.reply.assert_awaited_once_with(
+        discord_client_module.INTERVIEW_SUBMIT_PENDING_NOTE, mention_author=False,
+    )
 
 
 def test_draft_content_ignores_status_and_stamps():

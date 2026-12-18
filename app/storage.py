@@ -11,6 +11,10 @@ from app.time_utils import utcnow, now_iso
 _last_draft_stamp = ""
 
 
+# "No version condition" for a draft write (None is a real updated_at value).
+_ANY_DRAFT_STAMP = object()
+
+
 def _draft_stamp() -> str:
     """``now_iso()`` for a report draft's ``updated_at``, strictly later than
     the last one this process wrote, so two writes within one clock tick
@@ -3180,6 +3184,9 @@ class Storage:
         if not kwargs:
             return False
 
+        # A replayed edit passes the updated_at it checked: the write lands
+        # only on that version, never over a newer change (#53).
+        if_updated_at = kwargs.pop("if_updated_at", _ANY_DRAFT_STAMP)
         increment_messages = bool(kwargs.pop("increment_messages", False))
 
         # Nothing to merge -> drop it entirely (never clears existing fields)
@@ -3238,10 +3245,11 @@ class Storage:
             # Only an active draft takes a write. Once Submit has claimed the
             # draft (or it was filed or abandoned) a late edit would be saved
             # but never filed, so it is refused and the caller tells the user.
-            query = (
-                f"UPDATE report_drafts SET {', '.join(updates)} "
-                "WHERE id = ? AND status = 'active'"
-            )
+            where = "WHERE id = ? AND status = 'active'"
+            if if_updated_at is not _ANY_DRAFT_STAMP:
+                where += " AND updated_at IS ?"
+                values.append(if_updated_at)
+            query = f"UPDATE report_drafts SET {', '.join(updates)} {where}"
             cur = await db.execute(query, tuple(values))
             await db.commit()
             return cur.rowcount > 0
@@ -3334,11 +3342,15 @@ class Storage:
         url: str,
         discord_url: str,
         ai_description: str | None = None,
+        *,
+        if_updated_at: object = None,
     ) -> bool:
         """Add an attachment to an active report draft.
 
         Returns False when nothing was saved: the draft is gone or is no
         longer active (it is being submitted, was filed, or was abandoned).
+        With ``if_updated_at`` it saves only while the draft's ``updated_at``
+        is still that value (a replayed edit, #53).
         """
         import json
         async with self.get_connection() as db:
@@ -3361,11 +3373,18 @@ class Storage:
                 "added_at": now,
             })
 
-            cur = await db.execute(
-                "UPDATE report_drafts SET attachments = ?, updated_at = ? "
-                "WHERE id = ? AND status = 'active'",
-                (json.dumps(attachments), now, draft_id),
-            )
+            if if_updated_at is None:
+                cur = await db.execute(
+                    "UPDATE report_drafts SET attachments = ?, updated_at = ? "
+                    "WHERE id = ? AND status = 'active'",
+                    (json.dumps(attachments), now, draft_id),
+                )
+            else:
+                cur = await db.execute(
+                    "UPDATE report_drafts SET attachments = ?, updated_at = ? "
+                    "WHERE id = ? AND status = 'active' AND updated_at = ?",
+                    (json.dumps(attachments), now, draft_id, if_updated_at),
+                )
             await db.commit()
             return cur.rowcount > 0
 
