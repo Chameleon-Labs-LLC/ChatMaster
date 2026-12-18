@@ -25623,7 +25623,8 @@ class BBSBot(commands.Bot):
                                             project=tool_data.get("project", ""),
                                             category=tool_data.get("category", ""),
                                             title=tool_data.get("title", ""),
-                                            details=tool_data.get("details", "")
+                                            details=tool_data.get("details", ""),
+                                            extra_labels=tool_data.get("extra_labels"),
                                         )
                                         # Same cleanup as tool calls: one report per
                                         # project and title, and the reporter's words

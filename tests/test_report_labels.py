@@ -47,3 +47,20 @@ def test_a_bare_string_is_one_label_and_other_shapes_carry_none():
     assert resolve_labels("low priority") == ["P3: Low"]
     assert resolve_labels(5) == [] and resolve_labels({"a": 1}) == []
     assert ReportCreationRequest("p", "error", "t", "d", "Security").extra_labels == ["security"]
+
+
+def test_legacy_executor_keeps_requested_labels():
+    import asyncio
+    from app import tools
+
+    req = asyncio.run(tools.execute_tool("create_report", {
+        "project": "ChatMaster", "category": "error", "title": "t", "details": "d",
+        "extra_labels": ["low priority", "test"],
+    }))
+    assert req.extra_labels == ["P3: Low"]
+
+
+def test_dropped_labels_are_logged(caplog):
+    with caplog.at_level("INFO", logger="app.github_issues"):
+        resolve_labels(["bug", "wontfix"])
+    assert "wontfix" in caplog.text

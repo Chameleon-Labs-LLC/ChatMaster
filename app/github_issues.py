@@ -143,7 +143,7 @@ PRIORITY_ALIASES = {
 _PRIORITY_PHRASE = re.compile(r"(?:priority\s*[:=-]?\s*)?(\w+)(?:\s*-\s*priority|\s+priority)?")
 
 
-def resolve_label(text: str) -> str | None:
+def resolve_label(text: object) -> str | None:
     """Resolve a label name or priority alias to the canonical label name.
     Returns None if not a valid user-selectable label."""
     lower = " ".join(str(text or "").lower().split())
@@ -173,10 +173,16 @@ def resolve_labels(labels) -> list[str]:
     elif not isinstance(labels, (list, tuple)):
         labels = []
     out: list[str] = []
+    dropped: list[str] = []
     for item in labels:
         label = resolve_label(item) if isinstance(item, str) else None
-        if label and label not in out:
+        if label is None:
+            dropped.append(str(item)[:40])
+        elif label not in out:
             out.append(label)
+    if dropped:
+        # So "my label wasn't applied" can be traced.
+        logger.info("Report labels left out (not user-selectable): %s", dropped)
     return out
 
 
