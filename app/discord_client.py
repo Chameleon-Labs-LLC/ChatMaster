@@ -1407,6 +1407,7 @@ class BBSBot(commands.Bot):
         self._log_report_target_config()
 
         self.report_automation = getattr(cfg, "report_automation", None)
+        self._log_report_automation_config()
 
         # Compliance systems (SB-243, AB-489, EU AI Act, etc.)
         self.ai_disclosure: AIDisclosureManager | None = None
@@ -4887,8 +4888,15 @@ class BBSBot(commands.Bot):
         except Exception as e:
             log.warning(f"Model cache pre-warm failed (autocomplete may be slow on first use): {e}")
 
-        scope = (self.cfg.discord.command_scope or "guild").lower()
-        use_guild_scope = (scope == "guild") and bool(self.cfg.discord.guild_id)
+        # Backstop for any caller that skips main.py's check: never fall
+        # back to a global sync from guild scope (public issue 48).
+        from app.config import command_scope_problem
+        problem = command_scope_problem(self.cfg.discord.command_scope, self.cfg.discord.guild_id)
+        if problem:
+            log.error(problem)
+            raise RuntimeError(problem)
+        scope = (self.cfg.discord.command_scope or "guild").strip().lower()
+        use_guild_scope = scope == "guild"
         log.info("Command scope: %s, use_guild_scope: %s", scope, use_guild_scope)
         # Repo tool advice for a global row names a direct message only when
         # commands are offered there (#132 review).
@@ -5442,7 +5450,7 @@ class BBSBot(commands.Bot):
         # Admin command to clear and resync commands (fixes duplicates)
         deco_resync = self.tree.command(
             name="admin_resync_commands",
-            description="Clear and resync all bot commands (admin only)",
+            description="Re-publish bot commands in the configured scope (admin only)",
         )
 
         @deco_resync
@@ -5456,56 +5464,17 @@ class BBSBot(commands.Bot):
             try:
                 log.info("Admin requested command resync by user_id=%s", interaction.user.id)
 
-                # Clear all commands (both global and guild)
-                self.tree.clear_commands(guild=None)
-
-                # If we have a guild ID, clear guild commands too
-                guild_obj = None
-                if self.cfg.discord.guild_id:
-                    guild_obj = discord.Object(id=self.cfg.discord.guild_id)
-                    self.tree.clear_commands(guild=guild_obj)
-
-                # Force Discord to remove old commands by syncing empty set
-                await self.tree.sync()
-                if guild_obj:
-                    await self.tree.sync(guild=guild_obj)
-
-                # Small delay to ensure Discord processes the clear
-                await asyncio.sleep(2)
-
-                # Re-add existing commands (already registered, just need to re-sync)
-                # Get all commands before clearing
-                commands_list = list(self.tree.walk_commands())
-
-                # Clear the command tree
-                self.tree.clear_commands(guild=None)
-                if guild_obj:
-                    self.tree.clear_commands(guild=guild_obj)
-
-                # Re-add commands in sorted order
-                for cmd in sorted(commands_list, key=lambda x: x.name.lower()):
-                    self.tree.add_command(cmd)
-
-                # Get the right sync scope
-                use_guild_scope = hasattr(self, 'command_scope') and self.command_scope == 'guild'
-
-                # Sync the commands
-                if use_guild_scope and guild_obj:
-                    self.tree.copy_global_to(guild=guild_obj)
-                    synced = await self.tree.sync(guild=guild_obj)
-                    result_text = f"✅ Cleared and resynced {len(synced)} commands to guild scope. Duplicates should be gone!"
-                    await interaction.followup.send(result_text, ephemeral=True)
-                else:
-                    synced = await self.tree.sync()
-                    result_text = f"✅ Cleared and resynced {len(synced)} commands globally. Duplicates should be gone!"
-                    await interaction.followup.send(result_text, ephemeral=True)
+                count, scope = await self._resync_commands()
+                where = "to guild scope" if scope == "guild" else "globally"
+                result_text = f"✅ Resynced {count} commands {where}. Duplicates should be gone!"
+                await interaction.followup.send(result_text, ephemeral=True)
 
                 await self._maybe_mirror_for_hermes(
                     interaction=interaction,
                     command_name="admin_resync_commands",
                     rendered_text=result_text,
                 )
-                log.info("Command resync complete - %d commands synced", len(synced))
+                log.info("Command resync complete - %d commands synced", count)
 
             except Exception as e:
                 log.exception("Failed to resync commands")
@@ -5519,15 +5488,15 @@ class BBSBot(commands.Bot):
 
         _add_help(
             name="admin_resync_commands",
-            description="Clear and resync all bot commands (admin only).",
+            description="Re-publish bot commands in the configured scope (admin only).",
             long=(
-                "Clears all registered commands and re-syncs them with Discord. "
+                "Re-publishes the bot's commands in the configured scope. "
                 "Use this to fix duplicate commands or sync issues.\n\n"
                 "**What it does:**\n"
-                "1. Clears all bot commands from Discord\n"
-                "2. Re-registers all commands\n"
-                "3. Syncs them back to Discord\n\n"
-                "This may take a few seconds to complete."
+                "1. Syncs every command to the configured scope (this server, or every server)\n"
+                "2. Removes the bot's commands from the other scope, where duplicates come from\n\n"
+                "Commands stay available throughout. With server scope and no server id "
+                "set, it stops with an error instead of publishing to every server."
             ),
             usages=["/admin_resync_commands"],
             category="Administration",
@@ -15656,6 +15625,10 @@ class BBSBot(commands.Bot):
 
             if repo_url:
                 repo_info = await self.storage.get_repository_by_url(repo_url, guild_id)
+                if not repo_info and guild_id is not None:
+                    # A global repository read from this server: its rows
+                    # are still filtered to this server below.
+                    repo_info = await self.storage.get_repository_by_url(repo_url, None)
                 if not repo_info:
                     await interaction.followup.send(f"❌ Repository `{repo_url}` is not indexed.", ephemeral=True)
                     return
@@ -15664,11 +15637,14 @@ class BBSBot(commands.Bot):
             user_id = str(user.id) if user else None
 
             # Get audit log entries
+            # In a direct message only global rows: no server's log leaks
+            # into another place (ops #140 follow-up).
             logs = await self.storage.get_repo_audit_log(
                 repo_id=repo_id,
                 user_id=user_id,
                 guild_id=guild_id,
-                limit=min(limit, 100)
+                limit=max(1, min(limit, 100)),
+                global_only=guild_id is None,
             )
 
             if not logs:
@@ -15689,19 +15665,30 @@ class BBSBot(commands.Bot):
             # Show first 10 entries in detail
             for i, entry in enumerate(logs[:10]):
                 blocked_marker = "🚫" if entry['blocked'] else "✅"
-                user_mention = f"<@{entry['user_id']}>"
+                user_mention = (
+                    f"<@{entry['user_id']}>" if str(entry.get('user_id') or '').isdigit()
+                    else "unknown requester"
+                )
                 timestamp = entry['timestamp'][:19]  # Trim to YYYY-MM-DD HH:MM:SS
 
+                query_text = (entry['query_text'] or '').replace('`', "'")
+                query_shown = (f"`{query_text[:50]}…`" if len(query_text) > 50
+                               else f"`{query_text}`" if query_text else "—")
+                repo_line = (
+                    "" if repo_url else
+                    f"Repository: `{(entry.get('repo_url') or 'removed index').removeprefix('https://github.com/')}`\n"
+                )
                 field_value = (
                     f"{blocked_marker} **{entry['query_type']}**\n"
+                    f"{repo_line}"
                     f"User: {user_mention}\n"
-                    f"Query: `{entry['query_text'][:50]}...`\n"
+                    f"Query: {query_shown}\n"
                     f"Time: {timestamp}"
                 )
 
                 if entry['blocked']:
-                    field_value += f"\nReason: {entry['block_reason']}"
-                else:
+                    field_value += f"\nReason: {(entry['block_reason'] or 'not recorded')[:300]}"
+                elif entry['results_count']:
                     field_value += f"\nResults: {entry['results_count']}"
 
                 embed.add_field(
@@ -15711,7 +15698,10 @@ class BBSBot(commands.Bot):
                 )
 
             if len(logs) > 10:
-                embed.set_footer(text=f"Showing 10 of {len(logs)} entries")
+                embed.set_footer(
+                    text=f"Showing the newest 10 of {len(logs)} entries. "
+                    "Narrow with repo_url or user to see others."
+                )
 
             await interaction.followup.send(embed=embed, ephemeral=True)
 
@@ -21200,6 +21190,47 @@ class BBSBot(commands.Bot):
             "decision model is set up",
             project, key[0],
         )
+
+    async def _resync_commands(self) -> tuple[int, str]:
+        """Re-publish the command tree in the configured scope; (count, scope).
+
+        Duplicates come from the same commands registered both globally and
+        on the server, so the other scope is emptied and the configured one
+        re-synced with the full set; commands are never synced empty in the
+        scope users rely on (public issue 48: this used to read the command
+        list after clearing it, publishing nothing until a restart).
+        """
+        from app.config import command_scope_problem
+        problem = command_scope_problem(self.cfg.discord.command_scope, self.cfg.discord.guild_id)
+        if problem:
+            raise RuntimeError(problem)
+        scope = (self.cfg.discord.command_scope or "guild").strip().lower()
+        if scope == "guild":
+            guild_obj = discord.Object(id=self.cfg.discord.guild_id)
+            if not self.tree.get_commands(guild=guild_obj):
+                # Commands still global (startup never copied them).
+                self.tree.copy_global_to(guild=guild_obj)
+            synced = await self.tree.sync(guild=guild_obj)
+            self.tree.clear_commands(guild=None)
+            await self.tree.sync()
+        else:
+            synced = await self.tree.sync()
+            if self.cfg.discord.guild_id:
+                guild_obj = discord.Object(id=self.cfg.discord.guild_id)
+                self.tree.clear_commands(guild=guild_obj)
+                await self.tree.sync(guild=guild_obj)
+        return len(synced), scope
+
+    def _log_report_automation_config(self) -> None:
+        """Warn once at startup when report starts are recorded but never relayed."""
+        ra = getattr(self, "report_automation", None)
+        if ra and ra.enabled and not ra.relay_channel_id:
+            extra = (" (relay_thread_id is set, but the relay also needs relay_channel_id)"
+                     if ra.relay_thread_id else "")
+            log.warning(
+                "report_automation.enabled is true but relay_channel_id is not set%s: "
+                "report starts are recorded and not relayed", extra,
+            )
 
     def _log_report_target_config(self) -> None:
         """Startup check of the config fallback target (no network).

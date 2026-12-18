@@ -117,7 +117,10 @@ def _patch_session(monkeypatch, routes: Dict[str, _Resp],
 
 
 def _authorize_as(monkeypatch, row: Dict[str, Any]) -> None:
-    async def authorize(repo_url, guild_id=None, user_id=None, requester=None):
+    async def authorize(repo_url, guild_id=None, user_id=None, requester=None,
+                        query_type="access", query_text="", check_query_policy=False):
+        # Same signature as the real one, so a call site passing the audit
+        # fields still reaches the code under test.
         return dict(row)
 
     monkeypatch.setattr(tools_mod, "authorize_indexed_repo", authorize)
