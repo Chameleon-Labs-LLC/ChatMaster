@@ -5450,7 +5450,7 @@ class BBSBot(commands.Bot):
         # Admin command to clear and resync commands (fixes duplicates)
         deco_resync = self.tree.command(
             name="admin_resync_commands",
-            description="Clear and resync all bot commands (admin only)",
+            description="Re-publish bot commands in the configured scope (admin only)",
         )
 
         @deco_resync
@@ -5488,7 +5488,7 @@ class BBSBot(commands.Bot):
 
         _add_help(
             name="admin_resync_commands",
-            description="Clear and resync all bot commands (admin only).",
+            description="Re-publish bot commands in the configured scope (admin only).",
             long=(
                 "Re-publishes the bot's commands in the configured scope. "
                 "Use this to fix duplicate commands or sync issues.\n\n"
@@ -15665,7 +15665,10 @@ class BBSBot(commands.Bot):
             # Show first 10 entries in detail
             for i, entry in enumerate(logs[:10]):
                 blocked_marker = "🚫" if entry['blocked'] else "✅"
-                user_mention = f"<@{entry['user_id']}>"
+                user_mention = (
+                    f"<@{entry['user_id']}>" if str(entry.get('user_id') or '').isdigit()
+                    else "unknown requester"
+                )
                 timestamp = entry['timestamp'][:19]  # Trim to YYYY-MM-DD HH:MM:SS
 
                 query_text = (entry['query_text'] or '').replace('`', "'")

@@ -1601,7 +1601,7 @@ def build_help_entries() -> tuple[dict, set]:
 
     _add_help(
         name="admin_resync_commands",
-        description="Clear and resync all bot commands (admin only).",
+        description="Re-publish bot commands in the configured scope (admin only).",
         long=(
             "Re-publishes the bot's commands in the configured scope. "
             "Use this to fix duplicate commands or sync issues.\n\n"

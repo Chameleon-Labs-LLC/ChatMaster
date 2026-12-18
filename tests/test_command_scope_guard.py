@@ -32,7 +32,7 @@ def test_unknown_scope_is_a_problem():
     assert "not 'guild' or 'global'" in command_scope_problem("everywhere", 1234)
 
 
-def _run_amain(monkeypatch, tmp_path, cfg, **kwargs):
+def _run_amain(monkeypatch, cfg, **kwargs):
     started = []
 
     async def fake_start(c):
@@ -56,7 +56,7 @@ def _cfg(tmp_path, scope="guild", guild_id=0):
 
 
 async def test_amain_refuses_guild_scope_without_id(monkeypatch, tmp_path, caplog):
-    started, saved = _run_amain(monkeypatch, tmp_path, _cfg(tmp_path))
+    started, saved = _run_amain(monkeypatch, _cfg(tmp_path))
     try:
         with caplog.at_level(logging.ERROR):
             assert await main.amain() == 1
@@ -67,7 +67,7 @@ async def test_amain_refuses_guild_scope_without_id(monkeypatch, tmp_path, caplo
 
 
 async def test_amain_scope_override_global_still_runs(monkeypatch, tmp_path):
-    started, saved = _run_amain(monkeypatch, tmp_path, _cfg(tmp_path))
+    started, saved = _run_amain(monkeypatch, _cfg(tmp_path))
     try:
         assert await main.amain(scope_override="global") == 0
     finally:
@@ -79,7 +79,7 @@ def test_null_scope_loads_as_guild(tmp_path):
     import yaml
     from pathlib import Path
     from app.config import AppConfig
-    data = yaml.safe_load(Path("config.example.yaml").read_text(encoding="utf-8"))
+    data = yaml.safe_load((Path(__file__).resolve().parents[1] / "config.example.yaml").read_text(encoding="utf-8"))
     data["discord"]["command_scope"] = None
     data["discord"]["guild_id"] = 5
     cfg_file = tmp_path / "c.yaml"
