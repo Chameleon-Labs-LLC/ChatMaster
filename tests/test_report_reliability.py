@@ -585,7 +585,7 @@ async def test_edit_refused_during_submit_stays_refused_when_the_report_was_file
     done.set()
     state["status"] = "submitting"
     assert await bot._draft_write_after_submit(5, write) is False
-    assert write.await_count == 2
+    assert write.await_count == 1  # never offered to a draft its Submit still holds
 
 
 @pytest.mark.asyncio
@@ -694,3 +694,184 @@ async def test_replayed_edit_is_dropped_when_the_draft_changed_meanwhile():
     write = AsyncMock(side_effect=[False, True])
     assert await bot._draft_write_after_submit(
         5, write, read_against=read, changes={"fields": {"steps": "b"}}) is False
+
+
+# ------------- council on PR 80: comparing and writing a replay are one step
+async def _real_draft(tmp_path, **kwargs):
+    from app.storage import Storage
+
+    storage = Storage(str(tmp_path / "drafts.sqlite3"))
+    await storage.init()
+    draft_id = await storage.create_report_draft(1, 7, title="original", **kwargs)
+    return storage, draft_id
+
+
+async def _set_status(storage, draft_id, status):
+    async with storage.get_connection() as db:
+        await db.execute("UPDATE report_drafts SET status = ? WHERE id = ?", (status, draft_id))
+        await db.commit()
+
+
+async def test_storage_refuses_a_draft_write_made_on_a_stale_copy(tmp_path):
+    storage, draft_id = await _real_draft(tmp_path)
+    copy = await storage.get_report_draft(draft_id)
+    assert await storage.update_report_draft(draft_id, title="correction") is True
+    assert await storage.update_report_draft(
+        draft_id, title="stale", fields={"steps": "x"}, expected_updated_at=copy["updated_at"]) is False
+    now = await storage.get_report_draft(draft_id)
+    assert now["title"] == "correction" and not now["fields"]
+    assert await storage.update_report_draft(
+        draft_id, title="fresh", expected_updated_at=now["updated_at"]) is True
+    assert (await storage.get_report_draft(draft_id))["title"] == "fresh"
+    await storage.close_all_connections()
+
+
+async def test_two_replays_held_by_one_submit_cannot_both_land(tmp_path):
+    import asyncio
+
+    storage, draft_id = await _real_draft(tmp_path)
+    bot = object.__new__(BBSBot)
+    bot.storage = storage
+    read = await storage.get_report_draft(draft_id)
+    await _set_status(storage, draft_id, "submitting")
+    waiting = 0
+
+    class _Held(asyncio.Event):
+        async def wait(self):
+            nonlocal waiting
+            waiting += 1
+            return await super().wait()
+
+    done = _Held()
+    bot._interview_submit_events()[draft_id] = done
+
+    def edit(title):
+        return bot._draft_write_after_submit(
+            draft_id,
+            lambda **only_if: storage.update_report_draft(draft_id, title=title, **only_if),
+            read_against=read, changes={"title": title, "fields": {}},
+        )
+
+    tasks = [asyncio.create_task(edit("older")), asyncio.create_task(edit("newer"))]
+    for _ in range(500):  # both were refused and now wait for the Submit
+        if waiting == 2:
+            break
+        await asyncio.sleep(0.01)
+    assert waiting == 2 and not any(t.done() for t in tasks)
+    await _set_status(storage, draft_id, "active")  # the Submit filed nothing
+    done.set()
+    results = await asyncio.gather(*tasks)
+    assert sorted(results) == [False, True]
+    landed = "older" if results[0] else "newer"
+    assert (await storage.get_report_draft(draft_id))["title"] == landed
+    await storage.close_all_connections()
+
+
+async def test_replay_is_dropped_when_a_second_submit_holds_the_corrected_draft():
+    import asyncio
+
+    # Submit 1 handed the draft back, a correction changed the title, and
+    # Submit 2 claimed it before this edit looked again.
+    bot = object.__new__(BBSBot)
+    rows = iter([
+        {"id": 5, "status": "submitting", "title": "old", "fields": {}},
+        {"id": 5, "status": "submitting", "title": "corrected", "fields": {}},
+    ])
+    bot.storage = SimpleNamespace(get_report_draft=AsyncMock(side_effect=lambda _id: next(rows)))
+    first = asyncio.Event()
+    first.set()
+    bot._interview_submit_events()[5] = first
+    write = AsyncMock(return_value=False)
+    assert await bot._draft_write_after_submit(
+        5, write, read_against={"title": "old", "fields": {}},
+        changes={"title": "mine", "fields": {}}) is False
+    assert write.await_count == 1
+
+
+async def test_replay_gives_up_after_three_submit_presses():
+    import asyncio
+
+    bot, _ = _bot_with_draft_status("submitting")
+    events = bot._interview_submit_events()
+    waits = 0
+
+    class _Press(asyncio.Event):
+        async def wait(self):
+            nonlocal waits
+            waits += 1
+            events[5] = _Press()  # the next press claims the draft at once
+            return True
+
+    events[5] = _Press()
+    write = AsyncMock(return_value=False)
+    assert await asyncio.wait_for(bot._draft_write_after_submit(5, write), 2) is False
+    assert waits == 3 and write.await_count == 1
+
+
+# -------------- council on PR 80: the link is logged when a cancel cuts in
+async def test_link_is_logged_when_the_write_fails_after_its_caller_was_cancelled(caplog):
+    import asyncio
+
+    release = asyncio.Event()
+
+    async def slow_failing_write(report_id, url):
+        await release.wait()
+        raise RuntimeError("locked")
+
+    bot = make_bot()
+    bot.storage.update_report_github_url = slow_failing_write
+    task = asyncio.create_task(bot._record_issue_url(7, "https://x/issues/9"))
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    with caplog.at_level("ERROR", logger="app.discord_client"):
+        release.set()
+        for _ in range(5):
+            await asyncio.sleep(0)
+    assert any("https://x/issues/9" in r.getMessage() and "Report 7" in r.getMessage() for r in caplog.records)
+
+
+async def test_link_write_that_finishes_after_a_cancel_logs_nothing(caplog):
+    import asyncio
+
+    release = asyncio.Event()
+    stored = []
+
+    async def slow_write(report_id, url):
+        await release.wait()
+        stored.append(url)
+
+    bot = make_bot()
+    bot.storage.update_report_github_url = slow_write
+    task = asyncio.create_task(bot._record_issue_url(7, "https://x/issues/9"))
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    with caplog.at_level("ERROR", logger="app.discord_client"):
+        release.set()
+        for _ in range(5):
+            await asyncio.sleep(0)
+    assert stored == ["https://x/issues/9"] and not caplog.records
+
+
+async def test_link_is_logged_when_cancelled_between_tries(caplog):
+    import asyncio
+
+    bot = make_bot()
+    bot.storage.update_report_github_url = AsyncMock(side_effect=RuntimeError("locked"))
+    with caplog.at_level("WARNING", logger="app.discord_client"):
+        task = asyncio.create_task(bot._record_issue_url(7, "https://x/issues/9"))
+        for _ in range(500):  # the first try failed; now in the pause before the next
+            if any("trying again" in r.getMessage() for r in caplog.records):
+                break
+            await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert bot.storage.update_report_github_url.await_count == 1
+    errors = [r for r in caplog.records if r.levelname == "ERROR"]
+    assert len(errors) == 1 and "https://x/issues/9" in errors[0].getMessage()
