@@ -118,3 +118,21 @@ async def test_direct_message_view_holds_only_global_rows(db):
     assert [r["repo_id"] for r in dm_rows] == [global_row]
     server_rows = await db.get_repo_audit_log(guild_id="1")
     assert [r["guild_id"] for r in server_rows] == ["1"]
+
+
+@pytest.mark.asyncio
+async def test_each_entry_names_its_repository(db):
+    """CodeRabbit on PR 70: an unfiltered view says which repository each
+    entry is about; the join keeps the server and repository filters."""
+    a = await _insert_repo(db, "owner", "a", guild_id="1")
+    b = await _insert_repo(db, "owner", "b", guild_id="1")
+    await db.log_repo_access(a, "42", "1", "q1", "search")
+    await db.log_repo_access(b, "42", "1", "q2", "file_fetch")
+    await db.log_repo_access(b, "42", "2", "q3", "file_fetch")
+
+    rows = await db.get_repo_audit_log(guild_id="1")
+    assert sorted(r["repo_url"] for r in rows) == [
+        "https://github.com/owner/a", "https://github.com/owner/b",
+    ]
+    (only_b,) = await db.get_repo_audit_log(repo_id=b, guild_id="1", user_id="42")
+    assert only_b["query_text"] == "q2"

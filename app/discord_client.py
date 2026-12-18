@@ -15575,8 +15575,13 @@ class BBSBot(commands.Bot):
                 query_text = (entry['query_text'] or '').replace('`', "'")
                 query_shown = (f"`{query_text[:50]}…`" if len(query_text) > 50
                                else f"`{query_text}`" if query_text else "—")
+                repo_line = (
+                    "" if repo_url else
+                    f"Repository: `{(entry.get('repo_url') or 'removed index').removeprefix('https://github.com/')}`\n"
+                )
                 field_value = (
                     f"{blocked_marker} **{entry['query_type']}**\n"
+                    f"{repo_line}"
                     f"User: {user_mention}\n"
                     f"Query: {query_shown}\n"
                     f"Time: {timestamp}"
@@ -15594,7 +15599,10 @@ class BBSBot(commands.Bot):
                 )
 
             if len(logs) > 10:
-                embed.set_footer(text=f"Showing 10 of {len(logs)} entries")
+                embed.set_footer(
+                    text=f"Showing the newest 10 of {len(logs)} entries. "
+                    "Narrow with repo_url or user to see others."
+                )
 
             await interaction.followup.send(embed=embed, ephemeral=True)
 

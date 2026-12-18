@@ -8234,28 +8234,29 @@ class Storage:
             params = []
 
             if repo_id is not None:
-                conditions.append("repo_id = ?")
+                conditions.append("a.repo_id = ?")
                 params.append(repo_id)
 
             if user_id is not None:
-                conditions.append("user_id = ?")
+                conditions.append("a.user_id = ?")
                 params.append(user_id)
 
             if guild_id is not None:
-                conditions.append("guild_id = ?")
+                conditions.append("a.guild_id = ?")
                 params.append(guild_id)
             elif global_only:
-                conditions.append("guild_id IS NULL")
+                conditions.append("a.guild_id IS NULL")
 
             where_clause = "WHERE " + " AND ".join(conditions) if conditions else ""
             params.append(limit)
 
             query = f"""
-                SELECT id, repo_id, user_id, guild_id, query_text, query_type,
-                       blocked, block_reason, results_count, timestamp
-                FROM repo_audit_log
+                SELECT a.id, a.repo_id, a.user_id, a.guild_id, a.query_text, a.query_type,
+                       a.blocked, a.block_reason, a.results_count, a.timestamp, r.repo_url
+                FROM repo_audit_log a
+                LEFT JOIN repo_index r ON r.id = a.repo_id
                 {where_clause}
-                ORDER BY timestamp DESC
+                ORDER BY a.timestamp DESC
                 LIMIT ?
             """
 
@@ -8272,7 +8273,9 @@ class Storage:
                         'blocked': bool(row[6]),
                         'block_reason': row[7],
                         'results_count': row[8],
-                        'timestamp': row[9]
+                        'timestamp': row[9],
+                        # The index's URL now, shown with each entry.
+                        'repo_url': row[10],
                     }
                     for row in rows
                 ]
