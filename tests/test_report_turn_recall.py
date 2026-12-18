@@ -58,7 +58,7 @@ def test_report_turn_with_another_tool_is_shared(tool):
 
 from types import SimpleNamespace  # noqa: E402
 
-from app.discord_client import note_report_turn_exposure  # noqa: E402
+from app.discord_client import note_report_turn_author, note_report_turn_exposure  # noqa: E402
 
 
 def _session():
@@ -77,6 +77,32 @@ def test_report_turn_exposure_latches(exposure):
     assert s.report_shared_context is True
 
 
+def test_report_turn_from_another_member_latches():
+    """A thread's session is shared: a report turn from anyone but the
+    member who started the report puts their words in the draft."""
+    s = SimpleNamespace(report_shared_context=False, report_starter_id=1)
+    note_report_turn_author(s, 1)
+    assert s.report_shared_context is False
+    note_report_turn_author(s, 2)
+    assert s.report_shared_context is True
+    note_report_turn_author(s, 1)
+    assert s.report_shared_context is True
+
+
+def test_report_turn_with_no_known_starter_latches():
+    s = SimpleNamespace(report_shared_context=False, report_starter_id=None)
+    note_report_turn_author(s, 1)
+    assert s.report_shared_context is True
+
+
+def test_combined_exposures_latch_and_group_context_never_clears():
+    s = _session()
+    note_report_turn_exposure(s, report_turn=True, group_context=True, attachments=True)
+    assert s.report_shared_context is True
+    note_report_turn_exposure(s, report_turn=True, group_context=False)
+    assert s.report_shared_context is True
+
+
 def test_clean_report_turn_does_not_latch():
     s = _session()
     note_report_turn_exposure(s, report_turn=True, tool_names=["create_report", "web_search"])
@@ -85,7 +111,7 @@ def test_clean_report_turn_does_not_latch():
 
 def test_mark_sticks_across_later_clean_turns():
     s = _session()
-    note_report_turn_exposure(s, report_turn=True, group_context=True)
+    note_report_turn_exposure(s, report_turn=True, attachments=True)
     note_report_turn_exposure(s, report_turn=True, tool_names=["create_report"])
     assert s.report_shared_context is True
 

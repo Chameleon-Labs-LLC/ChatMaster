@@ -226,14 +226,23 @@ def note_report_turn_exposure(
 ) -> None:
     """Latch ``session.report_shared_context`` for a report turn that took in
     content that is not the reporter's own words: attachment contents (sent
-    or recalled from memory), other members' group-context messages, the
-    legacy path (no record of the tools it ran), or a tool outside
-    ``REPORT_PUBLIC_SAFE_TOOLS``. Fail closed: the mark stays until a new
+    or recalled from memory), other members' group-context messages (only
+    when some were actually fed to the turn), the legacy path (no record of
+    the tools it ran), or a tool outside ``REPORT_PUBLIC_SAFE_TOOLS``. Fail closed: the mark stays until a new
     report starts, and that report is never filed publicly (#44)."""
     if not report_turn:
         return
     if (attachments or group_context or legacy_path
             or report_turn_shares_context(tool_names, report_turn=True)):
+        session.report_shared_context = True
+
+
+def note_report_turn_author(session, author_id: int) -> None:
+    """Latch ``session.report_shared_context`` when a report turn comes from
+    someone other than the member who started the report. A thread has one
+    session for everyone in it, so their turn puts their words into the
+    draft; an unknown starter counts as someone else (fail closed)."""
+    if getattr(session, "report_starter_id", None) != author_id:
         session.report_shared_context = True
 
 
@@ -824,6 +833,9 @@ class _Session:
     # (a tool outside REPORT_PUBLIC_SAFE_TOOLS): its report is never filed
     # publicly. Reset when a new report starts.
     report_shared_context: bool = False
+    # Who started the current report. In a thread the session is shared, so
+    # a report turn from anyone else marks the report as shared context.
+    report_starter_id: int | None = None
     # Images posted in this session, staged for a chat report (issue #39) as
     # (time.time(), author_id, attachment). In memory only: offered on the
     # poster's next report, dropped when a report is confirmed or cancelled.
@@ -3236,15 +3248,15 @@ class BBSBot(commands.Bot):
         return build_group_context_text(ctx.messages, current_user_id, current_username)
 
     async def _group_context_active(
-        self, message: discord.Message, key, *, fail_closed: bool = False,
+        self, message: discord.Message, key,
     ) -> bool:
         """Whether shared group context applies to this message.
 
         Channel lanes only: threads already share one session, and DMs have
         one person. On when the operator enables it for every channel
         (llm.group_context_enabled) or a moderator turns it on for this
-        channel with /channel group_context. A failed read gives False, or
-        True with ``fail_closed`` (a report's privacy check).
+        channel with /channel group_context. A failed read gives False: no
+        group context is then fed to the turn.
         """
         if not message.guild or key.user_id == 0 or key.thread_id:
             return False
@@ -3254,7 +3266,7 @@ class BBSBot(commands.Bot):
             return await self.storage.is_group_context_channel(message.guild.id, message.channel.id)
         except Exception:
             log.warning("Failed to read group-context setting for channel %s", message.channel.id, exc_info=True)
-            return fail_closed
+            return False
 
     async def _get_indexed_repos_context(
         self,
@@ -4106,7 +4118,8 @@ class BBSBot(commands.Bot):
             shared_context: The draft may hold other people's content
                 (``report_turn_shares_context``), so it is never filed
                 publicly (``thread_source``). True unless the caller knows
-                the draft came only from the reporter's own report turns.
+                the draft came only from the reporter's own report turns
+                (in a thread: no one else took a turn in the report).
 
         Returns:
             Formatted string with creation result (empty if handled via reply)
@@ -4249,17 +4262,14 @@ class BBSBot(commands.Bot):
                 else self._sessions.get(_session_key)
             )
             _origin_report_start = _origin_session.report_start_turn if _origin_session else None
-            # Shared context: a thread has one session shared by everyone in
-            # it, and a channel with group context feeds other members' recent
-            # messages into each turn, so the draft may carry their words.
-            # Like /report from_thread it is never filed publicly
-            # (``thread_source``).
-            _from_thread = shared_context or getattr(_session_key, "thread_id", None) is not None
-            if not _from_thread:
-                # A failed read counts as shared: keep the report private.
-                _from_thread = await self._group_context_active(
-                    message, _session_key, fail_closed=True,
-                )
+            # Shared context: the draft took in content that is not the
+            # reporter's own (a non-report turn, attachment contents, a tool
+            # that reads other people's content, group-context messages
+            # from other members, or another member's turn in a thread).
+            # Never filed publicly (``thread_source``). Being in a thread or
+            # in a channel with group context is not enough by itself: a
+            # reporter nobody else spoke around is screened like any other.
+            _from_thread = shared_context
 
             # Where the full report would go now, so Confirm can tell when an
             # admin moved the project while the preview was open (#18). Only
@@ -21829,9 +21839,9 @@ class BBSBot(commands.Bot):
         rules, then the decision model) and, when eligible, the reporter is
         asked before anything is posted publicly (#44). Without it (the quick
         path, which has no Confirm) there is no one to ask, so nothing is
-        filed publicly (``no_consent``). ``from_thread`` marks a report drafted
-        with shared context (a thread's shared session, or a channel with
-        group context): never public (``thread_source``). Both of
+        filed publicly (``no_consent``). ``from_thread`` marks a report whose
+        draft took in content that is not the reporter's own
+        (``report_shared_context``): never public (``thread_source``). Both of
         the tool's branches call this.
         Returns the filing (None when the reporter declined), whether the
         target is marked public, a line for the reply (None when it needs
@@ -24479,6 +24489,11 @@ class BBSBot(commands.Bot):
             else:
                 current_history_turn = {"role": "user", "content": history_content}
             s.history.append(current_history_turn)
+            if s.in_report:
+                # Before any await: in a thread's shared session another
+                # member's turn is now in the report's history, and no
+                # concurrent turn may read that history unmarked.
+                note_report_turn_author(s, message.author.id)
             if group_ctx_entry is not None:
                 # Now in this user's lane history: keep it out of their group context
                 from app.group_context import mark_in_lane
@@ -24521,6 +24536,7 @@ class BBSBot(commands.Bot):
                     if not continues_active_report:
                         s.report_start_turn = current_history_turn
                         s.report_shared_context = False
+                        s.report_starter_id = message.author.id
                         # Images staged from now on belong to this report;
                         # earlier ones only as report_images() decides.
                         s.report_started_at = time.time()
@@ -24528,6 +24544,7 @@ class BBSBot(commands.Bot):
                 # If session is already in report mode, flag all messages as report context
                 if s.in_report:
                     is_report_context = True
+                    note_report_turn_author(s, message.author.id)
                     # "Don't include the screenshot" holds for the rest of
                     # this report, judged on the full message (history keeps
                     # a shortened copy) and kept by user id.
