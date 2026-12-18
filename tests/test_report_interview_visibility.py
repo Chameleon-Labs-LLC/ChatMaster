@@ -917,8 +917,9 @@ async def test_chat_tool_in_a_thread_flagged_by_the_model_stays_private(env):
 
 
 async def test_chat_tool_confirmed_in_a_group_context_channel_is_screened(env):
-    """Group context no longer makes a report private by itself: the model
-    screens the draft and the reporter is asked."""
+    """A channel with group context on does not make a report private by
+    itself: when no other member's messages reached the draft, the model
+    screens it and the reporter is asked."""
     await add_target(env.store, public=True)
     await env.store.set_group_context_channel(GUILD, 100, True)
     model = FakeModel()
