@@ -437,7 +437,10 @@ class AgentLoop:
                         arguments=tool_args,
                         result_status=result.status,
                         duration_ms=tool_duration,
-                        public_repo_read=(result.metadata or {}).get("public_repo_read") is True,
+                        public_repo_read=(
+                            result.status == "success"
+                            and (result.metadata or {}).get("public_repo_read") is True
+                        ),
                     )
                 )
 

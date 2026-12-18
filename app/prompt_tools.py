@@ -34,7 +34,7 @@ def bound_tool_names(enable_tools: bool, registry: Optional[Any], has_llm: bool)
     return frozenset(t["function"]["name"] for t in get_available_tools())
 
 
-_REPO_TOOLS = ("fetch_github_repo", "search_codebase", "get_file_content", "list_symbols")
+REPO_TOOLS = ("fetch_github_repo", "search_codebase", "get_file_content", "list_symbols")
 
 
 # Issue #153 (ops): a failed repository read must be told to the user, not
@@ -69,7 +69,7 @@ def repo_read_failed(tool_calls_made: Iterable) -> bool:
     statuses = [
         getattr(c, "result_status", None)
         for c in tool_calls_made
-        if getattr(c, "name", None) in _REPO_TOOLS
+        if getattr(c, "name", None) in REPO_TOOLS
     ]
     return bool(statuses) and "success" not in statuses
 
@@ -107,7 +107,7 @@ def legacy_tool_guidance(bound: Iterable[str], channel_query: bool = False, file
             "  - Requests code 'as a file' or 'as an attachment'\n"
             "  - DO NOT just show code in a code block - CREATE THE FILE!\n\n"
         )
-    repo_tools = [n for n in _REPO_TOOLS if n in bound]
+    repo_tools = [n for n in REPO_TOOLS if n in bound]
     if repo_tools:
         text += (
             "**FOR GITHUB REPOSITORIES**: use "
