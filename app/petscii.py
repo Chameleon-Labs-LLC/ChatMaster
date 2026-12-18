@@ -381,13 +381,28 @@ def wants_petscii(text: str) -> bool:
     return bool(_WANTS_RE.search(text or ""))
 
 
-def petscii_prompt(available: Iterable[str] | None = None) -> str:
+def petscii_prompt(available: Iterable[str] | None = None, *, full_screen_fits: bool = False) -> str:
     """The tile list for the system prompt: placeholders, never emoji ids.
 
     ``available`` limits the list to tile names the bot can actually send;
-    None lists the whole catalogue.
+    None lists the whole catalogue. ``full_screen_fits`` says this turn's
+    output budget holds an 80x50 screen (``PICTURE_OUTPUT_TOKENS``); without
+    it the model is told to draw a smaller complete picture when a size will
+    not fit, not a large one that is cut short.
     """
     names = set(available) if available is not None else set(CATALOGUE)
+    if full_screen_fits:
+        size_rule = (
+            "A screen of up to 80x50 (4,000 tiles) fits in one reply: draw the "
+            "full size asked for, every row. Only for a picture larger than that, "
+            "if it will not fit, say so and draw the largest that does. "
+        )
+    else:
+        size_rule = (
+            "A very large picture can be longer than you are able to write in "
+            "one reply: if the size asked for will not fit, say so and draw the "
+            "largest that does, complete. "
+        )
     lines = [
         "PETSCII TILES: you can draw with Commodore 64 PETSCII graphic tiles. "
         "Draw only when the user asks for a picture or asks you to change one "
@@ -403,9 +418,7 @@ def petscii_prompt(available: Iterable[str] | None = None) -> str:
         f"Commodore 64 size: {SCREEN_COLS} tiles wide and {SCREEN_ROWS} rows. If the user names a size "
         "(for example 80x50), use exactly that size; draw a small inline picture "
         "only when the user asks for a small, inline or emoji picture. "
-        "A very large picture can be longer than you are able to write in "
-        "one reply: if the size asked for will not fit, say so and draw the "
-        "largest that does. "
+        + size_rule +
         "Always write the picture as tile placeholders in the reply itself, "
         "however large: the message length limit does not apply to a screen. "
         "Never put a PETSCII picture in a file or HTML, and never use a file tool for it "

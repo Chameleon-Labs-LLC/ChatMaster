@@ -237,9 +237,46 @@ def note_report_turn_exposure(
     report starts, and that report is never filed publicly (#44)."""
     if not report_turn:
         return
-    if (attachments or group_context or legacy_path
-            or report_turn_shares_context(tool_names, report_turn=True)):
+    exposing = [n for n in tool_names if n not in REPORT_PUBLIC_SAFE_TOOLS]
+    if attachments or group_context or legacy_path or exposing:
+        if not getattr(session, "report_shared_context", False):
+            # Names only: says why a report will be filed privately.
+            log.info(
+                "Report turn took in shared context (attachments=%s, group_context=%s, "
+                "legacy_path=%s, tools=%s): the report stays private",
+                attachments, group_context, legacy_path, ",".join(exposing) or "none",
+            )
         session.report_shared_context = True
+
+
+def _log_unstored_issue_link(report_id: int, url: str, writing: "asyncio.Future") -> None:
+    """Log a filed report's link when the write its caller stopped waiting
+    for did not store it (#77). Reading the result also keeps asyncio from
+    reporting a never-retrieved exception."""
+    if writing.cancelled():
+        error = None
+    else:
+        error = writing.exception()
+        if error is None:
+            return
+    log.error(
+        "Report %s: issue %s was filed but its link could not be stored on the report row",
+        report_id, url, exc_info=error)
+
+
+def _draft_changed_under(stored: dict, read_against: dict | None, changes: dict | None) -> bool:
+    """Whether the title or a field an edit would set differs, in the stored
+    draft, from the copy the edit was worked out from (#53). False without
+    that copy. The draft's status is not looked at: a draft a second Submit
+    holds is compared as well."""
+    if not read_against or not changes:
+        return False
+    # The description is not compared: most messages rewrite it, so two
+    # messages held by one Submit would always drop the second.
+    if "title" in changes and stored.get("title") != read_against.get("title"):
+        return True
+    old, now = read_against.get("fields") or {}, stored.get("fields") or {}
+    return any(now.get(key) != old.get(key) for key in (changes.get("fields") or {}))
 
 
 def note_report_turn_author(session, author_id: int) -> None:
@@ -6327,7 +6364,7 @@ class BBSBot(commands.Bot):
                     if filing is not None:
                         github_url, cap_notice, issue_client = filing.url, filing.cap_notice, filing.client
                         if github_url:
-                            await self.storage.update_report_github_url(rid, github_url)
+                            await self._record_issue_url(rid, github_url)
                     else:
                         # Only a declined consent files nothing here.
                         declined = True
@@ -19929,7 +19966,7 @@ class BBSBot(commands.Bot):
         # heal that outlives storage (#132 review).
         self._repo_visibility_heal_closed = True
         await self._stop_repo_visibility_heal()
-        sync_task = self._petscii_sync_task
+        sync_task = getattr(self, "_petscii_sync_task", None)
         if sync_task and not sync_task.done():
             sync_task.cancel()
             try:
@@ -21708,6 +21745,53 @@ class BBSBot(commands.Bot):
         except Exception:
             log.exception("Report %s: could not store the issue link after a cancel", report_id)
 
+    async def _record_issue_url(self, report_id: int, url: str) -> bool:
+        """Store a filed report's issue link on its row, best effort (#77).
+
+        The issue already exists on GitHub, so failed bookkeeping must never
+        turn the filing into "Failed to create report": the write is
+        shielded, tried three times, and a final failure is logged with the
+        link so the row can be repaired. Only a cancel is re-raised; a write
+        still running then is left to finish, and the link is logged if it
+        fails or was never started."""
+        for attempt in range(3):
+            writing = asyncio.ensure_future(self.storage.update_report_github_url(report_id, url))
+            try:
+                await asyncio.shield(writing)
+                return True
+            except asyncio.CancelledError:
+                if writing.done():
+                    _log_unstored_issue_link(report_id, url, writing)
+                else:
+                    # asyncio holds only a weak reference to a task: keep it
+                    # until it ends, so it cannot be collected unfinished.
+                    detached = self.__dict__.setdefault("_detached_issue_link_writes", set())
+                    detached.add(writing)
+
+                    def _done(done, report_id=report_id, url=url):
+                        detached.discard(done)
+                        _log_unstored_issue_link(report_id, url, done)
+
+                    writing.add_done_callback(_done)
+                raise
+            except Exception:
+                if attempt == 2:
+                    log.exception(
+                        "Report %s: issue %s was filed but its link could not be stored on the report row",
+                        report_id, url)
+                    break
+                log.warning(
+                    "Report %s: storing the link to issue %s failed, trying again",
+                    report_id, url, exc_info=True)
+                try:
+                    await asyncio.sleep(0.5 * (attempt + 1))
+                except asyncio.CancelledError:
+                    log.error(
+                        "Report %s: issue %s was filed but its link was not stored on the report row "
+                        "(cancelled before the next try)", report_id, url)
+                    raise
+        return False
+
     async def _resolve_and_file_locked(
         self,
         *,
@@ -21948,7 +22032,7 @@ class BBSBot(commands.Bot):
             from_thread=from_thread,
         )
         if filing is not None and filing.url:
-            await self.storage.update_report_github_url(report_id, filing.url)
+            await self._record_issue_url(report_id, filing.url)
         return filing, target.public, note, show_link
 
     async def _post_public_report_note(
@@ -22220,12 +22304,15 @@ class BBSBot(commands.Bot):
 
             if not await self._draft_write_after_submit(
                 draft["id"],
-                lambda: self.storage.update_report_draft(
+                lambda **only_if: self.storage.update_report_draft(
                     draft["id"],
                     **core_fields,
                     fields=structured_fields if structured_fields else None,
                     increment_messages=True,
+                    **only_if,
                 ),
+                read_against=draft,
+                changes=dict(core_fields, fields=structured_fields),
             ):
                 await self._reply_draft_edit_not_saved(
                     message, draft, attachments_saved=attachments_saved,
@@ -22352,10 +22439,9 @@ class BBSBot(commands.Bot):
         while deciding submits nothing and leaves the draft open, so a
         restart during the wait loses nothing. Both Submit views call this.
 
-        On a target marked public, the draft as stored at the press is what
-        is screened, shown and filed: the view's copy may predate edits made
-        since (for example after an earlier Cancel). Otherwise the view's
-        copy is filed, as before.
+        The draft as stored at the press is what is screened, shown and
+        filed, on every target: the view's copy may predate edits made since
+        (for example after an earlier Cancel, or a Submit that filed nothing).
         """
 
         if str(draft.get("user_id")) != str(interaction.user.id):
@@ -22381,15 +22467,19 @@ class BBSBot(commands.Bot):
                     await self._report_target(draft["guild_id"], project, row=repo_config)
                     if repo_config and repo_config[4] else None
                 )
+                # The stored draft is what is filed, on every target: the
+                # view's copy may predate edits saved since its preview (#53).
+                before = await self.storage.get_report_draft(draft["id"])
+                if before is None or before.get("status") != "active":
+                    return InterviewSubmitResult(
+                        "ℹ️ This report draft was already submitted or closed.", False,
+                    )
+                from_thread, has_attachment = self._interview_draft_flags(draft, before)
+                draft = dict(before, from_thread=from_thread)
+                # The claim succeeds only if the draft is still the one read
+                # (and, on a fileable target, screened) here.
+                expected_updated_at = before.get("updated_at")
                 if _report_target_fileable(target):
-                    before = await self.storage.get_report_draft(draft["id"])
-                    if before is None or before.get("status") != "active":
-                        return InterviewSubmitResult(
-                            "ℹ️ This report draft was already submitted or closed.", False,
-                        )
-                    from_thread, has_attachment = self._interview_draft_flags(draft, before)
-                    if target.public:
-                        draft = dict(before, from_thread=from_thread)
                     ref = f"draft {draft['id']}"
                     visibility, reason, probabilities = await self._decide_report(
                         interaction,
@@ -22425,9 +22515,6 @@ class BBSBot(commands.Bot):
                             )
                             return InterviewSubmitResult(INTERVIEW_DRAFT_CHANGED_NOTE, True)
                     decision = (target, visibility, reason, probabilities)
-                    # The claim succeeds only if the draft is still the one
-                    # read (and screened) above.
-                    expected_updated_at = before.get("updated_at")
             except Exception:
                 # Nothing is saved or claimed yet: leave the draft open.
                 log.error(
@@ -22498,33 +22585,65 @@ class BBSBot(commands.Bot):
             events = self._interview_submit_done = {}
         return events
 
-    async def _draft_write_after_submit(self, draft_id: int, write) -> bool:
+    async def _draft_write_after_submit(
+        self, draft_id: int, write, *, read_against: dict | None = None, changes: dict | None = None,
+    ) -> bool:
         """Run a draft write; if it is refused while Submit holds the draft,
-        wait for that Submit to end and try once more (#35).
+        wait for that Submit to end and try again (#35).
 
-        The second try lands only if the Submit filed nothing and handed the
+        A later try lands only if the Submit filed nothing and handed the
         draft back: storage refuses a write to a draft that is not active, so
         nothing is added to a report that was filed, and the Submit in flight
-        files what it had claimed.
+        files what it had claimed. A second Submit press that claims the
+        draft before the retry is waited for as well, up to three presses
+        (#53).
+
+        ``read_against`` is the draft copy the write was worked out from and
+        ``changes`` what it would set (``title``, ``description``, ``fields``).
+        With both, a retry is dropped when its title or one of its fields was
+        changed meanwhile, so a replayed edit never overwrites a later
+        correction (#53). The retry is then called as
+        ``write(expected_updated_at=stamp)`` with the stamp of the copy that
+        was compared, and must pass it to storage: comparing and writing are
+        one step, and a write that lost to another one is compared again.
+        Only retries are compared. The first try is the message's own edit,
+        and two messages read at the same time are last-write-wins as before.
         """
         if await write():
             return True
-        submit_done = self._interview_submit_events().get(draft_id)
-        try:
-            status = (await self.storage.get_report_draft(draft_id) or {}).get("status")
-        except Exception:
-            log.exception("Could not read the status of draft %s", draft_id)
-            return False
-        if status == "submitting":
-            # Wait only for a Submit that holds the draft, not for one still
-            # asking its reporter where the report may go.
-            if submit_done is None:
+        guarded = bool(read_against and changes)
+        waited, presses = None, 0
+        for _ in range(12):
+            submit_done = self._interview_submit_events().get(draft_id)
+            try:
+                stored = await self.storage.get_report_draft(draft_id) or {}
+            except Exception:
+                log.exception("Could not read the status of draft %s", draft_id)
                 return False
-            await submit_done.wait()
-        elif status != "active":
-            return False
-        # Active: the Submit handed the draft back, perhaps before this looked.
-        return await write()
+            status = stored.get("status")
+            if status not in ("active", "submitting"):
+                return False
+            # Compared whoever holds the draft: a correction that landed
+            # between two Submit presses must drop this edit too.
+            if _draft_changed_under(stored, read_against, changes):
+                log.info("Draft %s: a replayed edit was dropped, the draft changed meanwhile", draft_id)
+                return False
+            if status == "submitting":
+                # Wait only for a Submit that holds the draft, not for one
+                # still asking its reporter where the report may go; and not
+                # twice for the same Submit, which then filed the report.
+                if submit_done is None or submit_done is waited or presses >= 3:
+                    return False
+                await submit_done.wait()
+                waited, presses = submit_done, presses + 1
+                continue
+            # Active: the Submit handed the draft back, perhaps before this looked.
+            if guarded and "updated_at" in stored:
+                if await write(expected_updated_at=stored["updated_at"]):
+                    return True
+            elif await write():
+                return True
+        return False
 
     async def _submit_interview_draft(
         self,
@@ -24795,8 +24914,6 @@ class BBSBot(commands.Bot):
                         t.get("role") == "assistant" and petscii.mentions_picture(str(t.get("content") or ""))
                         for t in s.history[-6:]
                     )
-                    if petscii_turn:
-                        extras.append(petscii.petscii_prompt())
                     # The larger output budget is for a turn that asks for a
                     # picture, or follows straight after one (a redraw), not
                     # for every turn while a picture is still in history.
@@ -24807,6 +24924,18 @@ class BBSBot(commands.Bot):
                         and petscii.mentions_picture(str(s.history[-2].get("content") or ""))
                     ):
                         petscii_budget = petscii.PICTURE_OUTPUT_TOKENS
+                    if petscii_turn:
+                        # "80x50 fits" is only said when the output cap of
+                        # every model that may answer this turn holds one
+                        # (some models write 8k or 16k): the report model in a
+                        # report turn, and the personality's model, which is
+                        # also the fallback.
+                        answering = {personality_model_override}
+                        if is_report_context and self.cfg.llm.report_model:
+                            answering.add(self.cfg.llm.report_model)
+                        rooms = [self.llm_client.bounded_output_tokens(petscii_budget, m) for m in answering]
+                        extras.append(petscii.petscii_prompt(full_screen_fits=all(
+                            r and r >= petscii.PICTURE_OUTPUT_TOKENS for r in rooms)))
     
                     # Inject group conversation context (shared channel buffer)
                     # Holds only other people's messages: this user's own turns are
@@ -25570,6 +25699,9 @@ class BBSBot(commands.Bot):
                                 enable_search=personality_enable_search,
                                 enable_tools=personality_enable_tools,
                                 model_override=model_override,
+                                # A picture turn gets the same room as on the tool path.
+                                max_tokens=self.llm_client.bounded_output_tokens(
+                                    petscii_budget, model_override),
                             )
 
                         def _effective_model(override):
