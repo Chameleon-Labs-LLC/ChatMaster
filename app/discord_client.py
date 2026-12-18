@@ -14898,7 +14898,9 @@ class BBSBot(commands.Bot):
 
                     await db.commit()
 
-                # Usage rows keep their totals but no longer point at the person.
+                # Usage rows keep their totals but no longer point at the person,
+                # including a call still in flight now (forgotten first).
+                cost_audit.forget_user(user_id)
                 await self.storage.anonymize_llm_usage_user(user_id)
 
                 # Log deletion for compliance
@@ -18278,6 +18280,7 @@ class BBSBot(commands.Bot):
             note = f"Model usage for {label}, {len(rows):,} rows. Costs are estimates."
             if truncated:
                 note += (f" Only the newest {row_cap:,} calls fit; use a shorter period for the rest." if detail
+                         else f" Only the {row_cap:,} newest days fit." if group_by == "day"
                          else f" Only the {row_cap:,} costliest groups fit.")
             kind = "calls" if detail else f"by_{group_by}"
             try:

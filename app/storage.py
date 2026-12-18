@@ -7,6 +7,7 @@ from typing import Optional, Tuple, List, Any, Dict, Union, AsyncIterator, Named
 from datetime import datetime, timedelta, timezone
 from contextlib import asynccontextmanager
 from app.time_utils import utcnow, now_iso
+from app.cost_audit import stamp as usage_stamp
 
 _last_draft_stamp = ""
 
@@ -7839,7 +7840,7 @@ class Storage:
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    now_iso(), str(scope_id or 0), str(channel_id or 0), str(user_id or 0), feature,
+                    usage_stamp(utcnow()), str(scope_id or 0), str(channel_id or 0), str(user_id or 0), feature,
                     provider or None, model, int(prompt_tokens), int(completion_tokens),
                     int(cached_tokens), int(reasoning_tokens), int(total_tokens), cost_usd, price_source,
                 ),
@@ -7936,7 +7937,7 @@ class Storage:
 
     async def purge_old_llm_usage(self, retention_days: int) -> int:
         """Delete usage rows older than ``retention_days``."""
-        cutoff = (utcnow() - timedelta(days=retention_days)).isoformat()
+        cutoff = usage_stamp(utcnow() - timedelta(days=retention_days))
         async with self.get_connection() as db:
             cur = await db.execute("DELETE FROM llm_usage WHERE created_at < ?", (cutoff,))
             await db.commit()

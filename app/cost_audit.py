@@ -134,6 +134,24 @@ def usage_row(kwargs: dict, response: Any, scope: UsageScope | None = None) -> d
     }
 
 
+# Members who ran /privacy delete while this process runs. A call already in
+# flight when the deletion committed still carries their id in its scope;
+# its row is written without the user and channel (CodeRabbit on PR 81).
+# In memory only: a restart ends every call that was in flight.
+_forgotten: set[int] = set()
+
+
+def forget_user(user_id: int) -> None:
+    """From now on, usage rows never name ``user_id`` or its channel."""
+    _forgotten.add(int(user_id))
+
+
+def _without_forgotten(row: dict) -> dict:
+    if row.get("user_id") and int(row["user_id"]) in _forgotten:
+        return {**row, "user_id": 0, "channel_id": 0}
+    return row
+
+
 def make_recorder(storage):
     """A litellm callback that stores one row per successful model call."""
     from litellm.integrations.custom_logger import CustomLogger
@@ -143,7 +161,7 @@ def make_recorder(storage):
             try:
                 row = usage_row(kwargs or {}, response_obj)
                 if row is not None:
-                    await storage.record_llm_usage(**row)
+                    await storage.record_llm_usage(**_without_forgotten(row))
             except Exception:
                 log.warning("Could not record model usage", exc_info=True)
 
@@ -206,6 +224,16 @@ def viewer_ids_for(guild_id: int | None, everywhere: Iterable[int],
     return ids
 
 
+def stamp(value) -> str:
+    """The fixed-width UTC text ``llm_usage.created_at`` is stored and
+    compared in: always microseconds and a ``Z``, so text order is time
+    order (a row at a whole second never sorts after a fractional bound)."""
+    from datetime import timezone
+    if value.tzinfo is not None:
+        value = value.astimezone(timezone.utc).replace(tzinfo=None)
+    return value.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
 class PeriodError(ValueError):
     """A date the cost commands cannot read."""
 
@@ -231,7 +259,10 @@ def parse_period(start: str | None, end: str | None, days: int, now) -> tuple[st
 
     start_dt, end_dt = _parse(start, "start"), _parse(end, "end")
     if end_dt is not None and len(end.strip()) == 10:
-        end_dt = end_dt + timedelta(days=1)
+        try:
+            end_dt = end_dt + timedelta(days=1)
+        except OverflowError:
+            raise PeriodError("`end` is too far in the future") from None
     if start_dt is not None and end_dt is not None and start_dt >= end_dt:
         raise PeriodError("`start` must be before `end`")
     if start_dt is None and end_dt is None:
@@ -251,7 +282,7 @@ def parse_period(start: str | None, end: str | None, days: int, now) -> tuple[st
                  f"{_show(_parse(end, 'end'), end or '', 'now')}")
 
     def _iso(value):
-        return value.isoformat() if value is not None else None
+        return stamp(value) if value is not None else None
 
     return _iso(start_dt), _iso(end_dt), label
 

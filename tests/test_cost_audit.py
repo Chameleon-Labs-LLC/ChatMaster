@@ -159,6 +159,24 @@ async def test_concurrent_litellm_calls_keep_their_own_scopes(store):
     assert [r[1:4] for r in b] == [("200", "201", "8")] * 2
 
 
+async def test_a_call_in_flight_after_privacy_delete_is_written_without_the_user():
+    rows = []
+
+    class Store:
+        async def record_llm_usage(self, **kwargs):
+            rows.append(kwargs)
+
+    recorder = CA.make_recorder(Store())
+    usage = {"usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7}}
+    try:
+        with CA.usage_scope(scope_id=1, channel_id=2, user_id=4321, feature="chat"):
+            CA.forget_user(4321)
+            await recorder.async_log_success_event({"model": "m"}, usage, None, None)
+    finally:
+        CA._forgotten.discard(4321)
+    assert (rows[0]["scope_id"], rows[0]["user_id"], rows[0]["channel_id"]) == (1, 0, 0)
+
+
 async def test_a_failed_write_never_raises(caplog):
     class Broken:
         async def record_llm_usage(self, **kwargs):
@@ -274,11 +292,15 @@ def test_period_reads_dates_and_refuses_what_it_cannot_read():
     from datetime import datetime, timezone
 
     now = datetime(2026, 12, 18, 12, 0, tzinfo=timezone.utc)
-    assert CA.parse_period(None, None, 7, now) == ("2026-12-11T12:00:00", None, "last 7 days")
+    assert CA.parse_period(None, None, 7, now) == ("2026-12-11T12:00:00.000000Z", None, "last 7 days")
     start, end, label = CA.parse_period("2026-12-01", "2026-12-01", 30, now)
-    assert (start, end) == ("2026-12-01T00:00:00", "2026-12-02T00:00:00")
+    assert (start, end) == ("2026-12-01T00:00:00.000000Z", "2026-12-02T00:00:00.000000Z")
     # An offset is turned into UTC, the form the rows are stored in.
-    assert CA.parse_period("2026-12-01T05:00:00+05:00", None, 30, now)[0] == "2026-12-01T00:00:00"
+    assert CA.parse_period("2026-12-01T05:00:00+05:00", None, 30, now)[0] == "2026-12-01T00:00:00.000000Z"
+    # Fixed width: a whole-second row never sorts after a fractional bound.
+    assert CA.stamp(datetime(2026, 12, 1)) < CA.parse_period("2026-12-01T02:00:00.5+02:00", None, 30, now)[0]
+    with pytest.raises(CA.PeriodError):
+        CA.parse_period(None, "9999-12-31", 30, now)
     # The label comes from the parsed dates, not the typed text.
     assert label == "2026-12-01 to 2026-12-01"
     assert CA.parse_period("2026-12-01T05:00:00+05:00", None, 30, now)[2] == (
