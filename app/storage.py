@@ -3190,6 +3190,9 @@ class Storage:
 
         The 'fields' parameter is MERGED with existing fields, not replaced.
         Only an active draft is written; returns False when nothing was saved.
+        With ``expected_updated_at`` the write also requires that the draft
+        was not written since that stamp was read (#53), in the same
+        statement, so a check made on that copy still holds when it lands.
         A falsy 'fields' value (None or {}) is a no-op: it is dropped so it can
         neither raise on the merge nor wipe the stored fields.
         """
@@ -3198,6 +3201,7 @@ class Storage:
             return False
 
         increment_messages = bool(kwargs.pop("increment_messages", False))
+        expected_updated_at = kwargs.pop("expected_updated_at", _UNSET)
 
         # Nothing to merge -> drop it entirely (never clears existing fields)
         if "fields" in kwargs and not kwargs["fields"]:
@@ -3259,6 +3263,9 @@ class Storage:
                 f"UPDATE report_drafts SET {', '.join(updates)} "
                 "WHERE id = ? AND status = 'active'"
             )
+            if expected_updated_at is not _UNSET:
+                query += " AND updated_at IS ?"
+                values.append(expected_updated_at)
             cur = await db.execute(query, tuple(values))
             await db.commit()
             return cur.rowcount > 0
