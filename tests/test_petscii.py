@@ -545,3 +545,10 @@ def test_compact_tiles_round_trips_placeholders():
     assert P.compact_tiles(shown) == "A house:\n{p:a0}{p:7es}\n`<:petscii_a0:1>` stays"
     assert P.compact_tiles("no tiles here") == "no tiles here"
     assert P.compact_tiles("<:PETSCII_A0:5>") == "{p:a0}"
+
+
+def test_has_tile_token_sees_static_and_animated_tiles():
+    assert P.has_tile_token("x <:petscii_a0:1> y")
+    assert P.has_tile_token("<a:petscii_7es:2>")
+    assert not P.has_tile_token("<:other:3> {p:a0}")
+    assert not P.has_tile_token("")

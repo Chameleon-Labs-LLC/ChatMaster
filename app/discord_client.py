@@ -26050,7 +26050,7 @@ class BBSBot(commands.Bot):
                         # split only at line ends, here on the normal path so
                         # generated files and the footer still go out
                         # (issue 163, post-merge review).
-                        if len(response_text) > 2000 and "<:petscii_" in response_text:
+                        if len(response_text) > 2000 and petscii.has_tile_token(response_text):
                             parts = petscii.split_picture(response_text, 2000)
                             reply_msg = await self._send_chat_response(
                                 message,
@@ -26063,6 +26063,11 @@ class BBSBot(commands.Bot):
                             for n, part in enumerate(parts[1:], start=2):
                                 try:
                                     await message.channel.send(part)
+                                except discord.Forbidden as e:
+                                    # Permission lost mid-reply (#120): the rest
+                                    # would only raise 403 again.
+                                    self._note_lost_send_permission(message, s, e)
+                                    break
                                 except Exception:
                                     log.warning(
                                         "Tile reply part %d of %d not sent; the rest is dropped",

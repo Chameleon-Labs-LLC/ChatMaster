@@ -339,8 +339,9 @@ def contact_sheet_png(tiles: list[Tile], per_row: int = 8) -> bytes:
 # ── Using tiles in replies ────────────────────────────────────────────────
 
 # Plain "ASCII art" is left out: it belongs in a code block, where tiles
-# cannot render. "Pixel art" is left out too: it is mostly asked about tools. "draw" counts only as a request for a picture, never in
-# "draw a conclusion" or "draw a card".
+# cannot render. "Pixel art" is left out too: it is mostly asked about
+# tools. "draw" counts only as a request for a picture, never in "draw a
+# conclusion" or "draw a card".
 _WANTS_RE = re.compile(
     r"\b(petscii|commodore|c-?64|c-?128|vic-?20|ansi\s+art|block\s+graphics|"
     r"draw\s+(?:me|us)\s+(?:a|an|some)\b|"
@@ -442,6 +443,11 @@ def expand_placeholders(text: str, guild_tiles: dict, app_tiles: dict) -> str:
     # Code spans and blocks are left exactly as written.
     parts = _FENCE_RE.split(text)
     return "".join(part if i % 2 else expand(part) for i, part in enumerate(parts))
+
+
+def has_tile_token(text: str) -> bool:
+    """True if ``text`` holds a sent tile emoji, static or animated."""
+    return bool(text) and _RAW_TILE_RE.search(text) is not None
 
 
 def compact_tiles(text: str) -> str:
