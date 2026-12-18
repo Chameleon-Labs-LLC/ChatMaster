@@ -236,3 +236,53 @@ def test_leave_report_mode_after_failure_keeps_images():
     s.add_report_attachments([_att(2)], author_id=ME, now=NOW - 10)
     dc.BBSBot._leave_report_mode_after_llm_failure(s, ME)
     assert s.in_report is False and s.report_offered == {2}
+
+
+# ------------------------------------------------ follow-up #65
+
+
+def test_about_this_followed_by_a_noun_is_not_a_reference():
+    assert report_references_attachment("report a bug about this feature") is False
+    assert report_references_attachment("file a bug about it") is True
+
+
+def test_quick_report_does_not_take_the_window_on_a_reference():
+    s = _session()
+    s.add_report_attachments([_att(1)], author_id=ME, now=NOW - 60)              # unrelated
+    s.add_report_attachments([_att(2)], author_id=ME, now=NOW - 50, offered=True)
+    text = "quick bug for CM: my photos don't upload"
+    assert _ids(s.report_images(ME, text, now=NOW)) == [1, 2]                  # previewed path
+    assert _ids(s.report_images(ME, text, now=NOW, allow_references=False)) == [2]
+
+
+def test_quick_flag_reaches_report_images():
+    s = _session()
+    s.add_report_attachments([_att(1)], author_id=ME)
+    message = SimpleNamespace(guild=None, author=SimpleNamespace(id=ME, name="me"))
+    text = "quick bug for CM. see the screenshot above"
+    assert _ids(dc._report_image_args(s, message, text)["session_attachments"]) == [1]
+    assert dc._report_image_args(s, message, text, quick=True)["session_attachments"] == []
+
+
+def test_inclusion_phrase_is_recognized_without_an_exclusion():
+    from app.attachment_memory import report_includes_attachment
+
+    assert report_includes_attachment("actually, include the screenshot") is True
+    assert report_includes_attachment("don't include the screenshot") is False
+
+
+def test_requests_own_images_stay_unless_the_request_excludes_them():
+    s = _session(in_report=True, report_started_at=NOW - 30)
+    s.report_excluded.add(ME)        # earlier bug text read as an exclusion
+    message = SimpleNamespace(guild=None, author=SimpleNamespace(id=ME, name="me"))
+    args = dc._report_image_args(s, message, "ok, file it")
+    assert args == {"session_attachments": [], "message_attachments": True}
+    args = dc._report_image_args(s, message, "file it without images")
+    assert args["message_attachments"] is False
+
+
+def test_failed_report_clears_its_exclusion():
+    s = _session(in_report=True, report_started_at=NOW - 30)
+    s.report_excluded.add(ME)
+    s.keep_report_images_for_retry(ME)
+    assert ME not in s.report_excluded

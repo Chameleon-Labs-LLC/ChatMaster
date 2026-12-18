@@ -654,11 +654,18 @@ def _report_author_name(message) -> str | None:
     return getattr(author, "display_name", None) or author.name
 
 
-def _report_image_args(s: "_Session", message, content: str) -> dict:
+def _report_image_args(s: "_Session", message, content: str, *, quick: bool = False) -> dict:
     """_execute_report_creation's image arguments for a chat report: the
     staged images that belong on it (_Session.report_images, judged by the
     reporter's own words in this report), and whether the request's own
-    images count (not when the reporter said to leave images out)."""
+    images count.
+
+    A quick report (quick=True) has no preview, so it takes only images
+    posted since the report began, offered ones and its own, never the
+    whole window on a reference. The request's own images are left out only
+    when the request itself says so: an exclusion said earlier, or a bug
+    text that reads like one, does not drop a screenshot attached to the
+    filing message."""
     from app.attachment_memory import report_excludes_attachment
 
     text = report_user_text(
@@ -671,8 +678,9 @@ def _report_image_args(s: "_Session", message, content: str) -> dict:
         message.author.id in s.report_excluded or report_excludes_attachment(text)
     )
     return {
-        "session_attachments": [] if excluded else s.report_images(message.author.id, text),
-        "message_attachments": not excluded,
+        "session_attachments": [] if excluded else s.report_images(
+            message.author.id, text, allow_references=not quick),
+        "message_attachments": not report_excludes_attachment(content),
     }
 
 
@@ -863,6 +871,10 @@ class _Session:
         """A report failed before it was filed and report mode ends: the
         images posted for it stay eligible for the retry, as if offered,
         while earlier unrelated images stay out."""
+        if author_id is None:
+            self.report_excluded.clear()
+        else:
+            self.report_excluded.discard(author_id)
         started = self.report_started_at
         if started is None:
             return
@@ -884,7 +896,10 @@ class _Session:
         kept = {getattr(a, "id", None) for _, _, a in self.report_attachments}
         self.report_offered &= kept
 
-    def report_images(self, author_id: int | None, report_text: str, now: float | None = None) -> list:
+    def report_images(
+        self, author_id: int | None, report_text: str, now: float | None = None,
+        *, allow_references: bool = True,
+    ) -> list:
         """The staged images that belong on this author's report: those
         posted since the report began, those posted with an offer to file
         them, and, when the report text points back at images ("the
@@ -901,7 +916,9 @@ class _Session:
             self.report_started_at
             if self.in_report and self.report_started_at is not None else now
         )
-        refers = report_references_attachment(report_text)
+        # A quick report has no preview to correct a wrong guess, so a
+        # reference in its text does not pull in the whole window.
+        refers = allow_references and report_references_attachment(report_text)
         cutoff = now - REPORT_ATTACHMENT_WINDOW_SECONDS
         return [
             att for ts, who, att in self.report_attachments
@@ -24335,13 +24352,18 @@ class BBSBot(commands.Bot):
                 # If session is already in report mode, flag all messages as report context
                 if s.in_report:
                     is_report_context = True
-                    from app.attachment_memory import report_excludes_attachment
+                    from app.attachment_memory import (
+                        report_excludes_attachment, report_includes_attachment,
+                    )
 
                     # "Don't include the screenshot" holds for the rest of
                     # this report, judged on the full message (history keeps
                     # a shortened copy) and kept by user id.
                     if report_excludes_attachment(content):
                         s.report_excluded.add(message.author.id)
+                    elif report_includes_attachment(content):
+                        # "Include the screenshot after all."
+                        s.report_excluded.discard(message.author.id)
                 # Stage images from every turn, not only once report mode is
                 # detected: a conversation can turn into a report ("can you
                 # file this?") after the screenshots were shared (issue #39).
@@ -25215,7 +25237,7 @@ class BBSBot(commands.Bot):
                                         guild=message.guild,
                                         user=message.author,
                                         message=message,
-                                        **_report_image_args(s, message, content),
+                                        **_report_image_args(s, message, content, quick=is_quick_report),
                                         origin_session=s,
                                         skip_confirmation=is_quick_report,
                                         potential_duplicates=potential_duplicates if potential_duplicates else None,
@@ -25438,7 +25460,7 @@ class BBSBot(commands.Bot):
                                             guild=message.guild,
                                             user=message.author,
                                             message=message,
-                                            **_report_image_args(s, message, content),
+                                            **_report_image_args(s, message, content, quick=is_quick_report),
                                             origin_session=s,
                                             skip_confirmation=is_quick_report,
                                             potential_duplicates=potential_duplicates if potential_duplicates else None,

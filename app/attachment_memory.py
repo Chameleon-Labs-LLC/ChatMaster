@@ -80,7 +80,7 @@ class AttachmentRef:
 _IMAGE_NOUN = r"(screenshots?|screen\s*shots?|images?|pictures?|photos?|pics?|attachments?|screencaps?)"
 REPORT_REFERENCE_PATTERNS = [
     r"\b(file|report|submit|attach|include|add|send|post)\s+(this|that|it|these|those|them)\b",
-    r"\b(about|showing|shows)\s+(this|that|it|these|those)\b",
+    r"\b(about|showing|shows)\s+(this|that|it|these|those)\b(?!\s+[a-z])",
     rf"\b(this|that|these|those|my)\s+{_IMAGE_NOUN}\b",
     rf"\b{_IMAGE_NOUN}\s+(above|earlier|before|i\s+(sent|posted|shared|uploaded|attached))\b",
     rf"\b(see|attached|as\s+shown\s+in)\s+(the\s+)?{_IMAGE_NOUN}\b",
@@ -125,6 +125,22 @@ def report_references_attachment(content: str) -> bool:
     if not text or report_excludes_attachment(text):
         return False
     return any(re.search(p, text) for p in REPORT_REFERENCE_PATTERNS)
+
+
+# "include the screenshot after all": undoes an earlier exclusion.
+REPORT_INCLUSION_PATTERN = (
+    r"\b(include|attach|add|keep|use)\s+(the\s+|my\s+|that\s+|this\s+|those\s+|these\s+)?"
+    rf"{_IMAGE_NOUN}\b"
+)
+
+
+def report_includes_attachment(content: str) -> bool:
+    """True when a message asks for images on the report ("include the
+    screenshot"), with no exclusion in the same message."""
+    text = (content or "").lower()
+    if not text or report_excludes_attachment(text):
+        return False
+    return bool(re.search(REPORT_INCLUSION_PATTERN, text))
 
 
 def report_offers_attachment(content: str) -> bool:
