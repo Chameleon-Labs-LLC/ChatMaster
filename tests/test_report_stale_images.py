@@ -286,3 +286,40 @@ def test_failed_report_clears_its_exclusion():
     s.report_excluded.add(ME)
     s.keep_report_images_for_retry(ME)
     assert ME not in s.report_excluded
+
+
+# ------------------------------------------------ council review of #65
+
+
+def test_later_inclusion_wins_over_an_exclusion_still_in_history():
+    s = _session(in_report=True, report_started_at=NOW - 30)
+    s.add_report_attachments([_att(1)], author_id=ME)
+    excl = {"role": "user", "content": "me: don't include the screenshot"}
+    s.history = [excl, {"role": "user", "content": "me: actually, include the screenshot after all"}]
+    s.report_start_turn = excl
+    # The handler set the flag on the exclusion and cleared it on the inclusion.
+    message = SimpleNamespace(guild=None, author=SimpleNamespace(id=ME, name="me"))
+    args = dc._report_image_args(s, message, "ok, file it")
+    assert _ids(args["session_attachments"]) == [1]
+
+
+def test_failure_after_an_exclusion_promotes_nothing():
+    s = _session(in_report=True, report_started_at=NOW - 30)
+    s.add_report_attachments([_att(1)], author_id=ME, now=NOW - 60, offered=True)
+    s.add_report_attachments([_att(2)], author_id=ME, now=NOW - 10)
+    s.report_excluded.add(ME)
+    s.keep_report_images_for_retry(ME)
+    assert s.report_offered == set() and ME not in s.report_excluded
+    s.in_report = False
+    assert s.report_images(ME, UNRELATED, now=NOW, allow_references=False) == []
+
+
+@pytest.mark.parametrize("text", [
+    "let's not include the screenshot", "I don't want to include the screenshot",
+    "no need to include the screenshot",
+])
+def test_negated_inclusion_is_an_exclusion(text):
+    from app.attachment_memory import report_includes_attachment
+
+    assert report_excludes_attachment(text) is True
+    assert report_includes_attachment(text) is False

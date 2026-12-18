@@ -90,7 +90,10 @@ REPORT_REFERENCE_PATTERNS = [
 # needs an exclusion construction, so a bug description such as "no images
 # load" is not one. Straight and curly apostrophes both count.
 REPORT_EXCLUSION_PATTERNS = [
-    r"\b(don['\u2019]?t|do\s+not|never)\s+(include|attach|add|send|use|post|file|upload)\b"
+    # "don't include", "let's not attach", "I don't want to include", "no
+    # need to add": a negation up to two words before the verb.
+    r"(\bdon['\u2019]?t|\bdo\s+not|\bnever|\bnot|\bno\s+need\s+to)\s+(\w+\s+){0,2}?"
+    r"(include|attach|add|send|use|post|file|upload)\b"
     rf"(\W+\w+){{0,3}}?\W+{_IMAGE_NOUN}\b",
     rf"\bwithout\s+(any\s+|the\s+|my\s+|those\s+|these\s+)?{_IMAGE_NOUN}\b",
     r"\b(exclude|excluding|leave\s+out|skip|ignore|omit|drop|remove)\s+"

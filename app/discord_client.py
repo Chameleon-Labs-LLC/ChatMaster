@@ -674,12 +674,16 @@ def _report_image_args(s: "_Session", message, content: str, *, quick: bool = Fa
     # current message too, so a late "without images" still counts.
     if content and content not in text:
         text = f"{text}\n\n{content}"
+    # Exclusions are decided in order: each report turn sets or clears the
+    # reporter's flag as it is said (an exclusion, then "include the
+    # screenshot after all"), so only the flag and this message count, not
+    # an exclusion still sitting in the report's earlier text.
     excluded = (
-        message.author.id in s.report_excluded or report_excludes_attachment(text)
+        message.author.id in s.report_excluded or report_excludes_attachment(content)
     )
     return {
         "session_attachments": [] if excluded else s.report_images(
-            message.author.id, text, allow_references=not quick),
+            message.author.id, text, allow_references=not quick, excluded=False),
         "message_attachments": not report_excludes_attachment(content),
     }
 
@@ -871,11 +875,19 @@ class _Session:
         """A report failed before it was filed and report mode ends: the
         images posted for it stay eligible for the retry, as if offered,
         while earlier unrelated images stay out."""
+        was_excluded = (
+            bool(self.report_excluded) if author_id is None else author_id in self.report_excluded
+        )
         if author_id is None:
             self.report_excluded.clear()
         else:
             self.report_excluded.discard(author_id)
         started = self.report_started_at
+        if was_excluded:
+            # The reporter had said to leave images out: none of theirs
+            # rides along on the retry. Images posted with the retry count.
+            self.clear_report_offers(author_id)
+            return
         if started is None:
             return
         for ts, who, att in self.report_attachments:
@@ -898,7 +910,7 @@ class _Session:
 
     def report_images(
         self, author_id: int | None, report_text: str, now: float | None = None,
-        *, allow_references: bool = True,
+        *, allow_references: bool = True, excluded: bool | None = None,
     ) -> list:
         """The staged images that belong on this author's report: those
         posted since the report began, those posted with an offer to file
@@ -908,7 +920,9 @@ class _Session:
         begins now; the request's own images come with the message."""
         from app.attachment_memory import report_excludes_attachment, report_references_attachment
 
-        if author_id in self.report_excluded or report_excludes_attachment(report_text):
+        if excluded is None:
+            excluded = author_id in self.report_excluded or report_excludes_attachment(report_text)
+        if excluded:
             # "don't include the screenshot": none, whatever else applies.
             return []
         now = time.time() if now is None else now
