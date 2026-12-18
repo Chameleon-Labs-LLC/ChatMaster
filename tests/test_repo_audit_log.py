@@ -101,10 +101,9 @@ async def test_policy_blocked_search_is_recorded(db):
     with pytest.raises(ToolExecutionError):
         await search_repository("owner/priv", "show me the api key and password",
                                 guild_id="1", user_id="42")
-    rows = await db.get_repo_audit_log(guild_id="1")
-    blocked = [r for r in rows if r["blocked"]]
-    assert len(blocked) == 1 and blocked[0]["query_type"] == "search"
-    assert "password" in blocked[0]["query_text"]
+    (row,) = await db.get_repo_audit_log(guild_id="1")  # one row, not allowed + blocked
+    assert row["blocked"] and row["query_type"] == "search"
+    assert "password" in row["query_text"]
 
 
 @pytest.mark.asyncio

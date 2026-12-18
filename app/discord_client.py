@@ -5460,58 +5460,17 @@ class BBSBot(commands.Bot):
             try:
                 log.info("Admin requested command resync by user_id=%s", interaction.user.id)
 
-                # Clear all commands (both global and guild)
-                self.tree.clear_commands(guild=None)
-
-                # If we have a guild ID, clear guild commands too
-                guild_obj = None
-                if self.cfg.discord.guild_id:
-                    guild_obj = discord.Object(id=self.cfg.discord.guild_id)
-                    self.tree.clear_commands(guild=guild_obj)
-
-                # Force Discord to remove old commands by syncing empty set
-                await self.tree.sync()
-                if guild_obj:
-                    await self.tree.sync(guild=guild_obj)
-
-                # Small delay to ensure Discord processes the clear
-                await asyncio.sleep(2)
-
-                # Re-add existing commands (already registered, just need to re-sync)
-                # Get all commands before clearing
-                commands_list = list(self.tree.walk_commands())
-
-                # Clear the command tree
-                self.tree.clear_commands(guild=None)
-                if guild_obj:
-                    self.tree.clear_commands(guild=guild_obj)
-
-                # Re-add commands in sorted order
-                for cmd in sorted(commands_list, key=lambda x: x.name.lower()):
-                    self.tree.add_command(cmd)
-
-                # Get the right sync scope
-                # The configured scope: the bot has no command_scope
-                # attribute, so this used to resync globally (public issue 48).
-                use_guild_scope = (self.cfg.discord.command_scope or "guild").strip().lower() == "guild"
-
-                # Sync the commands
-                if use_guild_scope and guild_obj:
-                    self.tree.copy_global_to(guild=guild_obj)
-                    synced = await self.tree.sync(guild=guild_obj)
-                    result_text = f"✅ Cleared and resynced {len(synced)} commands to guild scope. Duplicates should be gone!"
-                    await interaction.followup.send(result_text, ephemeral=True)
-                else:
-                    synced = await self.tree.sync()
-                    result_text = f"✅ Cleared and resynced {len(synced)} commands globally. Duplicates should be gone!"
-                    await interaction.followup.send(result_text, ephemeral=True)
+                count, scope = await self._resync_commands()
+                where = "to guild scope" if scope == "guild" else "globally"
+                result_text = f"✅ Resynced {count} commands {where}. Duplicates should be gone!"
+                await interaction.followup.send(result_text, ephemeral=True)
 
                 await self._maybe_mirror_for_hermes(
                     interaction=interaction,
                     command_name="admin_resync_commands",
                     rendered_text=result_text,
                 )
-                log.info("Command resync complete - %d commands synced", len(synced))
+                log.info("Command resync complete - %d commands synced", count)
 
             except Exception as e:
                 log.exception("Failed to resync commands")
@@ -5527,13 +5486,13 @@ class BBSBot(commands.Bot):
             name="admin_resync_commands",
             description="Clear and resync all bot commands (admin only).",
             long=(
-                "Clears all registered commands and re-syncs them with Discord. "
+                "Re-publishes the bot's commands in the configured scope. "
                 "Use this to fix duplicate commands or sync issues.\n\n"
                 "**What it does:**\n"
-                "1. Clears all bot commands from Discord\n"
-                "2. Re-registers all commands\n"
-                "3. Syncs them back to Discord\n\n"
-                "This may take a few seconds to complete."
+                "1. Syncs every command to the configured scope (this server, or every server)\n"
+                "2. Removes the bot's commands from the other scope, where duplicates come from\n\n"
+                "Commands stay available throughout. With server scope and no server id "
+                "set, it stops with an error instead of publishing to every server."
             ),
             usages=["/admin_resync_commands"],
             category="Administration",
@@ -15570,6 +15529,10 @@ class BBSBot(commands.Bot):
 
             if repo_url:
                 repo_info = await self.storage.get_repository_by_url(repo_url, guild_id)
+                if not repo_info and guild_id is not None:
+                    # A global repository read from this server: its rows
+                    # are still filtered to this server below.
+                    repo_info = await self.storage.get_repository_by_url(repo_url, None)
                 if not repo_info:
                     await interaction.followup.send(f"❌ Repository `{repo_url}` is not indexed.", ephemeral=True)
                     return
@@ -21102,6 +21065,36 @@ class BBSBot(commands.Bot):
             "decision model is set up",
             project, key[0],
         )
+
+    async def _resync_commands(self) -> tuple[int, str]:
+        """Re-publish the command tree in the configured scope; (count, scope).
+
+        Duplicates come from the same commands registered both globally and
+        on the server, so the other scope is emptied and the configured one
+        re-synced with the full set; commands are never synced empty in the
+        scope users rely on (public issue 48: this used to read the command
+        list after clearing it, publishing nothing until a restart).
+        """
+        from app.config import command_scope_problem
+        problem = command_scope_problem(self.cfg.discord.command_scope, self.cfg.discord.guild_id)
+        if problem:
+            raise RuntimeError(problem)
+        scope = (self.cfg.discord.command_scope or "guild").strip().lower()
+        if scope == "guild":
+            guild_obj = discord.Object(id=self.cfg.discord.guild_id)
+            if not self.tree.get_commands(guild=guild_obj):
+                # Commands still global (startup never copied them).
+                self.tree.copy_global_to(guild=guild_obj)
+            synced = await self.tree.sync(guild=guild_obj)
+            self.tree.clear_commands(guild=None)
+            await self.tree.sync()
+        else:
+            synced = await self.tree.sync()
+            if self.cfg.discord.guild_id:
+                guild_obj = discord.Object(id=self.cfg.discord.guild_id)
+                self.tree.clear_commands(guild=guild_obj)
+                await self.tree.sync(guild=guild_obj)
+        return len(synced), scope
 
     def _log_report_automation_config(self) -> None:
         """Warn once at startup when report starts are recorded but never relayed."""

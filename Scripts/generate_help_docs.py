@@ -1581,13 +1581,13 @@ def build_help_entries() -> tuple[dict, set]:
         name="admin_resync_commands",
         description="Clear and resync all bot commands (admin only).",
         long=(
-            "Clears all registered commands and re-syncs them with Discord. "
+            "Re-publishes the bot's commands in the configured scope. "
             "Use this to fix duplicate commands or sync issues.\n\n"
             "**What it does:**\n"
-            "1. Clears all bot commands from Discord\n"
-            "2. Re-registers all commands\n"
-            "3. Syncs them back to Discord\n\n"
-            "This may take a few seconds to complete."
+            "1. Syncs every command to the configured scope (this server, or every server)\n"
+            "2. Removes the bot's commands from the other scope, where duplicates come from\n\n"
+            "Commands stay available throughout. With server scope and no server id "
+            "set, it stops with an error instead of publishing to every server."
         ),
         usages=["/admin_resync_commands"],
         category="Administration",

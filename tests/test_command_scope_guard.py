@@ -99,3 +99,66 @@ def test_relay_warning_when_enabled_without_channel(caplog):
     bot.report_automation.relay_channel_id = 77
     BBSBot._log_report_automation_config(bot)
     assert "relay_channel_id" not in caplog.text
+
+
+class _Tree:
+    """Just enough of discord.app_commands.CommandTree."""
+
+    def __init__(self, global_cmds=(), guild_cmds=()):
+        self.cmds = {None: list(global_cmds), "g": list(guild_cmds)}
+        self.synced = []
+
+    def _key(self, guild):
+        return None if guild is None else "g"
+
+    def get_commands(self, guild=None):
+        return list(self.cmds[self._key(guild)])
+
+    def copy_global_to(self, guild):
+        self.cmds["g"] = list(self.cmds[None])
+
+    def clear_commands(self, guild=None):
+        self.cmds[self._key(guild)] = []
+
+    async def sync(self, guild=None):
+        cmds = list(self.cmds[self._key(guild)])
+        self.synced.append((self._key(guild), len(cmds)))
+        return cmds
+
+
+def _bot(scope, guild_id, tree):
+    return SimpleNamespace(
+        cfg=SimpleNamespace(discord=SimpleNamespace(command_scope=scope, guild_id=guild_id)),
+        tree=tree,
+    )
+
+
+async def test_resync_guild_scope_keeps_server_commands():
+    from app.discord_client import BBSBot
+    tree = _Tree(guild_cmds=["a", "b", "c"])  # after startup: global already cleared
+    count, scope = await BBSBot._resync_commands(_bot("guild", 1234, tree))
+    assert (count, scope) == (3, "guild")
+    assert tree.synced == [("g", 3), (None, 0)]
+
+
+async def test_resync_guild_scope_copies_global_commands_first():
+    from app.discord_client import BBSBot
+    tree = _Tree(global_cmds=["a", "b"])
+    count, _ = await BBSBot._resync_commands(_bot("guild", 1234, tree))
+    assert count == 2 and tree.synced[0] == ("g", 2)
+
+
+async def test_resync_global_scope_clears_server_copies():
+    from app.discord_client import BBSBot
+    tree = _Tree(global_cmds=["a", "b"], guild_cmds=["a"])
+    count, scope = await BBSBot._resync_commands(_bot("global", 1234, tree))
+    assert (count, scope) == (2, "global")
+    assert tree.synced == [(None, 2), ("g", 0)]
+
+
+async def test_resync_refuses_guild_scope_without_id():
+    from app.discord_client import BBSBot
+    tree = _Tree(global_cmds=["a"])
+    with pytest.raises(RuntimeError, match="guild_id is not set"):
+        await BBSBot._resync_commands(_bot("guild", 0, tree))
+    assert tree.synced == []

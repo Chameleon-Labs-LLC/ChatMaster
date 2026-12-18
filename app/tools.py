@@ -821,6 +821,7 @@ async def authorize_indexed_repo(
     requester: Optional[Any] = None,
     query_type: str = "access",
     query_text: str = "",
+    check_query_policy: bool = False,
 ) -> Dict[str, Any]:
     """Authorize a repository tool call against the indexed-repo registry.
 
@@ -840,6 +841,8 @@ async def authorize_indexed_repo(
         query_type: What the call does ('info', 'file_fetch', 'search',
             'symbol_lookup'), recorded in repo_audit_log
         query_text: The file path or query, recorded in repo_audit_log
+        check_query_policy: Refuse a credential-fishing ``query_text`` on a
+            non-public repository here, so a refused search is one audit row
 
     Every allowed or denied call on a restricted repository is written to
     repo_audit_log, which /repo audit reads; public repositories are not
@@ -881,6 +884,8 @@ async def authorize_indexed_repo(
                 await _authorize_restricted(
                     storage, repo_info, owner, repo, guild_id, user_id, requester
                 )
+                if check_query_policy:
+                    _enforce_repo_query_policy(query_text, repo_info)
             except ToolExecutionError as denied:
                 await _audit_repo_access(
                     storage, repo_info, user_id, guild_id, query_type, query_text,
@@ -892,6 +897,8 @@ async def authorize_indexed_repo(
             )
         else:
             repo_info["user_access"] = "full"
+            if check_query_policy:
+                _enforce_repo_query_policy(query_text, repo_info)
         return repo_info
     finally:
         # Per-request cleanup: no database-wide WAL checkpoint (#132 review).
@@ -1537,21 +1544,8 @@ async def search_repository(
     # Authorize against the indexed-repo registry before touching GitHub
     repo_info = await authorize_indexed_repo(
         repo_url, guild_id=guild_id, user_id=user_id, requester=requester, query_type="search",
-        query_text=query
+        query_text=query, check_query_policy=True,
     )
-    try:
-        _enforce_repo_query_policy(query, repo_info)
-    except ToolExecutionError as blocked:
-        from app.storage import Storage
-        audit_storage = Storage(_resolve_db_path())
-        try:
-            await _audit_repo_access(
-                audit_storage, repo_info, user_id, guild_id, "search", query,
-                blocked=True, reason=str(blocked),
-            )
-        finally:
-            await audit_storage.close_all_connections(checkpoint=False)
-        raise
     from app.repo_search import validate_file_pattern
     try:
         validate_file_pattern(file_pattern)
