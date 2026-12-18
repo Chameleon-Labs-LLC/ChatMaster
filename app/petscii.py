@@ -390,13 +390,16 @@ def petscii_prompt(available: Iterable[str] | None = None) -> str:
     names = set(available) if available is not None else set(CATALOGUE)
     lines = [
         "PETSCII TILES: you can draw with Commodore 64 PETSCII graphic tiles. "
+        "Draw only when the user asks for a picture or asks you to change one "
+        "you drew; a question about PETSCII or Commodore computers gets an "
+        "ordinary answer with no picture. "
         "Write a tile as its placeholder, e.g. {p:a0}. Rules: one picture row per "
         "line; no spaces between tiles in a row; every row of a picture the same "
         "length; never put tiles inside a code block (they would not render). "
         f"SMALL PICTURES, up to {MAX_PICTURE_ROWS} rows of {MAX_ROW_TILES} tiles with no colours, are "
         "shown inline as square emoji tiles (light blue on blue). "
         "SCREENS: any picture that is larger, or that uses colour, is rendered "
-        "as one image, so it can be any size. By default draw a screen at the "
+        "as one image, so it can be any size. A picture the user asks for is by default a screen at the "
         f"Commodore 64 size: {SCREEN_COLS} tiles wide and {SCREEN_ROWS} rows. If the user names a size "
         "(for example 80x50), use exactly that size; draw a small inline picture "
         "only when the user asks for a small, inline or emoji picture. "
@@ -592,63 +595,84 @@ def _is_screen(rows: list[list[tuple[str, int | None]]], background: int | None)
     return len(rows) > MAX_PICTURE_ROWS or any(len(row) > MAX_ROW_TILES for row in rows)
 
 
+CAPTION_PREFIX = "🖼️ PETSCII picture, "
+_FENCE_LINE_RE = re.compile(r"^\s*(```|~~~)")
+
+
+def screen_caption(screen: Screen) -> str:
+    return f"{CAPTION_PREFIX}{screen.size_text} (image below)"
+
+
+def mentions_picture(text: str) -> bool:
+    """True when ``text`` holds a screen caption or tile placeholders: an
+    earlier turn drew a picture, so a follow-up may ask to change it."""
+    return bool(text) and (CAPTION_PREFIX in text or "{p:" in text.lower())
+
+
 def extract_screens(text: str) -> tuple[str, list[Screen]]:
     """Take the screens out of a reply.
 
-    A screen is a run of lines that hold only tile placeholders (optionally
-    after a ``{bg:N}`` line) and is larger than a small inline picture or
-    uses colour. Each is replaced by a one-line caption and returned for
-    rendering; small plain pictures and anything in a code block stay as
-    written. At most ``MAX_SCREENS_PER_REPLY`` are taken.
+    A screen is a run of whole lines that hold only tile placeholders
+    (optionally after a ``{bg:N}`` line) and is larger than a small inline
+    picture or uses colour. Each is replaced by a one-line caption and
+    returned for rendering. Everything else stays exactly as written: small
+    plain pictures, a line that mixes tiles with words or inline code, and
+    every line inside a fenced code block, including a fence left unclosed.
+    At most ``MAX_SCREENS_PER_REPLY`` are taken.
     """
     if not text or "{p:" not in text.lower():
         return text, []
     screens: list[Screen] = []
-
-    def take(segment: str) -> str:
-        out: list[str] = []
-        lines = segment.split("\n")
-        i = 0
-        while i < len(lines):
-            background: int | None = None
-            start = i
-            m = _BG_RE.match(lines[i])
-            if m and i + 1 < len(lines) and _ROW_RE.match(lines[i + 1]):
-                background = int(m.group(1), 16)
-                i += 1
-            rows: list[list[tuple[str, int | None]]] = []
-            while i < len(lines) and _ROW_RE.match(lines[i]):
-                rows.append([
-                    (pm.group(1).lower(), int(pm.group(2), 16) if pm.group(2) else None)
-                    for pm in _PLACEHOLDER_RE.finditer(lines[i])
-                ])
-                i += 1
-            if rows and len(screens) < MAX_SCREENS_PER_REPLY and _is_screen(rows, background):
-                screen = Screen(
-                    rows=tuple(
-                        tuple((key, DEFAULT_FG if colour is None else colour) for key, colour in row)
-                        for row in rows
-                    ),
-                    background=DEFAULT_BG if background is None else background,
-                )
-                screens.append(screen)
-                out.append(f"🖼️ PETSCII picture, {screen.size_text} (image below)")
-            elif rows or i > start:
-                out.extend(lines[start:i])
-            else:
-                out.append(lines[i])
-                i += 1
-        return "\n".join(out)
-
-    parts = _FENCE_RE.split(text)
-    return "".join(part if n % 2 else take(part) for n, part in enumerate(parts)), screens
+    out: list[str] = []
+    lines = text.split("\n")
+    in_fence = False
+    i = 0
+    while i < len(lines):
+        if _FENCE_LINE_RE.match(lines[i]):
+            in_fence = not in_fence
+            out.append(lines[i])
+            i += 1
+            continue
+        if in_fence:
+            out.append(lines[i])
+            i += 1
+            continue
+        start = i
+        background: int | None = None
+        m = _BG_RE.match(lines[i])
+        if m and i + 1 < len(lines) and _ROW_RE.match(lines[i + 1]):
+            background = int(m.group(1), 16)
+            i += 1
+        rows: list[list[tuple[str, int | None]]] = []
+        while i < len(lines) and _ROW_RE.match(lines[i]):
+            rows.append([
+                (pm.group(1).lower(), int(pm.group(2), 16) if pm.group(2) else None)
+                for pm in _PLACEHOLDER_RE.finditer(lines[i])
+            ])
+            i += 1
+        if not rows:
+            out.append(lines[i])
+            i += 1
+        elif len(screens) < MAX_SCREENS_PER_REPLY and _is_screen(rows, background):
+            screen = Screen(
+                rows=tuple(
+                    tuple((key, DEFAULT_FG if colour is None else colour) for key, colour in row)
+                    for row in rows
+                ),
+                background=DEFAULT_BG if background is None else background,
+            )
+            screens.append(screen)
+            out.append(screen_caption(screen))
+        else:
+            out.extend(lines[start:i])
+    return "\n".join(out), screens
 
 
 def screen_scale(screen: Screen) -> int:
     """Pixels per glyph dot: about 1280 pixels wide for a 40-column screen,
     smaller for bigger screens, never below 1. 0 when even 1 does not fit."""
     side = max(screen.cols, len(screen.rows)) * _SIZE
-    if side == 0 or side > MAX_SCREEN_PIXELS:
+    if screen.cols == 0 or side > MAX_SCREEN_PIXELS:
         return 0
     return max(1, min(8, 1280 // (screen.cols * _SIZE), MAX_SCREEN_PIXELS // side))
 
@@ -657,11 +681,12 @@ def screen_png(screen: Screen, scale: int | None = None) -> bytes:
     """The screen as a PNG. CPU-bound: call it off the event loop.
 
     Unknown tiles and short rows are drawn as background. Raises ValueError
-    for a screen too large to render at all."""
+    for an empty screen, or one over ``MAX_SCREEN_PIXELS`` a side at this
+    scale."""
     scale = screen_scale(screen) if scale is None else scale
-    if scale < 1:
-        raise ValueError("screen too large to render")
     cols = screen.cols
+    if scale < 1 or max(cols, len(screen.rows)) * _SIZE * scale > MAX_SCREEN_PIXELS:
+        raise ValueError("screen empty or too large to render")
     colours = [bytes(rgb) for _, rgb in C64_COLOURS]
     bg = colours[screen.background % len(colours)]
     blank_row = bg * (cols * _SIZE * scale)

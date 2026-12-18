@@ -699,3 +699,83 @@ async def test_send_screens_stops_quietly_without_permission():
     screen = P.Screen(rows=((("a0", 1),) * 9,))
     await BBSBot._send_petscii_screens(SimpleNamespace(), SimpleNamespace(channel=channel), [screen, screen])
     assert channel.send.await_count == 1
+
+
+# ── Council findings on the screens PR ────────────────────────────────────
+
+@pytest.mark.parametrize("text", [
+    "Use `tile` {p:a9:7}",                       # inline code before a tile
+    "{p:a9:7} `yellow triangle`",                # inline code after a tile
+    "``{p:a9:7}``",                              # double backticks
+    "Tile {p:a9:7} is yellow",                   # words around a tile
+    "```\n" + "{p:a0}" * 9,                      # a fence left unclosed
+    "~~~\n{bg:0}\n{p:a9:7}\n~~~",                # a tilde fence
+    "{bg:2}\nno picture here, but {p:a0} later",  # bg line with no picture after it
+    "{p:a0:14}",                                 # two-digit colour is not a tile
+    "{p:a0:g}",                                  # not a hex colour
+])
+def test_extract_leaves_everything_that_is_not_a_whole_line_picture(text):
+    assert P.extract_screens(text) == (text, [])
+
+
+def test_seven_rows_of_one_tile_is_a_screen_and_uppercase_is_read():
+    out, (screen,) = P.extract_screens("\n".join(["{P:A0}"] * (P.MAX_PICTURE_ROWS + 1)))
+    assert screen.size_text == "1x7" and out == P.screen_caption(screen)
+    _, (coloured,) = P.extract_screens("{BG:F}\n{P:A9:E}")
+    assert coloured.background == 15 and coloured.rows == ((("a9", 14),),)
+
+
+def test_small_inline_picture_and_a_screen_in_one_reply():
+    small = "{p:a0}{p:a9}"
+    text = f"small:\n{small}\n\nbig:\n" + "\n".join(["{p:a0}" * 40] * 25)
+    out, screens = P.extract_screens(text)
+    assert len(screens) == 1 and small in out and out.count("PETSCII picture") == 1
+
+
+def test_blank_line_splits_a_picture_in_two():
+    block = "\n".join(["{p:a0}" * 9] * 2)
+    _, screens = P.extract_screens(f"{block}\n\n{block}")
+    assert [s.size_text for s in screens] == ["9x2", "9x2"]
+
+
+def test_empty_screen_and_explicit_scale_past_the_bound_are_refused():
+    empty = P.Screen(rows=((),))
+    assert P.screen_scale(empty) == 0
+    with pytest.raises(ValueError):
+        P.screen_png(empty)
+    wide = P.Screen(rows=(tuple(("a0", 14) for _ in range(512)),))
+    assert _png_size(P.screen_png(wide)) == (4096, 8)
+    with pytest.raises(ValueError):
+        P.screen_png(wide, 2)
+    with pytest.raises(ValueError):
+        P.screen_png(P.Screen(rows=(tuple(("a0", 14) for _ in range(513)),)), 1)
+
+
+def test_prompt_draws_only_on_request():
+    p = P.petscii_prompt()
+    assert "Draw only when the user asks for a picture" in p
+
+
+def test_mentions_picture():
+    screen = P.Screen(rows=((("a0", 14),) * 40,) * 25)
+    assert P.mentions_picture(P.screen_caption(screen))
+    assert P.mentions_picture("here {P:a0}")
+    assert not P.mentions_picture("The Commodore 64 came out in 1982.") and not P.mentions_picture("")
+
+
+async def test_send_screens_continues_after_a_failed_upload_with_a_notice():
+    from app.discord_client import BBSBot
+
+    sent = []
+
+    async def send(*args, **kwargs):
+        sent.append((args, kwargs))
+        if len(sent) == 1:
+            raise RuntimeError("upload failed")
+
+    channel = SimpleNamespace(id=1, send=send)
+    screen = P.Screen(rows=((("a0", 1),) * 9,))
+    await BBSBot._send_petscii_screens(SimpleNamespace(), SimpleNamespace(channel=channel), [screen, screen])
+    assert "file" in sent[0][1]                      # first upload, which failed
+    assert "could not be posted" in sent[1][0][0]    # its notice
+    assert sent[2][1]["file"].filename == "petscii_9x1_2.png"
