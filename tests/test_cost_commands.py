@@ -254,6 +254,15 @@ async def test_a_date_it_cannot_read_is_refused_not_dropped(env):
     assert await _audit_rows(env.storage) == []
 
 
+@pytest.mark.parametrize("which", ["cost", "export"])
+async def test_an_end_date_past_the_calendar_is_refused(env, which):
+    inter = _interaction(BOT_ADMIN)
+    await getattr(env, which).callback(inter, end="9999-12-31")
+    args, _ = _followed(inter)
+    assert "too far in the future" in args[0]
+    assert await _audit_rows(env.storage) == []
+
+
 async def test_slash_commands_are_attributed_to_who_ran_them():
     from app import cost_audit
     from app.discord_client import BBSBot
