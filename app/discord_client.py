@@ -3581,7 +3581,7 @@ class BBSBot(commands.Bot):
         )
         self._leave_report_mode_after_llm_failure(s, message.author.id)
 
-    async def _send_petscii_screens(self, message, screens) -> None:
+    async def _send_petscii_screens(self, message, screens, s=None) -> None:
         """Post each PETSCII screen of a reply as a PNG image (ops issue 165).
 
         Rendering is CPU work, so it runs off the event loop. A screen that
@@ -3595,8 +3595,10 @@ class BBSBot(commands.Bot):
                 await message.channel.send(
                     file=discord.File(io.BytesIO(data), filename=f"petscii_{screen.size_text}_{n}.png"),
                 )
-            except discord.Forbidden:
+            except discord.Forbidden as e:
                 log.warning("PETSCII screen not sent: no permission in channel %s", message.channel.id)
+                if s is not None:
+                    self._note_lost_send_permission(message, s, e)
                 return
             except ValueError:
                 log.warning("PETSCII screen %s is too large to post as one image", screen.size_text)
@@ -24769,6 +24771,16 @@ class BBSBot(commands.Bot):
                     )
                     if petscii_turn:
                         extras.append(petscii.petscii_prompt())
+                    # The larger output budget is for a turn that asks for a
+                    # picture, or follows straight after one (a redraw), not
+                    # for every turn while a picture is still in history.
+                    petscii_budget = None
+                    if petscii.wants_petscii(content) or (
+                        s.history[-2:-1]
+                        and s.history[-2].get("role") == "assistant"
+                        and petscii.mentions_picture(str(s.history[-2].get("content") or ""))
+                    ):
+                        petscii_budget = petscii.PICTURE_OUTPUT_TOKENS
     
                     # Inject group conversation context (shared channel buffer)
                     # Holds only other people's messages: this user's own turns are
@@ -25330,12 +25342,13 @@ class BBSBot(commands.Bot):
                         )
     
                         # A 40x25 screen is several thousand output tokens, more
-                        # than the usual reply budget: a picture turn gets the
-                        # model's full output budget so its last rows are not cut.
+                        # than the usual reply budget: a picture turn gets a
+                        # larger, bounded one so its last rows are not cut.
                         llm_kwargs = self.llm_client.build_llm_kwargs(
                             model_override=chat_model_override,
                             user_msgs=user_msgs,
-                            use_max_tokens=petscii_turn,
+                            max_tokens=self.llm_client.bounded_output_tokens(
+                                petscii_budget, chat_model_override),
                         )
     
                         loop = AgentLoop(
@@ -25354,7 +25367,8 @@ class BBSBot(commands.Bot):
                             fallback_llm_kwargs = self.llm_client.build_llm_kwargs(
                                 model_override=personality_model_override,
                                 user_msgs=user_msgs,
-                                use_max_tokens=petscii_turn,
+                                max_tokens=self.llm_client.bounded_output_tokens(
+                                    petscii_budget, personality_model_override),
                             )
 
                         loop_result = await loop.run(
@@ -26183,7 +26197,7 @@ class BBSBot(commands.Bot):
                         # Emptied first: the chunk fallback below sends any
                         # screens still listed, and never a second time.
                         _screens, petscii_screens = petscii_screens, []
-                        await self._send_petscii_screens(message, _screens)
+                        await self._send_petscii_screens(message, _screens, s)
                     if s.session_id is not None:
                         try:
                             await self.storage.incr_llm_bot_reply(s.session_id)
@@ -26261,7 +26275,7 @@ class BBSBot(commands.Bot):
                             # out: they follow the text here (ops 165).
                             if petscii_screens:
                                 _screens, petscii_screens = petscii_screens, []
-                                await self._send_petscii_screens(message, _screens)
+                                await self._send_petscii_screens(message, _screens, s)
 
                             if s.session_id is not None:
                                 try:

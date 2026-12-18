@@ -403,7 +403,10 @@ def petscii_prompt(available: Iterable[str] | None = None) -> str:
         f"Commodore 64 size: {SCREEN_COLS} tiles wide and {SCREEN_ROWS} rows. If the user names a size "
         "(for example 80x50), use exactly that size; draw a small inline picture "
         "only when the user asks for a small, inline or emoji picture. "
-        "COLOUR: add a C64 colour digit to a tile to colour its glyph, e.g. "
+        "A very large picture can be longer than you are able to write in "
+        "one reply: if the size asked for will not fit, say so and draw the "
+        "largest that does. "
+        "COLOUR: add one C64 colour digit (a single hex digit, 0-f) to a tile to colour its glyph, e.g. "
         "{p:a9:7} is yellow; a tile with no digit is light blue. Put {bg:N} on "
         "a line of its own just before the picture to set the background (default "
         "{bg:6}, blue). Colours: " + ", ".join(f"{i:x} {name}" for i, (name, _) in enumerate(C64_COLOURS)) + ". "
@@ -437,7 +440,9 @@ def usable_tiles(emojis: Iterable[object]) -> dict[str, object]:
 
 # ``{p:a0}``, or with a C64 colour 0-f for the glyph: ``{p:a0:7}``. Emoji
 # tiles have one fixed colour, so the inline path ignores the colour.
-_PLACEHOLDER_RE = re.compile(r"\{p:([0-9a-f]{2}s?)(?::([0-9a-f]))?\}", re.IGNORECASE)
+# A colour is one hex digit, or 10-15 in decimal (models often write those).
+_COLOUR = r"1[0-5]|[0-9a-f]"
+_PLACEHOLDER_RE = re.compile(rf"\{{p:([0-9a-f]{{2}}s?)(?::({_COLOUR}))?\}}", re.IGNORECASE)
 _FENCE_RE = re.compile(r"(```.*?```|`[^`\n]*`)", re.DOTALL)
 _RAW_TILE_RE = re.compile(r"<a?:(petscii_[0-9a-f]{2}s?):(\d+)>", re.IGNORECASE)
 
@@ -566,9 +571,22 @@ MAX_SCREEN_PIXELS = 4096
 # The largest file posted; a bigger render is scaled down first.
 MAX_SCREEN_BYTES = 8 * 1024 * 1024
 MAX_SCREENS_PER_REPLY = 10
+# Output tokens a picture turn may use: room for a full-colour 80x50 screen,
+# without handing every picture turn a model's whole output budget.
+PICTURE_OUTPUT_TOKENS = 32000
 
-_BG_RE = re.compile(r"^\s*\{bg:([0-9a-f])\}\s*$", re.IGNORECASE)
-_ROW_RE = re.compile(r"^\s*(?:\{p:[0-9a-f]{2}s?(?::[0-9a-f])?\})+\s*$", re.IGNORECASE)
+_BG_RE = re.compile(rf"^\s*\{{bg:({_COLOUR})\}}\s*$", re.IGNORECASE)
+_ROW_RE = re.compile(rf"^\s*(?:\{{p:[0-9a-f]{{2}}s?(?::(?:{_COLOUR}))?\}})+\s*$", re.IGNORECASE)
+# A last row cut off mid-placeholder when the model ran out of output.
+_CUT_ROW_RE = re.compile(
+    rf"^\s*(?:\{{p:[0-9a-f]{{2}}s?(?::(?:{_COLOUR}))?\}})*\{{[pbg]{{0,2}}:?[0-9a-f:s]*$", re.IGNORECASE)
+
+
+def _colour(text: str) -> int:
+    """A colour index from one hex digit, or decimal 10-15."""
+    return int(text, 10) if len(text) == 2 else int(text, 16)
+
+
 _BLANK_BITMAP = ("." * _SIZE,) * _SIZE
 
 
@@ -628,12 +646,11 @@ def extract_screens(text: str) -> tuple[str, list[Screen]]:
     in_fence = False
     i = 0
     while i < len(lines):
-        if _FENCE_LINE_RE.match(lines[i]):
+        fence = _FENCE_LINE_RE.match(lines[i])
+        # ```x``` on one line opens and closes: only an odd count toggles.
+        if fence and lines[i].count(fence.group(1)) % 2:
             in_fence = not in_fence
-            out.append(lines[i])
-            i += 1
-            continue
-        if in_fence:
+        if in_fence or fence:
             out.append(lines[i])
             i += 1
             continue
@@ -641,12 +658,12 @@ def extract_screens(text: str) -> tuple[str, list[Screen]]:
         background: int | None = None
         m = _BG_RE.match(lines[i])
         if m and i + 1 < len(lines) and _ROW_RE.match(lines[i + 1]):
-            background = int(m.group(1), 16)
+            background = _colour(m.group(1))
             i += 1
         rows: list[list[tuple[str, int | None]]] = []
         while i < len(lines) and _ROW_RE.match(lines[i]):
             rows.append([
-                (pm.group(1).lower(), int(pm.group(2), 16) if pm.group(2) else None)
+                (pm.group(1).lower(), _colour(pm.group(2)) if pm.group(2) else None)
                 for pm in _PLACEHOLDER_RE.finditer(lines[i])
             ])
             i += 1
@@ -663,6 +680,11 @@ def extract_screens(text: str) -> tuple[str, list[Screen]]:
             )
             screens.append(screen)
             out.append(screen_caption(screen))
+            # The model ran out of output mid-row: the partial row would
+            # only show as stray tiles or raw text.
+            if i == len(lines) - 1 and _CUT_ROW_RE.match(lines[i]) and "{" in lines[i]:
+                out.append(CUT_NOTE)
+                i += 1
         else:
             out.extend(lines[start:i])
     return "\n".join(out), screens

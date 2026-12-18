@@ -700,6 +700,12 @@ async def test_send_screens_stops_quietly_without_permission():
     await BBSBot._send_petscii_screens(SimpleNamespace(), SimpleNamespace(channel=channel), [screen, screen])
     assert channel.send.await_count == 1
 
+    # With the session, the lost permission is recorded like any other send (#120).
+    noted = []
+    bot = SimpleNamespace(_note_lost_send_permission=lambda m, s, e: noted.append((s, e)))
+    await BBSBot._send_petscii_screens(bot, SimpleNamespace(channel=channel), [screen], "session")
+    assert noted == [("session", forbidden)]
+
 
 # ── Council findings on the screens PR ────────────────────────────────────
 
@@ -711,7 +717,8 @@ async def test_send_screens_stops_quietly_without_permission():
     "```\n" + "{p:a0}" * 9,                      # a fence left unclosed
     "~~~\n{bg:0}\n{p:a9:7}\n~~~",                # a tilde fence
     "{bg:2}\nno picture here, but {p:a0} later",  # bg line with no picture after it
-    "{p:a0:14}",                                 # two-digit colour is not a tile
+    "{p:a0:16}",                                 # past the 16 colours
+    "see ```x``` here\n```\n" + "{p:a0}" * 9,     # one-line span, then an unclosed fence
     "{p:a0:g}",                                  # not a hex colour
 ])
 def test_extract_leaves_everything_that_is_not_a_whole_line_picture(text):
@@ -779,3 +786,56 @@ async def test_send_screens_continues_after_a_failed_upload_with_a_notice():
     assert "file" in sent[0][1]                      # first upload, which failed
     assert "could not be posted" in sent[1][0][0]    # its notice
     assert sent[2][1]["file"].filename == "petscii_9x1_2.png"
+
+
+# ── Reviewer findings: decimal colours, cut-off pictures, one-line fences ──
+
+def test_colours_ten_to_fifteen_may_be_written_in_decimal():
+    text = "{bg:11}\n" + "{p:a0:14}{p:a0:e}{p:a0:10}{p:a0:1}"
+    rest, screens = P.extract_screens(text)
+    assert rest == P.screen_caption(screens[0])
+    assert screens[0].background == 11
+    assert [c for _, c in screens[0].rows[0]] == [14, 14, 10, 1]
+    assert P.expand_placeholders("{p:a0:14}x", {}, {}) == "x"
+
+
+@pytest.mark.parametrize("tail", ["{p:a0}{p:a", "{p:a0:1}{p:a0:", "{", "{p:a0}{bg"])
+def test_a_last_row_cut_off_mid_placeholder_is_dropped_with_a_note(tail):
+    rows = "\n".join(["{p:a0}" * 40] * 7)
+    rest, screens = P.extract_screens(f"Here:\n{rows}\n{tail}")
+    assert screens[0].size_text == "40x7"
+    assert rest == f"Here:\n{P.screen_caption(screens[0])}\n{P.CUT_NOTE}"
+
+
+def test_text_after_a_screen_is_kept_unless_it_is_a_cut_row():
+    rows = "\n".join(["{p:a0}" * 40] * 7)
+    for tail in ("Done {like this", "{p:a0} and words", ""):
+        rest, screens = P.extract_screens(f"{rows}\n{tail}")
+        assert rest == f"{P.screen_caption(screens[0])}\n{tail}"
+
+
+def test_a_one_line_code_span_does_not_open_a_fence():
+    rows = "\n".join(["{p:a0}" * 40] * 7)
+    rest, screens = P.extract_screens(f"```{{p:a0}}```\n{rows}")
+    assert len(screens) == 1 and rest.startswith("```{p:a0}```\n" + P.CAPTION_PREFIX)
+
+
+def test_prompt_covers_size_limits_and_the_caption_prefix_is_stable():
+    p = P.petscii_prompt()
+    assert "largest that does" in p
+    # History gating (mentions_picture) reads this prefix from earlier replies.
+    assert P.CAPTION_PREFIX == "🖼️ PETSCII picture, "
+
+
+def test_picture_output_budget_is_bounded():
+    from app.llm_client import LLMClient
+
+    client = LLMClient.__new__(LLMClient)
+    client._max_tokens = 4096
+    client._model_config = SimpleNamespace(max_output_tokens=16000)
+    assert client.bounded_output_tokens(None) is None
+    assert client.bounded_output_tokens(P.PICTURE_OUTPUT_TOKENS) == 16000
+    client._model_config = SimpleNamespace(max_output_tokens=128000)
+    assert client.bounded_output_tokens(P.PICTURE_OUTPUT_TOKENS) == 32000
+    client._max_tokens = 64000
+    assert client.bounded_output_tokens(P.PICTURE_OUTPUT_TOKENS) == 64000
