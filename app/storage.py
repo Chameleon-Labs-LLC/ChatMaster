@@ -4703,9 +4703,18 @@ class Storage:
             await db.commit()
             return cur.rowcount > 0
 
-    async def list_open_suspicious_offenses(self) -> list[dict]:
-        """Offenses whose alert still has live buttons, for re-adding them at startup.
-        An offense left in 'acting' by a restart becomes 'actioned' here (outcome unknown)."""
+    async def prune_suspicious_offenses(self, days: int = 90) -> int:
+        """Delete offenses older than `days`, in every guild. Keep this well
+        above the 30-day counting window. Returns the number deleted."""
+        cutoff = (utcnow() - timedelta(days=days)).isoformat().replace("+00:00", "Z")
+        async with self.get_connection() as db:
+            cur = await db.execute("DELETE FROM suspicious_offenses WHERE created_at < ?", (cutoff,))
+            await db.commit()
+            return cur.rowcount
+
+    async def recover_and_list_open_suspicious_offenses(self) -> list[dict]:
+        """For startup: mark offenses a restart left in 'acting' as 'actioned'
+        (outcome unknown), then list those whose alert still has live buttons."""
         async with self.get_connection() as db:
             # A row still 'acting' was mid-action when the bot stopped: Discord may
             # or may not have applied it. Treat it as possibly done, so it is

@@ -1470,7 +1470,9 @@ def build_help_entries() -> tuple[dict, set]:
     _add_help("antispam suspicious_action", "Act automatically after repeated suspicious posts",
               "Sets what happens when a member reaches a number of suspicious-poster offenses in "
               "30 days: none (alert only, the default), timeout (temporary; ends on its own) or "
-              "kick (removes them; they can rejoin with an invite). Dismissed flags do not count.",
+              "kick (removes them; they can rejoin with an invite). Dismissed flags do not count. Once "
+              "a member is at the number, each further offense acts again. Setting timeout or kick "
+              "needs your own Moderate Members or Kick Members permission.",
               usages=["/antispam suspicious_action action:timeout offenses:3 duration_hours:24",
                       "/antispam suspicious_action action:kick offenses:5",
                       "/antispam suspicious_action action:none"],

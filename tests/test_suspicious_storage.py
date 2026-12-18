@@ -88,7 +88,7 @@ async def test_open_list_needs_an_alert_message_and_resets_acting(store):
     d = await _alerted(store)
     await store.transition_suspicious_offense(c, 1, ("open",), "acting", 99)
     await store.transition_suspicious_offense(d, 1, ("open",), "dismissed", 99)
-    rows = {o["id"]: o["status"] for o in await store.list_open_suspicious_offenses()}
+    rows = {o["id"]: o["status"] for o in await store.recover_and_list_open_suspicious_offenses()}
     # A row left mid-action is treated as possibly done, never acted on twice.
     assert rows == {b: "open", c: "actioned"} and a not in rows
 
@@ -98,3 +98,14 @@ async def test_recent_offense_for_the_same_post(store):
     assert await store.has_recent_suspicious_offense(1, 10, "looking for devs")
     assert not await store.has_recent_suspicious_offense(1, 10, "other")
     assert not await store.has_recent_suspicious_offense(2, 10, "looking for devs")
+
+
+async def test_prune_deletes_only_old_offenses(store):
+    old_id, new_id = await _alerted(store), await _alerted(store)
+    old = (utcnow() - timedelta(days=91)).isoformat().replace("+00:00", "Z")
+    async with store.get_connection() as db:
+        await db.execute("UPDATE suspicious_offenses SET created_at=? WHERE id=?", (old, old_id))
+        await db.commit()
+    assert await store.prune_suspicious_offenses(days=90) == 1
+    assert await store.get_suspicious_offense(old_id, 1) is None
+    assert await store.get_suspicious_offense(new_id, 1) is not None

@@ -581,3 +581,124 @@ async def test_cancel_during_finalisation_still_records_the_outcome(bot):
     await asyncio.sleep(0.5)  # the shielded write finishes on its own
     assert (await real.__self__.get_suspicious_offense(oid, GUILD))["status"] == "actioned"
     m.kick.assert_awaited_once()
+
+
+# --- cl-pr-reviewer findings on #75 ----------------------------------------------
+
+def _perms(**kw):
+    return SimpleNamespace(**{"administrator": False, "kick_members": False,
+                              "moderate_members": False, **kw})
+
+
+async def _set_policy(bot, perms, action):
+    bot._is_moderator = lambda i: True
+    inter = _interaction(_guild({}))
+    inter.user.guild_permissions = perms
+    await bot._set_suspicious_policy(inter, action, 1, 24)
+    return inter.response.send_message.await_args.args[0]
+
+
+@pytest.mark.parametrize("action,held,label", [
+    ("kick", {"moderate_members": True}, "Kick Members"),
+    ("timeout", {"kick_members": True}, "Moderate Members"),
+])
+async def test_automatic_action_needs_the_callers_own_permission(bot, action, held, label):
+    reply = await _set_policy(bot, _perms(**held), action)
+    assert f"You need the {label} permission" in reply
+    assert await bot.storage.get_setting(GUILD, "suspicious_policy") is None
+
+
+@pytest.mark.parametrize("action,held", [
+    ("kick", {"kick_members": True}), ("timeout", {"moderate_members": True}),
+    ("kick", {"administrator": True}), ("none", {}),
+])
+async def test_automatic_action_is_set_with_the_permission(bot, action, held):
+    await _set_policy(bot, _perms(**held), action)
+    assert (await bot._suspicious_settings(GUILD, fresh=True)).action == action
+
+
+async def test_enable_warns_when_the_alert_channel_is_in_another_server(bot):
+    bot._is_moderator = lambda i: True
+    bot.alert = FakeChannel(ALERT, guild_id=2)
+    inter = _interaction(_guild({}))
+    await bot._set_suspicious_enabled(inter, "on")
+    assert "Set an alert channel" in inter.response.send_message.await_args.args[0]
+    bot.alert = FakeChannel(ALERT)
+    await bot._set_suspicious_enabled(inter, "on")
+    assert "Set an alert channel" not in inter.response.send_message.await_args.args[0]
+
+
+async def test_no_usable_alert_channel_means_no_paid_call(bot):
+    bot.alert = FakeChannel(ALERT, guild_id=2)
+    g, m = _guild({}), _member()
+    await _post(bot, g, m, "Looking for developers, DM me")
+    assert bot.decision_model.calls == 0
+    bot.alert = FakeChannel(ALERT)  # once a channel is set, a later copy is checked
+    await _post(bot, g, m, "Looking for developers, DM me")
+    assert bot.decision_model.calls == 1
+
+
+async def test_silence_right_after_a_restart_is_not_an_offense(bot):
+    silent = {"solicitation": .95, "scam": .1, "avoids_engagement": .95, "bot_like": .1}
+    bot.decision_model = FakeModel(silent)
+    g = _guild({})
+    await _post(bot, g, _member(), "We are hiring, DM me")
+    assert bot.decision_model.calls == 1 and bot.alert.sent == []
+    tracker = bot._suspicious_state()["tracker"]
+    tracker._since[GUILD] -= timedelta(hours=25)  # watched for a day now
+    await _post(bot, g, _member(uid=11), "We are hiring, DM me")
+    assert len(bot.alert.sent) == 1
+
+
+async def test_reply_without_its_original_still_counts(bot):
+    g, m = _guild({}), _member()
+    reply = _msg(g, m, "sure, here are the details")
+    reply.reference = SimpleNamespace(resolved=None)
+    reply.type = discord.MessageType.reply
+    await bot._check_suspicious_poster(reply)
+    forward = _msg(g, m, "look at this")
+    forward.reference = SimpleNamespace(resolved=None)
+    forward.type = discord.MessageType.default
+    await bot._check_suspicious_poster(forward)
+    assert bot._suspicious_state()["tracker"].engagement(GUILD, 10) == (0, 1)
+
+
+async def test_no_task_when_the_feature_is_known_to_be_off(bot):
+    await bot.storage.set_setting(GUILD, "suspicious_enabled", "off")
+    await bot._suspicious_settings(GUILD)
+    bot._spawn_suspicious_check(_msg(_guild({}), _member(), "Looking for developers"))
+    assert not bot._suspicious_state()["tasks"]
+
+
+@pytest.mark.parametrize("acted", [True, False])
+async def test_a_post_anti_spam_acted_on_is_not_checked_again(bot, acted):
+    bot.cfg.anti_spam.enabled = True
+    bot._spam_exempt_ids = set()
+    bot._spam_buffer = MagicMock()
+    bot._spam_detector = MagicMock()
+    bot._spam_detector.evaluate.return_value = object() if acted else None
+    bot._handle_spam_detection = AsyncMock(side_effect=RuntimeError("partly done"))
+    msg = _msg(_guild({}), _member(), "Looking for developers, DM me")
+    msg.attachments = []
+    assert await bot._record_and_detect_spam(msg) is acted
+
+
+async def test_idle_locks_are_dropped(bot):
+    import gc
+    async with bot._suspicious_lock(GUILD, 10):
+        assert bot._suspicious_lock(GUILD, 10).locked()
+    gc.collect()
+    assert len(bot._suspicious_state()["locks"]) == 0
+
+
+async def test_startup_re_adds_live_alerts_and_prunes_old_ones(bot):
+    _, oid = await _alerted_offense(bot, _member())
+    _, old_id = await _alerted_offense(bot, _member(uid=11))
+    old = (datetime.now(timezone.utc) - timedelta(days=91)).isoformat().replace("+00:00", "Z")
+    async with bot.storage.get_connection() as db:
+        await db.execute("UPDATE suspicious_offenses SET created_at=? WHERE id=?", (old, old_id))
+        await db.commit()
+    bot.add_view = MagicMock()
+    await bot._register_pending_spam_views()
+    views = [c.args[0] for c in bot.add_view.call_args_list if isinstance(c.args[0], SuspiciousPosterView)]
+    assert [v.offense_id for v in views] == [oid]

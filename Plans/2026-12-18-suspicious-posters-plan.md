@@ -74,7 +74,7 @@ Offenses are stored in a new guild-keyed table, `suspicious_offenses`, in `app/s
 - `build_state(text: str, posts: list, engagement: tuple[int, int]) -> str`. The state holds the latest text, the number of posts and channels in 7 days, repeat count, and replies received and written. It holds no user IDs or names.
 - `combine(answers: dict[str, float]) -> tuple[bool, list[str]]`, returning the flag and the names of the questions that tripped.
 - `auto_action(offense_count: int, action: str, threshold: int) -> str | None`. It returns `action` when `action != "none"` and `offense_count >= threshold`.
-- `SuspiciousSettings` dataclass (`enabled=False, action="none", offenses=3, duration_hours=24`) and `async load_settings(storage, guild_id) -> SuspiciousSettings`. It reads the keys `suspicious_enabled`, `suspicious_action`, `suspicious_offenses` and `suspicious_duration_hours`, and clamps bad values to the defaults or limits.
+- `SuspiciousSettings` dataclass (`enabled=False, action="none", offenses=3, duration_hours=24`) and `async load_settings(storage, guild_id) -> SuspiciousSettings`. It reads `suspicious_enabled` and `suspicious_policy` (one JSON value holding the action, offenses and duration, so a reader never sees half a change), and clamps bad values to the defaults or limits.
 
 - [ ] **Step 1:** write the tests:
   - `looks_like_solicitation`: true for "Looking for developers to build my app" and "need a partner in the US"; false for "anyone looking for the docs?" and "hi all";
@@ -105,7 +105,7 @@ Offenses are stored in a new guild-keyed table, `suspicious_offenses`, in `app/s
 - `get_suspicious_offense(offense_id) -> dict | None`.
 - `count_suspicious_offenses(guild_id, user_id, days=30) -> int`, counting rows whose status is not `dismissed`.
 - `resolve_suspicious_offense(offense_id, status, by_user_id) -> bool`. Only an `open` row changes; the return value says whether it changed.
-- `list_open_suspicious_offenses() -> list[dict]`, for re-adding views at startup.
+- `recover_and_list_open_suspicious_offenses() -> list[dict]`, for re-adding views at startup.
 
 - [ ] **Step 1:** write the tests:
   - create then count gives 1;
@@ -144,7 +144,7 @@ Offenses are stored in a new guild-keyed table, `suspicious_offenses`, in `app/s
     7. calls Jev and `combine`. If flagged, it creates the offense, posts an embed to `_resolve_spam_alert_channel` with the view and saves the alert message. It then counts offenses, and if `auto_action` returns an action, applies it and edits the alert to say so.
 
     Every exception is logged, and none of them reaches `on_message`.
-  - `/antispam suspicious state:on|off` sets `suspicious_enabled`. `/antispam suspicious_action action:none|timeout|kick offenses:int=3 duration_hours:int=24` (choices; validated with the same clamps) sets the other three keys.
+  - `/antispam suspicious state:on|off` sets `suspicious_enabled`. `/antispam suspicious_action action:none|timeout|kick offenses:int=3 duration_hours:int=24` (choices; validated with the same clamps) sets `suspicious_policy`.
   - `/antispam status` gains a "Suspicious posters:" line (on/off, action, N, hours). It warns about missing Kick Members when the action is kick, and says when Jev is unavailable.
   - Startup re-adds `SuspiciousPosterView` for each open offense, next to `SpamBanProposalView` (line ~1821).
 

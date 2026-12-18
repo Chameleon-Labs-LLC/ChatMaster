@@ -1,6 +1,6 @@
 # Suspicious posters (#22): design
 
-Date: 2026-12-18. Status: draft, waiting for approval.
+Date: 2026-12-18. Status: approved and built.
 
 ## Intent
 

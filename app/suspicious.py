@@ -26,6 +26,9 @@ REPEAT_MIN_GAP_SECONDS = 3600
 REPEAT_SIMILARITY = 0.9
 SOLICITATION_MIN = 0.6
 OTHER_MIN = 0.7
+# "Never answers anyone" counts only once the server has been watched this long:
+# the tracker is in memory, so right after a restart everyone looks silent.
+ENGAGEMENT_MIN_OBSERVED = timedelta(hours=24)
 DEFAULT_OFFENSES = 3
 DEFAULT_DURATION_HOURS = 24
 MAX_DURATION_HOURS = 672  # Discord's timeout limit: 28 days
@@ -71,7 +74,8 @@ class ActivityTracker:
 
     In memory only, so a restart starts it empty. Posts and reply events are
     each timestamped and dropped after the retention window, and each member
-    keeps a bounded number of both.
+    keeps a bounded number of both. Only the part of a post the repeat check
+    compares is kept, never the full text.
     """
 
     def __init__(self, retention_days: int = RETENTION_DAYS):
@@ -79,19 +83,35 @@ class ActivityTracker:
         self._posts: dict[tuple[int, int], deque] = {}
         # (guild, member) -> deque of (time, "in" | "out")
         self._replies: dict[tuple[int, int], deque] = {}
+        self._since: dict[int, datetime] = {}  # guild -> when watching began
+
+    def observe(self, guild_id: int, now: datetime) -> timedelta:
+        """Note that this server is being watched; returns for how long it has been."""
+        return now - self._since.setdefault(guild_id, now)
+
+    def forget_guild(self, guild_id: int) -> None:
+        """Drop everything held for a server (its alerts were turned off)."""
+        self._since.pop(guild_id, None)
+        for store in (self._posts, self._replies):
+            for key in [k for k in store if k[0] == guild_id]:
+                del store[key]
 
     def record_post(self, guild_id: int, user_id: int, channel_id: int, message_id: int,
                     fingerprint: str, created_at: datetime, jump_url: str) -> PostRecord:
-        rec = PostRecord(channel_id, message_id, fingerprint, created_at, jump_url)
+        rec = PostRecord(channel_id, message_id, fingerprint[:COMPARE_CHARS], created_at, jump_url)
         q = self._posts.setdefault((guild_id, user_id), deque(maxlen=MAX_POSTS_PER_MEMBER))
         q.append(rec)
         return rec
 
-    def record_reply(self, guild_id: int, from_user_id: int, to_user_id: int,
+    def record_reply(self, guild_id: int, from_user_id: int, to_user_id: int | None,
                      at: datetime) -> None:
+        """A reply, in both directions. `to_user_id` is None when Discord did
+        not say whose message it answers; the writer still gets the credit."""
         if from_user_id == to_user_id:
             return
         for uid, kind in ((to_user_id, "in"), (from_user_id, "out")):
+            if uid is None:
+                continue
             q = self._replies.setdefault((guild_id, uid), deque(maxlen=MAX_REPLIES_PER_MEMBER))
             q.append((at, kind))
 
@@ -169,27 +189,37 @@ QUESTIONS: dict[str, Question] = {
 }
 
 
-def build_state(text: str, posts: list[PostRecord], engagement: tuple[int, int]) -> str:
-    """The text Jev judges. It carries no user IDs, names or links."""
+def build_state(text: str, posts: list[PostRecord], engagement: tuple[int, int],
+                observed: timedelta | None = None) -> str:
+    """The text Jev judges. It carries no user IDs, names or links.
+    `observed` is how long the server has been watched; under the retention
+    window, the summary says so, or a restart would read as silence."""
     channels = {p.channel_id for p in posts}
     fps = [p.fingerprint for p in posts]
     repeats = len(fps) - len(set(fps))
     received, written = engagement
-    safe = re.sub(r"</?\s*post\s*>", "", text or "", flags=re.IGNORECASE)
+    safe = re.sub(r"<\s*/?\s*post\b[^>]*>", "", text or "", flags=re.IGNORECASE)
+    window = f"in the last {RETENTION_DAYS} days"
+    if observed is not None and observed < timedelta(days=RETENTION_DAYS):
+        hours = int(observed.total_seconds() // 3600)
+        window = (f"in the last {hours if hours else 'less than 1'} hours only "
+                  "(earlier activity is unknown, not absent)")
     return (
         f"Latest post:\n<post>\n{safe}\n</post>\n\n"
-        f"Activity in the last {RETENTION_DAYS} days: {len(posts)} posts in "
+        f"Activity {window}: {len(posts)} posts in "
         f"{len(channels)} channels, {repeats} exact repeats; "
         f"received {received} replies, wrote {written} replies to others."
     )
 
 
-def combine(answers: dict[str, float]) -> tuple[bool, list[str]]:
-    """Flag when solicitation >= 0.6 and any other answer >= 0.7."""
+def combine(answers: dict[str, float], *, engagement_known: bool = True) -> tuple[bool, list[str]]:
+    """Flag when solicitation >= 0.6 and any other answer >= 0.7. The
+    avoids-engagement answer is ignored while engagement is not known yet."""
     if answers.get("solicitation", 0.0) < SOLICITATION_MIN:
         return False, []
     reasons = [n for n in ("scam", "avoids_engagement", "bot_like")
-               if answers.get(n, 0.0) >= OTHER_MIN]
+               if answers.get(n, 0.0) >= OTHER_MIN
+               and (engagement_known or n != "avoids_engagement")]
     return bool(reasons), reasons
 
 

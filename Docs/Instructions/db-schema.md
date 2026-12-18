@@ -51,7 +51,7 @@ The SQLite database (`bbs_app.sqlite3`) contains:
 - `poll_options`: Poll options with optional images
 - `poll_votes`: User votes with rank support for ranked choice
 - `feedback_outbox`: Queued /feedback submissions awaiting VOC delivery
-- `suspicious_offenses`: Suspicious-poster flags (#22): one row per flag, with Jev's score and reasons, the post links and an 80-character snippet; `status` is `open`, `dismissed` or `actioned`, and a member's offense count is the rows not dismissed in the last 30 days (`guild_id` scopes it; the startup list of open offenses, used to re-add their buttons, reads every server)
+- `suspicious_offenses`: Suspicious-poster flags (#22): one row per flag, with Jev's score and reasons, the post links and an 80-character snippet; `status` is `open`, `dismissed` or `actioned`, and a member's offense count is the rows not dismissed in the last 30 days (`guild_id` scopes it; the startup list of open offenses, used to re-add their buttons, reads every server). Rows are deleted after 90 days; like `spam_incidents`, they are moderation records, so `/privacy delete` leaves them
 
 ## Multi-Guild Data Isolation
 

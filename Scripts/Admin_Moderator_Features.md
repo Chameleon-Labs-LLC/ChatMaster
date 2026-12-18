@@ -127,7 +127,10 @@
 - Alerts go only to an alert channel in the same server; an offense whose alert could not be posted does not count and never triggers an action
 - The buttons need the matching permission: Timeout needs Moderate Members, Kick needs Kick Members. Dismiss stays available after an action, so a false positive can still be cleared
 - `timeout` is temporary and ends on its own (at most 672 hours, 28 days); `kick` removes the member, who can rejoin with an invite; bans stay a moderator's decision
-- An offense counts for 30 days; a dismissed flag does not count
+- An offense counts for 30 days; a dismissed flag does not count. Once a member is at the set number, each further offense acts again, so a kicked member who rejoins can be kicked on their next offense
+- Turning on an automatic timeout or kick needs your own Moderate Members or Kick Members permission; any moderator can set it back to `none`
+- "Never replies to anyone" counts only after the bot has watched the server for 24 hours since it started or alerts were turned on
+- Offense records are deleted after 90 days. They are moderation records, so `/privacy delete` does not remove them
 - The same post is checked at most once a day; moderators, admins and trusted bots are never checked
 - `/antispam status` shows the setting, and warns about a missing Kick Members permission when the action is kick
 

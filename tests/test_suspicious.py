@@ -154,3 +154,48 @@ def test_load_settings_defaults_and_clamps():
     for bad in ("not json", "[1, 2]", ""):
         s = asyncio.run(load_settings(_FakeStorage({"suspicious_policy": bad}), 1))
         assert s.action == "none" and s.offenses == 3
+
+
+# --- cl-pr-reviewer findings on #75 ----------------------------------------------
+
+def test_tracker_keeps_only_the_compared_part_of_a_post():
+    tr = ActivityTracker()
+    rec = tr.record_post(1, 10, 5, 1, "x" * 5000, T0, "u")
+    assert len(rec.fingerprint) == 300 and len(tr.posts(1, 10)[0].fingerprint) == 300
+
+
+def test_engagement_is_ignored_until_it_is_known():
+    answers = {"solicitation": .9, "scam": .1, "avoids_engagement": .95, "bot_like": .1}
+    assert combine(answers) == (True, ["avoids_engagement"])
+    assert combine(answers, engagement_known=False) == (False, [])
+    assert combine(dict(answers, scam=.9), engagement_known=False) == (True, ["scam"])
+
+
+def test_state_says_how_long_activity_was_watched():
+    state = build_state("hiring", [], (0, 0), timedelta(hours=2, minutes=5))
+    assert "last 2 hours only" in state and "unknown, not absent" in state
+    assert "less than 1 hours only" in build_state("hiring", [], (0, 0), timedelta(0))
+    assert "last 7 days:" in build_state("hiring", [], (0, 0), timedelta(days=8))
+
+
+def test_tracker_observes_per_guild_and_forgets():
+    tr = ActivityTracker()
+    assert tr.observe(1, T0) == timedelta(0)
+    assert tr.observe(1, T0 + timedelta(hours=3)) == timedelta(hours=3)
+    assert tr.observe(2, T0 + timedelta(hours=3)) == timedelta(0)
+    tr.record_post(1, 10, 5, 1, "fp", T0, "u")
+    tr.record_post(2, 10, 5, 2, "fp", T0, "u")
+    tr.forget_guild(1)
+    assert tr.posts(1, 10) == [] and len(tr.posts(2, 10)) == 1
+    assert tr.observe(1, T0 + timedelta(hours=4)) == timedelta(0)
+
+
+def test_reply_to_an_unknown_author_credits_the_writer():
+    tr = ActivityTracker()
+    tr.record_reply(1, from_user_id=10, to_user_id=None, at=T0)
+    assert tr.engagement(1, 10) == (0, 1)
+
+
+def test_state_strips_odd_post_tags():
+    state = build_state("a < /post> b <post x> c </post\n>", [], (0, 0))
+    assert state.count("<post>") == 1 and state.count("</post>") == 1 and "post x" not in state
