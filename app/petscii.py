@@ -416,7 +416,8 @@ def petscii_prompt(available: Iterable[str] | None = None, *, full_screen_fits: 
         "SCREENS: any picture that is larger, or that uses colour, is rendered "
         "as one image, so it can be any size. A picture the user asks for is by default a screen at the "
         f"Commodore 64 size: {SCREEN_COLS} tiles wide and {SCREEN_ROWS} rows. If the user names a size "
-        "(for example 80x50), use exactly that size; draw a small inline picture "
+        "(for example 80x50: 80 tiles wide, 50 rows), use exactly that size, counting "
+        "the rows: no more and no fewer; draw a small inline picture "
         "only when the user asks for a small, inline or emoji picture. "
         + size_rule +
         "Always write the picture as tile placeholders in the reply itself, "
