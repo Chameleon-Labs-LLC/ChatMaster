@@ -292,6 +292,8 @@ The bot will parse your message, show a preview of the report, and ask you to co
 
 You can attach images (PNG, JPEG, GIF, WebP, BMP, TIFF) to any message of your report conversation, not only the last one. Images you post during the report go on it. An image you posted earlier in the chat (in the last 30 minutes, up to 10) goes on it only when you posted it with a request to file it ("can you file this?"), or when your report points back at it ("see the screenshot above"). When you say not to include images ("don't include the screenshot"), none go on the report. The preview lists the images it will include; **Confirm without images** files the report without them, and cancelling drops them.
 
+Add a label in words or codes: `label low priority` = `label P3`, `label critical` = `label P0`. Anything that isn't a report label is ignored; `/report labels` lists them.
+
 **Structured patterns that work well:**
 
 ```

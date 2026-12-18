@@ -91,6 +91,10 @@ Use `/reports list` to see which projects are configured for your server.
 - **Don't be vague** - "It's slow" doesn't help; "Page load takes 30 seconds" does
 - **Don't assume** - Describe what you see, not what you think caused it
 
+## Labels
+
+Add a label to a chat report in words or codes: `label low priority` is the same as `label P3`, and `label critical` is the same as `label P0`. The other labels are bug, enhancement, documentation, question and security (security always files the report privately). Anything else is ignored. `/report labels` lists them, and you can also ask the bot which labels exist.
+
 ## Screenshots
 
 When using `/report project`, you can attach a screenshot:
