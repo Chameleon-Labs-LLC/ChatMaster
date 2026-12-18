@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.28.3] - 2026-12-17
+
+- A quick AI report no longer picks up earlier screenshots just because the report mentions an image.
+- Say "include the screenshot" to undo an earlier "don't include the screenshot".
+- Chat reports keep the labels you ask for on every path.
+
 ## [0.28.2] - 2026-12-17
 
 - Add a label to a chat report in words or codes: "label low priority" is the same as "label P3".

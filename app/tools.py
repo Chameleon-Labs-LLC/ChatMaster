@@ -18,6 +18,7 @@ from app.retrieval_service import RetrievalService, RetrievalContext, SearchResu
 
 from app.tool_pipeline import ToolContext, ToolRegistry, ToolResult
 
+from app.github_issues import label_choices_text, resolve_labels
 from app.report_interview import report_category
 
 log = logging.getLogger("llm.tools")
@@ -185,13 +186,7 @@ class ChannelSearchRequest:
         self.search_type = search_type  # "keyword" or "semantic" (prep for Phase 3)
 
 
-def _report_label_choices() -> str:
-    from app.github_issues import label_choices_text
-
-    return label_choices_text()
-
-
-_REPORT_LABEL_CHOICES = _report_label_choices()
+_REPORT_LABEL_CHOICES = label_choices_text()
 
 
 class ReportCreationRequest:
@@ -206,8 +201,6 @@ class ReportCreationRequest:
         # Optional user-selected labels (e.g., priority). The model supplies
         # these: keep only labels a user may pick, so a typo or an internal
         # label ("test", "wontfix") is never created or applied.
-        from app.github_issues import resolve_labels
-
         self.extra_labels = resolve_labels(extra_labels) or None
 
 
@@ -2739,7 +2732,8 @@ async def execute_tool(
             project=project,
             category=category,
             title=title,
-            details=details
+            details=details,
+            extra_labels=tool_args.get("extra_labels"),
         )
 
     else:
