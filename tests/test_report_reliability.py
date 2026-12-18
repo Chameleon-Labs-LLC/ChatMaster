@@ -269,6 +269,27 @@ async def test_relay_failure_does_not_fail_a_filed_report(monkeypatch):
     bot._log_chat_report_notification.assert_awaited_once()
 
 
+async def test_failed_link_bookkeeping_does_not_fail_a_filed_report(monkeypatch, caplog):
+    """#77: the issue exists, so a failed row update is logged, not reported
+    as a failure to create the report (which would invite a duplicate)."""
+    monkeypatch.setattr(discord_client_module.asyncio, "sleep", AsyncMock())
+    bot = _direct_bot(monkeypatch, configured=True, issue_url="https://x/1")
+    bot.storage.update_report_github_url = AsyncMock(side_effect=RuntimeError("database is locked"))
+    with caplog.at_level("ERROR"):
+        result = await _file_directly(bot)
+    assert result.startswith("✅ Created report **#7**")
+    assert bot.storage.update_report_github_url.await_count == 3
+    assert any("https://x/1" in r.getMessage() and "could not be stored" in r.getMessage() for r in caplog.records)
+
+
+async def test_link_bookkeeping_is_retried(monkeypatch):
+    monkeypatch.setattr(discord_client_module.asyncio, "sleep", AsyncMock())
+    bot = make_bot()
+    bot.storage.update_report_github_url = AsyncMock(side_effect=[RuntimeError("locked"), None])
+    assert await bot._record_issue_url(7, "https://x/1") is True
+    assert bot.storage.update_report_github_url.await_count == 2
+
+
 async def test_github_failure_is_reported(monkeypatch):
     result = await _file_directly(_direct_bot(monkeypatch, configured=True, issue_url=None))
     assert "creating the GitHub issue failed" in result
@@ -620,3 +641,50 @@ def test_a_second_suggestion_read_replaces_the_first():
     second = bot._begin_suggestion_seed(1, 7)
     assert bot._finish_suggestion_seed(1, 7, first) is False
     assert bot._finish_suggestion_seed(1, 7, second) is True
+
+
+# ----------------------------- #53: replays around more than one Submit press
+@pytest.mark.asyncio
+async def test_edit_waits_for_a_second_submit_press_that_claimed_the_draft():
+    import asyncio
+
+    bot, state = _bot_with_draft_status("submitting")
+    first, second = asyncio.Event(), asyncio.Event()
+    bot._interview_submit_events()[5] = first
+    write = AsyncMock(side_effect=lambda: state["status"] == "active")
+    task = asyncio.create_task(bot._draft_write_after_submit(5, write))
+    for _ in range(5):
+        await asyncio.sleep(0)
+    # The first press ends, and a second press claims the draft before the retry.
+    bot._interview_submit_events()[5] = second
+    first.set()
+    for _ in range(10):
+        await asyncio.sleep(0)
+    assert not task.done()
+    state["status"] = "active"
+    second.set()
+    assert await task is True
+
+
+@pytest.mark.asyncio
+async def test_replayed_edit_is_dropped_when_the_draft_changed_meanwhile():
+    bot = object.__new__(BBSBot)
+    stored = {"id": 5, "status": "active", "title": "new title", "description": "d", "fields": {"steps": "a"}}
+    bot.storage = SimpleNamespace(get_report_draft=AsyncMock(return_value=stored))
+    read = {"id": 5, "title": "old title", "description": "d", "fields": {"steps": "a"}}
+
+    write = AsyncMock(side_effect=[False, True])
+    assert await bot._draft_write_after_submit(
+        5, write, read_against=read, changes={"title": "mine", "fields": {}}) is False
+    assert write.await_count == 1  # the later correction to the title is kept
+
+    # An edit to something that did not change is replayed.
+    write = AsyncMock(side_effect=[False, True])
+    assert await bot._draft_write_after_submit(
+        5, write, read_against=read, changes={"description": "more", "fields": {"steps": "b"}}) is True
+
+    # A changed field the edit would set also drops it.
+    stored["fields"] = {"steps": "z"}
+    write = AsyncMock(side_effect=[False, True])
+    assert await bot._draft_write_after_submit(
+        5, write, read_against=read, changes={"fields": {"steps": "b"}}) is False
