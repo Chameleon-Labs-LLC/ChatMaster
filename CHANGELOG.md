@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.31.0] - 2026-12-18
+
+- PETSCII pictures can now be any size. By default the bot draws a full Commodore 64 screen (40 by 25 tiles) and posts it as an image.
+- PETSCII pictures can use all 16 Commodore 64 colours.
+
 ## [0.30.2] - 2026-12-18
 
 - AI chat reports written in a thread or in a channel with group context can be filed publicly again: the decision model screens them and the reporter approves the public text.
