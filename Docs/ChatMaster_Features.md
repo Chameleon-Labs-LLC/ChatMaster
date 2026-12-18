@@ -267,9 +267,10 @@ Every model call the bot makes is counted: tokens in and out, and an estimated c
 
 - `/llm cost` shows totals for the server grouped by model, user, channel, feature or day, for the last 30 days or a date range
 - `/llm cost_export` sends a CSV, as totals or one row per model call
-- Open to bot admins, server administrators, and extra users and roles the bot owner lists in the configuration
+- Open to bot admins, server administrators, and extra users (per server) and roles the bot owner lists in the configuration
 - A model with no known price is shown as unpriced; its tokens are still counted
-- `/privacy delete` detaches your usage rows from you
+- The figures are a best-effort estimate: a few calls can go uncounted under heavy load, and a call made only from a button is counted without a member or server, and the report decision model (its own service, not a chat model) is not counted
+- `/privacy delete` detaches your usage rows from you; the anonymous rows keep their time, server and model
 
 ## Configuration Options
 

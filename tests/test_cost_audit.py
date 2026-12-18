@@ -119,6 +119,14 @@ async def test_a_real_litellm_call_is_recorded_for_the_turn(store):
     assert row[1:5] == ("42", "5", "7", "chat") and row[6] == "gpt-4o"
     assert row[11] > 0 and row[12] is not None and row[13] == "litellm"
     assert not any(type(c).__name__ == "UsageRecorder" for c in litellm.callbacks)
+    # litellm copied the recorder into its own lists on the call; it is gone
+    # from those too, so nothing is recorded after an uninstall.
+    for name in CA._CALLBACK_LISTS:
+        assert not any(type(c).__name__ == "UsageRecorder" for c in getattr(litellm, name, None) or []), name
+    await litellm.acompletion(
+        model="gpt-4o", messages=[{"role": "user", "content": "again"}], mock_response="ok")
+    await asyncio.sleep(0.3)
+    assert len(await store.llm_usage_rows(scope_id=42)) == 1
 
 
 async def test_a_failed_write_never_raises(caplog):
@@ -218,3 +226,62 @@ def test_config_block_and_its_defaults(caplog):
         assert _cost_audit_settings({"enabled": "yes", "viewer_user_ids": "abc", "retention_days": 0}) == {}
         assert _cost_audit_settings("on") == {}
     assert len(caplog.records) == 4
+
+
+def test_viewers_can_be_listed_per_server():
+    parsed = _cost_audit_settings({"viewer_user_ids": {"111": [5, "6"], 222: [7]}})
+    assert parsed == {"cost_audit_viewer_user_ids_by_server": {111: [5, 6], 222: [7]}}
+    by_server = parsed["cost_audit_viewer_user_ids_by_server"]
+    assert CA.viewer_ids_for(111, [], by_server) == [5, 6]
+    assert CA.viewer_ids_for(333, [9], by_server) == [9]  # a plain list reaches every server
+
+
+def test_period_reads_dates_and_refuses_what_it_cannot_read():
+    from datetime import datetime, timezone
+
+    now = datetime(2026, 12, 18, 12, 0, tzinfo=timezone.utc)
+    assert CA.parse_period(None, None, 7, now) == ("2026-12-11T12:00:00", None, "last 7 days")
+    start, end, label = CA.parse_period("2026-12-01", "2026-12-01", 30, now)
+    assert (start, end) == ("2026-12-01T00:00:00", "2026-12-02T00:00:00")
+    # An offset is turned into UTC, the form the rows are stored in.
+    assert CA.parse_period("2026-12-01T05:00:00+05:00", None, 30, now)[0] == "2026-12-01T00:00:00"
+    for bad in (("2026-13-01", "2026-12-31"), ("2026-12-01", "soon"), ("2026-12-10", "2026-12-01")):
+        with pytest.raises(CA.PeriodError):
+            CA.parse_period(*bad, 30, now)
+    assert CA.safe_label("gpt`x") == "gpt'x"
+
+
+async def test_a_shared_worker_started_from_a_turn_is_not_billed_to_it():
+    async def worker():
+        CA.set_background_scope()
+        return CA.current_scope()
+
+    CA.set_usage_scope(scope_id=42, channel_id=5, user_id=7, feature="command")
+    assert await asyncio.create_task(worker()) == CA.UsageScope()
+    assert CA.current_scope().scope_id == 42  # the turn itself keeps its scope
+
+
+async def test_the_embedding_worker_runs_unattributed(monkeypatch):
+    from app.embedding_service import EmbeddingService
+
+    seen = []
+    original = CA.set_background_scope
+
+    def recording():
+        token = original()
+        seen.append(CA.current_scope())
+        return token
+
+    monkeypatch.setattr(CA, "set_background_scope", recording)
+    svc = object.__new__(EmbeddingService)
+    svc._worker_task = None
+    svc._queue = asyncio.Queue()
+    CA.set_usage_scope(scope_id=42, channel_id=5, user_id=7, feature="command")
+    await svc.start_worker()
+    for _ in range(50):
+        if seen:
+            break
+        await asyncio.sleep(0.01)
+    svc._worker_task.cancel()
+    await asyncio.gather(svc._worker_task, return_exceptions=True)
+    assert seen == [CA.UsageScope()]

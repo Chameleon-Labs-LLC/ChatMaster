@@ -8791,6 +8791,11 @@ class BBSBot(commands.Bot):
 
         async def _handle_feedback_text(inter: discord.Interaction, raw_text: str) -> None:
             """Classify, preview, and (on Submit) enqueue one piece of feedback."""
+            # A modal's submit skips the tree check: attribute it here too.
+            cost_audit.set_usage_scope(
+                scope_id=inter.guild_id, channel_id=inter.channel_id,
+                user_id=inter.user.id, feature="command",
+            )
 
             async def _send(content: str | None = None, **kw):
                 if inter.response.is_done():
@@ -14881,12 +14886,6 @@ class BBSBot(commands.Bot):
                     cur = await db.execute("DELETE FROM bot_interactions WHERE user_id = ?", (str(user_id),))
                     deleted_counts['interactions'] = cur.rowcount
 
-                    # Usage rows keep their totals but no longer point at the person.
-                    await db.execute(
-                        "UPDATE llm_usage SET user_id = '0', channel_id = '0' WHERE user_id = ?",
-                        (str(user_id),),
-                    )
-
                     # Delete profile
                     cur = await db.execute("DELETE FROM profiles WHERE user_id = ?", (str(user_id),))
                     deleted_counts['profile'] = cur.rowcount
@@ -14898,6 +14897,9 @@ class BBSBot(commands.Bot):
                     cur = await db.execute("DELETE FROM user_away WHERE user_id = ?", (str(user_id),))
 
                     await db.commit()
+
+                # Usage rows keep their totals but no longer point at the person.
+                await self.storage.anonymize_llm_usage_user(user_id)
 
                 # Log deletion for compliance
                 log.info(f"Data deletion request processed for user {user_id}: {deleted_counts}")
@@ -18075,32 +18077,13 @@ class BBSBot(commands.Bot):
         )
 
         # /llm cost and /llm cost_export: token and cost auditing (issue 10)
-        def _cost_period(start: str | None, end: str | None, days: int) -> tuple[str | None, str | None, str]:
-            """ISO bounds and a label. Dates are UTC; ``end`` is inclusive."""
-            from datetime import datetime, timedelta as _td
-
-            def _parse(text: str | None):
-                if not text:
-                    return None
-                try:
-                    return datetime.fromisoformat(text.strip())
-                except ValueError:
-                    return None
-
-            start_dt, end_dt = _parse(start), _parse(end)
-            if end_dt is not None and len((end or "").strip()) == 10:
-                end_dt = end_dt + _td(days=1)
-            if start_dt is None and end_dt is None:
-                days = max(1, min(3650, int(days)))
-                start_dt = utcnow().replace(tzinfo=None) - _td(days=days)
-                label = f"last {days} day{'s' if days != 1 else ''}"
-            else:
-                label = f"{(start or 'the beginning').strip()} to {(end or 'now').strip()}"
-            return (
-                start_dt.isoformat() if start_dt else None,
-                end_dt.isoformat() if end_dt else None,
-                label,
-            )
+        async def _cost_period(interaction: discord.Interaction, start, end, days):
+            """Bounds and label, or None after telling the user the date is wrong."""
+            try:
+                return cost_audit.parse_period(start, end, days, utcnow())
+            except cost_audit.PeriodError as exc:
+                await interaction.followup.send(_ephemeral_msg(str(exc)), ephemeral=True)
+                return None
 
         async def _cost_access(interaction: discord.Interaction) -> tuple[bool, int | None]:
             """(allowed, scope). In a server the scope is that server; a bot
@@ -18123,7 +18106,11 @@ class BBSBot(commands.Bot):
                 is_discord_admin=bool(perms and perms.administrator),
                 user_id=interaction.user.id,
                 role_ids=[r.id for r in getattr(interaction.user, "roles", [])],
-                viewer_user_ids=getattr(self.cfg.llm, "cost_audit_viewer_user_ids", []) or [],
+                viewer_user_ids=cost_audit.viewer_ids_for(
+                    interaction.guild.id,
+                    getattr(self.cfg.llm, "cost_audit_viewer_user_ids", []) or [],
+                    getattr(self.cfg.llm, "cost_audit_viewer_user_ids_by_server", {}) or {},
+                ),
                 viewer_role_ids=getattr(self.cfg.llm, "cost_audit_viewer_role_ids", []) or [],
             )
             if not allowed:
@@ -18163,7 +18150,12 @@ class BBSBot(commands.Bot):
             allowed, scope = await _cost_access(interaction)
             if not allowed:
                 return
-            start_iso, end_iso, label = _cost_period(start, end, days)
+            # An all-servers read can scan the whole table: defer first.
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            period = await _cost_period(interaction, start, end, days)
+            if period is None:
+                return
+            start_iso, end_iso, label = period
             filters = dict(
                 scope_id=scope, start=start_iso, end=end_iso,
                 user_id=user.id if user else None, model=(model or "").strip() or None,
@@ -18176,7 +18168,7 @@ class BBSBot(commands.Bot):
             })
             calls, prompt, completion, total, cost, unpriced = totals
             if not calls:
-                await interaction.response.send_message(
+                await interaction.followup.send(
                     _ephemeral_msg(f"No model usage recorded for {label}."), ephemeral=True)
                 return
 
@@ -18186,7 +18178,7 @@ class BBSBot(commands.Bot):
                     return "(not tied to a user)" if text == "0" else f"<@{text}>"
                 if group_by == "channel":
                     return "(no channel)" if text == "0" else f"<#{text}>"
-                return f"`{text}`"
+                return f"`{cost_audit.safe_label(text)}`"
 
             lines = []
             for key, g_calls, _p, _c, g_total, g_cost, g_unpriced in groups:
@@ -18209,11 +18201,11 @@ class BBSBot(commands.Bot):
                       f"{cost_audit.format_tokens(completion)} out)",
                 inline=True,
             )
-            note = f"Covers {where}. Costs are estimates from public list prices."
+            note = f"Covers {where}. Costs are best-effort estimates from public list prices."
             if unpriced:
                 note += f" {unpriced:,} calls used a model with no known price and count as $0."
             emb.set_footer(text=note)
-            await interaction.response.send_message(embed=emb, ephemeral=True)
+            await interaction.followup.send(embed=emb, ephemeral=True)
 
         _add_help(
             name="llm cost",
@@ -18248,21 +18240,26 @@ class BBSBot(commands.Bot):
                 return
             # A large export can take longer to read than Discord waits.
             await interaction.response.defer(ephemeral=True, thinking=True)
-            start_iso, end_iso, label = _cost_period(start, end, days)
+            period = await _cost_period(interaction, start, end, days)
+            if period is None:
+                return
+            start_iso, end_iso, label = period
             filters = dict(
                 scope_id=scope, start=start_iso, end=end_iso,
                 user_id=user.id if user else None, model=(model or "").strip() or None,
             )
             row_cap = 50000
             if detail:
-                rows = await self.storage.llm_usage_rows(limit=row_cap, **filters)
+                rows = await self.storage.llm_usage_rows(limit=row_cap + 1, **filters)
                 header = ["created_at_utc", "server_id", "channel_id", "user_id", "feature", "provider", "model",
                           "prompt_tokens", "completion_tokens", "cached_tokens", "reasoning_tokens",
                           "total_tokens", "cost_usd", "price_source"]
             else:
-                rows = await self.storage.llm_usage_summary(group_by=group_by, limit=row_cap, **filters)
+                rows = await self.storage.llm_usage_summary(group_by=group_by, limit=row_cap + 1, **filters)
                 header = [group_by, "calls", "prompt_tokens", "completion_tokens", "total_tokens",
                           "cost_usd", "unpriced_calls"]
+            truncated = len(rows) > row_cap
+            rows = rows[:row_cap]
             await _audit_cost_read(interaction, "llm cost_export", {
                 "detail": detail, "group_by": group_by, "start": start_iso, "end": end_iso,
                 "cross_scope": scope is None, "user": user.id if user else None,
@@ -18279,8 +18276,9 @@ class BBSBot(commands.Bot):
                     ephemeral=True)
                 return
             note = f"Model usage for {label}, {len(rows):,} rows. Costs are estimates."
-            if len(rows) >= row_cap:
-                note += f" Only the newest {row_cap:,} rows fit; use a shorter period for the rest."
+            if truncated:
+                note += (f" Only the newest {row_cap:,} calls fit; use a shorter period for the rest." if detail
+                         else f" Only the {row_cap:,} costliest groups fit.")
             kind = "calls" if detail else f"by_{group_by}"
             try:
                 await interaction.followup.send(
@@ -24524,6 +24522,7 @@ class BBSBot(commands.Bot):
                         ),
                     ):
                         await self._adopt_interview_thread(message, active_draft)
+                        cost_audit.set_usage_feature("report")
                         await self._handle_interview_message(message, active_draft)
                         return
             except Exception:

@@ -6,6 +6,7 @@ a real Storage, so the server scoping is the query's own.
 """
 from __future__ import annotations
 
+import asyncio
 import csv
 import io
 import json
@@ -86,7 +87,8 @@ async def env(tmp_path):
     await storage.init()
     bot.storage = storage
     bot.cfg.llm.cost_audit_enabled = True
-    bot.cfg.llm.cost_audit_viewer_user_ids = [VIEWER]
+    bot.cfg.llm.cost_audit_viewer_user_ids = []
+    bot.cfg.llm.cost_audit_viewer_user_ids_by_server = {GUILD: [VIEWER]}
     bot.cfg.llm.cost_audit_viewer_role_ids = [VIEWER_ROLE]
     bot.get_effective_permissions = lambda user_id, interaction=None: (user_id == BOT_ADMIN, False)
     for scope, user, model, cost in (
@@ -159,7 +161,7 @@ async def test_member_without_rights_is_refused_and_nothing_is_read(env):
 async def test_admins_and_viewers_see_this_server_only(env, user_id, kwargs):
     inter = _interaction(user_id, **kwargs)
     await env.cost.callback(inter)
-    _, sent = _sent(inter)
+    _, sent = _followed(inter)
     assert sent["ephemeral"] is True
     emb = sent["embed"]
     assert "other-model" not in emb.description
@@ -179,7 +181,7 @@ async def test_dm_needs_bot_admin_and_then_covers_all_servers(env):
 
     inter = _interaction(BOT_ADMIN, guild=None)
     await env.cost.callback(inter)
-    _, sent = _sent(inter)
+    _, sent = _followed(inter)
     assert "other-model" in sent["embed"].description
     assert "all servers" in sent["embed"].footer.text
     rows = await _audit_rows(env.storage)
@@ -198,7 +200,7 @@ async def test_turned_off_refuses_everyone(env):
 async def test_read_is_audit_logged_with_its_filters(env):
     inter = _interaction(SERVER_ADMIN, discord_admin=True)
     await env.cost.callback(inter, group_by="user", user=SimpleNamespace(id=MEMBER))
-    _, sent = _sent(inter)
+    _, sent = _followed(inter)
     assert f"<@{MEMBER}>" in sent["embed"].description
     assert f"<@{SERVER_ADMIN}>" not in sent["embed"].description
     rows = await _audit_rows(env.storage)
@@ -234,3 +236,51 @@ async def test_export_totals_group_and_empty_period(env):
     args, sent = _followed(inter)
     assert "No model usage recorded" in args[0]
     assert "file" not in sent
+
+
+async def test_a_server_listed_viewer_reads_only_that_server(env):
+    # VIEWER is listed for GUILD only; in OTHER_GUILD they are an ordinary member.
+    inter = _interaction(VIEWER, guild=OTHER_GUILD)
+    await env.cost.callback(inter)
+    args, _ = _sent(inter)
+    assert "Requires administrator" in args[0]
+
+
+async def test_a_date_it_cannot_read_is_refused_not_dropped(env):
+    inter = _interaction(BOT_ADMIN)
+    await env.cost.callback(inter, start="2026-13-01", end="2026-12-31")
+    args, _ = _followed(inter)
+    assert "2026-12-01" in args[0]
+    assert await _audit_rows(env.storage) == []
+
+
+async def test_slash_commands_are_attributed_to_who_ran_them():
+    from app import cost_audit
+    from app.discord_client import BBSBot
+
+    bot = object.__new__(BBSBot)
+    bot.cfg = SimpleNamespace(llm=SimpleNamespace(cost_audit_enabled=True))
+    bot.llm_client = object()
+    bot.storage = object()
+    seen = {}
+
+    async def original_check(interaction):
+        seen["scope"] = cost_audit.current_scope()
+        return True
+
+    tree = SimpleNamespace(interaction_check=original_check)
+    bot._BotBase__tree = tree
+    saved = cost_audit.install
+    cost_audit.install = lambda storage: True
+    try:
+        bot._install_cost_audit()
+    finally:
+        cost_audit.install = saved
+    interaction = SimpleNamespace(guild_id=GUILD, channel_id=55, user=SimpleNamespace(id=MEMBER))
+
+    async def run_command():
+        assert await tree.interaction_check(interaction) is True
+        return cost_audit.current_scope()  # what the command's model calls see
+
+    scope = await asyncio.create_task(run_command())
+    assert scope == cost_audit.UsageScope(GUILD, 55, MEMBER, "command") == seen["scope"]

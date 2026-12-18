@@ -257,7 +257,13 @@ llm:
   # estimates; a model it does not know is shown as unpriced.
   cost_audit:
     enabled: true
-    viewer_user_ids: []
+    # Who may read costs besides bot admins and server administrators.
+    # viewer_user_ids maps a server id to the users who may read that
+    # server's costs, e.g. {123456789012345678: [234567890123456789]}.
+    # A plain list also works but applies to EVERY server the bot shares
+    # with that user, so prefer the mapping.
+    viewer_user_ids: {}
+    # Role ids belong to one server, so a role reads only its own server.
     viewer_role_ids: []
     # Days a usage row is kept.
     retention_days: 365

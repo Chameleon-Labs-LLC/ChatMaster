@@ -417,6 +417,10 @@ under `llm.cost_audit` in `config.yaml`.
 - Costs are estimates from public list prices; a model with no known price
   is shown as unpriced
 - A bot admin can run either command in a DM to cover all servers
+- Extra viewers are listed per server in `llm.cost_audit.viewer_user_ids`
+  (`{server id: [user ids]}`); a plain list reaches every server the user
+  shares with the bot
+- A date the bot cannot read is refused with the format to use
 
 ## SECTION 8: MULTI-LLM CONFIGURATION (2 minutes)
 

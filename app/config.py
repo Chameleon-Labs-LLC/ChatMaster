@@ -280,6 +280,8 @@ class LLMSettings:
     # more users and roles. Rows older than the retention are deleted.
     cost_audit_enabled: bool = True
     cost_audit_viewer_user_ids: list[int] = field(default_factory=list)
+    # Viewers for one server only: {server id: [user ids]}.
+    cost_audit_viewer_user_ids_by_server: dict[int, list[int]] = field(default_factory=dict)
     cost_audit_viewer_role_ids: list[int] = field(default_factory=list)
     cost_audit_retention_days: int = 365
 
@@ -471,8 +473,18 @@ def _cost_audit_settings(raw: object) -> dict:
             out["cost_audit_enabled"] = raw["enabled"]
         else:
             logging.getLogger(__name__).error("llm.cost_audit.enabled must be true or false; using true")
+    users = raw.get("viewer_user_ids")
+    if isinstance(users, dict):
+        # {server id: [user ids]}: each user reads only the servers listed for them.
+        try:
+            out["cost_audit_viewer_user_ids_by_server"] = {
+                int(guild): [int(u) for u in (ids or [])] for guild, ids in users.items()
+            }
+        except (TypeError, ValueError):
+            logging.getLogger(__name__).error(
+                "llm.cost_audit.viewer_user_ids must map server ids to lists of user ids; ignoring it")
     for key in ("viewer_user_ids", "viewer_role_ids"):
-        if raw.get(key) is None:
+        if raw.get(key) is None or isinstance(raw.get(key), dict):
             continue
         try:
             out[f"cost_audit_{key}"] = [int(x) for x in raw[key]]

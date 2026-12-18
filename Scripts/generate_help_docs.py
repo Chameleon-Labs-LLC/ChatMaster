@@ -208,9 +208,10 @@ def build_help_entries() -> tuple[dict, set]:
     _add_help(
         name="llm cost",
         description="Show token use and estimated cost of model calls (admins and cost viewers).",
-        long="Shows how many tokens the bot's model calls used and what they cost, grouped by model, user, channel, feature or day, for the last 30 days or a date range. Costs are estimates from public list prices. In a server it covers that server only.",
+        long="Shows how many tokens the bot's model calls used and what they cost, grouped by model, user, channel, feature or day, for the last 30 days or a date range. Costs are estimates from public list prices. In a server it covers that server only; a bot admin can run it in a DM for all servers.",
         usages=["/llm cost", "/llm cost group_by:user days:7", "/llm cost group_by:day start:2026-12-01 end:2026-12-31"],
         category="AI",
+        requires_guild=False,
         requires_administrator=True,
         ephemeral=True,
         is_llm=True,
@@ -219,9 +220,10 @@ def build_help_entries() -> tuple[dict, set]:
     _add_help(
         name="llm cost_export",
         description="Export token use and estimated cost to a CSV file (admins and cost viewers).",
-        long="Sends a CSV of the bot's model usage: totals per model, user, channel, feature or day, or one row per model call with detail:True. Filter by date range, member or model. No message content is included.",
+        long="Sends a CSV of the bot's model usage: totals per model, user, channel, feature or day, or one row per model call with detail:True. Filter by date range, member or model. No message content is included. In a server it covers that server only; a bot admin can run it in a DM for all servers.",
         usages=["/llm cost_export", "/llm cost_export detail:True days:7"],
         category="AI",
+        requires_guild=False,
         requires_administrator=True,
         ephemeral=True,
         is_llm=True,

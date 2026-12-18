@@ -3,7 +3,11 @@
 One litellm callback sees every completion and embedding call the bot
 makes, wherever it is made, and stores one ``llm_usage`` row per call:
 who and where it was for, the model, the token counts and litellm's cost
-estimate. No message content is stored.
+estimate. No message content is stored. It is a best-effort estimate:
+litellm runs callbacks from a bounded background queue, so rows can be
+dropped under heavy load or at shutdown, and a call made only inside a
+button callback is stored as unattributed. Calls that do not go through
+litellm, such as the report decision model's own HTTP API, are not counted.
 
 Who a call is for travels in a context variable set at the start of a chat
 turn (``usage_scope``); a task started from that turn inherits it. A call
@@ -56,6 +60,13 @@ def set_usage_feature(feature: str) -> contextvars.Token:
     """Change only the feature of the current scope (for example ``report``)."""
     now = _scope.get()
     return _scope.set(UsageScope(now.scope_id, now.channel_id, now.user_id, feature))
+
+
+def set_background_scope() -> contextvars.Token:
+    """Mark the current task's calls as unattributed. For a long-lived
+    worker that a command or chat turn may start: without this it would
+    inherit that one server's scope and bill other servers' work to it."""
+    return _scope.set(_UNATTRIBUTED)
 
 
 @contextmanager
@@ -142,21 +153,34 @@ def make_recorder(storage):
 _installed: Any = None
 
 
+# litellm copies an entry of ``litellm.callbacks`` into these lists on the
+# first call it makes, so removing a recorder means removing it from all.
+_CALLBACK_LISTS = (
+    "callbacks", "success_callback", "_async_success_callback",
+    "failure_callback", "_async_failure_callback", "input_callback",
+)
+
+
+def _remove_everywhere(litellm, recorder) -> None:
+    for name in _CALLBACK_LISTS:
+        current = getattr(litellm, name, None)
+        if isinstance(current, list) and any(c is recorder for c in current):
+            setattr(litellm, name, [c for c in current if c is not recorder])
+
+
 def install(storage) -> bool:
     """Register the recorder with litellm once. False when litellm is not
-    importable (the chatbot is disabled then, so there is nothing to count)."""
+    importable (the chatbot is disabled then, so there is nothing to count).
+    A second install replaces the first, so no call is counted twice."""
     global _installed
     try:
         import litellm
     except Exception:
         return False
     if _installed is not None:
-        callbacks = [c for c in (litellm.callbacks or []) if c is not _installed]
-    else:
-        callbacks = list(litellm.callbacks or [])
+        _remove_everywhere(litellm, _installed)
     _installed = make_recorder(storage)
-    callbacks.append(_installed)
-    litellm.callbacks = callbacks
+    litellm.callbacks = [*(litellm.callbacks or []), _installed]
     return True
 
 
@@ -166,10 +190,66 @@ def uninstall() -> None:
         return
     try:
         import litellm
-        litellm.callbacks = [c for c in (litellm.callbacks or []) if c is not _installed]
+        _remove_everywhere(litellm, _installed)
     except Exception:
         log.debug("litellm not importable while removing the usage recorder", exc_info=True)
     _installed = None
+
+
+def viewer_ids_for(guild_id: int | None, everywhere: Iterable[int],
+                   by_server: dict | None) -> list[int]:
+    """Configured cost viewers for one server: the server's own list plus
+    any listed for every server."""
+    ids = [int(u) for u in (everywhere or [])]
+    if guild_id is not None and by_server:
+        ids.extend(int(u) for u in by_server.get(int(guild_id), []) or [])
+    return ids
+
+
+class PeriodError(ValueError):
+    """A date the cost commands cannot read."""
+
+
+def parse_period(start: str | None, end: str | None, days: int, now) -> tuple[str | None, str | None, str]:
+    """ISO bounds (UTC, the stored form) and a label for a cost read.
+
+    A date is ``YYYY-MM-DD`` or an ISO date-time; one with an offset is
+    turned into UTC. ``end`` given as a date covers that whole day. A date
+    that cannot be read raises PeriodError rather than being dropped."""
+    from datetime import datetime, timedelta, timezone
+
+    def _parse(text: str | None, name: str):
+        if text is None or not text.strip():
+            return None
+        try:
+            value = datetime.fromisoformat(text.strip().replace("Z", "+00:00"))
+        except ValueError:
+            raise PeriodError(f"`{name}` must be a date like 2026-12-01 (UTC)") from None
+        if value.tzinfo is not None:
+            value = value.astimezone(timezone.utc).replace(tzinfo=None)
+        return value
+
+    start_dt, end_dt = _parse(start, "start"), _parse(end, "end")
+    if end_dt is not None and len(end.strip()) == 10:
+        end_dt = end_dt + timedelta(days=1)
+    if start_dt is not None and end_dt is not None and start_dt >= end_dt:
+        raise PeriodError("`start` must be before `end`")
+    if start_dt is None and end_dt is None:
+        days = max(1, min(3650, int(days)))
+        start_dt = now.replace(tzinfo=None) - timedelta(days=days)
+        label = f"last {days} day{'s' if days != 1 else ''}"
+    else:
+        label = f"{(start or 'the beginning').strip()} to {(end or 'now').strip()}"
+
+    def _iso(value):
+        return value.isoformat() if value is not None else None
+
+    return _iso(start_dt), _iso(end_dt), label
+
+
+def safe_label(text) -> str:
+    """A name for inline code in an embed: no backticks to break it."""
+    return str(text).replace("`", "'")
 
 
 def can_view_costs(*, is_bot_admin: bool, is_discord_admin: bool, user_id: int,
