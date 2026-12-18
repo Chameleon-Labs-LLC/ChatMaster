@@ -20,6 +20,8 @@ from __future__ import annotations
 import contextvars
 import csv
 import io
+import asyncio
+import weakref
 import logging
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -146,6 +148,28 @@ def forget_user(user_id: int) -> None:
     _forgotten.add(int(user_id))
 
 
+# Held across the recorder's check and write, and across a deletion's mark
+# and anonymise step, so no row checked before a deletion lands after it.
+# One per event loop (the bot runs one; tests start several).
+_write_locks: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+
+
+def _lock() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    lock = _write_locks.get(loop)
+    if lock is None:
+        lock = _write_locks[loop] = asyncio.Lock()
+    return lock
+
+
+async def forget_and_anonymize(storage, user_id: int) -> None:
+    """For /privacy delete: mark ``user_id`` and detach their stored rows,
+    with no usage write in between."""
+    async with _lock():
+        forget_user(user_id)
+        await storage.anonymize_llm_usage_user(user_id)
+
+
 def _without_forgotten(row: dict) -> dict:
     if row.get("user_id") and int(row["user_id"]) in _forgotten:
         return {**row, "user_id": 0, "channel_id": 0}
@@ -161,7 +185,8 @@ def make_recorder(storage):
             try:
                 row = usage_row(kwargs or {}, response_obj)
                 if row is not None:
-                    await storage.record_llm_usage(**_without_forgotten(row))
+                    async with _lock():
+                        await storage.record_llm_usage(**_without_forgotten(row))
             except Exception:
                 log.warning("Could not record model usage", exc_info=True)
 

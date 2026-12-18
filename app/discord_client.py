@@ -14914,8 +14914,7 @@ class BBSBot(commands.Bot):
 
                 # Usage rows keep their totals but no longer point at the person,
                 # including a call still in flight now (forgotten first).
-                cost_audit.forget_user(user_id)
-                await self.storage.anonymize_llm_usage_user(user_id)
+                await cost_audit.forget_and_anonymize(self.storage, user_id)
 
                 # Log deletion for compliance
                 log.info(f"Data deletion request processed for user {user_id}: {deleted_counts}")

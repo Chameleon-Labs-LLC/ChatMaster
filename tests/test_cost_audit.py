@@ -177,6 +177,39 @@ async def test_a_call_in_flight_after_privacy_delete_is_written_without_the_user
     assert (rows[0]["scope_id"], rows[0]["user_id"], rows[0]["channel_id"]) == (1, 0, 0)
 
 
+async def test_a_write_checked_before_a_delete_cannot_land_after_it():
+    """The recorder passes the check, then its write is held; a deletion runs
+    meanwhile. No row may keep the user once both finish."""
+    rows, gate, entered = [], asyncio.Event(), asyncio.Event()
+
+    class Store:
+        async def record_llm_usage(self, **kwargs):
+            entered.set()
+            await gate.wait()
+            rows.append(dict(kwargs))
+
+        async def anonymize_llm_usage_user(self, user_id):
+            for r in rows:
+                if r["user_id"] == user_id:
+                    r["user_id"] = r["channel_id"] = 0
+
+    store = Store()
+    recorder = CA.make_recorder(store)
+    usage = {"usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7}}
+    try:
+        with CA.usage_scope(scope_id=1, channel_id=2, user_id=9876, feature="chat"):
+            write = asyncio.create_task(
+                recorder.async_log_success_event({"model": "m"}, usage, None, None))
+        await entered.wait()
+        delete = asyncio.create_task(CA.forget_and_anonymize(store, 9876))
+        await asyncio.sleep(0)
+        gate.set()
+        await asyncio.gather(write, delete)
+    finally:
+        CA._forgotten.discard(9876)
+    assert [r["user_id"] for r in rows] == [0]
+
+
 async def test_a_failed_write_never_raises(caplog):
     class Broken:
         async def record_llm_usage(self, **kwargs):
