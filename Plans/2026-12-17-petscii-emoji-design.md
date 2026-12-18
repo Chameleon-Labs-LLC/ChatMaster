@@ -75,13 +75,13 @@ before anything is.
 - **Unshifted** (upper case/graphics mode): codes `$60–$7F` and `$A0–$BF`,
   64 tiles. Names `petscii_60` … `petscii_bf`.
 - **Shifted** (lower case mode): only the codes whose graphic differs from
-  unshifted mode or exists only there (in the `$A0–$BF` and `$C0`, `$DB–$DF`
-  areas, ~35 tiles). Names end in `s`: `petscii_a9s`.
+  unshifted mode: `$7E`, `$7F`, `$A9`, `$BA` (4 tiles; the rest of `$60–$7F`
+  are letters in that mode). Names end in `s`: `petscii_a9s`.
 - **Aliases.** PETSCII repeats glyphs: `$C0–$DF` show what `$60–$7F` show,
   and `$E0–$FE` what `$A0–$BE` show; `$FF` is `$DE` (pi) in unshifted mode.
   An alias in a request resolves to its canonical code, and the preview says
   so ("e1 is the same tile as a1").
-- About 100 tiles in all, which matches the issue's estimate.
+- 68 tiles in all (the issue estimated ~100; the earlier count wrongly included shifted-mode letters).
 - The table of which code is which graphic comes from the Unicode
   Consortium's published PETSCII mapping for the Symbols for Legacy Computing
   block (U+1FB00–U+1FBFF and the box-drawing/block-element characters it
