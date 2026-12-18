@@ -160,7 +160,7 @@ def test_expand_prefers_guild_then_app():
 
 def test_expand_drops_unknown_and_fake_ids():
     app = {"petscii_a0": _emoji("petscii_a0", 2)}
-    assert P.expand_placeholders("{p:zz}x{p:a9s}", {}, {}) == "x"
+    assert P.expand_placeholders("{p:zz}x{p:a9s}", {}, {}) == "{p:zz}x"
     assert P.expand_placeholders("{p:a9s}x", {}, {}) == "x"
     assert P.expand_placeholders("a <:petscii_a0:999> b", {}, app) == "a  b"
     assert P.expand_placeholders("a <:petscii_a0:2> b", {}, app) == "a <:petscii_a0:2> b"
@@ -382,3 +382,58 @@ async def test_cancel_creates_nothing():
     await view.cancel.callback(it)
     g.create_custom_emoji.assert_not_called()
     assert "Nothing was created" in it.response.edit_message.call_args.kwargs["content"]
+
+
+# ── Council review follow-ups ─────────────────────────────────────────────
+
+def test_ordinary_text_and_code_untouched():
+    app = {"petscii_a0": _emoji("petscii_a0", 2)}
+    for text in ["f'{p:.2f}'", "{p:1}", "use {p} here", "`{p:a0}`", "```\n{p:a0}\n<:petscii_a0:999>\n```"]:
+        assert P.expand_placeholders(text, {}, app) == text
+    assert P.expand_placeholders("`{p:a0}` and {p:a0}", {}, app) == "`{p:a0}` and <:petscii_a0:2>"
+
+
+def test_usable_tiles_skip_restricted_and_unavailable():
+    ok = SimpleNamespace(name="petscii_a0", id=1, animated=False, available=True, roles=[])
+    locked = SimpleNamespace(name="petscii_a1", id=2, animated=False, available=True, roles=[object()])
+    gone = SimpleNamespace(name="petscii_a2", id=3, animated=False, available=False, roles=[])
+    assert set(P.usable_tiles([ok, locked, gone])) == {"petscii_a0"}
+    app = {"petscii_a1": _emoji("petscii_a1", 9)}
+    usable = P.usable_tiles([ok, locked, gone])
+    assert P.expand_placeholders("{p:a1}", usable, app) == "<:petscii_a1:9>"
+
+
+def test_prompt_lists_only_available_tiles():
+    p = P.petscii_prompt({"petscii_a0", "petscii_7b"})
+    assert "{p:a0}" in p and "{p:7b}" in p and "{p:a1}" not in p
+
+
+@pytest.mark.asyncio
+async def test_install_view_rechecks_authorization():
+    g = _guild()
+    view = P.InstallView(5, P.parse_codes("a0").tiles, authorize=lambda it: False)
+    it = _interaction(5, g)
+    await view.install.callback(it)
+    g.create_custom_emoji.assert_not_called()
+    assert "no longer have permission" in it.response.send_message.call_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_concurrent_installs_do_not_duplicate():
+    import asyncio
+    live = []
+
+    async def create(name, image, reason):
+        await asyncio.sleep(0)
+        e = _emoji(name, len(live) + 1)
+        live.append(e)
+        return e
+
+    g = _guild(create=create)
+    g.id = 777
+    g.fetch_emojis = AsyncMock(side_effect=lambda: list(live))
+    tiles = P.parse_codes("a0-a2").tiles
+    await asyncio.gather(P.install_into_guild(g, tiles, reason="r", pause=0),
+                         P.install_into_guild(g, tiles, reason="r", pause=0))
+    names = [c.kwargs["name"] for c in g.create_custom_emoji.call_args_list]
+    assert sorted(names) == ["petscii_a0", "petscii_a1", "petscii_a2"]

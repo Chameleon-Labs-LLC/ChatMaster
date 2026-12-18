@@ -10370,7 +10370,8 @@ class BBSBot(commands.Bot):
             if not plan.create:
                 await interaction.response.send_message(_sanitize(text)[:2000], ephemeral=True)
                 return
-            view = petscii.InstallView(interaction.user.id, plan.create)
+            view = petscii.InstallView(interaction.user.id, plan.create,
+                                       authorize=_may_manage_petscii)
             sheet = discord.File(io.BytesIO(petscii.contact_sheet_png(plan.create)),
                                  filename="petscii_preview.png")
             await interaction.response.send_message(
@@ -19858,6 +19859,15 @@ class BBSBot(commands.Bot):
         # heal that outlives storage (#132 review).
         self._repo_visibility_heal_closed = True
         await self._stop_repo_visibility_heal()
+        sync_task = self._petscii_sync_task
+        if sync_task and not sync_task.done():
+            sync_task.cancel()
+            try:
+                await sync_task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                log.exception("PETSCII sync task failed during shutdown")
         # Stop embedding worker if running
         if self._embedding_service:
             await self._embedding_service.stop_worker()
@@ -24660,7 +24670,10 @@ class BBSBot(commands.Bot):
 
                     # Issue 163: PETSCII tiles, only when the message asks for them
                     if petscii.wants_petscii(content):
-                        extras.append(petscii.petscii_prompt())
+                        _tiles = set(self._petscii_app_tiles) | set(
+                            petscii.usable_tiles(getattr(message.guild, "emojis", None) or []))
+                        if _tiles:
+                            extras.append(petscii.petscii_prompt(_tiles))
     
                     # Inject group conversation context (shared channel buffer)
                     # Holds only other people's messages: this user's own turns are
@@ -25947,7 +25960,7 @@ class BBSBot(commands.Bot):
             if reply:
                 reply = petscii.expand_placeholders(
                     reply,
-                    petscii.installed_tiles(getattr(message.guild, "emojis", None) or []),
+                    petscii.usable_tiles(getattr(message.guild, "emojis", None) or []),
                     self._petscii_app_tiles,
                 )
 

@@ -18,6 +18,7 @@ import re
 import struct
 import zlib
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from typing import Iterable
 
 log = logging.getLogger(__name__)
@@ -345,17 +346,22 @@ def wants_petscii(text: str) -> bool:
     return bool(_WANTS_RE.search(text or ""))
 
 
-def petscii_prompt() -> str:
-    """The tile list for the system prompt: placeholders, never emoji ids."""
+def petscii_prompt(available: Iterable[str] | None = None) -> str:
+    """The tile list for the system prompt: placeholders, never emoji ids.
+
+    ``available`` limits the list to tile names the bot can actually send;
+    None lists the whole catalogue.
+    """
+    names = set(available) if available is not None else set(CATALOGUE)
     lines = [
         "PETSCII TILES: you can draw with Commodore 64 PETSCII graphic tiles. "
         "Write a tile as its placeholder, e.g. {p:a0}; it is shown as a square "
         "emoji tile (light blue on blue). Rules: one picture row per line; at most "
         f"{MAX_ROW_TILES} tiles per row; no spaces between tiles in a row; never put "
         "tiles inside a code block (they would not render); keep pictures small "
-        "(about 8 rows). Use {p:a0} for empty background. Tiles:",
+        "(about 8 rows). Use {p:a0} for empty background if it is listed. Tiles:",
     ]
-    lines.extend(f"{t.placeholder} {t.description}" for t in CATALOGUE.values())
+    lines.extend(f"{t.placeholder} {t.description}" for t in CATALOGUE.values() if t.name in names)
     return "\n".join(lines)
 
 
@@ -369,7 +375,20 @@ def installed_tiles(emojis: Iterable[object]) -> dict[str, object]:
     return out
 
 
-_PLACEHOLDER_RE = re.compile(r"\{p:([^{}\s]{1,8})\}", re.IGNORECASE)
+def usable_tiles(emojis: Iterable[object]) -> dict[str, object]:
+    """Installed tiles the bot can send: available and not role-restricted.
+
+    A tile limited to some roles, or unavailable after a server loses its
+    boosts, renders as plain text; the bot's own copy is used instead.
+    """
+    return {
+        name: e for name, e in installed_tiles(emojis).items()
+        if getattr(e, "available", True) is not False and not getattr(e, "roles", None)
+    }
+
+
+_PLACEHOLDER_RE = re.compile(r"\{p:([0-9a-f]{2}s?)\}", re.IGNORECASE)
+_FENCE_RE = re.compile(r"(```.*?```|`[^`\n]*`)", re.DOTALL)
 _RAW_TILE_RE = re.compile(r"<a?:(petscii_[0-9a-f]{2}s?):(\d+)>")
 
 
@@ -405,9 +424,14 @@ def expand_placeholders(text: str, guild_tiles: dict, app_tiles: dict) -> str:
 
         return _PLACEHOLDER_RE.sub(repl, line)
 
-    if "{p:" in text or "{P:" in text:
-        text = "\n".join(line_sub(line) for line in text.split("\n"))
-    return _RAW_TILE_RE.sub(lambda m: m.group(0) if m.group(2) in known_ids else "", text)
+    def expand(segment: str) -> str:
+        if "{p:" in segment.lower():
+            segment = "\n".join(line_sub(line) for line in segment.split("\n"))
+        return _RAW_TILE_RE.sub(lambda m: m.group(0) if m.group(2) in known_ids else "", segment)
+
+    # Code spans and blocks are left exactly as written.
+    parts = _FENCE_RE.split(text)
+    return "".join(part if i % 2 else expand(part) for i, part in enumerate(parts))
 
 
 CUT_NOTE = "(picture cut short)"
@@ -552,8 +576,30 @@ def guild_plan(guild, spec: SpecResult) -> InstallPlan:
     return plan_install(spec, installed, int(getattr(guild, "emoji_limit", 50) or 50), static_in_use)
 
 
+_INSTALL_LOCKS: dict[int, asyncio.Lock] = {}
+
+
 async def install_into_guild(guild, tiles: list[Tile], *, reason: str,
                              pause: float = UPLOAD_PAUSE_SECONDS) -> str:
+    """One install per server at a time (see ``_install_locked``)."""
+    lock = _INSTALL_LOCKS.setdefault(getattr(guild, "id", 0), asyncio.Lock())
+    async with lock:
+        return await _install_locked(guild, tiles, reason=reason, pause=pause)
+
+
+async def _fresh_emojis(guild) -> list:
+    """The server's emoji from Discord now; the cache can lag a creation."""
+    fetch = getattr(guild, "fetch_emojis", None)
+    if fetch is not None:
+        try:
+            return list(await fetch())
+        except Exception:
+            log.warning("PETSCII: could not fetch emoji for guild %s; using cache",
+                        getattr(guild, "id", "?"))
+    return list(getattr(guild, "emojis", None) or [])
+
+
+async def _install_locked(guild, tiles: list[Tile], *, reason: str, pause: float) -> str:
     """Create the tiles the server still lacks and has room for; report it.
 
     Re-checks permission and free slots first, because both can change
@@ -562,7 +608,9 @@ async def install_into_guild(guild, tiles: list[Tile], *, reason: str,
     """
     if not can_create_emoji(guild):
         return PERMISSION_HELP
-    plan = guild_plan(guild, SpecResult(tiles=list(tiles)))
+    emojis = await _fresh_emojis(guild)
+    plan = guild_plan(SimpleNamespace(emojis=emojis, emoji_limit=getattr(guild, "emoji_limit", 50)),
+                      SpecResult(tiles=list(tiles)))
     created: list[str] = []
     failed: list[str] = []
     for i, tile in enumerate(plan.create):
@@ -621,9 +669,13 @@ if discord is not None:
     class InstallView(discord.ui.View):
         """Install / Cancel under a preview; only the requester can press."""
 
-        def __init__(self, requester_id: int, tiles: list[Tile], *, timeout: float = 300):
+        def __init__(self, requester_id: int, tiles: list[Tile], *, timeout: float = 300,
+                     authorize=None):
             super().__init__(timeout=timeout)
             self.requester_id = requester_id
+            # Re-checked at press time: the requester may have lost admin
+            # rights since the preview.
+            self.authorize = authorize
             self.tiles = list(tiles)
             self.pause = UPLOAD_PAUSE_SECONDS
 
@@ -642,6 +694,10 @@ if discord is not None:
         @discord.ui.button(label="Install", style=discord.ButtonStyle.success)
         async def install(self, interaction, button):
             if await self._refuse_others(interaction):
+                return
+            if self.authorize is not None and not self.authorize(interaction):
+                await interaction.response.send_message(
+                    "You no longer have permission to add emoji here.", ephemeral=True)
                 return
             self._disable()
             self.stop()
