@@ -26057,8 +26057,18 @@ class BBSBot(commands.Bot):
                                 parts[0],
                                 mention_allowlisted_bot=mention_allowlisted_bot,
                             )
-                            for part in parts[1:]:
-                                await message.channel.send(part)
+                            # The first part is out: a failed later part
+                            # stops here, so the fallback never sends the
+                            # whole reply again.
+                            for n, part in enumerate(parts[1:], start=2):
+                                try:
+                                    await message.channel.send(part)
+                                except Exception:
+                                    log.warning(
+                                        "Tile reply part %d of %d not sent; the rest is dropped",
+                                        n, len(parts), exc_info=True,
+                                    )
+                                    break
                         else:
                             reply_msg = await self._send_chat_response(
                                 message,
