@@ -819,6 +819,8 @@ async def authorize_indexed_repo(
     guild_id: Optional[Any] = None,
     user_id: Optional[Any] = None,
     requester: Optional[Any] = None,
+    query_type: str = "access",
+    query_text: str = "",
 ) -> Dict[str, Any]:
     """Authorize a repository tool call against the indexed-repo registry.
 
@@ -835,6 +837,13 @@ async def authorize_indexed_repo(
         requester: Optional app.repo_access.RepoRequester holding the
             requester's roles and channel, read live from Discord. Without
             it only a grant to the user can match (ops #140)
+        query_type: What the call does ('info', 'file_fetch', 'search',
+            'symbol_lookup'), recorded in repo_audit_log
+        query_text: The file path or query, recorded in repo_audit_log
+
+    Every allowed or denied call on a restricted repository is written to
+    repo_audit_log, which /repo audit reads; public repositories are not
+    recorded.
 
     Returns:
         The repo_index row dict for the authorized repository, with a
@@ -868,78 +877,114 @@ async def authorize_indexed_repo(
             )
 
         if _repo_is_restricted(repo_info):
-            # Issue #128: only call the repo private when GitHub confirmed it.
-            from app.repo_metadata import metadata_dict
-            verified = bool(metadata_dict(repo_info.get("metadata")).get("visibility_verified"))
-            if verified:
-                subject = f"the private repository '{owner}/{repo}'"
-                hint = ""
-            else:
-                subject = f"'{owner}/{repo}'"
-                # Scoped like the no-id advice below: in a server, the
-                # commands reach only that server's row, so a global row
-                # (reached as a fallback) is, under global scope, for a bot
-                # administrator in a
-                # direct message (#132 review).
-                who, where = _rebuild_scope(repo_info)
-                # Who can re-check (who, where) is not who can grant: a
-                # moderator can run /repo index, only a bot administrator
-                # /repo access (#132 review).
-                grant = _grant_handoff(repo_info, after_index=True)
-                hint = (
-                    " Its GitHub visibility could not be confirmed, so it is treated as "
-                    f"private. {who[0].upper()}{who[1:]} can re-check it with "
-                    f"`/repo index {owner}/{repo}` {where}. If it stays private, "
-                    f"{grant[0].lower()}{grant[1:]}"
+            try:
+                await _authorize_restricted(
+                    storage, repo_info, owner, repo, guild_id, user_id, requester
                 )
-            gh_id = _recorded_github_id(repo_info)
-            if gh_id is None:
-                # Reads go to GitHub by name; with no recorded id they cannot
-                # be tied to the repository the grant was issued for (#128
-                # review). The advice names the row's scope, and leaves out
-                # the grant hint: no grant applies before the id is confirmed
-                # (#132 review).
-                who, where = _rebuild_scope(repo_info)
-                unverified = "" if verified else (
-                    " Its GitHub visibility could not be confirmed, so it is treated "
-                    "as private."
+            except ToolExecutionError as denied:
+                await _audit_repo_access(
+                    storage, repo_info, user_id, guild_id, query_type, query_text,
+                    blocked=True, reason=str(denied),
                 )
-                raise ToolExecutionError(
-                    f"You do not have access to {subject}: it has no confirmed GitHub "
-                    f"repository id, so no grant can be tied to it.{unverified} "
-                    f"{who[0].upper()}{who[1:]} can confirm it with `/repo index "
-                    f"repo_url:{owner}/{repo} rebuild:True` {where}."
-                )
-            # Checked after the id: a row with no confirmed id gets the
-            # no-id recovery advice above, never grant advice (#132 review).
-            if user_id is None:
-                raise ToolExecutionError(
-                    f"Access to {subject} needs a per-user grant and the requester "
-                    f"identity is unavailable. Access denied.{hint}"
-                )
-            # The grant is read for the GitHub id this row named when it was
-            # read, which is the id the content read uses: a grant issued
-            # for a replacement repository after the row was rebound does
-            # not match it (#132 review).
-            level, why = await _effective_grant(
-                storage, repo_info, gh_id, user_id, requester
+                raise
+            await _audit_repo_access(
+                storage, repo_info, user_id, guild_id, query_type, query_text,
             )
-            if level is None:
-                log.info(
-                    "repo access denied: %s/%s (row %s) user %s guild %s: %s",
-                    owner, repo, repo_info.get("id"), user_id, guild_id, why,
-                )
-                if why == "expired":
-                    raise ToolExecutionError(f"Your access to {subject} has expired.{hint}")
-                raise ToolExecutionError(f"You do not have access to {subject}.{hint}")
-            repo_info["github_id"] = gh_id
-            repo_info["user_access"] = level
         else:
             repo_info["user_access"] = "full"
         return repo_info
     finally:
         # Per-request cleanup: no database-wide WAL checkpoint (#132 review).
         await storage.close_all_connections(checkpoint=False)
+
+
+async def _audit_repo_access(
+    storage, repo_info: Dict[str, Any], user_id: Optional[Any], guild_id: Optional[Any],
+    query_type: str, query_text: str, *, blocked: bool = False, reason: Optional[str] = None,
+) -> None:
+    """Write one repo_audit_log row; a failed write is logged, never raised."""
+    try:
+        await storage.log_repo_access(
+            repo_info["id"], str(user_id) if user_id is not None else "unknown",
+            str(guild_id) if guild_id is not None else None,
+            (query_text or "")[:500], query_type, blocked,
+            (reason or "")[:300] or None, 0,
+        )
+    except Exception:
+        log.warning("repo audit write failed for row %s", repo_info.get("id"), exc_info=True)
+
+
+async def _authorize_restricted(
+    storage, repo_info: Dict[str, Any], owner: str, repo: str,
+    guild_id: Optional[Any], user_id: Optional[Any], requester: Optional[Any],
+) -> None:
+    """The access check for a restricted repository; raises when denied."""
+    # Issue #128: only call the repo private when GitHub confirmed it.
+    from app.repo_metadata import metadata_dict
+    verified = bool(metadata_dict(repo_info.get("metadata")).get("visibility_verified"))
+    if verified:
+        subject = f"the private repository '{owner}/{repo}'"
+        hint = ""
+    else:
+        subject = f"'{owner}/{repo}'"
+        # Scoped like the no-id advice below: in a server, the
+        # commands reach only that server's row, so a global row
+        # (reached as a fallback) is, under global scope, for a bot
+        # administrator in a
+        # direct message (#132 review).
+        who, where = _rebuild_scope(repo_info)
+        # Who can re-check (who, where) is not who can grant: a
+        # moderator can run /repo index, only a bot administrator
+        # /repo access (#132 review).
+        grant = _grant_handoff(repo_info, after_index=True)
+        hint = (
+            " Its GitHub visibility could not be confirmed, so it is treated as "
+            f"private. {who[0].upper()}{who[1:]} can re-check it with "
+            f"`/repo index {owner}/{repo}` {where}. If it stays private, "
+            f"{grant[0].lower()}{grant[1:]}"
+        )
+    gh_id = _recorded_github_id(repo_info)
+    if gh_id is None:
+        # Reads go to GitHub by name; with no recorded id they cannot
+        # be tied to the repository the grant was issued for (#128
+        # review). The advice names the row's scope, and leaves out
+        # the grant hint: no grant applies before the id is confirmed
+        # (#132 review).
+        who, where = _rebuild_scope(repo_info)
+        unverified = "" if verified else (
+            " Its GitHub visibility could not be confirmed, so it is treated "
+            "as private."
+        )
+        raise ToolExecutionError(
+            f"You do not have access to {subject}: it has no confirmed GitHub "
+            f"repository id, so no grant can be tied to it.{unverified} "
+            f"{who[0].upper()}{who[1:]} can confirm it with `/repo index "
+            f"repo_url:{owner}/{repo} rebuild:True` {where}."
+        )
+    # Checked after the id: a row with no confirmed id gets the
+    # no-id recovery advice above, never grant advice (#132 review).
+    if user_id is None:
+        raise ToolExecutionError(
+            f"Access to {subject} needs a per-user grant and the requester "
+            f"identity is unavailable. Access denied.{hint}"
+        )
+    # The grant is read for the GitHub id this row named when it was
+    # read, which is the id the content read uses: a grant issued
+    # for a replacement repository after the row was rebound does
+    # not match it (#132 review).
+    level, why = await _effective_grant(
+        storage, repo_info, gh_id, user_id, requester
+    )
+    if level is None:
+        log.info(
+            "repo access denied: %s/%s (row %s) user %s guild %s: %s",
+            owner, repo, repo_info.get("id"), user_id, guild_id, why,
+        )
+        if why == "expired":
+            raise ToolExecutionError(f"Your access to {subject} has expired.{hint}")
+        raise ToolExecutionError(f"You do not have access to {subject}.{hint}")
+    repo_info["github_id"] = gh_id
+    repo_info["user_access"] = level
 
 
 def _filter_repo_content(content: str, repo_info: Dict[str, Any]) -> str:
@@ -1115,7 +1160,7 @@ async def fetch_github_info(
 
     # Authorize against the indexed-repo registry before touching GitHub
     repo_info = await authorize_indexed_repo(
-        repo_url, guild_id=guild_id, user_id=user_id, requester=requester
+        repo_url, guild_id=guild_id, user_id=user_id, requester=requester, query_type="info"
     )
 
     # Validate and parse repository URL
@@ -1313,7 +1358,8 @@ async def get_github_file_content(
 
     # Authorize against the indexed-repo registry before touching GitHub
     repo_info = await authorize_indexed_repo(
-        repo_url, guild_id=guild_id, user_id=user_id, requester=requester
+        repo_url, guild_id=guild_id, user_id=user_id, requester=requester, query_type="file_fetch",
+        query_text=file_path
     )
 
     # Validate and parse repository URL
@@ -1490,9 +1536,22 @@ async def search_repository(
 
     # Authorize against the indexed-repo registry before touching GitHub
     repo_info = await authorize_indexed_repo(
-        repo_url, guild_id=guild_id, user_id=user_id, requester=requester
+        repo_url, guild_id=guild_id, user_id=user_id, requester=requester, query_type="search",
+        query_text=query
     )
-    _enforce_repo_query_policy(query, repo_info)
+    try:
+        _enforce_repo_query_policy(query, repo_info)
+    except ToolExecutionError as blocked:
+        from app.storage import Storage
+        audit_storage = Storage(_resolve_db_path())
+        try:
+            await _audit_repo_access(
+                audit_storage, repo_info, user_id, guild_id, "search", query,
+                blocked=True, reason=str(blocked),
+            )
+        finally:
+            await audit_storage.close_all_connections(checkpoint=False)
+        raise
     from app.repo_search import validate_file_pattern
     try:
         validate_file_pattern(file_pattern)
@@ -2771,7 +2830,8 @@ async def list_repository_symbols(
     try:
         # Authorize against the indexed-repo registry
         repo_info = await authorize_indexed_repo(
-            repo_url, guild_id=guild_id, user_id=user_id, requester=requester
+            repo_url, guild_id=guild_id, user_id=user_id, requester=requester,
+            query_type="symbol_lookup", query_text=symbol_name or symbol_type,
         )
         owner, repo = repo_info["repo_owner"], repo_info["repo_name"]
 

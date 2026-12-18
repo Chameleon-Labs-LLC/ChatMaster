@@ -33,6 +33,8 @@ discord:
   welcome_channel_id: 0
 
   # Slash command registration scope: "guild" or "global".
+  # "guild" needs guild_id above: without it the bot refuses to start rather
+  # than publish its commands to every server (`--scope global` overrides).
   command_scope: "guild"
 
   # Name of the user key that grants ANSI upload permission

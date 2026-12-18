@@ -8212,7 +8212,8 @@ class Storage:
         repo_id: Optional[int] = None,
         user_id: Optional[str] = None,
         guild_id: Optional[str] = None,
-        limit: int = 100
+        limit: int = 100,
+        global_only: bool = False,
     ) -> List[dict]:
         """Get audit log entries.
 
@@ -8221,6 +8222,9 @@ class Storage:
             user_id: Filter by user ID (None for all)
             guild_id: Filter by guild ID (None for all)
             limit: Maximum number of entries to return
+            global_only: Only rows with no guild (direct-message reads of
+                global repositories). A caller with no guild must pass it,
+                or the query spans every server.
 
         Returns:
             List of audit log entries
@@ -8240,6 +8244,8 @@ class Storage:
             if guild_id is not None:
                 conditions.append("guild_id = ?")
                 params.append(guild_id)
+            elif global_only:
+                conditions.append("guild_id IS NULL")
 
             where_clause = "WHERE " + " AND ".join(conditions) if conditions else ""
             params.append(limit)

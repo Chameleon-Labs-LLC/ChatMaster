@@ -1403,6 +1403,7 @@ class BBSBot(commands.Bot):
         self._log_report_target_config()
 
         self.report_automation = getattr(cfg, "report_automation", None)
+        self._log_report_automation_config()
 
         # Compliance systems (SB-243, AB-489, EU AI Act, etc.)
         self.ai_disclosure: AIDisclosureManager | None = None
@@ -4883,8 +4884,15 @@ class BBSBot(commands.Bot):
         except Exception as e:
             log.warning(f"Model cache pre-warm failed (autocomplete may be slow on first use): {e}")
 
-        scope = (self.cfg.discord.command_scope or "guild").lower()
-        use_guild_scope = (scope == "guild") and bool(self.cfg.discord.guild_id)
+        # Backstop for any caller that skips main.py's check: never fall
+        # back to a global sync from guild scope (public issue 48).
+        from app.config import command_scope_problem
+        problem = command_scope_problem(self.cfg.discord.command_scope, self.cfg.discord.guild_id)
+        if problem:
+            log.error(problem)
+            raise RuntimeError(problem)
+        scope = (self.cfg.discord.command_scope or "guild").strip().lower()
+        use_guild_scope = scope == "guild"
         log.info("Command scope: %s, use_guild_scope: %s", scope, use_guild_scope)
         # Repo tool advice for a global row names a direct message only when
         # commands are offered there (#132 review).
@@ -5483,7 +5491,9 @@ class BBSBot(commands.Bot):
                     self.tree.add_command(cmd)
 
                 # Get the right sync scope
-                use_guild_scope = hasattr(self, 'command_scope') and self.command_scope == 'guild'
+                # The configured scope: the bot has no command_scope
+                # attribute, so this used to resync globally (public issue 48).
+                use_guild_scope = (self.cfg.discord.command_scope or "guild").strip().lower() == "guild"
 
                 # Sync the commands
                 if use_guild_scope and guild_obj:
@@ -15568,11 +15578,14 @@ class BBSBot(commands.Bot):
             user_id = str(user.id) if user else None
 
             # Get audit log entries
+            # In a direct message only global rows: no server's log leaks
+            # into another place (ops #140 follow-up).
             logs = await self.storage.get_repo_audit_log(
                 repo_id=repo_id,
                 user_id=user_id,
                 guild_id=guild_id,
-                limit=min(limit, 100)
+                limit=max(1, min(limit, 100)),
+                global_only=guild_id is None,
             )
 
             if not logs:
@@ -15596,16 +15609,19 @@ class BBSBot(commands.Bot):
                 user_mention = f"<@{entry['user_id']}>"
                 timestamp = entry['timestamp'][:19]  # Trim to YYYY-MM-DD HH:MM:SS
 
+                query_text = (entry['query_text'] or '').replace('`', "'")
+                query_shown = (f"`{query_text[:50]}…`" if len(query_text) > 50
+                               else f"`{query_text}`" if query_text else "—")
                 field_value = (
                     f"{blocked_marker} **{entry['query_type']}**\n"
                     f"User: {user_mention}\n"
-                    f"Query: `{entry['query_text'][:50]}...`\n"
+                    f"Query: {query_shown}\n"
                     f"Time: {timestamp}"
                 )
 
                 if entry['blocked']:
-                    field_value += f"\nReason: {entry['block_reason']}"
-                else:
+                    field_value += f"\nReason: {(entry['block_reason'] or 'not recorded')[:300]}"
+                elif entry['results_count']:
                     field_value += f"\nResults: {entry['results_count']}"
 
                 embed.add_field(
@@ -21086,6 +21102,17 @@ class BBSBot(commands.Bot):
             "decision model is set up",
             project, key[0],
         )
+
+    def _log_report_automation_config(self) -> None:
+        """Warn once at startup when report starts are recorded but never relayed."""
+        ra = getattr(self, "report_automation", None)
+        if ra and ra.enabled and not ra.relay_channel_id:
+            extra = (" (relay_thread_id is set, but the relay also needs relay_channel_id)"
+                     if ra.relay_thread_id else "")
+            log.warning(
+                "report_automation.enabled is true but relay_channel_id is not set%s: "
+                "report starts are recorded and not relayed", extra,
+            )
 
     def _log_report_target_config(self) -> None:
         """Startup check of the config fallback target (no network).
