@@ -46,6 +46,8 @@ class ToolCallRecord:
     arguments: dict
     result_status: str
     duration_ms: float
+    # The call succeeded and read verified public repositories only.
+    public_repo_read: bool = False
 
 
 _POLICY_BLOCK_NAMES = ("ContentPolicyViolationError", "LLMBlockedError")
@@ -435,6 +437,7 @@ class AgentLoop:
                         arguments=tool_args,
                         result_status=result.status,
                         duration_ms=tool_duration,
+                        public_repo_read=(result.metadata or {}).get("public_repo_read") is True,
                     )
                 )
 

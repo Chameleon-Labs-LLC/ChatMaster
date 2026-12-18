@@ -120,3 +120,32 @@ def test_non_report_turn_leaves_the_mark_alone():
     s = _session()
     note_report_turn_exposure(s, report_turn=False, attachments=True, legacy_path=True)
     assert s.report_shared_context is False
+
+
+# ── A code search of a public repository keeps a report eligible ──────────
+
+from app.discord_client import report_exposing_tool_names  # noqa: E402
+from app.tool_pipeline import ToolCallRecord  # noqa: E402
+
+
+def _call(name, public=False, status="success"):
+    return ToolCallRecord(name=name, arguments={}, result_status=status, duration_ms=1.0, public_repo_read=public)
+
+
+def test_public_repo_reads_do_not_count_against_a_public_report():
+    calls = [_call("search_codebase", public=True), _call("get_file_content", public=True), _call("create_report")]
+    s = SimpleNamespace(report_shared_context=False)
+    note_report_turn_exposure(s, report_turn=True, tool_names=report_exposing_tool_names(calls))
+    assert s.report_shared_context is False
+
+
+@pytest.mark.parametrize("calls", [
+    [_call("search_codebase", public=False)],                       # restricted or failed read
+    [_call("search_codebase", public=True), _call("list_symbols")],  # one restricted read among public ones
+    [_call("search_channel_messages", public=True)],                # the flag means nothing on other tools
+    [_call("read_attachment_content")],
+])
+def test_other_reads_still_keep_a_report_private(calls):
+    s = SimpleNamespace(report_shared_context=False)
+    note_report_turn_exposure(s, report_turn=True, tool_names=report_exposing_tool_names(calls))
+    assert s.report_shared_context is True

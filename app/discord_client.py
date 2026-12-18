@@ -246,6 +246,23 @@ def note_report_turn_author(session, author_id: int) -> None:
         session.report_shared_context = True
 
 
+# Repository reads that stay eligible for a public report when the call
+# read verified public repositories only (``ToolCallRecord.public_repo_read``).
+REPORT_PUBLIC_REPO_TOOLS = frozenset(
+    {"fetch_github_repo", "get_file_content", "search_codebase", "list_symbols"})
+
+
+def report_exposing_tool_names(tool_calls) -> list[str]:
+    """The tools of a report turn that count against a public report: every
+    call except a repository read that took in public repositories only.
+    Public code is nobody's private words; a read of a restricted
+    repository, or a failed read, still counts."""
+    return [
+        r.name for r in tool_calls
+        if not (r.name in REPORT_PUBLIC_REPO_TOOLS and getattr(r, "public_repo_read", False) is True)
+    ]
+
+
 def report_turn_shares_context(tool_names, *, report_turn: bool) -> bool:
     """Whether a drafting turn may have put other people's content into a
     report draft: it was not a report turn (so it ran with the full
@@ -830,7 +847,8 @@ class _Session:
     # for ChatMaster") keep the details gathered earlier in the report.
     report_start_turn: dict | None = None
     # A turn of the current report could have seen other people's content
-    # (a tool outside REPORT_PUBLIC_SAFE_TOOLS): its report is never filed
+    # (a tool outside REPORT_PUBLIC_SAFE_TOOLS, other than a read of public
+    # repositories only): its report is never filed
     # publicly. Reset when a new report starts.
     report_shared_context: bool = False
     # Who started the current report. In a thread the session is shared, so
@@ -25387,7 +25405,7 @@ class BBSBot(commands.Bot):
                         # this report's draft: never public (#44).
                         note_report_turn_exposure(
                             s, report_turn=is_report_context,
-                            tool_names=[r.name for r in loop_result.tool_calls_made],
+                            tool_names=report_exposing_tool_names(loop_result.tool_calls_made),
                         )
                         if repo_read_failed(loop_result.tool_calls_made):
                             # Every repository read this turn failed. The
