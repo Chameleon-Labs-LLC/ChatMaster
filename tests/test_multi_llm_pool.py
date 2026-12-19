@@ -82,6 +82,7 @@ async def test_cross_round_history_never_ends_with_assistant_message():
     )
     orchestrator._message_queues = {}
     orchestrator._extra_rounds = {}
+    orchestrator._conversation_marks = {}
     orchestrator._active_conversations = {}
     round_histories: list[list[dict]] = []
 
@@ -110,3 +111,27 @@ async def test_cross_round_history_never_ends_with_assistant_message():
         "with 'assistant message prefill' (issue #97 logs)"
     )
     assert "Claude: round reply from Claude" in second_round_history[-1]["content"]
+
+
+@pytest.mark.asyncio
+async def test_interjection_marks_reach_the_starter_session_set():
+    """Ops #169: a member whose session read a private repository interjects;
+    the conversation's stored replies (which use the starter session's mark
+    set) must carry those marks."""
+    storage = SimpleNamespace(add_user_to_conversation=AsyncMock(),
+                              stop_multi_llm_conversation=AsyncMock())
+    orchestrator = ConversationOrchestrator(pool=SimpleNamespace(), storage=storage)
+    starter_marks: set = set()
+    orchestrator._message_queues[7] = asyncio.Queue()
+    orchestrator._conversation_marks[7] = starter_marks
+
+    mark = (5, 99, "full")
+    assert await orchestrator.queue_user_message(7, 2, "alice", "quoting my answer",
+                                                 marks={mark})
+    assert starter_marks == {mark}
+    # An unmarked interjection adds nothing.
+    assert await orchestrator.queue_user_message(7, 3, "carol", "hi", marks=set())
+    assert starter_marks == {mark}
+
+    await orchestrator.stop_conversation(7)
+    assert 7 not in orchestrator._conversation_marks

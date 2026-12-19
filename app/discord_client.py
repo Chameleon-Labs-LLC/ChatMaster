@@ -24703,7 +24703,9 @@ class BBSBot(commands.Bot):
                 channel_name=channel_name,
                 guild_id=guild_id,
                 on_response=on_response,
-                conversation_id=conversation_id
+                conversation_id=conversation_id,
+                # The live set, so interjected marks reach the stored replies.
+                marks=session.restricted_repos if session is not None else None,
             )
 
             log.info(f"Started multi-LLM conversation in channel {message.channel.id} with personalities: {mentioned_personalities}")
@@ -25581,7 +25583,10 @@ class BBSBot(commands.Bot):
                         channel_id=message.channel.id,
                         user_id=message.author.id,
                         username=username,
-                        message=content
+                        message=content,
+                        # Ops #169: an interjection from a session that read a
+                        # private repository marks the conversation's replies.
+                        marks=getattr(s, "restricted_repos", None) if s is not None else None,
                     )
                     if queued:
                         log.info(f"Queued message from {username} in active multi-LLM conversation")

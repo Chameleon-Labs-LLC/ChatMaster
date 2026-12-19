@@ -292,6 +292,11 @@ class ConversationOrchestrator:
         self._message_queues: Dict[int, asyncio.Queue] = {}
         # Extra rounds granted via continue_conversation: {channel_id: count}
         self._extra_rounds: Dict[int, int] = {}
+        # The starter session's live restricted-repository mark set, by
+        # channel (ops #169): an interjection from a marked session adds its
+        # marks here, so the round replies stored under that session carry
+        # them.
+        self._conversation_marks: Dict[int, set] = {}
 
     async def load_personalities(
         self,
@@ -330,7 +335,8 @@ class ConversationOrchestrator:
         channel_id: int,
         user_id: int,
         username: str,
-        message: str
+        message: str,
+        marks: Optional[set] = None,
     ) -> bool:
         """Queue a user message to be injected into an active conversation.
 
@@ -339,12 +345,18 @@ class ConversationOrchestrator:
             user_id: User ID
             username: Username
             message: Message content
+            marks: The interjecting member's restricted-repository marks
+                (#42). Their text may quote a private answer, so the
+                conversation's stored replies take these marks (ops #169).
 
         Returns:
             True if queued successfully, False if no active conversation
         """
         if channel_id not in self._message_queues:
             return False
+
+        if marks:
+            self._conversation_marks.setdefault(channel_id, set()).update(marks)
 
         # Add user to conversation participants
         await self.storage.add_user_to_conversation(channel_id, user_id)
@@ -369,7 +381,8 @@ class ConversationOrchestrator:
         channel_name: str,
         guild_id: Optional[int] = None,
         on_response: Optional[callable] = None,
-        conversation_id: str | None = None
+        conversation_id: str | None = None,
+        marks: Optional[set] = None,
     ) -> None:
         """Start a new multi-LLM conversation.
 
@@ -383,6 +396,8 @@ class ConversationOrchestrator:
             guild_id: Optional guild ID for guild-specific personalities
             on_response: Optional callback(personality_name, response_text)
             conversation_id: Unique ID for isolated conversation track
+            marks: The starting session's live restricted-repository mark set
+                (kept by reference); interjections add their marks to it.
         """
         # Stop any active conversation in this channel
         await self.stop_conversation(channel_id)
@@ -435,6 +450,7 @@ class ConversationOrchestrator:
 
         # Create message queue for this conversation
         self._message_queues[channel_id] = asyncio.Queue()
+        self._conversation_marks[channel_id] = marks if marks is not None else set()
 
         # Start conversation task
         task = asyncio.create_task(self._conversation_loop(
@@ -555,6 +571,7 @@ class ConversationOrchestrator:
                 del self._message_queues[channel_id]
             # Clean up any continuation grants
             self._extra_rounds.pop(channel_id, None)
+            self._conversation_marks.pop(channel_id, None)
 
     async def continue_conversation(
         self,
@@ -610,6 +627,7 @@ class ConversationOrchestrator:
         # Clean up message queue
         if channel_id in self._message_queues:
             del self._message_queues[channel_id]
+        self._conversation_marks.pop(channel_id, None)
 
         # Clean up any continuation grants
         self._extra_rounds.pop(channel_id, None)
