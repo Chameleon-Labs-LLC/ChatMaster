@@ -201,3 +201,27 @@ async def test_bot_footer_and_template_text_never_trip_the_rule():
             restricted_names=names,
         )
         assert decision.reason != "restricted_repo"
+
+
+async def test_bridged_public_report_rechecks_the_list(monkeypatch):
+    import app.discord_client as dc
+    from app.report_visibility import VisibilityDecision
+
+    bot = object.__new__(dc.BBSBot)
+    bot.cfg = SimpleNamespace(github_issues=None)
+    bot.decision_model = None
+    reads = iter([RestrictedNames(), NAMES])
+    bot._restricted_report_names = AsyncMock(side_effect=lambda *a: next(reads))
+    bot._ask_report_consent = AsyncMock(side_effect=AssertionError("no consent on the bridge"))
+    monkeypatch.setattr(dc, "decide_report_visibility",
+                        AsyncMock(return_value=VisibilityDecision("public", "model", {})))
+    monkeypatch.setattr(dc, "_bridge_bot_reports_as_itself", lambda i: True)
+    interaction = SimpleNamespace(user=SimpleNamespace(name="b", display_name="b", global_name="b"),
+                                  guild=SimpleNamespace(id=1), _bridge_invocation=True)
+    visibility, reason, _ = await dc.BBSBot._decide_report(
+        bot, interaction,
+        target=ReportTarget(repo="acme/public", public=True, private_repo="acme/private"),
+        text="Crash in internal-billing", title="Crash", category="bug", public_body="Crash",
+        extra_labels=None, reporter_choice="public", has_attachment=False, from_dm=False, ref="r2",
+    )
+    assert (visibility, reason) == ("private", "restricted_repo")

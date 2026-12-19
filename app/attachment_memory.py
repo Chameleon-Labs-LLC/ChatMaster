@@ -7,7 +7,7 @@ when users reference them in follow-up messages (e.g., "change the background on
 import logging
 import re
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import List, Optional, Tuple, Any
 
 import discord
@@ -18,13 +18,19 @@ log = logging.getLogger(__name__)
 # NOTE: Be careful with overly broad patterns - they cause false positives
 REFERENCE_PATTERNS = [
     # Direct references to files/images (requires file-related noun)
-    r"\b(that|the|this)\s+(image|picture|photo|file|document|pdf|attachment|screenshot|diagram|chart)\b",
+    r"\b(that|the|this)\s+(image|picture|photo|pic|file|document|pdf|attachment|screenshot|diagram|chart)\b",
     # Action verbs + "it" in context of file operations (more specific than bare "\bit\b")
     r"\b(change|modify|edit|update|crop|resize|rotate|flip|convert|compress)\s+it\b",
     r"\b(what('s| is| does))\s+(in\s+)?(it|that)\b",  # "what's in it", "what is that"
     # Previous/earlier references
     r"\b(previous|earlier|last|above|before|my)\s+(image|picture|photo|file|document|attachment)\b",
-    r"\bimage\s+(i|we)\s+(sent|shared|uploaded|posted)\b",
+    r"\b(image|picture|photo|pic|screenshot|file)\s+(i|we)\s+(just\s+)?(sent|shared|uploaded|posted|attached)\b",
+    # "describe what I just posted", "what I uploaded", "my screenshot"
+    # (ops #172).
+    # Tied to a posting verb or an upload noun so ordinary chat ("what I
+    # said") does not start a history search (#67).
+    r"\b(what|whatever)\s+(i|we)\s+(just\s+(posted|shared|uploaded|attached)|uploaded|attached)\b",
+    r"\bmy\s+(pic|pics|screenshot|screenshots|attachment|attachments)\b",
     # Explicit file references
     r"\bthe\s+\w+\.(png|jpg|jpeg|gif|pdf|txt|py|js|json|csv|md)\b",  # "the file.png"
 ]
@@ -38,6 +44,15 @@ CONTINUATION_PATTERNS = [
     r"^(yes|yeah|yep|sure|ok|okay|go|do it|please|thanks)$",  # Confirmations
     r"^(no|nope|nah|cancel|stop|nevermind)$",  # Rejections (still might need context)
 ]
+
+# How far before the conversation's start attachment recall may look
+# (ops #172). A user usually posts an image and then mentions the bot about
+# it, so the image predates the session by a few seconds or minutes. The
+# window never reaches back past the end of the requester's previous
+# conversation on the same route, so a fresh chat still cannot recall a
+# file from a finished one (P1-2). It also absorbs the small difference
+# between the server clock and Discord's message timestamps.
+ATTACHMENT_RECALL_GRACE_SECONDS = 600
 
 # Maximum message length to consider as a "short continuation"
 MAX_CONTINUATION_LENGTH = 30
@@ -290,8 +305,6 @@ async def find_recent_attachments(
     Returns:
         List of AttachmentRef objects, most recent first
     """
-    from app.image_utils import is_supported_file, get_mime_type
-
     attachments = []
     try:
         async for msg in channel.history(limit=limit):
@@ -302,21 +315,10 @@ async def find_recent_attachments(
             if not include_all_users and msg.author.id != user_id:
                 continue
 
-            for att in msg.attachments:
-                mime_type = get_mime_type(att.filename)
-                if is_supported_file(mime_type):
-                    attachments.append(AttachmentRef(
-                        url=att.url,
-                        filename=att.filename,
-                        content_type=att.content_type,
-                        size=att.size,
-                        message_id=msg.id,
-                        channel_id=channel.id,
-                        author_id=msg.author.id,
-                        timestamp=msg.created_at
-                    ))
-                    if len(attachments) >= max_attachments:
-                        return attachments
+            for ref in _attachment_refs_from(msg, channel.id):
+                attachments.append(ref)
+                if len(attachments) >= max_attachments:
+                    return attachments
     except discord.Forbidden:
         log.warning(f"No permission to read history in channel {channel.id}")
     except Exception as e:
@@ -396,6 +398,119 @@ async def find_attachments_cross_channel(
     return all_attachments[:max_attachments]
 
 
+def _source_channel(message: Any) -> Any:
+    """The channel the user actually posted in. With thread_on_address the
+    turn's message is a proxy whose .channel is the new thread; the user's
+    images and the replied-to message are in the original channel."""
+    original = getattr(message, "_original", None)
+    return getattr(original, "channel", None) or getattr(message, "channel", None)
+
+
+def _attachment_refs_from(msg: Any, channel_id: int) -> List["AttachmentRef"]:
+    """Supported attachments of one message, as AttachmentRef."""
+    from app.image_utils import is_supported_file, get_mime_type
+
+    refs = []
+    for att in getattr(msg, "attachments", None) or []:
+        mime_type = get_mime_type(att.filename)
+        if is_supported_file(mime_type):
+            refs.append(AttachmentRef(
+                url=att.url,
+                filename=att.filename,
+                content_type=att.content_type,
+                size=att.size,
+                message_id=msg.id,
+                channel_id=channel_id,
+                author_id=msg.author.id,
+                timestamp=msg.created_at,
+            ))
+    return refs
+
+
+class _IneligibleReply(Exception):
+    """The reply points at a message recall must not use."""
+
+
+def is_user_reply(message: Any) -> bool:
+    """True for a real Discord reply. Pin notices and forwards also carry a
+    message reference, but the user is not pointing at a file with them."""
+    ref = getattr(message, "reference", None)
+    if ref is None or not getattr(ref, "message_id", None):
+        return False
+    mtype = getattr(message, "type", None)
+    if mtype is not None and mtype != discord.MessageType.reply:
+        return False
+    rtype = getattr(ref, "type", None)
+    if rtype is not None and rtype != discord.MessageReferenceType.default:
+        return False
+    return True
+
+
+async def find_reply_target_attachments(message: Any) -> List["AttachmentRef"]:
+    """Attachments of the message this one replies to (ops #172).
+
+    A Discord reply is the user pointing at one message, so no time window
+    applies. Only a message in the same channel written by the requester
+    counts, the same requester-only rule as history recall (P1-2). Raises
+    _IneligibleReply for a reply to someone else's message with a file, or
+    to another channel, so the caller recalls nothing rather than an unrelated file of
+    the requester's, and likewise when the target cannot be fetched.
+    """
+    if not is_user_reply(message):
+        return []
+    ref = message.reference
+    message_id = ref.message_id
+    channel = _source_channel(message)
+    if channel is None:
+        return []
+    ref_channel_id = getattr(ref, "channel_id", None)
+    if ref_channel_id is not None and ref_channel_id != channel.id:
+        raise _IneligibleReply()
+    target = getattr(ref, "resolved", None)
+    if target is None or not hasattr(target, "attachments") or not hasattr(target, "author"):
+        try:
+            target = await channel.fetch_message(message_id)
+        except Exception as e:  # NotFound, Forbidden, HTTPException
+            # The user pointed at one message; don't substitute another file.
+            log.info(f"Could not fetch reply target {message_id}: {e}")
+            raise _IneligibleReply()
+    author = getattr(target, "author", None)
+    has_files = bool(getattr(target, "attachments", None))
+    if author is None or getattr(author, "id", None) != message.author.id:
+        # Pointing at someone else's file, of any type: recall nothing. A
+        # reply to a message with no file (often the bot's answer) is no
+        # pointer.
+        if has_files:
+            raise _IneligibleReply()
+        return []
+    refs = _attachment_refs_from(target, channel.id)
+    if has_files and not refs:
+        # Their own file, but not a type the bot can read: don't substitute
+        # an unrelated earlier file.
+        raise _IneligibleReply()
+    return refs
+
+
+def recall_cutoff(
+    session_started_at: Optional[datetime],
+    previous_conversation_ended_at: Optional[datetime] = None,
+    grace_seconds: float = ATTACHMENT_RECALL_GRACE_SECONDS,
+) -> Optional[datetime]:
+    """The oldest time attachment recall may reach: a grace window before
+    the conversation began, never before the previous conversation on the
+    route ended (ops #172, P1-2)."""
+    if session_started_at is None:
+        return None
+    cutoff = session_started_at - timedelta(seconds=max(0.0, grace_seconds))
+    if previous_conversation_ended_at is not None:
+        prev = previous_conversation_ended_at
+        if prev.tzinfo is None:
+            prev = prev.replace(tzinfo=timezone.utc)
+        # Never later than the session start itself.
+        cutoff = max(cutoff, min(prev, session_started_at))
+    return cutoff
+
+
 async def get_conversation_started_at(
     storage: Any,
     conversation_id: str,
@@ -438,6 +553,7 @@ async def get_referenced_attachments(
     search_limit: int = 50,
     conversation_id: str | None = None,
     session_started_at: Optional[datetime] = None,
+    previous_conversation_ended_at: Optional[datetime] = None,
 ) -> Tuple[List[AttachmentRef], bool]:
     """
     Get attachments that user is likely referencing in their message.
@@ -455,7 +571,11 @@ async def get_referenced_attachments(
         conversation_id: Unique ID for isolated conversation track
         session_started_at: Start of the active conversation; attachments older
             than this are not recalled. Falls back to the persisted conversation
-            start when not provided.
+            start when not provided. Recall may reach
+            ATTACHMENT_RECALL_GRACE_SECONDS before it.
+        previous_conversation_ended_at: When the requester's previous
+            conversation on this route ended; the grace window never reaches
+            past it.
 
     Returns:
         Tuple of (list of AttachmentRef, bool indicating cross-channel search was used)
@@ -465,6 +585,20 @@ async def get_referenced_attachments(
     # Check if message already has attachments - no need to search
     if message.attachments:
         return [], False
+
+    # A reply to the requester's own message with a file: that file, however
+    # old, whatever the wording (ops #172).
+    try:
+        reply_refs = await find_reply_target_attachments(message)
+    except _IneligibleReply:
+        log.info(f"Reply target for {message.author.id} is not theirs; recalling nothing")
+        return [], False
+    if reply_refs:
+        log.info(
+            f"Using {len(reply_refs)} attachment(s) from the replied-to message "
+            f"for {message.author.id} (conv={conversation_id})"
+        )
+        return reply_refs[:max_attachments], False
 
     # Check if message explicitly references a previous attachment
     explicit_reference = message_references_attachment(content)
@@ -483,15 +617,19 @@ async def get_referenced_attachments(
     # ── Session boundary ────────────────────────────────────────────────
     # Bound recall to the active conversation so "that image" can never pull
     # a file from an older conversation on the same route.
-    since = session_started_at
-    if since is None and storage is not None and conversation_id:
-        since = await get_conversation_started_at(storage, conversation_id)
+    # A short grace window before the start catches an image posted just
+    # before the user mentioned the bot (ops #172), capped at the end of the
+    # previous conversation.
+    started = session_started_at
+    if started is None and storage is not None and conversation_id:
+        started = await get_conversation_started_at(storage, conversation_id)
+    since = recall_cutoff(started, previous_conversation_ended_at)
 
     # ── Continuation pre-check ──────────────────────────────────────────
     # For short continuation messages ("yes", "ok", "1"), only proceed if
     # there are actual attachments in the very recent messages.
     if continuation and not explicit_reference:
-        has_nearby = await _has_recent_attachments(message.channel, since=since)
+        has_nearby = await _has_recent_attachments(_source_channel(message), since=since)
         if not has_nearby:
             log.info(
                 f"Continuation pre-check: no attachments in last "
@@ -519,7 +657,7 @@ async def get_referenced_attachments(
         if continuation:
             log.info("Searching recent conversation for attachments (continuation mode)")
         attachments = await find_recent_attachments(
-            message.channel,
+            _source_channel(message),
             message.author.id,
             limit=search_limit,
             max_attachments=max_attachments,

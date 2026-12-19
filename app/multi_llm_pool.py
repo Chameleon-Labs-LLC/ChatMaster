@@ -330,7 +330,8 @@ class ConversationOrchestrator:
         channel_id: int,
         user_id: int,
         username: str,
-        message: str
+        message: str,
+        marks: Optional[set] = None,
     ) -> bool:
         """Queue a user message to be injected into an active conversation.
 
@@ -339,6 +340,9 @@ class ConversationOrchestrator:
             user_id: User ID
             username: Username
             message: Message content
+            marks: The interjecting member's restricted-repository marks
+                (#42). Their text may quote a private answer, so the replies
+                stored after a round reads it take these marks (ops #169).
 
         Returns:
             True if queued successfully, False if no active conversation
@@ -349,11 +353,20 @@ class ConversationOrchestrator:
         # Add user to conversation participants
         await self.storage.add_user_to_conversation(channel_id, user_id)
 
-        # Queue the message (non-blocking)
-        await self._message_queues[channel_id].put({
+        # Re-read after the await: the conversation may have ended or been
+        # replaced meanwhile.
+        queue = self._message_queues.get(channel_id)
+        if queue is None:
+            return False
+
+        # Queue the message (non-blocking). Its marks travel with it: the
+        # loop that reads it into a round adds them to its own starter
+        # session's set (ops #169).
+        await queue.put({
             'user_id': user_id,
             'username': username,
-            'content': message
+            'content': message,
+            'marks': set(marks) if marks else None,
         })
 
         log.info(f"Queued user message from {username} in channel {channel_id}")
@@ -369,7 +382,8 @@ class ConversationOrchestrator:
         channel_name: str,
         guild_id: Optional[int] = None,
         on_response: Optional[callable] = None,
-        conversation_id: str | None = None
+        conversation_id: str | None = None,
+        marks: Optional[set] = None,
     ) -> None:
         """Start a new multi-LLM conversation.
 
@@ -383,6 +397,9 @@ class ConversationOrchestrator:
             guild_id: Optional guild ID for guild-specific personalities
             on_response: Optional callback(personality_name, response_text)
             conversation_id: Unique ID for isolated conversation track
+            marks: The starting session's live restricted-repository mark set
+                (kept by reference); an interjection's marks are added to it
+                when a round reads the interjection.
         """
         # Stop any active conversation in this channel
         await self.stop_conversation(channel_id)
@@ -447,7 +464,8 @@ class ConversationOrchestrator:
             max_rounds=max_rounds,
             compression_threshold=compression_threshold,
             on_response=on_response,
-            conversation_id=conversation_id
+            conversation_id=conversation_id,
+            marks=marks,
         ))
         self._active_conversations[channel_id] = task
 
@@ -462,7 +480,8 @@ class ConversationOrchestrator:
         max_rounds: int,
         compression_threshold: int,
         on_response: Optional[callable],
-        conversation_id: str | None = None
+        conversation_id: str | None = None,
+        marks: Optional[set] = None,
     ) -> None:
         """Internal conversation loop that runs rounds until max_rounds or stop.
 
@@ -486,6 +505,10 @@ class ConversationOrchestrator:
                     while not self._message_queues[channel_id].empty():
                         try:
                             user_msg = self._message_queues[channel_id].get_nowait()
+                            # The replies this round stores use the starter
+                            # session's live set (ops #169).
+                            if user_msg.get('marks') and marks is not None:
+                                marks.update(user_msg['marks'])
                             messages.append({
                                 "role": "user",
                                 "content": f"{user_msg['username']}: {user_msg['content']}"
