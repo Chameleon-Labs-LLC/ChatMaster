@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.33.3] - 2026-12-19
+
+- Moderators and members no longer see, in `/llm history`, `/llm export` or `/chat_export`, messages drawn from a private repository they cannot read themselves, including replies built from recalled conversation.
+- Multi-personality conversations no longer read code repositories, public ones included, whatever the personality's Tools setting says.
+
 ## [0.33.2] - 2026-12-19
 
 - Container image: moved to the current Python 3.14 base image (Debian 13.8), which fixes 13 OpenSSL CVEs and one in libzstd.
