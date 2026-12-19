@@ -26984,6 +26984,7 @@ class BBSBot(commands.Bot):
                                                 scope_id=message.guild.id if message.guild else 0,
                                                 limit=search_req.max_results,
                                                 allowed_channel_ids=allowed_ids,
+                                                user_id=message.author.id,
                                             )
                                             if sem_results:
                                                 lines = [f"Found {len(sem_results)} semantically similar message(s):\n"]

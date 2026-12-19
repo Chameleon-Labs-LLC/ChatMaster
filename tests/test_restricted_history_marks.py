@@ -412,7 +412,8 @@ async def test_semantic_recall_adds_marks_of_returned_results_only(db):
     marks: set = set()
     token = track_restricted_reads(marks)
     try:
-        results = await svc.search_similar("vault", GUILD, limit=5, threshold=0.5)
+        results = await svc.search_similar("vault", GUILD, limit=5, threshold=0.5,
+                                            user_id=MEMBER)
     finally:
         _restricted_reads.reset(token)
     assert {r.content for r in results} == {"the auth token lives in vault", "the weather is sunny"}
@@ -620,3 +621,46 @@ async def test_a_viewer_always_sees_the_messages_they_typed(db):
                                            authors=[MOD, MOD, MEMBER])
     assert [r[4] for r in out] == ["my own words", HIDDEN_RESTRICTED_TEXT, HIDDEN_RESTRICTED_TEXT]
     assert hidden == 2
+
+
+async def _embedded_service(db, rows_by_scope):
+    import numpy as np
+    from app.embedding_service import EmbeddingService
+
+    svc = EmbeddingService(db, dimensions=3)
+    await svc.ensure_table()
+    async with db.get_connection() as conn:
+        async with conn.execute("SELECT id, scope_id, channel_id FROM llm_messages") as cur:
+            rows = await cur.fetchall()
+    for msg_id, scope, channel in rows:
+        await svc.store_embedding(msg_id, int(scope), int(channel),
+                                  np.array([1.0, 0.0, 0.0], dtype=np.float32), "2026-01-01")
+    svc.embed_text = AsyncMock(return_value=np.array([1.0, 0.0, 0.0], dtype=np.float32))
+    return svc
+
+
+async def test_semantic_recall_never_gives_another_member_a_marked_row(db):
+    """Ops #168: member B's recall leaves out member A's private answer."""
+    await _marked_and_plain(db)
+    svc = await _embedded_service(db, None)
+    other_member = MEMBER + 1
+    for kwargs in ({"user_id": other_member}, {}, {"user_id": other_member,
+                                                   "allowed_channel_ids": [55]}):
+        results = await svc.search_similar("vault", GUILD, limit=5, threshold=0.5, **kwargs)
+        assert "the auth token lives in vault" not in {r.content for r in results}
+        assert "the weather is sunny" in {r.content for r in results}
+    own = await svc.search_similar("vault", GUILD, limit=5, threshold=0.5, user_id=MEMBER)
+    assert "the auth token lives in vault" in {r.content for r in own}
+
+
+async def test_semantic_recall_in_direct_messages_searches_only_own_rows(db):
+    """Ops #168: every DM shares scope 0, so recall there is the member's own."""
+    other_member = MEMBER + 1
+    await db.log_llm_message(1, MEMBER, 0, 901, "user", "my dm about vaults",
+                             conversation_id="dm#1")
+    await db.log_llm_message(2, other_member, 0, 902, "user", "their dm about vaults",
+                             conversation_id="dm#2")
+    svc = await _embedded_service(db, None)
+    mine = await svc.search_similar("vaults", 0, limit=5, threshold=0.5, user_id=MEMBER)
+    assert {r.content for r in mine} == {"my dm about vaults"}
+    assert await svc.search_similar("vaults", 0, limit=5, threshold=0.5) == []
