@@ -21122,7 +21122,7 @@ class BBSBot(commands.Bot):
                 # Skip shared thread sessions — no specific user to remove role from
                 if key.user_id == 0 or key.guild_id == 0:
                     del self._sessions[key]
-                    self._mark_route_ended(key)
+                    await self._end_evicted_session(key, session)
                     continue
 
                 try:
@@ -21133,7 +21133,7 @@ class BBSBot(commands.Bot):
                         except (discord.NotFound, discord.HTTPException):
                             if _still_idle(key, session):
                                 del self._sessions[key]
-                                self._mark_route_ended(key)
+                                await self._end_evicted_session(key, session)
                             continue
                         if member and _still_idle(key, session):
                             await self._remove_chatting_role(member)
@@ -21144,7 +21144,7 @@ class BBSBot(commands.Bot):
 
                 if _still_idle(key, session):
                     del self._sessions[key]
-                    self._mark_route_ended(key)
+                    await self._end_evicted_session(key, session)
 
             # Clean up stale locks
             if inactive_keys:
@@ -24409,6 +24409,16 @@ class BBSBot(commands.Bot):
                 )
         return ended
 
+    async def _end_evicted_session(self, key, session: "_Session") -> None:
+        """Record an idle session's end in memory and in llm_sessions, so the
+        boundary for attachment recall survives a restart (ops #172)."""
+        self._mark_route_ended(key)
+        if session.session_id is not None:
+            try:
+                await self.storage.end_llm_session(session.session_id)
+            except Exception:
+                log.debug("Could not record the end of session %s", session.session_id)
+
     def _mark_route_ended(self, key) -> None:
         """Record that the conversation on this route just ended (ops #172)."""
         from app.attachment_memory import ATTACHMENT_RECALL_GRACE_SECONDS
@@ -24444,7 +24454,10 @@ class BBSBot(commands.Bot):
             # path that did not take it (hush lanes, restored sessions).
             self._note_previous_conversation_end(key, session)
         if not session.prev_session_end_known:
-            session.prev_session_end_known = True
+            # Resolve into a local first and publish both fields together
+            # after the await, so a concurrent turn never sees "known" with
+            # no boundary set; it runs its own lookup instead.
+            ended_at: float | None = None
             try:
                 raw = await self.storage.last_route_activity_before(
                     scope_id, key.to_db_string(), conversation_id
@@ -24452,16 +24465,19 @@ class BBSBot(commands.Bot):
             except Exception:
                 log.exception("Could not look up the previous conversation's end")
                 # Fail closed: no grace window before this session's start.
-                session.prev_session_ended_at = session.started_at
+                ended_at = session.started_at
                 raw = None
             if raw:
                 try:
                     ended = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
                     if ended.tzinfo is None:
                         ended = ended.replace(tzinfo=timezone.utc)
-                    session.prev_session_ended_at = ended.timestamp()
+                    ended_at = ended.timestamp()
                 except ValueError:
-                    session.prev_session_ended_at = session.started_at
+                    ended_at = session.started_at
+            if not session.prev_session_end_known:
+                session.prev_session_ended_at = ended_at
+                session.prev_session_end_known = True
         if session.prev_session_ended_at is None:
             return None
         return datetime.fromtimestamp(session.prev_session_ended_at, tz=timezone.utc)

@@ -412,7 +412,7 @@ async def test_reply_target_that_cannot_be_fetched_falls_back_quietly():
 
 
 async def test_reply_in_another_channel_is_ignored():
-    target = make_msg(1, NOW, filenames=("elsewhere.png",), message_id=80)
+    target = make_msg(1, NOW, filenames=("elsewhere.png",), message_id=80)  # never used
     channel = FakeChannel([])
     ref = SimpleNamespace(message_id=80, channel_id=999, resolved=target)
     refs, _ = await get_referenced_attachments(
@@ -560,3 +560,64 @@ async def test_previous_end_prefers_an_end_seen_in_memory():
     ended = await bot._previous_conversation_end(_KEY, s, 1, "c")
     assert ended is not None
     lookup.assert_not_awaited()
+
+
+async def test_reply_to_another_members_image_does_not_fall_back_to_own_file():
+    theirs = make_msg(2, NOW - timedelta(seconds=10), filenames=("theirs.png",), message_id=82)
+    mine = make_msg(1, NOW - timedelta(seconds=20), filenames=("mine.png",), message_id=83)
+    channel = FakeChannel([theirs, mine])
+    ref = SimpleNamespace(message_id=82, channel_id=channel.id, resolved=theirs)
+    refs, _ = await get_referenced_attachments(
+        _ask("describe the image", channel, reference=ref), session_started_at=NOW
+    )
+    assert refs == []
+
+
+async def test_cross_channel_reply_does_not_fall_back_to_own_file():
+    mine = make_msg(1, NOW - timedelta(seconds=20), filenames=("mine.png",), message_id=84)
+    channel = FakeChannel([mine])
+    ref = SimpleNamespace(message_id=85, channel_id=999, resolved=None)
+    refs, _ = await get_referenced_attachments(
+        _ask("describe the image", channel, reference=ref), session_started_at=NOW
+    )
+    assert refs == []
+
+
+async def test_reply_to_a_message_without_a_file_still_searches_history():
+    bot_answer = make_msg(42, NOW - timedelta(seconds=5), message_id=86)
+    mine = make_msg(1, NOW - timedelta(seconds=20), filenames=("mine.png",), message_id=87)
+    channel = FakeChannel([bot_answer, mine])
+    ref = SimpleNamespace(message_id=86, channel_id=channel.id, resolved=bot_answer)
+    refs, _ = await get_referenced_attachments(
+        _ask("describe the image", channel, reference=ref), session_started_at=NOW
+    )
+    assert [r.filename for r in refs] == ["mine.png"]
+
+
+async def test_last_route_activity_includes_bare_route_rows(tmp_path):
+    from app.storage import Storage
+
+    st = Storage(str(tmp_path / "t.db"))
+    await st.init()
+    route = "1:2:0:3"
+    try:
+        async with st.get_connection() as db:
+            await db.execute(
+                "INSERT INTO llm_messages(scope_id, channel_id, user_id, conversation_id, role, content, created_at) "
+                "VALUES ('1', '2', '3', ?, 'assistant', 'hi', '2026-12-01T10:30:00.000000Z')",
+                (route,),
+            )
+            await db.commit()
+        got = await st.last_route_activity_before(1, route, f"{route}#cur")
+        assert got == "2026-12-01T10:30:00.000000Z"
+    finally:
+        await st.close_all_connections(checkpoint=False)
+
+
+async def test_idle_eviction_end_is_stored():
+    bot = object.__new__(BBSBot)
+    bot.storage = SimpleNamespace(end_llm_session=AsyncMock())
+    s = _Session(channel_id=2, session_id=55)
+    await bot._end_evicted_session(_KEY, s)
+    bot.storage.end_llm_session.assert_awaited_once_with(55)
+    assert _KEY in bot._route_ended_at

@@ -426,13 +426,19 @@ def _attachment_refs_from(msg: Any, channel_id: int) -> List["AttachmentRef"]:
     return refs
 
 
+class _IneligibleReply(Exception):
+    """The reply points at a message recall must not use."""
+
+
 async def find_reply_target_attachments(message: Any) -> List["AttachmentRef"]:
     """Attachments of the message this one replies to (ops #172).
 
     A Discord reply is the user pointing at one message, so no time window
     applies. Only a message in the same channel written by the requester
-    counts, the same requester-only rule as history recall (P1-2): replying
-    to someone else's image recalls nothing.
+    counts, the same requester-only rule as history recall (P1-2). Raises
+    _IneligibleReply for a reply to someone else's message with a file, or
+    to another channel, so the caller recalls nothing rather than an unrelated file of
+    the requester's. A target that cannot be fetched returns [].
     """
     ref = getattr(message, "reference", None)
     message_id = getattr(ref, "message_id", None) if ref is not None else None
@@ -441,7 +447,7 @@ async def find_reply_target_attachments(message: Any) -> List["AttachmentRef"]:
         return []
     ref_channel_id = getattr(ref, "channel_id", None)
     if ref_channel_id is not None and ref_channel_id != channel.id:
-        return []
+        raise _IneligibleReply()
     target = getattr(ref, "resolved", None)
     if target is None or not hasattr(target, "attachments") or not hasattr(target, "author"):
         try:
@@ -450,9 +456,14 @@ async def find_reply_target_attachments(message: Any) -> List["AttachmentRef"]:
             log.debug(f"Could not fetch reply target {message_id}: {e}")
             return []
     author = getattr(target, "author", None)
+    refs = _attachment_refs_from(target, channel.id) if author is not None else []
     if author is None or getattr(author, "id", None) != message.author.id:
+        # Pointing at someone else's file: recall nothing. A reply to a
+        # message with no file (often the bot's answer) is no pointer.
+        if refs:
+            raise _IneligibleReply()
         return []
-    return _attachment_refs_from(target, channel.id)
+    return refs
 
 
 def recall_cutoff(
@@ -552,7 +563,11 @@ async def get_referenced_attachments(
 
     # A reply to the requester's own message with a file: that file, however
     # old, whatever the wording (ops #172).
-    reply_refs = await find_reply_target_attachments(message)
+    try:
+        reply_refs = await find_reply_target_attachments(message)
+    except _IneligibleReply:
+        log.info(f"Reply target for {message.author.id} is not theirs; recalling nothing")
+        return [], False
     if reply_refs:
         log.info(
             f"Using {len(reply_refs)} attachment(s) from the replied-to message "

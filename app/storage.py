@@ -3794,25 +3794,28 @@ class Storage:
         """When the latest earlier conversation on a route last saw activity
         (ops #172): the newest of its stored messages and its recorded end.
 
-        Conversation ids are ``route_id#instance``; a range on that prefix
-        uses idx_llm_sessions_conv / idx_llm_messages_conv. Scoped to one
+        Conversation ids are ``route_id#instance`` (or the bare route id,
+        as multi-personality turns store); a range on that prefix uses
+        idx_llm_sessions_conv / idx_llm_messages_conv. Scoped to one
         server (scope_id). Returns an ISO-8601 string, or None.
         """
         lo, hi = f"{route_id}#", f"{route_id}$"  # '$' sorts right after '#'
         async with self.get_connection() as db:
             cur = await db.execute(
                 "SELECT MAX(created_at) FROM llm_messages "
-                "WHERE scope_id = ? AND conversation_id >= ? AND conversation_id < ? "
+                "WHERE scope_id = ? AND (conversation_id = ? OR "
+                "(conversation_id >= ? AND conversation_id < ?)) "
                 "AND conversation_id != ?",
-                (str(scope_id), lo, hi, exclude_conversation_id),
+                (str(scope_id), route_id, lo, hi, exclude_conversation_id),
             )
             row = await cur.fetchone()
             last_msg = row[0] if row else None
             cur = await db.execute(
                 "SELECT MAX(ended_at) FROM llm_sessions "
-                "WHERE scope_id = ? AND conversation_id >= ? AND conversation_id < ? "
+                "WHERE scope_id = ? AND (conversation_id = ? OR "
+                "(conversation_id >= ? AND conversation_id < ?)) "
                 "AND conversation_id != ?",
-                (str(scope_id), lo, hi, exclude_conversation_id),
+                (str(scope_id), route_id, lo, hi, exclude_conversation_id),
             )
             row = await cur.fetchone()
             last_end = row[0] if row else None
