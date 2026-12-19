@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.33.0] - 2026-12-18
+
+- feat: token and cost auditing for every model call, with `/llm cost` and `/llm cost_export` for admins and configured cost viewers (#10).
+
 ## [0.32.0] - 2026-12-18
 
 - Moderators can turn on suspicious-poster alerts (`/antispam suspicious`). Recruiting or business posts that read like scams, come from members who never answer anyone, or look automated are flagged in the alert channel with Dismiss, Timeout and Kick buttons.
