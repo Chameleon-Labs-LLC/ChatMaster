@@ -486,3 +486,77 @@ def test_reset_and_new_session_carry_the_previous_end():
     assert s.prev_session_end_known is True
     assert s.prev_session_ended_at is not None
     assert key not in bot._route_ended_at
+
+
+async def test_thread_on_address_searches_the_channel_the_user_posted_in():
+    parent = FakeChannel([
+        make_msg(1, NOW - timedelta(seconds=20), filenames=("posted.png",), message_id=13),
+    ], channel_id=123)
+    thread = FakeChannel([], channel_id=456)
+    original = _ask("describe the image", parent)
+    proxy = SimpleNamespace(
+        _original=original, channel=thread, content=original.content,
+        attachments=[], author=original.author, guild=None, reference=None,
+    )
+    refs, _ = await get_referenced_attachments(proxy, session_started_at=NOW)
+    assert [r.filename for r in refs] == ["posted.png"]
+
+
+async def test_thread_on_address_reply_target_uses_the_original_channel():
+    target = make_msg(1, NOW - timedelta(days=1), filenames=("old.png",), message_id=81)
+    parent = FakeChannel([], channel_id=123)
+    thread = FakeChannel([], channel_id=456)
+    ref = SimpleNamespace(message_id=81, channel_id=123, resolved=target)
+    original = _ask("what is this", parent, reference=ref)
+    proxy = SimpleNamespace(
+        _original=original, channel=thread, content=original.content,
+        attachments=[], author=original.author, guild=None, reference=ref,
+    )
+    refs, _ = await get_referenced_attachments(proxy, session_started_at=NOW)
+    assert [r.filename for r in refs] == ["old.png"]
+
+
+def _end_bot(lookup):
+    bot = object.__new__(BBSBot)
+    bot.storage = SimpleNamespace(last_route_activity_before=lookup)
+    return bot
+
+
+_KEY = ConversationKey(guild_id=1, channel_id=2, thread_id=None, user_id=3)
+
+
+async def test_previous_end_lookup_runs_once_per_session():
+    lookup = AsyncMock(return_value="2026-12-01T11:00:00.000000Z")
+    bot = _end_bot(lookup)
+    s = _Session(channel_id=2)
+    first = await bot._previous_conversation_end(_KEY, s, 1, "1:2:0:3#cur")
+    second = await bot._previous_conversation_end(_KEY, s, 1, "1:2:0:3#cur")
+    assert first == second == datetime(2026, 12, 1, 11, 0, tzinfo=timezone.utc)
+    lookup.assert_awaited_once()
+
+
+async def test_previous_end_none_means_full_grace_window():
+    bot = _end_bot(AsyncMock(return_value=None))
+    s = _Session(channel_id=2)
+    assert await bot._previous_conversation_end(_KEY, s, 1, "c") is None
+
+
+@pytest.mark.parametrize("lookup", [
+    AsyncMock(side_effect=RuntimeError("db down")),
+    AsyncMock(return_value="not a time"),
+])
+async def test_previous_end_fails_closed(lookup):
+    bot = _end_bot(lookup)
+    s = _Session(channel_id=2)
+    ended = await bot._previous_conversation_end(_KEY, s, 1, "c")
+    assert ended == datetime.fromtimestamp(s.started_at, tz=timezone.utc)
+
+
+async def test_previous_end_prefers_an_end_seen_in_memory():
+    lookup = AsyncMock(return_value=None)
+    bot = _end_bot(lookup)
+    bot._mark_route_ended(_KEY)
+    s = _Session(channel_id=2)  # created on a path that did not take it
+    ended = await bot._previous_conversation_end(_KEY, s, 1, "c")
+    assert ended is not None
+    lookup.assert_not_awaited()

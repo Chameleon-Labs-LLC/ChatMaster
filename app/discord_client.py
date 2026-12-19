@@ -24440,6 +24440,10 @@ class BBSBot(commands.Bot):
         database once per session when this process did not see it end (for
         example after a restart). Ops #172."""
         if not session.prev_session_end_known:
+            # A reset or expiry this process saw, for a session created on a
+            # path that did not take it (hush lanes, restored sessions).
+            self._note_previous_conversation_end(key, session)
+        if not session.prev_session_end_known:
             session.prev_session_end_known = True
             try:
                 raw = await self.storage.last_route_activity_before(

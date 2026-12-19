@@ -304,8 +304,6 @@ async def find_recent_attachments(
     Returns:
         List of AttachmentRef objects, most recent first
     """
-    from app.image_utils import is_supported_file, get_mime_type
-
     attachments = []
     try:
         async for msg in channel.history(limit=limit):
@@ -316,21 +314,10 @@ async def find_recent_attachments(
             if not include_all_users and msg.author.id != user_id:
                 continue
 
-            for att in msg.attachments:
-                mime_type = get_mime_type(att.filename)
-                if is_supported_file(mime_type):
-                    attachments.append(AttachmentRef(
-                        url=att.url,
-                        filename=att.filename,
-                        content_type=att.content_type,
-                        size=att.size,
-                        message_id=msg.id,
-                        channel_id=channel.id,
-                        author_id=msg.author.id,
-                        timestamp=msg.created_at
-                    ))
-                    if len(attachments) >= max_attachments:
-                        return attachments
+            for ref in _attachment_refs_from(msg, channel.id):
+                attachments.append(ref)
+                if len(attachments) >= max_attachments:
+                    return attachments
     except discord.Forbidden:
         log.warning(f"No permission to read history in channel {channel.id}")
     except Exception as e:
@@ -410,6 +397,14 @@ async def find_attachments_cross_channel(
     return all_attachments[:max_attachments]
 
 
+def _source_channel(message: Any) -> Any:
+    """The channel the user actually posted in. With thread_on_address the
+    turn's message is a proxy whose .channel is the new thread; the user's
+    images and the replied-to message are in the original channel."""
+    original = getattr(message, "_original", None)
+    return getattr(original, "channel", None) or getattr(message, "channel", None)
+
+
 def _attachment_refs_from(msg: Any, channel_id: int) -> List["AttachmentRef"]:
     """Supported attachments of one message, as AttachmentRef."""
     from app.image_utils import is_supported_file, get_mime_type
@@ -441,7 +436,7 @@ async def find_reply_target_attachments(message: Any) -> List["AttachmentRef"]:
     """
     ref = getattr(message, "reference", None)
     message_id = getattr(ref, "message_id", None) if ref is not None else None
-    channel = getattr(message, "channel", None)
+    channel = _source_channel(message)
     if not message_id or channel is None:
         return []
     ref_channel_id = getattr(ref, "channel_id", None)
@@ -594,7 +589,7 @@ async def get_referenced_attachments(
     # For short continuation messages ("yes", "ok", "1"), only proceed if
     # there are actual attachments in the very recent messages.
     if continuation and not explicit_reference:
-        has_nearby = await _has_recent_attachments(message.channel, since=since)
+        has_nearby = await _has_recent_attachments(_source_channel(message), since=since)
         if not has_nearby:
             log.info(
                 f"Continuation pre-check: no attachments in last "
@@ -622,7 +617,7 @@ async def get_referenced_attachments(
         if continuation:
             log.info("Searching recent conversation for attachments (continuation mode)")
         attachments = await find_recent_attachments(
-            message.channel,
+            _source_channel(message),
             message.author.id,
             limit=search_limit,
             max_attachments=max_attachments,
