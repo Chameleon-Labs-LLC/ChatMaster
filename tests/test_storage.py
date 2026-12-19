@@ -279,6 +279,23 @@ class TestReportVisibility:
         ]
 
     @pytest.mark.asyncio
+    async def test_draft_held_by_submit_is_found_only_on_request(self, storage):
+        """#53: a message sent while Submit holds the draft still reaches it."""
+        did = await storage.create_report_draft(guild_id=1, user_id=2, project="p")
+        assert await storage.transition_draft_status(did, "active", "submitting")
+        assert await storage.get_active_draft_for_user(1, 2) is None
+        assert (await storage.get_active_draft_for_user(1, 2, include_submitting=True))["id"] == did
+        assert (await storage.get_active_draft_for_user(1, 2, "p", include_submitting=True))["id"] == did
+        assert await storage.get_active_draft_for_user(1, 3, include_submitting=True) is None
+        assert await storage.get_active_draft_for_user(9, 2, include_submitting=True) is None
+        # An active draft comes first, even when the held one is newer.
+        other = await storage.create_report_draft(guild_id=1, user_id=2, project="p")
+        async with storage.get_connection() as db:
+            await db.execute("UPDATE report_drafts SET updated_at = '9999-01-01T00:00:00Z' WHERE id = ?", (did,))
+            await db.commit()
+        assert (await storage.get_active_draft_for_user(1, 2, include_submitting=True))["id"] == other
+
+    @pytest.mark.asyncio
     async def test_draft_from_thread_flag(self, storage):
         did = await storage.create_report_draft(guild_id=1, user_id=2)
         assert (await storage.get_report_draft(did))["from_thread"] is False
