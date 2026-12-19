@@ -825,6 +825,7 @@ def test_prompt_covers_size_limits_and_the_caption_prefix_is_stable():
     assert "largest that does" in p and "80x50 (4,000 tiles) fits in one reply" in p
     # Without the room for one (a model that writes 8k or 16k tokens, or a
     # turn with no picture budget) the claim is not made.
+    assert "no more and no fewer" in p  # a live 80x50 request came back 80x51
     small = P.petscii_prompt()
     assert "fits in one reply" not in small and "largest that does, complete" in small
     # History gating (mentions_picture) reads this prefix from earlier replies.
