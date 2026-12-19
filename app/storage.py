@@ -1591,7 +1591,14 @@ class Storage:
                 await db.execute("ALTER TABLE llm_messages ADD COLUMN restricted_repos TEXT")
                 await db.commit()
         except Exception:
-            log.warning("llm_messages.restricted_repos migration failed", exc_info=True)
+            # Every message write and history read uses the column, so the
+            # bot must not start without it.
+            log.error("llm_messages.restricted_repos migration failed", exc_info=True)
+            try:
+                await db.rollback()
+            except Exception:
+                pass
+            raise
 
     async def _migrate_memories_deprecated(self, db: aiosqlite.Connection):
         """Add deprecated column to memories table and mark existing rows."""
@@ -3957,6 +3964,25 @@ class Storage:
                     marks_into.update(decode_restricted_marks(r[3]) or ())
             note_restricted_marks(r[3] for r in rows)
             return [(r[0], r[1], r[2]) for r in rows]
+
+    async def get_channel_reply_marks_since(
+        self, scope_id: int, channel_id: int, since_iso: str,
+    ) -> list[str]:
+        """The stored restricted-repository marks of this channel's bot
+        replies since ``since_iso`` (#42). Live Discord history carries no
+        provenance, so a recall that reads the bot's earlier messages from
+        Discord takes the marks of every reply stored in that time span (it
+        over-marks, the safe direction)."""
+        async with self.get_connection() as db:
+            async with db.execute(
+                """
+                SELECT restricted_repos FROM llm_messages
+                WHERE scope_id = ? AND channel_id = ? AND role = 'assistant'
+                  AND restricted_repos IS NOT NULL AND created_at >= ?
+                """,
+                (str(scope_id), str(channel_id), since_iso),
+            ) as cur:
+                return [r[0] for r in await cur.fetchall()]
 
     async def get_llm_messages_for_user(self, user_id: int, limit: int = 50) -> list[tuple[str, str, int, int, str]]:
         async with self.get_connection() as db:

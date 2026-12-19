@@ -837,7 +837,7 @@ async def can_view_restricted_marks(
     (issue 42): for every repository named, a current grant at the stored
     level or higher, for the GitHub id it named then. Fails closed: an
     unreadable mark, a removed row or a row now naming another GitHub
-    repository hides the reply. A row since verified public passes.
+    repository hides the reply. A row since made public still needs a grant.
     ``cache`` is shared within one command run."""
     from app.repo_access import UNKNOWN_MARK, level_covers
 
@@ -851,10 +851,10 @@ async def can_view_restricted_marks(
             ok = False
             try:
                 row = await storage.get_repository_by_id(repo_id)
+                # A repository since made public does not count: the reply
+                # may quote a private revision that was never published.
                 if row is not None and _recorded_github_id(row) == gh_id:
-                    if not _repo_is_restricted(row):
-                        ok = True
-                    elif viewer_id is not None:
+                    if viewer_id is not None:
                         level, _why = await _effective_grant(
                             storage, row, gh_id, viewer_id, requester)
                         ok = level_covers(level, needed)

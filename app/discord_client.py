@@ -10,7 +10,7 @@ import hashlib
 from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Dict, Tuple, List, NamedTuple, Optional, Union
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 import random
 import weakref
@@ -134,7 +134,9 @@ from app.prompt_tools import (
     repo_priority_context,
 )
 from app.tools import get_pipeline_registry, redact_marked_rows, track_restricted_reads
-from app.repo_access import decode_restricted_marks, encode_restricted_marks, viewer_requester
+from app.repo_access import (
+    decode_restricted_marks, encode_restricted_marks, note_restricted_marks, viewer_requester,
+)
 from app.intent_classifier import IntentClassifier, IntentResult
 from app.auto_thread_manager import AutoThreadManager
 from app.retrieval_service import RetrievalService, RetrievalContext
@@ -3922,6 +3924,27 @@ class BBSBot(commands.Bot):
 
         # Reverse to chronological order (oldest first)
         result.reverse()
+
+        # The bot's earlier answers read from Discord carry no marks, so the
+        # turn takes the marks of every reply stored in this channel over the
+        # span read (#42). If they cannot be read, the answers are dropped.
+        if bot_id and any(m.author.id == bot_id for m in raw_messages):
+            try:
+                oldest = min(m.created_at for m in raw_messages)
+                since = (oldest.astimezone(timezone.utc) - timedelta(minutes=5)).strftime(
+                    "%Y-%m-%dT%H:%M:%S.%fZ")
+                stored = await self.storage.get_channel_reply_marks_since(
+                    current_message.guild.id if current_message.guild else 0,
+                    current_message.channel.id, since,
+                )
+                note_restricted_marks(stored)
+                if marks_into is not None:
+                    for text in stored:
+                        marks_into.update(decode_restricted_marks(text) or ())
+            except Exception:
+                log.warning("Could not read reply marks for channel-history recall; "
+                            "leaving the bot's earlier answers out", exc_info=True)
+                result = [m for m in result if m["role"] != "assistant"]
 
         log.info(
             "Built conversation from channel history: %d messages, ~%d tokens (budget: %d)",

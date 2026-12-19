@@ -186,8 +186,11 @@ async def test_expired_grant_removed_row_and_rebound_id_hide(db):
     assert not await can_view_restricted_marks(db, {UNKNOWN_MARK}, MOD, _viewer())
 
 
-async def test_a_row_since_made_public_is_shown(db):
+async def test_a_row_since_made_public_still_needs_a_grant(db):
+    # The reply may quote a private revision that was never published.
     repo_id = await _repo(db, private=False)
+    assert not await can_view_restricted_marks(db, {(repo_id, GH_ID, "full")}, MOD, _viewer())
+    await db.set_repo_access(repo_id, str(MOD), "full", granted_by="1")
     assert await can_view_restricted_marks(db, {(repo_id, GH_ID, "full")}, MOD, _viewer())
 
 
@@ -471,3 +474,31 @@ def test_a_chat_turn_tracks_marks_before_recall_and_tools_run():
     assert src.count("track_restricted_reads(") == 1
     for later in ("build_smart_context(", "get_llm_messages_for_channel(", "Tool pipeline vs legacy path"):
         assert start < src.index(later), later
+
+
+async def test_a_failed_marks_migration_stops_startup():
+    """Every message write and history read uses the column."""
+    from contextlib import asynccontextmanager
+
+    class Cur:
+        async def fetchall(self):
+            return [(0, "id"), (1, "content")]
+
+    class FakeDb:
+        rolled_back = False
+
+        def execute(self, sql, *a):
+            if sql.startswith("ALTER"):
+                raise RuntimeError("disk full")
+
+            @asynccontextmanager
+            async def cm():
+                yield Cur()
+            return cm()
+
+        async def rollback(self):
+            FakeDb.rolled_back = True
+
+    with pytest.raises(RuntimeError):
+        await Storage._migrate_llm_messages_restricted_repos(object.__new__(Storage), FakeDb())
+    assert FakeDb.rolled_back
