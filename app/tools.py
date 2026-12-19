@@ -225,7 +225,9 @@ def _attachment_text(
                     pages.append(f"--- Page {i + 1} ---\n{text}")
                     text_so_far = "\n\n".join(pages)
                 lines_so_far = text_so_far.split("\n")
-                if len(lines_so_far) >= need_line and i + 1 < total_pages and (
+                # Stop early only once some text exists: a blank first page
+                # must not end the scan before any text was found.
+                if pages and len(lines_so_far) >= need_line and i + 1 < total_pages and (
                     (end_line is not None and len(lines_so_far) >= end_line)
                     or len("\n".join(lines_so_far[need_line - 1:])) > need_chars
                 ):

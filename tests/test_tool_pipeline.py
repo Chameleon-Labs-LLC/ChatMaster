@@ -1253,6 +1253,15 @@ class TestReadAttachmentFromModuleCache:
         assert "Page text number 10" not in result.content
 
     @pytest.mark.asyncio
+    async def test_pdf_with_blank_first_page_and_short_range_finds_text(self):
+        from app.tools import cache_attachment
+        cache_attachment(111, "b.pdf", _text_pdf(" ", "Second page text", "Third"), "application/pdf")
+        result = await self._read({"filename": "b.pdf", "start_line": 1, "end_line": 1})
+        assert result.status == "success"
+        assert "no text layer" not in result.content
+        assert "Page 2" in result.content
+
+    @pytest.mark.asyncio
     async def test_other_channels_files_are_not_visible(self):
         from app.tools import cache_attachment
         cache_attachment(222, "secret.txt", b"other channel", "text/plain")
