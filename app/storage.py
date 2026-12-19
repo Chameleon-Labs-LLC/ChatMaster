@@ -7,6 +7,7 @@ from typing import Optional, Tuple, List, Any, Dict, Union, AsyncIterator, Named
 from datetime import datetime, timedelta, timezone
 from contextlib import asynccontextmanager
 from app.time_utils import utcnow, now_iso
+from app.cost_audit import stamp as usage_stamp
 
 _last_draft_stamp = ""
 
@@ -313,6 +314,26 @@ CREATE TABLE IF NOT EXISTS bot_interactions (
 );
 CREATE INDEX IF NOT EXISTS idx_bot_interactions_user ON bot_interactions(user_id);
 CREATE INDEX IF NOT EXISTS idx_bot_interactions_scope ON bot_interactions(scope_id);
+-- One row per model call: tokens and cost, never message content (issue 10)
+CREATE TABLE IF NOT EXISTS llm_usage (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT NOT NULL,
+    scope_id TEXT NOT NULL,
+    channel_id TEXT,
+    user_id TEXT NOT NULL,
+    feature TEXT NOT NULL,
+    provider TEXT,
+    model TEXT NOT NULL,
+    prompt_tokens INTEGER NOT NULL DEFAULT 0,
+    completion_tokens INTEGER NOT NULL DEFAULT 0,
+    cached_tokens INTEGER NOT NULL DEFAULT 0,
+    reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+    total_tokens INTEGER NOT NULL DEFAULT 0,
+    cost_usd REAL,
+    price_source TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_llm_usage_scope_created ON llm_usage(scope_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_llm_usage_user ON llm_usage(user_id);
 -- Rate limiting table
 CREATE TABLE IF NOT EXISTS rate_limits (
     user_id TEXT NOT NULL,
@@ -1225,6 +1246,10 @@ class Storage:
         self._group_context_lock = asyncio.Lock()
         self._pool_size = 5
         self._active_connections = 0
+        # Bumped by close_all_connections: a connection checked out before
+        # a close is closed on return, never pooled again (CodeRabbit on PR
+        # 81: a usage write that outlived shutdown's wait).
+        self._pool_generation = 0
         self._embedding_service = None  # Set externally when semantic search enabled
         self._repo_knowledge: Optional[Any] = None  # Cached RepositoryKnowledge instance
 
@@ -1780,6 +1805,7 @@ class Storage:
         """Get a connection from the pool or create a new one."""
         overflow = False
         async with self._pool_lock:
+            generation = self._pool_generation
             # Try to reuse an existing connection from the pool
             while self._pool:
                 conn = self._pool.pop()
@@ -1823,16 +1849,25 @@ class Storage:
             else:
                 # Return connection to pool
                 async with self._pool_lock:
-                    if len(self._pool) < self._pool_size:
-                        self._pool.append(conn)
-                    else:
-                        # A failed close must not surface as a failure of the
-                        # work this connection already committed.
+                    if generation != self._pool_generation:
+                        # Checked out before close_all_connections: closed,
+                        # not pooled, and not counted (the close reset the
+                        # count). Compared under the lock the close takes.
                         try:
                             await conn.close()
                         except Exception:
-                            log.warning("Failed to close surplus DB connection", exc_info=True)
-                    self._active_connections = max(0, self._active_connections - 1)
+                            pass
+                    else:
+                        if len(self._pool) < self._pool_size:
+                            self._pool.append(conn)
+                        else:
+                            # A failed close must not surface as a failure of the
+                            # work this connection already committed.
+                            try:
+                                await conn.close()
+                            except Exception:
+                                log.warning("Failed to close surplus DB connection", exc_info=True)
+                        self._active_connections = max(0, self._active_connections - 1)
 
     async def close_all_connections(self, checkpoint: bool = True):
         """Close all pooled connections, after checkpointing WAL by default.
@@ -1865,6 +1900,7 @@ class Storage:
                     pass
             self._pool.clear()
             self._active_connections = 0
+            self._pool_generation += 1
 
     # -------------------- Rate Limiting --------------------
     async def record_rate_limit(self, user_id: int, guild_id: int) -> None:
@@ -7947,6 +7983,144 @@ class Storage:
     # DATA RETENTION & PRIVACY (Phase 2 Compliance)
     # ═══════════════════════════════════════════════════════════════════════
 
+    # ----------------------------------------------- model usage (issue 10)
+    _LLM_USAGE_GROUPS = {
+        "user": "user_id",
+        "model": "model",
+        "channel": "channel_id",
+        "feature": "feature",
+        "day": "substr(created_at, 1, 10)",
+    }
+
+    async def record_llm_usage(
+        self, *, scope_id: int, channel_id: int, user_id: int, feature: str, provider: str,
+        model: str, prompt_tokens: int, completion_tokens: int, cached_tokens: int = 0,
+        reasoning_tokens: int = 0, total_tokens: int = 0, cost_usd: float | None = None,
+        price_source: str | None = None,
+    ) -> None:
+        """Store one model call's token counts and cost. No content."""
+        async with self.get_connection() as db:
+            await db.execute(
+                """
+                INSERT INTO llm_usage(created_at, scope_id, channel_id, user_id, feature, provider, model,
+                    prompt_tokens, completion_tokens, cached_tokens, reasoning_tokens, total_tokens,
+                    cost_usd, price_source)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    usage_stamp(utcnow()), str(scope_id or 0), str(channel_id or 0), str(user_id or 0), feature,
+                    provider or None, model, int(prompt_tokens), int(completion_tokens),
+                    int(cached_tokens), int(reasoning_tokens), int(total_tokens), cost_usd, price_source,
+                ),
+            )
+            await db.commit()
+
+    @staticmethod
+    def _llm_usage_filter(
+        scope_id: int | None, start: str | None, end: str | None,
+        user_id: int | None = None, model: str | None = None,
+    ) -> tuple[str, list]:
+        """WHERE clause for usage reads. ``scope_id`` None reads every server
+        and is for a bot administrator only; every other read is one scope."""
+        clauses, params = [], []
+        if scope_id is not None:
+            clauses.append("scope_id = ?")
+            params.append(str(scope_id))
+        if start:
+            clauses.append("created_at >= ?")
+            params.append(start)
+        if end:
+            clauses.append("created_at < ?")
+            params.append(end)
+        if user_id is not None:
+            clauses.append("user_id = ?")
+            params.append(str(user_id))
+        if model:
+            clauses.append("model = ?")
+            params.append(model)
+        return (" WHERE " + " AND ".join(clauses)) if clauses else "", params
+
+    async def llm_usage_summary(
+        self, *, scope_id: int | None, group_by: str = "model", start: str | None = None,
+        end: str | None = None, user_id: int | None = None, model: str | None = None,
+        limit: int = 25,
+    ) -> list[tuple]:
+        """Usage grouped by user, model, channel, feature or day, largest
+        cost first: (key, calls, prompt, completion, total, cost, unpriced
+        calls). Cost is None when no call of the group had a price."""
+        column = self._LLM_USAGE_GROUPS.get(group_by)
+        if column is None:
+            raise ValueError(f"Unknown grouping: {group_by}")
+        where, params = self._llm_usage_filter(scope_id, start, end, user_id, model)
+        order = "k DESC" if group_by == "day" else "COALESCE(SUM(cost_usd), 0) DESC, SUM(total_tokens) DESC"
+        async with self.get_connection() as db:
+            cur = await db.execute(
+                f"""
+                SELECT {column} AS k, COUNT(*), SUM(prompt_tokens), SUM(completion_tokens),
+                       SUM(total_tokens), SUM(cost_usd),
+                       SUM(CASE WHEN cost_usd IS NULL THEN 1 ELSE 0 END)
+                FROM llm_usage{where}
+                GROUP BY k ORDER BY {order} LIMIT ?
+                """,
+                (*params, max(1, int(limit))),
+            )
+            return [tuple(r) for r in await cur.fetchall()]
+
+    async def llm_usage_totals(
+        self, *, scope_id: int | None, start: str | None = None, end: str | None = None,
+        user_id: int | None = None, model: str | None = None,
+    ) -> tuple:
+        """(calls, prompt, completion, total, cost, unpriced calls)."""
+        where, params = self._llm_usage_filter(scope_id, start, end, user_id, model)
+        async with self.get_connection() as db:
+            cur = await db.execute(
+                f"""
+                SELECT COUNT(*), COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(completion_tokens), 0),
+                       COALESCE(SUM(total_tokens), 0), SUM(cost_usd),
+                       COALESCE(SUM(CASE WHEN cost_usd IS NULL THEN 1 ELSE 0 END), 0)
+                FROM llm_usage{where}
+                """,
+                params,
+            )
+            return tuple(await cur.fetchone())
+
+    async def llm_usage_rows(
+        self, *, scope_id: int | None, start: str | None = None, end: str | None = None,
+        user_id: int | None = None, model: str | None = None, limit: int = 5000,
+    ) -> list[tuple]:
+        """One row per call, newest first, for the CSV export."""
+        where, params = self._llm_usage_filter(scope_id, start, end, user_id, model)
+        async with self.get_connection() as db:
+            cur = await db.execute(
+                f"""
+                SELECT created_at, scope_id, channel_id, user_id, feature, provider, model,
+                       prompt_tokens, completion_tokens, cached_tokens, reasoning_tokens,
+                       total_tokens, cost_usd, price_source
+                FROM llm_usage{where}
+                ORDER BY created_at DESC, id DESC LIMIT ?
+                """,
+                (*params, max(1, int(limit))),
+            )
+            return [tuple(r) for r in await cur.fetchall()]
+
+    async def purge_old_llm_usage(self, retention_days: int) -> int:
+        """Delete usage rows older than ``retention_days``."""
+        cutoff = usage_stamp(utcnow() - timedelta(days=retention_days))
+        async with self.get_connection() as db:
+            cur = await db.execute("DELETE FROM llm_usage WHERE created_at < ?", (cutoff,))
+            await db.commit()
+            return cur.rowcount
+
+    async def anonymize_llm_usage_user(self, user_id: int) -> int:
+        """Detach a user's usage rows from them (privacy delete): totals per
+        server and model stay correct, nothing points at the person."""
+        async with self.get_connection() as db:
+            cur = await db.execute(
+                "UPDATE llm_usage SET user_id = '0', channel_id = '0' WHERE user_id = ?", (str(user_id),)
+            )
+            await db.commit()
+            return cur.rowcount
+
     async def purge_old_messages(self, retention_days: int = 30) -> int:
         """Delete LLM messages older than retention_days.
 
@@ -8788,6 +8962,7 @@ class Storage:
                 ("bot_interactions", "scope_id"),
                 ("memories", "scope_id"),
                 ("user_preferences", "scope_id"),
+                ("llm_usage", "scope_id"),
             ]
 
             for table, col in guild_tables + scope_tables:

@@ -78,3 +78,18 @@ def _public_probe_confirms(request, monkeypatch):
         return None
 
     monkeypatch.setattr(tools_mod, "_confirm_still_public", _confirmed)
+
+
+@pytest.fixture(autouse=True)
+def _fresh_cost_audit_deletions(monkeypatch):
+    """Each test starts with no /privacy delete recorded in app.cost_audit,
+    whose deletion count and forgotten members are process state."""
+    import app.cost_audit as cost_audit
+
+    monkeypatch.setattr(cost_audit, "_deletions", 0)
+    monkeypatch.setattr(cost_audit, "_forgotten", {})
+    # No registry prices unless a test loads some: litellm's estimate is the
+    # default, and nothing fetches prices over the network.
+    import app.model_prices as model_prices
+
+    monkeypatch.setattr(model_prices, "_prices", {})

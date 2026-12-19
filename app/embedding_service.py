@@ -226,7 +226,14 @@ class EmbeddingService:
                     log.error(f"Embedding worker error: {e}", exc_info=True)
                     await asyncio.sleep(1)
 
-        self._worker_task = asyncio.create_task(_worker())
+        async def _unattributed_worker():
+            # Shared by every server: never bill its calls to the server
+            # whose command or message happened to start it.
+            from app import cost_audit
+            cost_audit.set_background_scope()
+            await _worker()
+
+        self._worker_task = asyncio.create_task(_unattributed_worker())
 
     async def stop_worker(self) -> None:
         """Stop the background embedding worker."""

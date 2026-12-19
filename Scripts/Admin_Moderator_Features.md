@@ -424,6 +424,29 @@
 
 ---
 
+### 7.4 Cost Auditing
+**Level:** bot admins, server administrators, and the users and roles listed
+under `llm.cost_audit` in `config.yaml`.
+
+**Commands to demonstrate:**
+```
+/llm cost
+/llm cost group_by:user days:7
+/llm cost_export detail:True days:7
+```
+- `/llm cost` shows token use and estimated cost for the server, grouped by
+  model, user, channel, feature or day
+- `/llm cost_export` sends the same as a CSV, as totals or one row per model
+  call; no message content is included
+- Costs are estimates from the providers' published list prices (from the
+  ChameleonLabs model registry, refreshed daily); a model with no known
+  price is shown as unpriced
+- A bot admin can run either command in a DM to cover all servers
+- Extra viewers are listed per server in `llm.cost_audit.viewer_user_ids`
+  (`{server id: [user ids]}`); a plain list reaches every server the user
+  shares with the bot
+- A date the bot cannot read is refused with the format to use
+
 ## SECTION 8: MULTI-LLM CONFIGURATION (2 minutes)
 
 ### 8.1 Channel Configuration

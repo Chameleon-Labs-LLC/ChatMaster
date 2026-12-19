@@ -275,6 +275,15 @@ class LLMSettings:
     # Progress message: list every tool call and result (True) or show one
     # line with a running count of lookups (False)
     show_tool_progress: bool = True
+    # Cost auditing (issue 10): one row of tokens and cost per model call.
+    # Bot admins and server administrators can always read it; these add
+    # more users and roles. Rows older than the retention are deleted.
+    cost_audit_enabled: bool = True
+    cost_audit_viewer_user_ids: list[int] = field(default_factory=list)
+    # Viewers for one server only: {server id: [user ids]}.
+    cost_audit_viewer_user_ids_by_server: dict[int, list[int]] = field(default_factory=dict)
+    cost_audit_viewer_role_ids: list[int] = field(default_factory=list)
+    cost_audit_retention_days: int = 365
 
 @dataclass
 class AntiSpamSettings:
@@ -449,6 +458,61 @@ class ThreadOnAddressSettings:
     channel_ids: list[str]
     category_ids: list[str]
     reply_in_parent_on_create: bool
+
+def _cost_audit_settings(raw: object) -> dict:
+    """``llm.cost_audit`` as LLMSettings fields. A wrong type is logged and
+    the built-in default kept, so a typo cannot stop the bot."""
+    out: dict = {}
+    if raw is None:
+        return out
+    if not isinstance(raw, dict):
+        logging.getLogger(__name__).error("llm.cost_audit must be a mapping; using defaults")
+        return out
+    if "enabled" in raw:
+        if isinstance(raw["enabled"], bool):
+            out["cost_audit_enabled"] = raw["enabled"]
+        else:
+            logging.getLogger(__name__).error("llm.cost_audit.enabled must be true or false; using true")
+    users = raw.get("viewer_user_ids")
+    if isinstance(users, dict):
+        # {server id: [user ids]}: each user reads only the servers listed for them.
+        try:
+            by_server = {}
+            for guild, ids in users.items():
+                # Only a missing list means none: 0, "" or false is a typo.
+                ids = [] if ids is None else ids
+                if (isinstance(guild, bool) or not isinstance(ids, (list, tuple))
+                        or any(isinstance(u, bool) for u in ids)):
+                    raise TypeError("viewer_user_ids")
+                by_server[int(guild)] = [int(u) for u in ids]
+            out["cost_audit_viewer_user_ids_by_server"] = by_server
+        except (TypeError, ValueError, OverflowError):
+            logging.getLogger(__name__).error(
+                "llm.cost_audit.viewer_user_ids must map server ids to lists of user ids; ignoring it")
+    for key in ("viewer_user_ids", "viewer_role_ids"):
+        # A mapping is read above for users only; for roles it is an error.
+        if raw.get(key) is None or (key == "viewer_user_ids" and isinstance(raw.get(key), dict)):
+            continue
+        try:
+            # Only a list: a string would be read one character at a time,
+            # and a true/false is not an id (council review of PR 81).
+            if not isinstance(raw[key], (list, tuple)) or any(
+                isinstance(x, bool) for x in raw[key]
+            ):
+                raise TypeError(key)
+            out[f"cost_audit_{key}"] = [int(x) for x in raw[key]]
+        except (TypeError, ValueError, OverflowError):
+            # OverflowError: YAML's .inf as an id.
+            logging.getLogger(__name__).error("llm.cost_audit.%s must be a list of ids; ignoring it", key)
+    days = raw.get("retention_days")
+    if days is not None:
+        if isinstance(days, int) and not isinstance(days, bool) and days >= 1:
+            out["cost_audit_retention_days"] = days
+        else:
+            logging.getLogger(__name__).error(
+                "llm.cost_audit.retention_days must be a whole number of days, 1 or more; using 365")
+    return out
+
 
 @dataclass
 class AppConfig:
@@ -760,6 +824,7 @@ class AppConfig:
                 channel_history_fetch_limit=int(l.get("channel_history_fetch_limit", 150)),
                 thinking_messages_enabled=_thinking_enabled(l.get("thinking_messages_enabled")),
                 thinking_delay_seconds=_thinking_delay(l.get("thinking_delay_seconds")),
+                **_cost_audit_settings(l.get("cost_audit")),
             ),
             compliance=compliance,
             chameleon_labs=chameleon_labs,
