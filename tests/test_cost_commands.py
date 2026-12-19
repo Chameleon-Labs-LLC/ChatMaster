@@ -93,6 +93,7 @@ async def env(tmp_path):
     bot.cfg.llm.cost_audit_viewer_user_ids_by_server = {GUILD: [VIEWER]}
     bot.cfg.llm.cost_audit_viewer_role_ids = [VIEWER_ROLE]
     bot.get_effective_permissions = lambda user_id, interaction=None: (user_id == BOT_ADMIN, False)
+    bot.emulation_state = {}  # the harvested bot is shared between tests
     for scope, user, model, cost in (
         (GUILD, MEMBER, "gpt-test", 0.25),
         (GUILD, SERVER_ADMIN, "gpt-test", 0.5),
@@ -463,3 +464,17 @@ async def test_help_lists_cost_commands_for_those_who_may_run_them(env, user_id,
     other = {"name": "key grant", "requires_administrator": True}
     assert BBSBot._entry_visible_for_user(
         env.bot, other, user=inter.user, guild=inter.guild, interaction=inter) is False
+
+
+
+async def test_a_read_is_refused_when_its_audit_record_cannot_be_saved(env, monkeypatch):
+    async def broken(**kwargs):
+        raise RuntimeError("disk full")
+
+    monkeypatch.setattr(env.storage, "log_bot_interaction", broken)
+    for command in (env.cost, env.export):
+        inter = _interaction(BOT_ADMIN)
+        await command.callback(inter)
+        call = inter.followup.send.await_args
+        assert "audit log" in call.args[0]
+        assert "embed" not in call.kwargs and "file" not in call.kwargs

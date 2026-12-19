@@ -515,3 +515,20 @@ async def test_a_connection_checked_out_before_close_is_not_pooled_after(tmp_pat
         pass
     assert len(store._pool) == 1  # a later checkout pools as usual
     await store.close_all_connections()
+
+
+
+def test_non_finite_viewer_ids_are_refused_not_fatal(caplog):
+    with caplog.at_level("ERROR"):
+        assert _cost_audit_settings({"viewer_user_ids": [float("inf")]}) == {}
+        assert _cost_audit_settings({"viewer_role_ids": [float("inf")]}) == {}
+        assert _cost_audit_settings({"viewer_user_ids": {"111": [float("inf")]}}) == {}
+    assert len(caplog.records) == 3
+
+
+def test_moving_a_reply_into_a_thread_keeps_the_deletion_epoch():
+    with CA.usage_scope(scope_id=1, channel_id=2, user_id=3):
+        CA.forget_user(3)
+        before = CA.current_scope()
+        CA.set_usage_channel(99)
+        assert CA.current_scope() == CA.UsageScope(1, 99, 3, "chat", before.epoch)

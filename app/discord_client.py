@@ -18786,7 +18786,11 @@ class BBSBot(commands.Bot):
                     _ephemeral_msg("Requires administrator permissions or a cost viewer role."), ephemeral=True)
             return allowed, interaction.guild.id
 
-        async def _audit_cost_read(interaction: discord.Interaction, command: str, options: dict) -> None:
+        async def _audit_cost_read(interaction: discord.Interaction, command: str, options: dict,
+                                   success: int = 1) -> bool:
+            """Write the access record. False when it could not be saved: the
+            caller then shows nothing, so no usage leaves without a record
+            (CodeRabbit on PR 81)."""
             import json
             try:
                 await self.storage.log_bot_interaction(
@@ -18795,10 +18799,15 @@ class BBSBot(commands.Bot):
                     channel_id=interaction.channel_id,
                     command=command,
                     options_json=json.dumps(options),
-                    success=1,
+                    success=success,
                 )
+                return True
             except Exception:
                 log.exception("Failed to audit-log %s", command)
+                return False
+
+        _AUDIT_FAILED = ("Could not record this read in the audit log, so nothing is shown. "
+                         "Try again in a moment.")
 
         @llm_group.command(name="cost", description="Show token use and estimated cost (admins and cost viewers)")
         @app_commands.describe(
@@ -18830,10 +18839,12 @@ class BBSBot(commands.Bot):
             )
             totals = await self.storage.llm_usage_totals(**filters)
             groups = await self.storage.llm_usage_summary(group_by=group_by, limit=15, **filters)
-            await _audit_cost_read(interaction, "llm cost", {
+            if not await _audit_cost_read(interaction, "llm cost", {
                 "group_by": group_by, "start": start_iso, "end": end_iso, "cross_scope": scope is None,
                 "user": user.id if user else None, "model": filters["model"],
-            })
+            }):
+                await interaction.followup.send(_ephemeral_msg(_AUDIT_FAILED), ephemeral=True)
+                return
             calls, prompt, completion, total, cost, unpriced = totals
             if not calls:
                 await interaction.followup.send(
@@ -18928,20 +18939,28 @@ class BBSBot(commands.Bot):
                           "cost_usd", "unpriced_calls"]
             truncated = len(rows) > row_cap
             rows = rows[:row_cap]
-            await _audit_cost_read(interaction, "llm cost_export", {
+            audit = {
                 "detail": detail, "group_by": group_by, "start": start_iso, "end": end_iso,
                 "cross_scope": scope is None, "user": user.id if user else None,
                 "model": filters["model"], "rows": len(rows),
-            })
+            }
             if not rows:
+                if not await _audit_cost_read(interaction, "llm cost_export", audit):
+                    await interaction.followup.send(_ephemeral_msg(_AUDIT_FAILED), ephemeral=True)
+                    return
                 await interaction.followup.send(
                     _ephemeral_msg(f"No model usage recorded for {label}."), ephemeral=True)
                 return
             data = cost_audit.to_csv(header, rows)
             if len(data) > 8 * 1024 * 1024:
+                # Nothing is disclosed: recorded as a refused export.
+                await _audit_cost_read(interaction, "llm cost_export", {**audit, "refused": "too_large"}, success=0)
                 await interaction.followup.send(
                     _ephemeral_msg("That export is too large to attach. Use a shorter period or totals."),
                     ephemeral=True)
+                return
+            if not await _audit_cost_read(interaction, "llm cost_export", audit):
+                await interaction.followup.send(_ephemeral_msg(_AUDIT_FAILED), ephemeral=True)
                 return
             note = f"Model usage for {label}, {len(rows):,} rows. Costs are estimates."
             if truncated:
@@ -18957,6 +18976,8 @@ class BBSBot(commands.Bot):
                 )
             except Exception:
                 log.exception("Could not send the cost export")
+                await _audit_cost_read(interaction, "llm cost_export", {**audit, "refused": "send_failed"},
+                                       success=0)
                 try:
                     await interaction.followup.send(_ephemeral_msg("Could not export the CSV."), ephemeral=True)
                 except Exception:
@@ -25074,6 +25095,7 @@ class BBSBot(commands.Bot):
             if mentioned_personalities:  # Check again after channel validation
                 target_channel = await self._resolve_target_channel_for_addressed_message(message, mentioned=mentioned)
                 message = self._with_target_channel(message, target_channel)
+                cost_audit.set_usage_channel(getattr(message.channel, "id", None))
                 if self._cannot_reply_to(message):
                     return
                 log.info(f"Multi-LLM triggered in channel {message.channel.id}: {mentioned_personalities}")
@@ -25122,6 +25144,8 @@ class BBSBot(commands.Bot):
         scope_id = message.guild.id if message.guild else 0
         target_channel = await self._resolve_target_channel_for_addressed_message(message, mentioned=mentioned)
         message = self._with_target_channel(message, target_channel)
+        # The reply may have moved into a thread: bill its calls there.
+        cost_audit.set_usage_channel(getattr(message.channel, "id", None))
 
         # ════════════════════════════════════════════════════════════════
         # CONVERSATION ROUTING: Identify isolated track

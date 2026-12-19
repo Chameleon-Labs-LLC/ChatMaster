@@ -486,7 +486,7 @@ def _cost_audit_settings(raw: object) -> dict:
                     raise TypeError("viewer_user_ids")
                 by_server[int(guild)] = [int(u) for u in ids]
             out["cost_audit_viewer_user_ids_by_server"] = by_server
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             logging.getLogger(__name__).error(
                 "llm.cost_audit.viewer_user_ids must map server ids to lists of user ids; ignoring it")
     for key in ("viewer_user_ids", "viewer_role_ids"):
@@ -501,7 +501,8 @@ def _cost_audit_settings(raw: object) -> dict:
             ):
                 raise TypeError(key)
             out[f"cost_audit_{key}"] = [int(x) for x in raw[key]]
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
+            # OverflowError: YAML's .inf as an id.
             logging.getLogger(__name__).error("llm.cost_audit.%s must be a list of ids; ignoring it", key)
     days = raw.get("retention_days")
     if days is not None:

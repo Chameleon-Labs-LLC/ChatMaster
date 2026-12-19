@@ -69,6 +69,12 @@ def set_usage_feature(feature: str) -> contextvars.Token:
     return _scope.set(replace(_scope.get(), feature=feature))
 
 
+def set_usage_channel(channel_id: int | None) -> contextvars.Token:
+    """Change only the channel of the current scope, as when a reply moves
+    into a thread. The deletion epoch is kept (CodeRabbit on PR 81)."""
+    return _scope.set(replace(_scope.get(), channel_id=int(channel_id or 0)))
+
+
 def set_background_scope() -> contextvars.Token:
     """Mark the current task's calls as unattributed. For a long-lived
     worker that a command or chat turn may start: without this it would
