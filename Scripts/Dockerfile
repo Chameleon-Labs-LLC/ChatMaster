@@ -15,13 +15,31 @@
 
 FROM python:3.14-slim@sha256:ad4308641c214dd1e98c87ff6cc8e1454c4510d75a2ca9ad6669ae86e5dd558a
 
-# Security: this base (Debian 13.8, built 2026-12-19) already ships every fixed
-# package that earlier versions of this file upgraded by hand from
-# trixie-security (zlib1g, libc6/libc-bin, passwd/login.defs), and also
-# openssl/libssl3t64 3.5.10-1~deb13u1 and libzstd1 1.5.7+dfsg-1+deb13u1.
-# When a later CVE lands in a base package before a new digest ships the fix,
-# add a fail-closed "apt-get install --only-upgrade" layer here; git history of
-# this file (v0.27.3) has the pattern.
+# Security: this base (Debian 13.8, built 2026-12-19) ships the packages that
+# earlier versions of this file upgraded by hand from trixie-security
+# (zlib1g, libc6/libc-bin and passwd/login.defs), plus fixed openssl and libzstd.
+# Checked on amd64, arm64, arm/v7, 386 and s390x. The arm/v5, ppc64le and
+# riscv64 images under the same digest still have the old shadow package
+# (CVE-2026-150246), so this check stops a build there, and after any later
+# change to a base that lacks a fix. It needs no network.
+# If a CVE fix reaches trixie-security before a new base ships it, add an
+# "apt-get install --only-upgrade" step before the check (v0.27.3 has one).
+RUN set -e; \
+    for want in \
+        'libssl3t64 3.5.10-1~deb13u1' \
+        'openssl 3.5.10-1~deb13u1' \
+        'libzstd1 1.5.7+dfsg-1+deb13u1' \
+        'zlib1g 1:1.3.dfsg+really1.3.1-1+deb13u1' \
+        'libc6 2.41-12+deb13u6' \
+        'libc-bin 2.41-12+deb13u6' \
+        'passwd 1:4.17.5-0+deb13u1' \
+        'login.defs 1:4.17.5-0+deb13u1'; \
+    do \
+        set -- $want; \
+        have="$(dpkg-query -W -f='${Version}' "$1")"; \
+        dpkg --compare-versions "$have" ge "$2" \
+            || { echo "$1 $have is older than the fixed version $2" >&2; exit 1; }; \
+    done
 
 WORKDIR /app
 
