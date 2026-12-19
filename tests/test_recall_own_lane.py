@@ -175,12 +175,18 @@ async def test_fallback_drops_the_bots_answers_when_marks_cannot_be_read():
 async def test_fallback_drops_answers_older_than_any_stored_reply():
     """Retention may have removed an old answer's row, so its marks are
     unknown: only answers from when replies are still stored are kept."""
-    # HISTORY's bot answers are at 12:00:06, :04 and :02; rows exist from
-    # 12:05:05, so only the :06 answer is within the 5-minute tolerance.
-    lookup = AsyncMock(return_value=([], "2026-12-01T12:05:05.000000Z"))
+    # HISTORY's bot answers are sent at 12:00:06, :04 and :02. The oldest
+    # stored reply is from 12:00:05, so the :04 and :02 answers may have lost
+    # their rows (a row is stored after its answer is sent): left out.
+    lookup = AsyncMock(return_value=([], "2026-12-01T12:00:05.000000Z"))
     out = await _fallback(HISTORY, None, marks_lookup=lookup)
     assert "your shipping address is noted" in out
     assert "status update" not in out and "the export bug is fixed" not in out
+    # A row deleted within seconds of the oldest one left: no tolerance, so
+    # an answer sent a moment before the oldest stored reply is left out.
+    lookup = AsyncMock(return_value=([], "2026-12-01T12:00:06.000001Z"))
+    out = await _fallback(HISTORY, None, marks_lookup=lookup)
+    assert "your shipping address is noted" not in out
     no_rows = AsyncMock(return_value=([], None))
     out = await _fallback(HISTORY, None, marks_lookup=no_rows)
     assert not any(c in out for c in ("your shipping address is noted", "status update"))

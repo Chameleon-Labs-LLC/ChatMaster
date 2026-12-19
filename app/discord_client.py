@@ -3930,9 +3930,10 @@ class BBSBot(commands.Bot):
 
         # The bot's earlier answers read from Discord carry no marks, so the
         # turn takes the marks of every reply stored in this channel over the
-        # span read (#42). An answer older than the oldest reply still stored
-        # (retention may have removed its row), or any answer when the marks
-        # cannot be read, has unknown provenance and is left out.
+        # span read (#42). Retention deletes the oldest rows, and a reply's
+        # row is stored after it is sent, so an answer sent before the oldest
+        # reply still stored may have lost its row: it is left out, with no
+        # tolerance. So is every answer when the marks cannot be read.
         if bot_id and any(m.author.id == bot_id for m in raw_messages):
             def _stamp(dt) -> str:
                 return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
@@ -3956,7 +3957,7 @@ class BBSBot(commands.Bot):
             unknown = {
                 id(entry) for entry, msg in kept
                 if msg.author.id == bot_id
-                and (keep_from is None or _stamp(msg.created_at + timedelta(minutes=5)) < keep_from)
+                and (keep_from is None or _stamp(msg.created_at) < keep_from)
             }
             if unknown:
                 log.info("Channel-history recall: left out %d bot answers with no stored "
