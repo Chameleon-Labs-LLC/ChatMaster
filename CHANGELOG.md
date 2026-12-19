@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.31.3] - 2026-12-18
+
+- A message sent while a report is being submitted is added to the report if the submit is called off, instead of being treated as ordinary chat.
+
 ## [0.31.2] - 2026-12-18
 
 - fix: when GitHub created the issue for a report but saving its link failed, ChatMaster no longer says the report failed.
