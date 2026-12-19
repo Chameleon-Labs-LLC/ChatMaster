@@ -13,30 +13,33 @@
 # (or read "docker-content-digest" from the registry manifest), then rerun
 #   snyk container test python:3.14-slim@sha256:<digest> --file=Scripts/Dockerfile
 
-FROM python:3.14-slim@sha256:9aaa474097d094040649f2162a627c0049b408f52138d980916788d80f04802f
+FROM python:3.14-slim@sha256:ad4308641c214dd1e98c87ff6cc8e1454c4510d75a2ca9ad6669ae86e5dd558a
 
-# Security: the base image still ships zlib1g 1:1.3.dfsg+really1.3.1-1+b1
-# (CVE-2026-76844, CVE-2026-85091, both High). The fix, +deb13u1, is in
-# trixie-security, which the official image already lists in its apt sources.
-# It also ships libc6 2.41-12+deb13u4, affected by CVE-2026-136270
-# (OUTPUT_CHARSET is passed unsanitized to setuid programs) and CVE-2026-126765
-# (glob double free); +deb13u6 in trixie-security fixes both.
-# shadow (passwd, login.defs) 1:4.17.4-2 is affected by CVE-2026-150246 (High:
-# usermod and friends take an argument starting with "--prefix=" as the
-# account-database prefix, a local root escalation with a symlink race);
-# 1:4.17.5-0+deb13u1 in trixie-security (DSA-6714-1) fixes it.
-# Upgrade only those packages; drop this layer once a base digest ships them.
-# Fail closed: --error-on=any stops a partial index refresh from passing, and
-# the version checks stop the build if a fixed package did not install.
-RUN apt-get update --error-on=any \
-    && apt-get install -y --no-install-recommends --only-upgrade zlib1g libc6 libc-bin passwd login.defs \
-    && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' zlib1g)" ge '1:1.3.dfsg+really1.3.1-1+deb13u1' \
-    && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' libc6)" ge '2.41-12+deb13u6' \
-    && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' libc-bin)" ge '2.41-12+deb13u6' \
-    && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' passwd)" ge '1:4.17.5-0+deb13u1' \
-    && { ! dpkg-query -W login.defs >/dev/null 2>&1 \
-         || dpkg --compare-versions "$(dpkg-query -W -f='${Version}' login.defs)" ge '1:4.17.5-0+deb13u1'; } \
-    && rm -rf /var/lib/apt/lists/*
+# Security: this base (Debian 13.8, built 2026-12-19) ships the packages that
+# earlier versions of this file upgraded by hand from trixie-security
+# (zlib1g, libc6/libc-bin and passwd/login.defs), plus fixed openssl and libzstd.
+# Checked on amd64, arm64, arm/v7, 386 and s390x. The arm/v5, ppc64le and
+# riscv64 images under the same digest still have the old shadow package
+# (CVE-2026-150246), so this check stops a build there, and after any later
+# change to a base that lacks a fix. It needs no network.
+# If a CVE fix reaches trixie-security before a new base ships it, add an
+# "apt-get install --only-upgrade" step before the check (v0.27.3 has one).
+RUN set -e; \
+    for want in \
+        'libssl3t64 3.5.10-1~deb13u1' \
+        'openssl 3.5.10-1~deb13u1' \
+        'libzstd1 1.5.7+dfsg-1+deb13u1' \
+        'zlib1g 1:1.3.dfsg+really1.3.1-1+deb13u1' \
+        'libc6 2.41-12+deb13u6' \
+        'libc-bin 2.41-12+deb13u6' \
+        'passwd 1:4.17.5-0+deb13u1' \
+        'login.defs 1:4.17.5-0+deb13u1'; \
+    do \
+        set -- $want; \
+        have="$(dpkg-query -W -f='${Version}' "$1")"; \
+        dpkg --compare-versions "$have" ge "$2" \
+            || { echo "$1 $have is older than the fixed version $2" >&2; exit 1; }; \
+    done
 
 WORKDIR /app
 
