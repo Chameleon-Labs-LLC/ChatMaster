@@ -18591,6 +18591,7 @@ class BBSBot(commands.Bot):
             rows, hidden = await redact_marked_rows(
                 self.storage, rows, interaction.user.id,
                 viewer_requester(interaction.user, interaction.guild), is_admin,
+                authors=[user.id] * len(rows),
             )
             import json
             try:
@@ -18734,6 +18735,7 @@ class BBSBot(commands.Bot):
             rows, hidden = await redact_marked_rows(
                 self.storage, rows, interaction.user.id,
                 viewer_requester(interaction.user, interaction.guild), is_admin,
+                authors=[user.id] * len(rows),
             )
             import json
             try:
@@ -19691,6 +19693,7 @@ class BBSBot(commands.Bot):
                     interaction.user.id,
                     viewer_requester(interaction.user, interaction.guild),
                     is_admin,
+                    authors=[u for _c, _r, u, _t, _m in messages],
                 )
                 messages = [
                     (c, r, u, row[4]) for (c, r, u, _t, _m), row in zip(messages, redacted)
@@ -19829,7 +19832,9 @@ class BBSBot(commands.Bot):
             description="Export chat history from this channel.",
             long=(
                 "Downloads all chat messages from the current channel as a file. "
-                "Includes messages from ALL users who participated in conversations.\n\n"
+                "Includes messages from ALL users who participated in conversations. "
+                "A message built from a private repository you cannot read is hidden; "
+                "your own messages are always shown.\n\n"
                 "**Formats:**\n"
                 "• **HTML** (default): Styled webpage with timestamps and user colors\n"
                 "• **Markdown**: Plain text markdown format\n"
@@ -25300,8 +25305,10 @@ class BBSBot(commands.Bot):
                 timestamp=time.monotonic(),
                 buffer_size=getattr(self.cfg.llm, 'group_context_buffer_size', 30),
                 # After a restricted read the member may quote the private
-                # answer back; keep it out of others' context (#42).
-                restricted=bool(s is not None and s.restricted_repos),
+                # answer back; keep it out of others' context (#42). The live
+                # mark set also covers reads later in this turn, or in a turn
+                # still running.
+                marks=s.restricted_repos if s is not None else None,
             )
             group_ctx_entry = ctx.messages[-1]
             ctx.last_active = time.monotonic()
@@ -27438,7 +27445,7 @@ class BBSBot(commands.Bot):
                             reply_to_username=getattr(message.author, 'display_name', None) or message.author.name,
                             # A reply from a session that read a private
                             # repository never reaches others' context (#42).
-                            restricted=bool(s.restricted_repos),
+                            marks=s.restricted_repos,
                         )
                         ctx.last_active = time.monotonic()
     

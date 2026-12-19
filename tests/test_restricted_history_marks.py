@@ -592,3 +592,31 @@ async def test_a_concurrent_column_add_is_not_a_failed_migration():
 
     await Storage._migrate_llm_messages_restricted_repos(object.__new__(Storage), FakeDb())
     assert calls["pragma"] == 2
+
+
+def test_group_context_follows_the_live_session_marks():
+    """A message buffered before its conversation reads a private repository
+    (a turn still running, or a fresh session) turns restricted once it does
+    (council re-check, PR 85). The author still sees their own lines."""
+    from app.group_context import append_entry, others_entries
+
+    session_marks: set = set()
+    buf = append_entry([], user_id=MEMBER, username="a", content="quote: secret",
+                       timestamp=1.0, buffer_size=30, marks=session_marks)
+    assert [m["content"] for m in others_entries(buf, MOD)] == ["quote: secret"]
+    session_marks.add((5, GH_ID, "full"))
+    assert others_entries(buf, MOD) == []
+    assert [m["content"] for m in others_entries(buf, MEMBER)] == ["quote: secret"]
+
+
+async def test_a_viewer_always_sees_the_messages_they_typed(db):
+    """A marked user row is the viewer's own text (council re-check, PR 85)."""
+    repo_id = await _repo(db)
+    marks = encode_restricted_marks({(repo_id, GH_ID, "full")})
+    rows = [("t1", "user", GUILD, 55, "my own words", marks),
+            ("t2", "assistant", GUILD, 55, "private answer", marks),
+            ("t3", "user", GUILD, 55, "someone else's words", marks)]
+    out, hidden = await redact_marked_rows(db, rows, MOD, _viewer(MOD), False,
+                                           authors=[MOD, MOD, MEMBER])
+    assert [r[4] for r in out] == ["my own words", HIDDEN_RESTRICTED_TEXT, HIDDEN_RESTRICTED_TEXT]
+    assert hidden == 2

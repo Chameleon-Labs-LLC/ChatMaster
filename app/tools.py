@@ -875,21 +875,27 @@ HIDDEN_RESTRICTED_TEXT = "[Hidden: built from a private repository you cannot re
 
 async def redact_marked_rows(
     storage: Any, rows: List[tuple], viewer_id: Any, requester: Optional[Any],
-    viewer_is_admin: bool,
+    viewer_is_admin: bool, authors: Optional[List[Any]] = None,
 ) -> Tuple[List[tuple], int]:
     """Rows from Storage.get_llm_messages_for_user_range(with_marks=True)
     as (created_at, role, scope_id, channel_id, content) tuples, with the
     content of each marked row the viewer may not read replaced by
-    HIDDEN_RESTRICTED_TEXT (#42). A bot admin sees everything. Returns the
-    rows and how many were hidden."""
+    HIDDEN_RESTRICTED_TEXT (#42). A bot admin sees everything. ``authors``,
+    aligned with ``rows``, names each row's user: a viewer always sees the
+    messages they typed themselves (role 'user'). Returns the rows and how
+    many were hidden."""
     from app.repo_access import decode_restricted_marks
 
     out: List[tuple] = []
     hidden = 0
     cache: Dict[Tuple[int, int, str], bool] = {}
-    for created_at, role, scope_id, channel_id, content, marks_text in rows:
+    for i, (created_at, role, scope_id, channel_id, content, marks_text) in enumerate(rows):
         marks = decode_restricted_marks(marks_text)
-        if marks and not viewer_is_admin and not await can_view_restricted_marks(
+        own = (
+            role == "user" and authors is not None and viewer_id is not None
+            and str(authors[i]) == str(viewer_id)
+        )
+        if marks and not own and not viewer_is_admin and not await can_view_restricted_marks(
             storage, marks, viewer_id, requester, cache
         ):
             content = HIDDEN_RESTRICTED_TEXT

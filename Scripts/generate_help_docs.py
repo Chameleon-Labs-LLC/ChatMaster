@@ -258,7 +258,7 @@ def build_help_entries() -> tuple[dict, set]:
     _add_help(
         name="chat_export",
         description="Export chat history from this channel.",
-        long="Downloads all chat messages from the current channel as a file.\n\n**Formats:**\n- **HTML** (default): Styled webpage with timestamps and user colors\n- **Markdown**: Plain text markdown format\n- **JSON**: Machine-readable data format",
+        long="Downloads all chat messages from the current channel as a file. A message built from a private repository you cannot read is hidden; your own messages are always shown.\n\n**Formats:**\n- **HTML** (default): Styled webpage with timestamps and user colors\n- **Markdown**: Plain text markdown format\n- **JSON**: Machine-readable data format",
         usages=["/chat_export", "/chat_export limit:1000", "/chat_export format:html"],
         category="AI",
         ephemeral=True,
