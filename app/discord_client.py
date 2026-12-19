@@ -1337,9 +1337,11 @@ class SpamBanProposalView(discord.ui.View):
                 failed.append(uid)
                 log.exception("anti-spam: untimeout failed for %s", uid)
         await self.client.storage.resolve_spam_incident(self.incident_id, "dismissed", interaction.user.id)
+        # The detector entry for this fingerprint is this incident's even
+        # when a newer timeout was kept: while it is set, the same account
+        # and content cannot raise a newer incident. Left set, the account's
+        # repost of it would never be detected again.
         for uid in ([] if stale else inc["account_ids"]):
-            if uid in kept:
-                continue  # a newer incident may still own the detector's entry
             try:
                 self.client._spam_detector.clear(inc["guild_id"], uid, inc["fingerprint"])
             except Exception:
@@ -2489,13 +2491,19 @@ class BBSBot(commands.Bot):
             locks = self._spam_backfill_locks = {}
         return locks.setdefault(guild_id, asyncio.Lock())
 
-    async def _posted_review_messages(self, channel, incident_ids) -> dict[int, int]:
+    async def _posted_review_messages(self, channel, incidents) -> dict[int, int]:
         """Review messages the bot already posted in `channel` for these
         incidents, as {incident id: message id}. Finds a post Discord accepted
         whose id was never saved (a crash or DB error between the send and
         the save), so it is recorded instead of posted twice. Reads the last
         200 messages; an unreadable history finds none."""
-        wanted = set(incident_ids)
+        # Incident ids can repeat after a database restore or reset, so a
+        # message older than its incident is someone else's.
+        since = {}
+        for inc in incidents:
+            raw = inc.get("created_at")
+            since[inc["id"]] = parse_stored_timestamp(raw) if raw else None
+        wanted = set(since)
         bot_user = getattr(self, "user", None)
         history = getattr(channel, "history", None)
         if not wanted or bot_user is None or history is None:
@@ -2504,6 +2512,10 @@ class BBSBot(commands.Bot):
         try:
             async for message in history(limit=200):
                 iid = review_message_incident_id(message, bot_user.id)
+                created = getattr(message, "created_at", None)
+                if (iid in wanted and since.get(iid) is not None and created is not None
+                        and created < since[iid]):
+                    continue
                 if iid in wanted and iid not in found:
                     found[iid] = message.id
                     if len(found) == len(wanted):
@@ -2524,9 +2536,13 @@ class BBSBot(commands.Bot):
         lock = self._spam_backfill_lock(guild.id)
         posted = 0
         stopped = None
+        # The history read only suggests candidates, so it runs before the
+        # lock: a live alert in this guild does not wait behind it. Each one
+        # is saved under the lock, for an incident still unreported then.
+        candidates = await self.storage.get_unreported_spam_incidents(guild.id, limit=limit)
+        already = await self._posted_review_messages(channel, candidates)
         async with lock:
             incidents = await self.storage.get_unreported_spam_incidents(guild.id, limit=limit)
-            already = await self._posted_review_messages(channel, [inc["id"] for inc in incidents])
             for inc in incidents:
                 # A newer /antispam channel waits on this lock and posts the
                 # rest to its own channel.
@@ -2542,6 +2558,14 @@ class BBSBot(commands.Bot):
                                       "incident %s", inc["id"])
                         stopped = "record_failed"
                         break
+                    # After a restart nothing listens to that message's
+                    # buttons yet: the startup registration skipped it.
+                    try:
+                        self.add_view(SpamBanProposalView(self, inc["id"]),
+                                      message_id=already[inc["id"]])
+                    except Exception:
+                        log.exception("anti-spam: could not re-attach the buttons of incident %s",
+                                      inc["id"])
                     log.info("anti-spam: incident %s already had review message %s; recorded it",
                              inc["id"], already[inc["id"]])
                     posted += 1

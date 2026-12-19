@@ -298,6 +298,9 @@ def build_backfill_payload(incident: dict, sanitize, timeout_expires_at=None) ->
 # Discord stores a timeout end to the millisecond; the bot sets it from the
 # same datetime it saves on the incident. Anything further apart was set by
 # someone or something else.
+# A newer incident cannot land inside the window either: it needs a fresh
+# burst, and a timed-out member cannot post, so its timeout is set at least
+# one burst window later and ends that much later.
 TIMEOUT_OWNERSHIP_TOLERANCE_SECONDS = 60
 
 _REVIEW_BAN_ID = re.compile(r"^antispam:ban:(\d+)$")

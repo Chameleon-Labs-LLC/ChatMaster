@@ -54,7 +54,9 @@ def _bot(storage, alert_channel_ids=None, user_id=None):
                           user=SimpleNamespace(id=user_id) if user_id else None)
     bot._spam_backfill_lock = lambda guild_id: BBSBot._spam_backfill_lock(bot, guild_id)
     bot._posted_review_messages = (
-        lambda channel, ids: BBSBot._posted_review_messages(bot, channel, ids))
+        lambda channel, incs: BBSBot._posted_review_messages(bot, channel, incs))
+    from unittest.mock import MagicMock
+    bot.add_view = MagicMock()
     reads = list(alert_channel_ids or [])
 
     async def resolve(guild_id):
@@ -262,6 +264,27 @@ async def test_unrecorded_earlier_post_is_recorded_not_posted_again(db):
 
     assert (await db.get_spam_incident(iid))["alert_message_id"] == 8001
     assert [s["view"].incident_id for s in channel.sent] == [other]
+    # Its buttons are live again (after a restart nothing listened to them).
+    view = bot.add_view.call_args.args[0]
+    assert isinstance(view, SpamBanProposalView) and view.incident_id == iid
+    assert bot.add_view.call_args.kwargs == {"message_id": 8001}
+
+
+async def test_review_message_older_than_its_incident_is_not_taken(db):
+    """After a database reset an incident id can repeat; an old review
+    message with that id belongs to an earlier incident."""
+    from datetime import datetime, timezone
+
+    iid = await _incident(db)
+    old = _review_message(8001, author_id=99, incident_id=iid)
+    old.created_at = datetime(2001, 1, 1, tzinfo=timezone.utc)
+    channel = _HistoryChannel([old])
+    bot = _bot(db, user_id=99)
+
+    assert await _post(db, channel, bot=bot) == (1, 0, None)
+
+    assert (await db.get_spam_incident(iid))["alert_message_id"] == 9001  # posted afresh
+    bot.add_view.assert_not_called()
 
 
 async def test_unreadable_history_still_posts(db):
@@ -357,7 +380,9 @@ async def test_dismiss_leaves_a_newer_timeout_in_place():
     member.timed_out_until = datetime(2999, 1, 8, tzinfo=timezone.utc)
     await view.dismiss_btn.callback(interaction)
     member.timeout.assert_not_awaited()
-    client._spam_detector.clear.assert_not_called()
+    # The detector entry is still this incident's: cleared, or the account's
+    # repost would never be detected again.
+    client._spam_detector.clear.assert_called_once_with(1, 5, "f")
     client.storage.resolve_spam_incident.assert_awaited_once_with(1, "dismissed", 9)
     content = interaction.response.edit_message.await_args.kwargs["content"]
     assert "Left in place" in content and "<@5>" in content
