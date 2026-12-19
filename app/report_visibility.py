@@ -235,11 +235,12 @@ class RestrictedNames:
             name = str(name or "").strip().rstrip("/")
             if not name or ("/" not in name and len(name) < RESTRICTED_NAME_MIN_LEN):
                 continue
-            # A bare name must not be the tail of a path or host
-            # (``other/name``, ``x.name``). A form with a ``/`` may follow any
-            # host or prefix (``git@github.com:``, ``raw.githubusercontent.com/``,
-            # ``http://``, ``www.``) and may end in ``.git``.
-            before = r"(?<![\w-])" if "/" in name else r"(?<![\w/.-])"
+            # A bare name may follow ``/`` (file paths and tracebacks, and
+            # ``other/name``, which fails safe) but not ``.`` (``x.name``, a
+            # host). A form with a ``/`` may follow any host or prefix
+            # (``git@github.com:``, ``raw.githubusercontent.com/``,
+            # ``http://``, ``www.``). Every form may end in ``.git``.
+            before = r"(?<![\w-])" if "/" in name else r"(?<![\w.-])"
             if name.lower().endswith(".git"):
                 name = name[:-4]
             pattern = rf"{before}{re.escape(name)}(?:\.git)?(?![\w-]|\.\w)"

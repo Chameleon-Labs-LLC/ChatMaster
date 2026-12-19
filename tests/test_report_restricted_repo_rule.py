@@ -33,6 +33,9 @@ NAMES = restricted_repo_names(ROWS, aliases=["IB"])
     "https://raw.githubusercontent.com/acme/internal-billing/main/x.py",
     "https://api.github.com/repos/acme/internal-billing",
     "cd internal-billing.git",
+    'File "/home/dev/internal-billing/app/main.py", line 12, in run',
+    "~/code/internal-billing",
+    "cd /srv/internal-billing",
 ])
 def test_names_urls_and_aliases_are_found(text):
     assert NAMES.found_in(text)
