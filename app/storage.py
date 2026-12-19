@@ -3788,6 +3788,37 @@ class Storage:
             )
             await db.commit()
 
+    async def last_route_activity_before(
+        self, scope_id: int, route_id: str, exclude_conversation_id: str
+    ) -> str | None:
+        """When the latest earlier conversation on a route last saw activity
+        (ops #172): the newest of its stored messages and its recorded end.
+
+        Conversation ids are ``route_id#instance``; a range on that prefix
+        uses idx_llm_sessions_conv / idx_llm_messages_conv. Scoped to one
+        server (scope_id). Returns an ISO-8601 string, or None.
+        """
+        lo, hi = f"{route_id}#", f"{route_id}$"  # '$' sorts right after '#'
+        async with self.get_connection() as db:
+            cur = await db.execute(
+                "SELECT MAX(created_at) FROM llm_messages "
+                "WHERE scope_id = ? AND conversation_id >= ? AND conversation_id < ? "
+                "AND conversation_id != ?",
+                (str(scope_id), lo, hi, exclude_conversation_id),
+            )
+            row = await cur.fetchone()
+            last_msg = row[0] if row else None
+            cur = await db.execute(
+                "SELECT MAX(ended_at) FROM llm_sessions "
+                "WHERE scope_id = ? AND conversation_id >= ? AND conversation_id < ? "
+                "AND conversation_id != ?",
+                (str(scope_id), lo, hi, exclude_conversation_id),
+            )
+            row = await cur.fetchone()
+            last_end = row[0] if row else None
+        found = [v for v in (last_msg, last_end) if v]
+        return max(found) if found else None
+
     async def incr_llm_user_chat(self, session_id: int):
         async with self.get_connection() as db:
             await db.execute(

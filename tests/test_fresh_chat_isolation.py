@@ -302,3 +302,187 @@ async def test_get_conversation_started_at_uses_persisted_session():
     storage = SimpleNamespace(get_connection=get_connection)
     started = await get_conversation_started_at(storage, "1:2:0:3#abc")
     assert started == datetime(2026, 7, 11, 10, 0, tzinfo=timezone.utc)
+
+
+# ---------------------------------------------------------------------------
+# Ops #172: an image posted just before the mention, and reply targets
+# ---------------------------------------------------------------------------
+
+def _ask(content, channel, author_id=1, reference=None):
+    return SimpleNamespace(
+        content=content,
+        attachments=[],
+        author=SimpleNamespace(id=author_id),
+        channel=channel,
+        guild=None,
+        reference=reference,
+    )
+
+
+async def test_image_posted_just_before_the_mention_is_recalled():
+    started = NOW
+    channel = FakeChannel([
+        make_msg(1, NOW - timedelta(seconds=30), filenames=("just-posted.png",), message_id=10),
+    ])
+    refs, _ = await get_referenced_attachments(
+        _ask("describe the image", channel), session_started_at=started
+    )
+    assert [r.filename for r in refs] == ["just-posted.png"]
+
+
+async def test_grace_window_stops_at_previous_conversation_end():
+    started = NOW
+    prev_end = NOW - timedelta(seconds=60)
+    channel = FakeChannel([
+        make_msg(1, NOW - timedelta(seconds=30), filenames=("after-end.png",), message_id=11),
+        make_msg(1, NOW - timedelta(seconds=90), filenames=("old-chat.png",), message_id=10),
+    ])
+    refs, _ = await get_referenced_attachments(
+        _ask("describe the image", channel),
+        session_started_at=started,
+        previous_conversation_ended_at=prev_end,
+    )
+    assert [r.filename for r in refs] == ["after-end.png"]
+
+
+async def test_grace_window_excludes_other_members_images():
+    channel = FakeChannel([
+        make_msg(2, NOW - timedelta(seconds=20), filenames=("theirs.png",), message_id=11),
+    ])
+    refs, _ = await get_referenced_attachments(
+        _ask("describe the image", channel), session_started_at=NOW
+    )
+    assert refs == []
+
+
+def test_recall_cutoff_never_later_than_session_start():
+    from app.attachment_memory import recall_cutoff
+
+    cutoff = recall_cutoff(NOW, NOW + timedelta(minutes=5))
+    assert cutoff == NOW
+    assert recall_cutoff(None) is None
+    assert recall_cutoff(NOW) == NOW - timedelta(seconds=600)
+
+
+async def test_reply_to_own_image_recalls_it_however_old():
+    old = make_msg(1, NOW - timedelta(days=3), filenames=("old.png",), message_id=77)
+    channel = FakeChannel([])
+    channel.fetch_message = AsyncMock(return_value=old)
+    ref = SimpleNamespace(message_id=77, channel_id=channel.id, resolved=None)
+    refs, cross = await get_referenced_attachments(
+        _ask("what's this?", channel, reference=ref), session_started_at=NOW
+    )
+    assert [r.filename for r in refs] == ["old.png"]
+    assert cross is False
+    channel.fetch_message.assert_awaited_once_with(77)
+
+
+async def test_reply_uses_resolved_message_without_a_fetch():
+    target = make_msg(1, NOW - timedelta(hours=2), filenames=("resolved.png",), message_id=78)
+    channel = FakeChannel([])
+    channel.fetch_message = AsyncMock()
+    ref = SimpleNamespace(message_id=78, channel_id=channel.id, resolved=target)
+    refs, _ = await get_referenced_attachments(
+        _ask("hmm", channel, reference=ref), session_started_at=NOW
+    )
+    assert [r.filename for r in refs] == ["resolved.png"]
+    channel.fetch_message.assert_not_awaited()
+
+
+async def test_reply_to_another_members_image_recalls_nothing():
+    theirs = make_msg(2, NOW - timedelta(seconds=10), filenames=("theirs.png",), message_id=79)
+    channel = FakeChannel([theirs])
+    ref = SimpleNamespace(message_id=79, channel_id=channel.id, resolved=theirs)
+    refs, _ = await get_referenced_attachments(
+        _ask("describe the image", channel, reference=ref), session_started_at=NOW
+    )
+    assert refs == []
+
+
+async def test_reply_target_that_cannot_be_fetched_falls_back_quietly():
+    channel = FakeChannel([
+        make_msg(1, NOW - timedelta(seconds=5), filenames=("recent.png",), message_id=12),
+    ])
+    channel.fetch_message = AsyncMock(side_effect=Exception("NotFound"))
+    ref = SimpleNamespace(message_id=99, channel_id=channel.id, resolved=None)
+    refs, _ = await get_referenced_attachments(
+        _ask("describe the image", channel, reference=ref), session_started_at=NOW
+    )
+    assert [r.filename for r in refs] == ["recent.png"]
+
+
+async def test_reply_in_another_channel_is_ignored():
+    target = make_msg(1, NOW, filenames=("elsewhere.png",), message_id=80)
+    channel = FakeChannel([])
+    ref = SimpleNamespace(message_id=80, channel_id=999, resolved=target)
+    refs, _ = await get_referenced_attachments(
+        _ask("hello there", channel, reference=ref), session_started_at=NOW
+    )
+    assert refs == []
+
+
+@pytest.mark.parametrize("text", [
+    "describe what I just posted",
+    "can you see my upload?",
+    "look at the pic",
+    "the screenshot I just sent",
+])
+def test_new_reference_phrasings(text):
+    from app.attachment_memory import message_references_attachment
+
+    assert message_references_attachment(text)
+
+
+@pytest.mark.parametrize("text", [
+    "what I said earlier was wrong",
+    "my point is simple",
+    "I just posted in general",
+])
+def test_ordinary_chat_is_not_an_attachment_reference(text):
+    from app.attachment_memory import message_references_attachment
+
+    assert not message_references_attachment(text)
+
+
+async def test_last_route_activity_before_scopes_to_route_and_server(tmp_path):
+    from app.storage import Storage
+
+    st = Storage(str(tmp_path / "t.db"))
+    await st.init()
+    route = "1:2:0:3"
+    async with st.get_connection() as db:
+        rows = [
+            ("1", f"{route}#old", "2026-12-01T10:00:00.000000Z"),
+            ("1", f"{route}#cur", "2026-12-01T12:00:00.000000Z"),
+            ("1", "1:2:0:30#x", "2026-12-01T13:00:00.000000Z"),  # another route
+            ("9", f"{route}#y", "2026-12-01T14:00:00.000000Z"),  # another server
+        ]
+        for scope, conv, at in rows:
+            await db.execute(
+                "INSERT INTO llm_messages(scope_id, channel_id, user_id, conversation_id, role, content, created_at) "
+                "VALUES (?, '2', '3', ?, 'user', 'hi', ?)",
+                (scope, conv, at),
+            )
+        await db.execute(
+            "INSERT INTO llm_sessions(scope_id, channel_id, user_id, conversation_id, started_at, ended_at) "
+            "VALUES ('1', '2', '3', ?, '2026-12-01T09:00:00.000000Z', '2026-12-01T11:00:00.000000Z')",
+            (f"{route}#old",),
+        )
+        await db.commit()
+    try:
+        got = await st.last_route_activity_before(1, route, f"{route}#cur")
+        assert got == "2026-12-01T11:00:00.000000Z"
+        assert await st.last_route_activity_before(1, "5:5:0:5", "5:5:0:5#z") is None
+    finally:
+        await st.close_all_connections(checkpoint=False)
+
+
+def test_reset_and_new_session_carry_the_previous_end():
+    bot = object.__new__(BBSBot)
+    key = ConversationKey(guild_id=1, channel_id=2, thread_id=None, user_id=3)
+    bot._mark_route_ended(key)
+    s = _Session(channel_id=2)
+    bot._note_previous_conversation_end(key, s)
+    assert s.prev_session_end_known is True
+    assert s.prev_session_ended_at is not None
+    assert key not in bot._route_ended_at
