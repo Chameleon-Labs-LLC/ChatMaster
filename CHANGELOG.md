@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.33.6] - 2026-12-19
+
+- Fixed: ChatMaster can now see an image you posted just before mentioning it, and you can reply to your own message with a file to point the bot at it. (ops #172)
+
 ## [0.33.5] - 2026-12-19
 
 - Multi-personality replies that follow a member's message quoting a private-repository answer are now hidden like that answer.
