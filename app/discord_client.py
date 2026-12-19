@@ -134,7 +134,7 @@ from app.prompt_tools import (
     repo_priority_context,
 )
 from app.tools import get_pipeline_registry, redact_marked_rows, track_restricted_reads
-from app.repo_access import viewer_requester
+from app.repo_access import decode_restricted_marks, encode_restricted_marks, viewer_requester
 from app.intent_classifier import IntentClassifier, IntentResult
 from app.auto_thread_manager import AutoThreadManager
 from app.retrieval_service import RetrievalService, RetrievalContext
@@ -24595,7 +24595,10 @@ class BBSBot(commands.Bot):
                             "assistant",
                             f"{personality_name}: {to_store}",
                             message_id=sent_msg.id if sent_msg else None,
-                            conversation_id=conversation_id
+                            conversation_id=conversation_id,
+                            # The round's prompt is built from the session,
+                            # so its marks apply to this reply too (#42).
+                            restricted_repos=getattr(session, "restricted_repos", None),
                         )
                     except Exception as e:
                         log.exception("Failed to log personality response")
@@ -25963,6 +25966,13 @@ class BBSBot(commands.Bot):
                         )
     
                 async with message.channel.typing():
+                    # Restricted repositories whose content can reach this
+                    # reply go into the session's marks (#42): tool reads on
+                    # the pipeline and legacy paths, and the marks of stored
+                    # messages read back into the prompt (history reload,
+                    # Context Intelligence recall, channel search). Set before
+                    # any of those run.
+                    track_restricted_reads(s.restricted_repos)
                     # Build system extras with self-awareness and BBS hints
                     extras = []
                     # Flag set later when Discord channel history is used as primary context
@@ -26537,9 +26547,6 @@ class BBSBot(commands.Bot):
                             f"Using personality '{personality_name}' model override "
                             f"'{personality_model_override}' (user {message.author.id})"
                         )
-                    # Restricted repositories a tool reads this turn are noted in
-                    # the session's marks (#42), on the pipeline and legacy paths.
-                    track_restricted_reads(s.restricted_repos)
                     # --- Tool pipeline vs legacy path ---
                     # When the pipeline registry is available and tools are enabled,
                     # use the AgentLoop for multi-round agentic tool calling.
@@ -28277,6 +28284,9 @@ class BBSBot(commands.Bot):
                         "started_at": sess.started_at,
                         "last_active_at": sess.last_active_at,
                         "history": hist,
+                        # The history can hold restricted repository content,
+                        # so its marks go with it (#42).
+                        "restricted_repos": encode_restricted_marks(sess.restricted_repos),
                     })
                 except Exception:
                     continue
@@ -28342,6 +28352,9 @@ class BBSBot(commands.Bot):
                         {"role": str(h.get("role", "user")), "content": str(h.get("content", ""))}
                         for h in hist if isinstance(h, dict)
                     ]
+                    s.restricted_repos = set(
+                        decode_restricted_marks(item.get("restricted_repos")) or ()
+                    )
                     self._sessions[key] = s
                 except Exception:
                     continue

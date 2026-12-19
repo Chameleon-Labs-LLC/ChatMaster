@@ -3951,10 +3951,11 @@ class Storage:
             
             async with db.execute(sql, tuple(params)) as cur:
                 rows = await cur.fetchall()
+            from app.repo_access import decode_restricted_marks, note_restricted_marks
             if marks_into is not None:
-                from app.repo_access import decode_restricted_marks
                 for r in rows:
                     marks_into.update(decode_restricted_marks(r[3]) or ())
+            note_restricted_marks(r[3] for r in rows)
             return [(r[0], r[1], r[2]) for r in rows]
 
     async def get_llm_messages_for_user(self, user_id: int, limit: int = 50) -> list[tuple[str, str, int, int, str]]:
@@ -4248,7 +4249,7 @@ class Storage:
             # Most specific: search within a specific channel
             user_filter = "AND m.user_id = ? " if user_id is not None else ""
             sql = f"""
-                SELECT m.id, m.created_at, m.role, m.content, {score_expr} as score
+                SELECT m.id, m.created_at, m.role, m.content, {score_expr} as score, m.restricted_repos
                 FROM llm_messages_fts fts
                 JOIN llm_messages m ON fts.rowid = m.id
                 WHERE llm_messages_fts MATCH ? {user_filter}AND m.scope_id = ? AND m.channel_id = ?
@@ -4268,7 +4269,7 @@ class Storage:
             # Guild-wide search
             user_filter = "AND m.user_id = ? " if user_id is not None else ""
             sql = f"""
-                SELECT m.id, m.created_at, m.role, m.content, {score_expr} as score
+                SELECT m.id, m.created_at, m.role, m.content, {score_expr} as score, m.restricted_repos
                 FROM llm_messages_fts fts
                 JOIN llm_messages m ON fts.rowid = m.id
                 WHERE llm_messages_fts MATCH ? {user_filter}AND m.scope_id = ?
@@ -4288,7 +4289,7 @@ class Storage:
             # Cross-guild search (all user messages)
             user_filter = "AND m.user_id = ? " if user_id is not None else ""
             sql = f"""
-                SELECT m.id, m.created_at, m.role, m.content, {score_expr} as score
+                SELECT m.id, m.created_at, m.role, m.content, {score_expr} as score, m.restricted_repos
                 FROM llm_messages_fts fts
                 JOIN llm_messages m ON fts.rowid = m.id
                 WHERE llm_messages_fts MATCH ? {user_filter}
@@ -4307,7 +4308,10 @@ class Storage:
         try:
             async with db.execute(sql, tuple(params)) as cur:
                 rows = await cur.fetchall()
-                return [(int(r[0]), str(r[1]), str(r[2]), str(r[3]) if r[3] else "", float(r[4])) for r in rows]
+            # Recalled text keeps its restricted-repository marks (#42).
+            from app.repo_access import note_restricted_marks
+            note_restricted_marks(r[5] for r in rows)
+            return [(int(r[0]), str(r[1]), str(r[2]), str(r[3]) if r[3] else "", float(r[4])) for r in rows]
         except Exception as e:
             # FTS5 query syntax error or no FTS index
             import logging

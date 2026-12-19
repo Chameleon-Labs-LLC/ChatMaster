@@ -329,3 +329,145 @@ async def test_a_bot_admin_and_a_grant_holder_see_the_reply(env):
     inter = _interaction(MOD, roles=[ROLE])
     await env.history.callback(inter, env.target)
     assert "PRIVATE-CODE-EXCERPT" in _embed_text(inter.response.send_message.await_args)
+
+
+# --- marks follow recalled text (review of PR 85) ---------------------------
+
+async def _marked_and_plain(db):
+    mark = (5, GH_ID, "full")
+    await db.log_llm_message(1, MEMBER, GUILD, 55, "assistant", "the auth token lives in vault",
+                             restricted_repos={mark}, conversation_id="r#1")
+    await db.log_llm_message(1, MEMBER, GUILD, 55, "assistant", "the weather is sunny",
+                             conversation_id="r#1")
+    return mark
+
+
+async def test_fts_recall_adds_the_marks_of_the_rows_it_returns(db):
+    mark = await _marked_and_plain(db)
+    marks: set = set()
+    token = track_restricted_reads(marks)
+    try:
+        hits = await db.search_messages_fts(MEMBER, "vault", scope_id=GUILD)
+        assert hits and "vault" in hits[0][3]
+        assert marks == {mark}
+        await db.search_messages_fts(MEMBER, "sunny", scope_id=GUILD)
+        assert marks == {mark}
+    finally:
+        _restricted_reads.reset(token)
+
+
+async def test_fts_recall_of_unmarked_rows_adds_nothing_and_untracked_reads_work(db):
+    await _marked_and_plain(db)
+    marks: set = set()
+    token = track_restricted_reads(marks)
+    try:
+        assert await db.search_messages_fts(MEMBER, "sunny", scope_id=GUILD)
+        assert marks == set()
+    finally:
+        _restricted_reads.reset(token)
+    # No turn tracking (a slash command): the read still works.
+    assert await db.search_messages_fts(MEMBER, "vault", scope_id=GUILD)
+
+
+async def test_history_reload_adds_marks_to_the_turn_without_marks_into(db):
+    mark = await _marked_and_plain(db)
+    marks: set = set()
+    token = track_restricted_reads(marks)
+    try:
+        await db.get_llm_messages_for_channel(GUILD, 55)
+    finally:
+        _restricted_reads.reset(token)
+    assert marks == {mark}
+
+
+async def test_semantic_recall_adds_marks_of_returned_results_only(db):
+    import numpy as np
+    from app.embedding_service import EmbeddingService
+
+    mark = await _marked_and_plain(db)
+    other = (6, GH_ID + 1, "filtered")
+    await db.log_llm_message(1, MEMBER, GUILD, 55, "assistant", "unrelated private note",
+                             restricted_repos={other}, conversation_id="r#1")
+    svc = EmbeddingService(db, dimensions=3)
+    await svc.ensure_table()
+    async with db.get_connection() as conn:
+        async with conn.execute("SELECT id, content FROM llm_messages ORDER BY id") as cur:
+            rows = await cur.fetchall()
+    vecs = {"vault": [1.0, 0.0, 0.0], "sunny": [0.9, 0.1, 0.0], "unrelated": [0.0, 0.0, 1.0]}
+    for msg_id, content in rows:
+        key = next(k for k in vecs if k in content)
+        await svc.store_embedding(msg_id, GUILD, 55, np.array(vecs[key], dtype=np.float32), "2026-01-01")
+    svc.embed_text = AsyncMock(return_value=np.array([1.0, 0.0, 0.0], dtype=np.float32))
+    marks: set = set()
+    token = track_restricted_reads(marks)
+    try:
+        results = await svc.search_similar("vault", GUILD, limit=5, threshold=0.5)
+    finally:
+        _restricted_reads.reset(token)
+    assert {r.content for r in results} == {"the auth token lives in vault", "the weather is sunny"}
+    assert marks == {mark}
+
+
+async def test_session_marks_survive_a_restart():
+    import time
+    from app.conversation_router import ConversationKey
+    from app.discord_client import BBSBot, _Session
+
+    key = ConversationKey(guild_id=GUILD, channel_id=55, thread_id=None, user_id=MEMBER)
+    sess = _Session(channel_id=55)
+    sess.history = [{"role": "assistant", "content": "private answer"}]
+    sess.restricted_repos = {(5, GH_ID, "full")}
+    sess.last_active_at = time.time()
+    saved = {}
+
+    async def set_kv(name, value):
+        saved[name] = value
+
+    fake = SimpleNamespace(
+        _sessions={key: sess}, _reaction_profiles={},
+        storage=SimpleNamespace(set_runtime_kv=set_kv),
+    )
+    await BBSBot._save_runtime_state(fake)
+    restored = SimpleNamespace(
+        _sessions={}, _reaction_profiles={}, _session_timeout_seconds=lambda: 1800,
+        storage=SimpleNamespace(get_runtime_kv=AsyncMock(return_value=saved["bot_state"]),
+                                del_runtime_kv=AsyncMock()),
+    )
+    await BBSBot._restore_runtime_state(restored)
+    assert restored._sessions[key].restricted_repos == {(5, GH_ID, "full")}
+
+    # A mark that cannot be read back keeps the history hidden (fail closed).
+    state = json.loads(saved["bot_state"])
+    state["sessions"][0]["restricted_repos"] = "garbage"
+    restored.storage.get_runtime_kv = AsyncMock(return_value=json.dumps(state))
+    restored._sessions = {}
+    await BBSBot._restore_runtime_state(restored)
+    assert restored._sessions[key].restricted_repos == {UNKNOWN_MARK}
+
+
+async def test_multi_llm_rounds_run_without_repository_tools():
+    import asyncio
+    from app.multi_llm_pool import MultiLLMPool, PersonalityConfig
+
+    pool = object.__new__(MultiLLMPool)
+    pool._semaphore = asyncio.Semaphore(1)
+    client = SimpleNamespace(complete=AsyncMock(return_value="hello"))
+    pool._get_personality_client = AsyncMock(return_value=client)
+    await pool.get_response(
+        PersonalityConfig(id=1, name="Claude", system_prompt="x"),
+        [{"role": "user", "content": "hi"}], user_id=1, username="u", channel_name="c",
+    )
+    assert client.complete.await_args.kwargs["enable_tools"] is False
+
+
+def test_a_chat_turn_tracks_marks_before_recall_and_tools_run():
+    """The turn starts tracking before Context Intelligence recall, the
+    'remember' reload and the tool paths, so all of them can mark the reply."""
+    import inspect
+    from app.discord_client import BBSBot
+
+    src = inspect.getsource(BBSBot.on_message)
+    start = src.index("track_restricted_reads(s.restricted_repos)")
+    assert src.count("track_restricted_reads(") == 1
+    for later in ("build_smart_context(", "get_llm_messages_for_channel(", "Tool pipeline vs legacy path"):
+        assert start < src.index(later), later

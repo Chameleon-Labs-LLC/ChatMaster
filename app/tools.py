@@ -307,19 +307,14 @@ def _repo_is_restricted(repo_info: Dict[str, Any]) -> bool:
 _repo_reads: contextvars.ContextVar[Optional[List[bool]]] = contextvars.ContextVar(
     "repo_reads", default=None)
 
-# Issue 42: while a chat turn runs, the set here receives one (repo_index row
-# id, GitHub id, level) for every restricted repository a tool was allowed to
-# read, so the stored reply can be marked. The turn sets it to its session's
-# set and tools only add to it (never set() inside a tool), so it survives a
-# task boundary. Marking on authorization rather than on returned content
-# over-marks slightly, which is the safe direction.
-_restricted_reads: contextvars.ContextVar[Optional[set]] = contextvars.ContextVar(
-    "restricted_reads", default=None)
+# Issue 42: the turn's restricted-repository marks (see app.repo_access).
+from app.repo_access import _restricted_reads  # noqa: E402
 
 
-def track_restricted_reads(marks: Optional[set]) -> None:
-    """Send this context's restricted-repository reads into ``marks``."""
-    _restricted_reads.set(marks)
+def track_restricted_reads(marks: Optional[set]) -> contextvars.Token:
+    """Send this context's restricted-repository reads into ``marks``. The
+    returned token undoes it (``_restricted_reads.reset(token)``)."""
+    return _restricted_reads.set(marks)
 
 
 # ToolResult.metadata key: the call succeeded and read verified public

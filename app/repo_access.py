@@ -14,6 +14,7 @@ Both permission paths (``app.tools.authorize_indexed_repo`` and
 """
 from __future__ import annotations
 
+import contextvars
 import json
 import logging
 from dataclasses import dataclass
@@ -164,6 +165,29 @@ async def requester_from_channel(discord_channel: Any, user_id: Any) -> RepoRequ
 # session carries marks: one (repo_index row id, GitHub id, level) per
 # repository. /llm history and /llm export show a marked reply only to a
 # viewer who could read every repository it names at that level.
+
+# Issue 42: while a chat turn runs, the set here receives one (repo_index row
+# id, GitHub id, level) for every restricted repository whose content can
+# reach the reply: each read a tool was allowed to make, and the marks of
+# every stored message that is read back into the prompt (history reload,
+# recall, search). The turn sets it to its session's set at its start and
+# readers only add to it (never set() inside a reader), so it survives a
+# task boundary. Marking on access rather than on returned content
+# over-marks slightly, which is the safe direction.
+_restricted_reads: contextvars.ContextVar[Optional[set]] = contextvars.ContextVar(
+    "restricted_reads", default=None)
+
+
+def note_restricted_marks(stored: Any) -> None:
+    """Add the marks of stored rows to this turn's set, if a turn is
+    tracking. ``stored`` is an iterable of stored marks texts (None or "" for
+    an unmarked row)."""
+    used = _restricted_reads.get()
+    if used is None:
+        return
+    for text in stored:
+        used.update(decode_restricted_marks(text) or ())
+
 
 # A mark that could not be read back. No viewer passes it but a bot admin.
 UNKNOWN_MARK: tuple = (0, 0, "full")
