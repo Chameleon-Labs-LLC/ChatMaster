@@ -26668,7 +26668,7 @@ class BBSBot(commands.Bot):
                             user_id=message.author.id,
                             discord_channel=message.channel,
                             storage=self.storage,
-                            attachment_cache=None,  # Pipeline handlers use get_cached_attachment()
+                            attachment_cache=None,  # read_attachment_content reads the module cache (app.tools.get_cached_attachment)
                         )
     
                         tool_settings = await self._get_tool_settings(

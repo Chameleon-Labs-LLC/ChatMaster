@@ -110,6 +110,8 @@ _cache_manager: Optional[RepoCacheManager] = None
 # Key: (channel_id, filename) -> (file_data, mime_type, timestamp)
 _attachment_cache: Dict[Tuple[int, str], Tuple[bytes, str, float]] = {}
 ATTACHMENT_CACHE_TTL = 300  # 5 minutes
+# Most characters one read_attachment_content call returns (about 15k tokens).
+ATTACHMENT_READ_MAX_CHARS = 60_000
 
 
 def get_cache_manager() -> RepoCacheManager:
@@ -156,6 +158,90 @@ def list_cached_attachments(channel_id: int) -> List[str]:
         filename for (cid, filename), (_, _, ts) in _attachment_cache.items()
         if cid == channel_id and now - ts <= ATTACHMENT_CACHE_TTL
     ]
+
+
+def read_cached_attachment_text(
+    channel_id: int,
+    filename: str,
+    start_line: Optional[int] = None,
+    end_line: Optional[int] = None,
+) -> str:
+    """Full text of an attachment cached for this channel, optionally a line
+    range. Shared by the pipeline tool and the legacy ``execute_tool`` branch.
+
+    Raises ToolExecutionError when the file is not cached or cannot be read.
+    An ODT/DOCX that cannot be read says so in the same words as its preview,
+    because reading it again fails the same way (ops #136).
+    """
+    cached = get_cached_attachment(channel_id, filename)
+    if not cached:
+        available = list_cached_attachments(channel_id)
+        if available:
+            raise ToolExecutionError(
+                f"File '{filename}' not found in cache. Available files: {', '.join(available)}"
+            )
+        raise ToolExecutionError(
+            f"File '{filename}' not found. No attachments are cached for this channel "
+            f"(they are kept for {ATTACHMENT_CACHE_TTL // 60} minutes after upload)."
+        )
+
+    file_data, mime_type = cached
+    mime_lower = (mime_type or "").lower()
+
+    if mime_lower in (
+        'application/vnd.oasis.opendocument.text',
+        'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    ):
+        from app.image_utils import (
+            _unreadable_document_reason,
+            extract_docx_text,
+            extract_odt_text,
+        )
+        extract = (
+            extract_odt_text if mime_lower == 'application/vnd.oasis.opendocument.text'
+            else extract_docx_text
+        )
+        try:
+            content = extract(file_data)
+        except Exception as e:
+            reason = _unreadable_document_reason(e)
+            log.warning("Attachment %s could not be read: %s", filename, reason)
+            raise ToolExecutionError(
+                f"This file cannot be read: {reason}. Reading it again will fail the "
+                f"same way. Ask the user for a different copy: re-saved, or exported "
+                f"as PDF or plain text."
+            ) from e
+    else:
+        try:
+            content = file_data.decode('utf-8')
+        except UnicodeDecodeError:
+            # latin-1 maps every byte, so this cannot fail.
+            content = file_data.decode('latin-1')
+
+    if start_line or end_line:
+        lines = content.split('\n')
+        start_idx = max(0, (int(start_line) - 1) if start_line else 0)
+        end_idx = min(len(lines), int(end_line) if end_line else len(lines))
+        content = '\n'.join(lines[start_idx:end_idx])
+        line_info = f" (lines {start_idx + 1}-{end_idx} of {len(lines)})"
+    else:
+        line_info = ""
+
+    note = ""
+    if len(content) > ATTACHMENT_READ_MAX_CHARS:
+        # One read must not flood the model's context; the rest stays
+        # reachable through start_line/end_line.
+        total_lines = content.count('\n') + 1
+        content = content[:ATTACHMENT_READ_MAX_CHARS]
+        shown_lines = content.count('\n') + 1
+        note = (
+            f"\n[... cut at {ATTACHMENT_READ_MAX_CHARS:,} characters, about line "
+            f"{shown_lines} of {total_lines}. Read the rest with start_line and end_line.]"
+        )
+
+    log.info(f"Read attachment: {filename}{line_info} ({len(content)} chars)")
+    return f"📄 **Full content of {filename}**{line_info}:\n```\n{content}\n```{note}"
+
 
 
 class ToolExecutionError(Exception):
@@ -2161,20 +2247,45 @@ def get_pipeline_registry() -> ToolRegistry:
                         "preview, e.g., 'script.py', 'data.json')"
                     ),
                 },
+                "start_line": {
+                    "type": "integer",
+                    "description": "Optional first line to read (1-based).",
+                },
+                "end_line": {
+                    "type": "integer",
+                    "description": "Optional last line to read (inclusive).",
+                },
             },
             "required": ["filename"],
         },
         execution_mode="inline",
     )
     async def _read_attachment_handler(
-        *, filename: str, ctx: ToolContext
+        *,
+        filename: str,
+        ctx: ToolContext,
+        start_line: Optional[int] = None,
+        end_line: Optional[int] = None,
     ) -> ToolResult:
         cache = ctx.attachment_cache
         if cache is None:
-            return ToolResult(
-                content=f"File '{filename}' not found. No attachment cache available.",
-                status="error",
-            )
+            # Production path: attachments are cached per channel by
+            # cache_attachment() when the preview is built (ops #136).
+            filename = (filename or "").strip()
+            if not filename:
+                return ToolResult(content="Filename is required.", status="error")
+            if not ctx.channel_id:
+                return ToolResult(
+                    content="Channel context not available for attachment retrieval.",
+                    status="error",
+                )
+            try:
+                text = read_cached_attachment_text(
+                    ctx.channel_id, filename, start_line, end_line
+                )
+            except ToolExecutionError as e:
+                return ToolResult(content=str(e), status="error")
+            return ToolResult(content=text, status="success")
         if filename not in cache:
             available = list(cache.keys())
             if available:
@@ -2817,59 +2928,7 @@ async def execute_tool(
         if not channel_id:
             raise ToolExecutionError("Channel context not available for attachment retrieval")
 
-        # Try to get from cache
-        cached = get_cached_attachment(channel_id, filename)
-        if not cached:
-            # List available attachments
-            available = list_cached_attachments(channel_id)
-            if available:
-                raise ToolExecutionError(
-                    f"File '{filename}' not found in cache. Available files: {', '.join(available)}"
-                )
-            else:
-                raise ToolExecutionError(
-                    f"File '{filename}' not found. No attachments are cached for this channel."
-                )
-
-        file_data, mime_type = cached
-
-        # For ODT/DOCX: extract text instead of raw decoding
-        if mime_type == 'application/vnd.oasis.opendocument.text':
-            from app.image_utils import extract_odt_text
-            try:
-                content = extract_odt_text(file_data)
-            except Exception as e:
-                raise ToolExecutionError(f"Could not extract text from ODT file: {e}")
-        elif mime_type == 'application/vnd.openxmlformats-officedocument.wordprocessingml.document':
-            from app.image_utils import extract_docx_text
-            try:
-                content = extract_docx_text(file_data)
-            except Exception as e:
-                raise ToolExecutionError(f"Could not extract text from DOCX file: {e}")
-        else:
-            # Decode text content
-            try:
-                content = file_data.decode('utf-8')
-            except UnicodeDecodeError:
-                try:
-                    content = file_data.decode('latin-1')
-                except Exception as e:
-                    raise ToolExecutionError(f"Could not decode file content: {e}")
-
-        # Apply line range if specified
-        if start_line or end_line:
-            lines = content.split('\n')
-            start_idx = (start_line - 1) if start_line else 0
-            end_idx = end_line if end_line else len(lines)
-            start_idx = max(0, start_idx)
-            end_idx = min(len(lines), end_idx)
-            content = '\n'.join(lines[start_idx:end_idx])
-            line_info = f" (lines {start_idx + 1}-{end_idx} of {len(lines)})"
-        else:
-            line_info = ""
-
-        log.info(f"Read attachment: {filename}{line_info} ({len(content)} chars)")
-        return f"📄 **Full content of {filename}**{line_info}:\n```\n{content}\n```"
+        return read_cached_attachment_text(channel_id, filename, start_line, end_line)
 
     elif tool_name == "create_report":
         # Create a report/issue for a project

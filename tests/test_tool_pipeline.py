@@ -927,6 +927,96 @@ class TestReadAttachmentTool:
         assert result.status == "error"
 
 
+class TestReadAttachmentFromModuleCache:
+    """Production passes attachment_cache=None; the tool must read the
+    per-channel module cache that the preview filled (ops #136)."""
+
+    @pytest.fixture(autouse=True)
+    def _clean_cache(self):
+        import app.tools as tools
+        tools._attachment_cache.clear()
+        yield
+        tools._attachment_cache.clear()
+
+    async def _read(self, args, channel_id=111):
+        from app.tools import get_pipeline_registry
+        ctx = ToolContext(channel_id=channel_id, attachment_cache=None)
+        return await get_pipeline_registry().execute("read_attachment_content", args, ctx)
+
+    @pytest.mark.asyncio
+    async def test_reads_text_cached_for_the_channel(self):
+        from app.tools import cache_attachment
+        cache_attachment(111, "notes.txt", b"alpha\nbeta\ngamma", "text/plain")
+        result = await self._read({"filename": "notes.txt"})
+        assert result.status == "success"
+        assert "alpha" in result.content and "gamma" in result.content
+
+    @pytest.mark.asyncio
+    async def test_line_range(self):
+        from app.tools import cache_attachment
+        cache_attachment(111, "notes.txt", b"alpha\nbeta\ngamma", "text/plain")
+        result = await self._read({"filename": "notes.txt", "start_line": 2, "end_line": 2})
+        assert result.status == "success"
+        assert "beta" in result.content
+        assert "alpha" not in result.content and "gamma" not in result.content
+        assert "lines 2-2 of 3" in result.content
+
+    @pytest.mark.asyncio
+    async def test_reads_a_docx(self):
+        import io
+        import zipfile
+        from app.tools import cache_attachment
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr(
+                "word/document.xml",
+                '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+                "<w:body><w:p><w:r><w:t>Hello docx</w:t></w:r></w:p></w:body></w:document>",
+            )
+        mime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        cache_attachment(111, "a.docx", buf.getvalue(), mime)
+        result = await self._read({"filename": "a.docx"})
+        assert result.status == "success"
+        assert "Hello docx" in result.content
+
+    @pytest.mark.asyncio
+    async def test_unreadable_docx_asks_for_another_copy(self):
+        from app.tools import cache_attachment
+        mime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        cache_attachment(111, "broken.docx", b"not a zip", mime)
+        result = await self._read({"filename": "broken.docx"})
+        assert result.status == "error"
+        assert "cannot be read" in result.content
+        assert "different copy" in result.content
+
+    @pytest.mark.asyncio
+    async def test_long_file_is_cut_and_points_at_line_range(self):
+        from app.tools import ATTACHMENT_READ_MAX_CHARS, cache_attachment
+        line = "x" * 99 + "\n"
+        data = (line * (ATTACHMENT_READ_MAX_CHARS // 100 + 50)).encode()
+        cache_attachment(111, "big.txt", data, "text/plain")
+        result = await self._read({"filename": "big.txt"})
+        assert result.status == "success"
+        assert len(result.content) < ATTACHMENT_READ_MAX_CHARS + 500
+        assert "start_line" in result.content
+
+    @pytest.mark.asyncio
+    async def test_other_channels_files_are_not_visible(self):
+        from app.tools import cache_attachment
+        cache_attachment(222, "secret.txt", b"other channel", "text/plain")
+        result = await self._read({"filename": "secret.txt"}, channel_id=111)
+        assert result.status == "error"
+        assert "other channel" not in result.content
+
+    @pytest.mark.asyncio
+    async def test_missing_file_lists_this_channels_files(self):
+        from app.tools import cache_attachment
+        cache_attachment(111, "here.txt", b"x", "text/plain")
+        result = await self._read({"filename": "gone.txt"})
+        assert result.status == "error"
+        assert "here.txt" in result.content
+
+
 class TestSearchChannelMessagesTool:
     """Tests for the search_channel_messages pipeline tool."""
 
