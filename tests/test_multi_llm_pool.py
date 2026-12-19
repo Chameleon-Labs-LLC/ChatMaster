@@ -135,3 +135,34 @@ async def test_interjection_marks_reach_the_starter_session_set():
 
     await orchestrator.stop_conversation(7)
     assert 7 not in orchestrator._conversation_marks
+
+
+@pytest.mark.asyncio
+async def test_interjection_marks_follow_a_replaced_conversation():
+    """If the conversation is replaced while the participant write is
+    pending, the marks go to the replacement that receives the message, and
+    an ended conversation takes neither."""
+    old_marks: set = set()
+    new_marks: set = set()
+    orchestrator = None
+
+    async def replace_during_write(channel_id, user_id):
+        orchestrator._message_queues[channel_id] = asyncio.Queue()
+        orchestrator._conversation_marks[channel_id] = new_marks
+
+    storage = SimpleNamespace(add_user_to_conversation=AsyncMock(side_effect=replace_during_write))
+    orchestrator = ConversationOrchestrator(pool=SimpleNamespace(), storage=storage)
+    orchestrator._message_queues[7] = asyncio.Queue()
+    orchestrator._conversation_marks[7] = old_marks
+    mark = (5, 99, "full")
+    assert await orchestrator.queue_user_message(7, 2, "alice", "quote", marks={mark})
+    assert new_marks == {mark} and old_marks == set()
+    assert orchestrator._message_queues[7].qsize() == 1
+
+    async def end_during_write(channel_id, user_id):
+        orchestrator._message_queues.pop(channel_id, None)
+        orchestrator._conversation_marks.pop(channel_id, None)
+
+    storage.add_user_to_conversation = AsyncMock(side_effect=end_during_write)
+    assert not await orchestrator.queue_user_message(7, 2, "alice", "quote", marks={mark})
+    assert 7 not in orchestrator._conversation_marks

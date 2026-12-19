@@ -355,14 +355,20 @@ class ConversationOrchestrator:
         if channel_id not in self._message_queues:
             return False
 
-        if marks:
-            self._conversation_marks.setdefault(channel_id, set()).update(marks)
-
         # Add user to conversation participants
         await self.storage.add_user_to_conversation(channel_id, user_id)
 
+        # Re-read after the await: the conversation may have ended or been
+        # replaced meanwhile. The marks go to the conversation that receives
+        # the message, and only once it is accepted (ops #169).
+        queue = self._message_queues.get(channel_id)
+        if queue is None:
+            return False
+        if marks:
+            self._conversation_marks.setdefault(channel_id, set()).update(marks)
+
         # Queue the message (non-blocking)
-        await self._message_queues[channel_id].put({
+        await queue.put({
             'user_id': user_id,
             'username': username,
             'content': message
