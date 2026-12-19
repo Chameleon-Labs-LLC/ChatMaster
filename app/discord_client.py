@@ -82,11 +82,13 @@ from app.report_filing import FilingResult, file_report_issue
 from app.report_visibility import (
     CONTENT_PRIVATE_REASONS,
     ReportTarget,
+    RestrictedNames,
     build_public_body,
     build_public_body_for_draft,
     decide_report_visibility,
     full_report_destination,
     public_category_key,
+    restricted_repo_names,
     screening_text,
     screening_text_for_draft,
     valid_max_probability,
@@ -22577,6 +22579,47 @@ class BBSBot(commands.Bot):
                 log.warning("Could not remove the consent buttons for %s", ref, exc_info=True)
         return choice
 
+    async def _restricted_report_names(self, guild, target: ReportTarget | None = None) -> RestrictedNames:
+        """Names, URLs and aliases of every restricted repository indexed for
+        ``guild`` or globally, for the report screening rule (ops #166). All
+        restricted rows count, not only the ones the reporter can use, and
+        each gets its acronym even where chat would drop it as ambiguous. The
+        public repository of ``target`` is left out: reports are filed there,
+        so its name is public. Read before the decision and again after the
+        reporter consents, so a repository restricted in between is still
+        caught. Fails closed: when the list cannot be read, every report
+        counts as naming one."""
+        from app.repo_aliases import derive_acronym
+        from app.tools import _repo_is_restricted
+
+        try:
+            guild_rows = (
+                await self.storage.list_indexed_repositories(str(guild.id))
+                if guild is not None else []
+            )
+            global_rows = await self.storage.list_indexed_repositories(None)
+        except Exception:
+            log.warning("Could not list indexed repositories for report screening", exc_info=True)
+            return RestrictedNames(unavailable=True)
+        target_repo = (
+            str(target.repo or "").strip().lower()
+            if target is not None and target.is_public else ""
+        )
+        restricted = [
+            r for r in [*guild_rows, *global_rows]
+            if _repo_is_restricted(r)
+            and not (
+                target_repo
+                and f"{r.get('repo_owner') or ''}/{r.get('repo_name') or ''}".lower() == target_repo
+            )
+        ]
+        aliases: list[str] = []
+        for row in restricted:
+            alias = derive_acronym(str(row.get("repo_name") or ""))
+            if alias and alias not in aliases:
+                aliases.append(alias)
+        return restricted_repo_names(restricted, aliases)
+
     async def _decide_report(
         self,
         interaction: discord.Interaction | None,
@@ -22613,9 +22656,13 @@ class BBSBot(commands.Bot):
         bridged = bool(getattr(interaction, "_bridge_invocation", False))
         bridge_consent = bridged and reporter_choice == "public" and _bridge_bot_reports_as_itself(interaction)
         reporter = getattr(interaction, "user", None)
+        guild = getattr(interaction, "guild", None)
+        restricted = await self._restricted_report_names(guild, target)
         decision = await decide_report_visibility(
             target=target,
             text=text,
+            restricted_names=restricted,
+            posted_title=title,
             # The name check covers everything that could be posted.
             posted_text=(title, public_body),
             reporter_names=[
@@ -22641,6 +22688,12 @@ class BBSBot(commands.Bot):
             )
             if choice == "public":
                 reason = "consented"
+                # The consent wait can be long: a repository restricted
+                # meanwhile still keeps the report private (ops #166).
+                rechecked = await self._restricted_report_names(guild, target)
+                # Not public_body: its fixed footer names ChatMaster.
+                if rechecked.found_in("\n".join(t for t in (text, title) if t)):
+                    visibility, reason = "private", "restricted_repo"
             elif choice == "private":
                 visibility, reason = "private", "reporter_choice"
             else:
@@ -26286,7 +26339,13 @@ class BBSBot(commands.Bot):
                     bound_tools = bound_tool_names(
                         personality_enable_tools, self._tool_registry, self.llm_client is not None
                     )
-                    if message.guild:
+                    # Ops #166: a report draft never sees indexed repository
+                    # names, aliases or URLs (defence in depth; the screening
+                    # rule is the control). The cost: a report turn still
+                    # binds the public repository tools, but the model has no
+                    # list to pick a repository from and no repository
+                    # reference is detected for it.
+                    if message.guild and not is_report_context:
                         try:
                             repos_context, indexed_repos = await self._get_indexed_repos_context(
                                 str(message.guild.id),

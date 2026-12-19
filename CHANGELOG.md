@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.33.4] - 2026-12-19
+
+- Reports that mention a private repository are now always filed privately.
+
 ## [0.33.3] - 2026-12-19
 
 - Moderators and members no longer see, in `/llm history`, `/llm export` or `/chat_export`, messages drawn from a private repository they cannot read themselves, including replies built from recalled conversation.
