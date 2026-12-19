@@ -878,3 +878,87 @@ async def test_link_is_logged_when_cancelled_between_tries(caplog):
     assert bot.storage.update_report_github_url.await_count == 1
     errors = [r for r in caplog.records if r.levelname == "ERROR"]
     assert len(errors) == 1 and "https://x/issues/9" in errors[0].getMessage()
+
+
+# ---------------------------------------------------------------------------
+# A draft left in "submitting" by a restart is not routed to (#53 review)
+# ---------------------------------------------------------------------------
+
+def _routing_bot(*rows):
+    """A bot whose draft lookup returns each of `rows` in turn, then the last."""
+    bot = object.__new__(BBSBot)
+    left = list(rows)
+
+    async def lookup(guild_id, user_id, *, include_submitting=False):
+        assert include_submitting
+        return left.pop(0) if len(left) > 1 else left[0]
+    bot.storage = SimpleNamespace(get_active_draft_for_user=lookup)
+    return bot
+
+
+async def test_held_draft_with_live_submit_is_routed():
+    import asyncio
+    draft = {"id": 5, "status": "submitting"}
+    bot = _routing_bot(draft)
+    bot._interview_submit_events()[5] = asyncio.Event()
+    assert await bot._draft_for_message(1, 7) is draft
+
+
+async def test_orphaned_submitting_draft_is_not_routed(caplog):
+    bot = _routing_bot({"id": 6, "status": "submitting"})
+    assert await bot._draft_for_message(1, 7) is None
+    assert await bot._draft_for_message(1, 7) is None
+    assert caplog.text.count("held in submitting with no Submit running") == 1
+
+
+async def test_active_draft_is_routed_without_a_submit():
+    draft = {"id": 7, "status": "active"}
+    assert await _routing_bot(draft)._draft_for_message(1, 7) is draft
+    assert await _routing_bot(None)._draft_for_message(1, 7) is None
+
+
+async def test_draft_handed_back_during_the_lookup_is_routed(caplog):
+    """The read saw "submitting", but the Submit ended before it was checked."""
+    back = {"id": 5, "status": "active"}
+    bot = _routing_bot({"id": 5, "status": "submitting"}, back)
+    assert await bot._draft_for_message(1, 7) is back
+    assert "no Submit running" not in caplog.text
+
+
+@pytest.mark.parametrize("ends_as,follow_up", [("active", True), ("submitted", False)])
+async def test_message_with_nothing_to_save_waits_for_the_submit(monkeypatch, ends_as, follow_up):
+    import asyncio
+    import app.report_interview as ri
+
+    bot, state = _bot_with_draft_status("submitting")
+    bot._maybe_log_and_notify_report_start = AsyncMock()
+    bot.llm_client = None
+    monkeypatch.setattr(ri, "extract_from_message", AsyncMock(return_value={}))
+    ask = AsyncMock(return_value="What happened next?")
+    monkeypatch.setattr(ri, "generate_follow_up", ask)
+    done = bot._interview_submit_events()[5] = asyncio.Event()
+    message = SimpleNamespace(content="thanks", guild=SimpleNamespace(id=1), attachments=[],
+                              reply=AsyncMock())
+    task = asyncio.create_task(
+        bot._handle_interview_message(message, {"id": 5, "status": "submitting"}))
+    for _ in range(20):
+        await asyncio.sleep(0)
+    assert not task.done()
+    ask.assert_not_awaited()
+    state["status"] = ends_as
+    done.set()
+    await task
+    assert ask.await_count == (1 if follow_up else 0)
+    bot._maybe_log_and_notify_report_start.assert_not_awaited()
+    assert ("already submitted" in message.reply.await_args.args[0]) is not follow_up
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", ["submit", "done", "pause", "preview"])
+async def test_held_draft_control_words_get_the_pending_note(text):
+    bot = object.__new__(BBSBot)
+    message = SimpleNamespace(content=text, guild=SimpleNamespace(id=1), reply=AsyncMock())
+    await bot._handle_interview_message(message, {"id": 5, "status": "submitting"})
+    message.reply.assert_awaited_once_with(
+        discord_client_module.INTERVIEW_SUBMIT_PENDING_NOTE, mention_author=False,
+    )

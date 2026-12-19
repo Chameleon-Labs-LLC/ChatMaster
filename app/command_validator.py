@@ -77,7 +77,7 @@ AVAILABLE_COMMANDS: Set[str] = {
     # Semantic Search Admin (grouped)
     "semantic status", "semantic reindex", "semantic toggle",
     # Anti-Spam / Anti-Raid
-    "antispam status", "antispam enabled", "antispam channel",
+    "antispam status", "antispam enabled", "antispam channel", "antispam suspicious", "antispam suspicious_action",
 }
 
 # Commands available to regular users (non-admin/non-moderator)
@@ -155,7 +155,7 @@ MODERATOR_COMMANDS: Set[str] = USER_COMMANDS | {
     # Permission testing
     "emulate",
     # Anti-Spam / Anti-Raid
-    "antispam status", "antispam enabled", "antispam channel",
+    "antispam status", "antispam enabled", "antispam channel", "antispam suspicious", "antispam suspicious_action",
 }
 
 # Commands for admins (includes all commands)

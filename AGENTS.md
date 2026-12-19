@@ -10,17 +10,19 @@ private channels, and multi-provider LLM chat. It runs headless on a server.
   separate data; `llm_sessions`, `llm_messages`, `bot_interactions`,
   `memories`, `user_preferences` use `scope_id` (equivalent to guild_id);
   channel-keyed tables are inherently guild-scoped. Every new table and query
-  must preserve that isolation. Three deliberate exceptions: `feedback_outbox`
+  must preserve that isolation. Deliberate exceptions: `feedback_outbox`
   (`guild_id` is nullable — DM feedback has none; the rate-limit and
   duplicate-guard queries are deliberately keyed per `user_id` across guilds),
-  and two yes/no reads across guilds on report targets,
+  two yes/no reads across guilds on report targets,
   `Storage.report_repo_protected_anywhere` and
   `Storage.report_repo_named_elsewhere`, which keep full reports out of a
   repository another server protects and return no server, name or setting
-  (`Docs/Instructions/db-schema.md`). The third: `/llm cost` and
-  `/llm cost_export` read `llm_usage` for every server and for direct
-  messages (`scope_id=None`, which includes the scope `0` rows of DM turns)
-  only for a bot administrator in a direct message; `/privacy info` says so.
+  (`Docs/Instructions/db-schema.md`), and the startup and cleanup passes over
+  `suspicious_offenses` (re-adding alert buttons, deleting old rows). Also:
+  `/llm cost` and `/llm cost_export` read `llm_usage` for every server and
+  for direct messages (`scope_id=None`, which includes the scope `0` rows of
+  DM turns) only for a bot administrator in a direct message; `/privacy info`
+  says so.
 - Do not commit real tokens, guild/role IDs, or `.env`. Use environment
   variables locally.
 - NEVER include API keys, secrets, config values, or internal code in

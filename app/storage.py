@@ -239,6 +239,23 @@ CREATE TABLE IF NOT EXISTS spam_incidents (
 );
 CREATE INDEX IF NOT EXISTS idx_spam_incidents_guild ON spam_incidents(guild_id);
 CREATE INDEX IF NOT EXISTS idx_spam_incidents_status ON spam_incidents(status);
+CREATE TABLE IF NOT EXISTS suspicious_offenses (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    fingerprint TEXT,
+    score REAL,
+    reasons TEXT,
+    jump_urls TEXT,
+    snippet TEXT,
+    status TEXT NOT NULL DEFAULT 'open',
+    alert_channel_id TEXT,
+    alert_message_id TEXT,
+    resolved_by TEXT,
+    resolved_at TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_suspicious_offenses_member ON suspicious_offenses(guild_id, user_id);
 CREATE TABLE IF NOT EXISTS user_keys (
     user_id TEXT,
     guild_id TEXT,
@@ -3302,13 +3319,18 @@ class Storage:
             return cur.rowcount > 0
 
     async def get_active_draft_for_user(
-        self, guild_id: int, user_id: int, project: str | None = None
+        self, guild_id: int, user_id: int, project: str | None = None,
+        *, include_submitting: bool = False,
     ) -> dict | None:
         """Get the active draft for a user, optionally filtered by project.
 
-        Returns the most recently updated active draft.
+        Returns the most recently updated active draft. With
+        ``include_submitting``, a draft a Submit holds counts too, after any
+        active one: a message sent meanwhile belongs to it (#53).
         """
         import json
+        # Two placeholders either way; without include_submitting both are 'active'.
+        statuses = ("active", "submitting" if include_submitting else "active")
         async with self.get_connection() as db:
             if project:
                 cur = await db.execute(
@@ -3317,9 +3339,9 @@ class Storage:
                               contributors, status, messages_count, last_extraction,
                               missing_fields, created_at, updated_at, from_thread
                        FROM report_drafts
-                       WHERE guild_id = ? AND user_id = ? AND status = 'active' AND project = ?
-                       ORDER BY updated_at DESC LIMIT 1""",
-                    (str(guild_id), str(user_id), project),
+                       WHERE guild_id = ? AND user_id = ? AND status IN (?, ?) AND project = ?
+                       ORDER BY CASE status WHEN 'active' THEN 0 ELSE 1 END, updated_at DESC LIMIT 1""",
+                    (str(guild_id), str(user_id), *statuses, project),
                 )
             else:
                 cur = await db.execute(
@@ -3328,9 +3350,9 @@ class Storage:
                               contributors, status, messages_count, last_extraction,
                               missing_fields, created_at, updated_at, from_thread
                        FROM report_drafts
-                       WHERE guild_id = ? AND user_id = ? AND status = 'active'
-                       ORDER BY updated_at DESC LIMIT 1""",
-                    (str(guild_id), str(user_id)),
+                       WHERE guild_id = ? AND user_id = ? AND status IN (?, ?)
+                       ORDER BY CASE status WHEN 'active' THEN 0 ELSE 1 END, updated_at DESC LIMIT 1""",
+                    (str(guild_id), str(user_id), *statuses),
                 )
             row = await cur.fetchone()
             if not row:
@@ -4606,6 +4628,137 @@ class Storage:
             ) as cur:
                 row = await cur.fetchone()
                 return int(row[0]) if row else 0
+
+    # Suspicious-poster offenses (#22); every read but the startup list is per guild
+    _SUSPICIOUS_COLS = (
+        "id, guild_id, user_id, fingerprint, score, reasons, jump_urls, snippet, "
+        "status, alert_channel_id, alert_message_id, resolved_by, resolved_at, created_at"
+    )
+
+    @staticmethod
+    def _row_to_offense(row) -> dict:
+        return {
+            "id": int(row[0]),
+            "guild_id": int(row[1]),
+            "user_id": int(row[2]),
+            "fingerprint": row[3],
+            "score": float(row[4]) if row[4] is not None else None,
+            "reasons": json.loads(row[5] or "[]"),
+            "jump_urls": json.loads(row[6] or "[]"),
+            "snippet": row[7],
+            "status": row[8],
+            "alert_channel_id": int(row[9]) if row[9] else None,
+            "alert_message_id": int(row[10]) if row[10] else None,
+            "resolved_by": int(row[11]) if row[11] else None,
+            "resolved_at": row[12],
+            "created_at": row[13],
+        }
+
+    async def create_suspicious_offense(
+        self, *, guild_id: int, user_id: int, fingerprint: str, score: float,
+        reasons: list[str], jump_urls: list[str], snippet: str,
+    ) -> int:
+        async with self.get_connection() as db:
+            cur = await db.execute(
+                "INSERT INTO suspicious_offenses(guild_id, user_id, fingerprint, score, "
+                "reasons, jump_urls, snippet, status, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?)",
+                (str(guild_id), str(user_id), fingerprint, float(score),
+                 json.dumps(list(reasons)), json.dumps(list(jump_urls)),
+                 (snippet or "")[:80], now_iso()),
+            )
+            await db.commit()
+            return int(cur.lastrowid)
+
+    async def set_suspicious_alert_message(
+        self, offense_id: int, channel_id: int, message_id: int
+    ) -> None:
+        async with self.get_connection() as db:
+            await db.execute(
+                "UPDATE suspicious_offenses SET alert_channel_id=?, alert_message_id=? WHERE id=?",
+                (str(channel_id), str(message_id), int(offense_id)),
+            )
+            await db.commit()
+
+    async def get_suspicious_offense(self, offense_id: int, guild_id: int) -> dict | None:
+        """One offense, only if it belongs to this guild."""
+        async with self.get_connection() as db:
+            async with db.execute(
+                f"SELECT {self._SUSPICIOUS_COLS} FROM suspicious_offenses WHERE id=? AND guild_id=?",
+                (int(offense_id), str(guild_id)),
+            ) as cur:
+                row = await cur.fetchone()
+                return self._row_to_offense(row) if row else None
+
+    async def count_suspicious_offenses(self, guild_id: int, user_id: int, days: int = 30) -> int:
+        """Offenses in the last `days` days that moderators were shown (an alert
+        was posted) and have not dismissed. An offense whose alert never
+        posted cannot be reviewed, so it does not count toward an action."""
+        cutoff = (utcnow() - timedelta(days=days)).isoformat().replace("+00:00", "Z")
+        async with self.get_connection() as db:
+            async with db.execute(
+                "SELECT COUNT(*) FROM suspicious_offenses WHERE guild_id=? AND user_id=? "
+                "AND status != 'dismissed' AND alert_message_id IS NOT NULL AND created_at >= ?",
+                (str(guild_id), str(user_id), cutoff),
+            ) as cur:
+                row = await cur.fetchone()
+                return int(row[0]) if row else 0
+
+    async def has_recent_suspicious_offense(
+        self, guild_id: int, user_id: int, fingerprint: str, hours: int = 24,
+    ) -> bool:
+        """Whether this member already has an offense for the same post (its
+        digest) in the last `hours` hours. Keeps duplicates out across restarts."""
+        cutoff = (utcnow() - timedelta(hours=hours)).isoformat().replace("+00:00", "Z")
+        async with self.get_connection() as db:
+            async with db.execute(
+                "SELECT 1 FROM suspicious_offenses WHERE guild_id=? AND user_id=? "
+                "AND fingerprint=? AND created_at >= ? LIMIT 1",
+                (str(guild_id), str(user_id), fingerprint, cutoff),
+            ) as cur:
+                return await cur.fetchone() is not None
+
+    async def transition_suspicious_offense(
+        self, offense_id: int, guild_id: int, from_statuses: tuple[str, ...],
+        to_status: str, by_user_id: int,
+    ) -> bool:
+        """Move an offense from one of `from_statuses` to `to_status` in one
+        UPDATE. False when it was in another status (someone else got there
+        first) or belongs to another guild."""
+        marks = ", ".join("?" for _ in from_statuses)
+        async with self.get_connection() as db:
+            cur = await db.execute(
+                "UPDATE suspicious_offenses SET status=?, resolved_by=?, resolved_at=? "
+                f"WHERE id=? AND guild_id=? AND status IN ({marks})",
+                (to_status, str(by_user_id), now_iso(), int(offense_id), str(guild_id),
+                 *from_statuses),
+            )
+            await db.commit()
+            return cur.rowcount > 0
+
+    async def prune_suspicious_offenses(self, days: int = 90) -> int:
+        """Delete offenses older than `days`, in every guild. Keep this well
+        above the 30-day counting window. Returns the number deleted."""
+        cutoff = (utcnow() - timedelta(days=days)).isoformat().replace("+00:00", "Z")
+        async with self.get_connection() as db:
+            cur = await db.execute("DELETE FROM suspicious_offenses WHERE created_at < ?", (cutoff,))
+            await db.commit()
+            return cur.rowcount
+
+    async def recover_and_list_open_suspicious_offenses(self) -> list[dict]:
+        """For startup: mark offenses a restart left in 'acting' as 'actioned'
+        (outcome unknown), then list those whose alert still has live buttons."""
+        async with self.get_connection() as db:
+            # A row still 'acting' was mid-action when the bot stopped: Discord may
+            # or may not have applied it. Treat it as possibly done, so it is
+            # never offered for a second action; Dismiss still works.
+            await db.execute("UPDATE suspicious_offenses SET status='actioned' WHERE status='acting'")
+            await db.commit()
+            async with db.execute(
+                f"SELECT {self._SUSPICIOUS_COLS} FROM suspicious_offenses "
+                "WHERE status IN ('open', 'actioned') AND alert_message_id IS NOT NULL",
+            ) as cur:
+                return [self._row_to_offense(r) for r in await cur.fetchall()]
 
     # Excluded channels API (bot ignores messages in these channels)
     async def exclude_channel(self, guild_id: int, channel_id: int):
@@ -8766,6 +8919,7 @@ class Storage:
                 ("profiles", "guild_id"),
                 ("settings", "guild_id"),
                 ("user_keys", "guild_id"),
+                ("suspicious_offenses", "guild_id"),
                 ("user_plans", "guild_id"),
                 ("user_away", "guild_id"),
                 ("user_pages", "guild_id"),
