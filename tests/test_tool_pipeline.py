@@ -927,17 +927,25 @@ class TestReadAttachmentTool:
         assert result.status == "error"
 
 
-def _text_pdf(text: str) -> bytes:
-    """A minimal one-page PDF whose page draws ``text``."""
-    stream = f"BT /F1 12 Tf 20 100 Td ({text}) Tj ET".encode()
+def _text_pdf(*texts: str) -> bytes:
+    """A minimal PDF with one page per text, each page drawing its text."""
+    n = len(texts)
+    font_id = 3 + 2 * n
+    kids = " ".join(f"{3 + 2 * i} 0 R" for i in range(n))
     objs = [
         b"<< /Type /Catalog /Pages 2 0 R >>",
-        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] "
-        b"/Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>",
-        b"<< /Length " + str(len(stream)).encode() + b" >>\nstream\n" + stream + b"\nendstream",
-        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        f"<< /Type /Pages /Kids [{kids}] /Count {n} >>".encode(),
     ]
+    for i, text in enumerate(texts):
+        stream = f"BT /F1 12 Tf 20 100 Td ({text}) Tj ET".encode()
+        objs.append(
+            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] "
+            f"/Resources << /Font << /F1 {font_id} 0 R >> >> /Contents {4 + 2 * i} 0 R >>".encode()
+        )
+        objs.append(
+            b"<< /Length " + str(len(stream)).encode() + b" >>\nstream\n" + stream + b"\nendstream"
+        )
+    objs.append(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
     out = bytearray(b"%PDF-1.4\n")
     offsets = []
     for i, body in enumerate(objs, 1):
@@ -1133,6 +1141,56 @@ class TestReadAttachmentFromModuleCache:
         cache_attachment(111, "blob.bin", b"\x00\xff", "application/octet-stream")
         with pytest.raises(ToolExecutionError):
             await execute_tool("read_attachment_content", {"filename": "blob.bin"}, channel_id=111)
+
+    @pytest.mark.asyncio
+    async def test_long_pdf_is_extracted_only_as_far_as_needed(self, monkeypatch):
+        import app.tools as tools
+        monkeypatch.setattr(tools, "ATTACHMENT_READ_MAX_CHARS", 40)
+        pdf = _text_pdf(*(f"Page text number {i}" for i in range(1, 11)))
+        tools.cache_attachment(111, "long.pdf", pdf, "application/pdf")
+        result = await self._read({"filename": "long.pdf"})
+        assert result.status == "success"
+        assert "Page text number 1" in result.content
+        assert "Page text number 10" not in result.content
+        assert "of 10" in result.content  # says the PDF was read only partly
+        # A later range reads further into the PDF.
+        later = await self._read({"filename": "long.pdf", "start_line": 28, "end_line": 29})
+        assert later.status == "success"
+        assert "Page text number 10" in later.content
+
+    @pytest.mark.asyncio
+    async def test_start_line_past_the_end_is_an_error(self):
+        from app.tools import cache_attachment
+        cache_attachment(111, "notes.txt", b"a\nb\nc", "text/plain")
+        result = await self._read({"filename": "notes.txt", "start_line": 10})
+        assert result.status == "error"
+        assert "3 lines" in result.content
+
+    @pytest.mark.asyncio
+    async def test_mime_type_with_parameters_is_text(self):
+        from app.tools import cache_attachment
+        cache_attachment(111, "l1.txt", "caf\xe9".encode("latin-1"), "text/plain; charset=latin-1")
+        result = await self._read({"filename": "l1.txt"})
+        assert result.status == "success"
+        assert "caf\xe9" in result.content
+
+    @pytest.mark.asyncio
+    async def test_cache_lookup_runs_on_the_event_loop(self, monkeypatch):
+        import threading
+        import app.tools as tools
+        loop_thread = threading.get_ident()
+        seen = []
+        real = tools.get_cached_attachment
+
+        def spy(*a, **k):
+            seen.append(threading.get_ident())
+            return real(*a, **k)
+
+        monkeypatch.setattr(tools, "get_cached_attachment", spy)
+        tools.cache_attachment(111, "notes.txt", b"x", "text/plain")
+        result = await self._read({"filename": "notes.txt"})
+        assert result.status == "success"
+        assert seen == [loop_thread]
 
     @pytest.mark.asyncio
     async def test_other_channels_files_are_not_visible(self):

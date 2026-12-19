@@ -162,10 +162,22 @@ def list_cached_attachments(channel_id: int) -> List[str]:
     ]
 
 
-def _attachment_text(filename: str, file_data: bytes, mime_type: str) -> str:
-    """Text of one cached attachment. Raises ToolExecutionError for a file
-    that cannot be read as text; raw binary is never returned."""
-    mime_lower = (mime_type or "").lower()
+def _attachment_text(
+    filename: str,
+    file_data: bytes,
+    mime_type: str,
+    need_line: int = 1,
+    need_chars: int = 0,
+) -> Tuple[str, str]:
+    """Text of one cached attachment and a note ("" unless the text is
+    partial). Raises ToolExecutionError for a file that cannot be read as
+    text; raw binary is never returned.
+
+    Runs in a worker thread: it touches no shared state. A PDF is extracted
+    only until it holds line ``need_line`` and ``need_chars`` characters past
+    it, so a huge PDF is not parsed in full on every read.
+    """
+    mime_lower = (mime_type or "").split(";", 1)[0].strip().lower()
 
     if mime_lower in (
         'application/vnd.oasis.opendocument.text',
@@ -181,7 +193,7 @@ def _attachment_text(filename: str, file_data: bytes, mime_type: str) -> str:
             else extract_docx_text
         )
         try:
-            return extract(file_data)
+            return extract(file_data), ""
         except Exception as e:
             reason = _unreadable_document_reason(e)
             log.warning("Attachment %s could not be read: %s", filename, reason)
@@ -193,14 +205,31 @@ def _attachment_text(filename: str, file_data: bytes, mime_type: str) -> str:
 
     if mime_lower == 'application/pdf':
         try:
-            import io
             from pypdf import PdfReader
+        except ImportError as e:
+            log.error("pypdf is not installed; cannot read PDF attachment %s", filename)
+            raise ToolExecutionError("PDF reading is not available on this bot.") from e
+        import io
+        pages: List[str] = []
+        total_pages = 0
+        stopped_after = 0
+        try:
             reader = PdfReader(io.BytesIO(file_data))
-            pages = []
+            total_pages = len(reader.pages)
+            text_so_far = ""
             for i, page in enumerate(reader.pages):
                 text = page.extract_text() or ""
                 if text.strip():
                     pages.append(f"--- Page {i + 1} ---\n{text}")
+                    text_so_far = "\n\n".join(pages)
+                lines_so_far = text_so_far.split("\n")
+                if (
+                    len(lines_so_far) >= need_line
+                    and len("\n".join(lines_so_far[need_line - 1:])) > need_chars
+                    and i + 1 < total_pages
+                ):
+                    stopped_after = i + 1
+                    break
         except Exception as e:
             log.warning("PDF attachment %s could not be read: %s", filename, e)
             raise ToolExecutionError(
@@ -212,7 +241,12 @@ def _attachment_text(filename: str, file_data: bytes, mime_type: str) -> str:
                 "This PDF has no text layer (it may be scanned images), so there is "
                 "no text to read. Ask the user for a text version."
             )
-        return "\n\n".join(pages)
+        note = (
+            f"PDF text read through page {stopped_after} of {total_pages}; later "
+            f"pages are read when a later start_line asks for them"
+            if stopped_after else ""
+        )
+        return "\n\n".join(pages), note
 
     textual = (
         mime_lower.startswith('text/')
@@ -220,10 +254,10 @@ def _attachment_text(filename: str, file_data: bytes, mime_type: str) -> str:
     )
     if textual:
         try:
-            return file_data.decode('utf-8')
+            return file_data.decode('utf-8'), ""
         except UnicodeDecodeError:
             # A text file in a legacy encoding; latin-1 maps every byte.
-            return file_data.decode('latin-1')
+            return file_data.decode('latin-1'), ""
 
     # Any other type is read only if it is clean UTF-8 text (source files
     # often arrive as application/octet-stream); binary is refused.
@@ -236,7 +270,7 @@ def _attachment_text(filename: str, file_data: bytes, mime_type: str) -> str:
             f"File '{filename}' ({mime_type or 'unknown type'}) is binary and cannot "
             f"be read as text."
         )
-    return content
+    return content, ""
 
 
 def _fence_for(content: str) -> str:
@@ -245,7 +279,20 @@ def _fence_for(content: str) -> str:
     return "`" * max(3, longest + 1)
 
 
-def read_cached_attachment_text(
+def _parse_line_range(start_line: Any, end_line: Any) -> Tuple[Optional[int], Optional[int]]:
+    try:
+        first = int(start_line) if start_line else None
+        last = int(end_line) if end_line else None
+    except (TypeError, ValueError):
+        raise ToolExecutionError("start_line and end_line must be whole numbers.")
+    if first is not None and last is not None and last < first:
+        raise ToolExecutionError(
+            f"end_line ({last}) must be greater than or equal to start_line ({first})."
+        )
+    return first, last
+
+
+async def read_cached_attachment_text(
     channel_id: int,
     filename: str,
     start_line: Optional[int] = None,
@@ -254,10 +301,14 @@ def read_cached_attachment_text(
     """Full text of an attachment cached for this channel, optionally a line
     range. Shared by the pipeline tool and the legacy ``execute_tool`` branch.
 
-    Raises ToolExecutionError when the file is not cached or cannot be read
-    as text. An ODT/DOCX that cannot be read says so in the same words as its
-    preview, because reading it again fails the same way (ops #136).
+    The cache lookup runs on the event loop (the cache is a plain dict that
+    cache_attachment() also changes there); only extraction runs in a worker
+    thread. Raises ToolExecutionError when the file is not cached or cannot be
+    read as text. An ODT/DOCX that cannot be read says so in the same words as
+    its preview, because reading it again fails the same way (ops #136).
     """
+    first, last = _parse_line_range(start_line, end_line)
+
     cached = get_cached_attachment(channel_id, filename)
     if not cached:
         available = list_cached_attachments(channel_id)
@@ -271,27 +322,29 @@ def read_cached_attachment_text(
         )
 
     file_data, mime_type = cached
-    content = _attachment_text(filename, file_data, mime_type)
+    need_line = first or 1
+    content, partial_note = await asyncio.to_thread(
+        _attachment_text, filename, file_data, mime_type,
+        last or need_line, ATTACHMENT_READ_MAX_CHARS if last is None else 0,
+    )
 
     lines = content.split('\n')
     total_lines = len(lines)
     start_idx = 0
-    if start_line or end_line:
-        try:
-            first = int(start_line) if start_line else 1
-            last = int(end_line) if end_line else total_lines
-        except (TypeError, ValueError):
-            raise ToolExecutionError("start_line and end_line must be whole numbers.")
-        if last < first:
+    if first or last:
+        if (first or 1) > total_lines:
             raise ToolExecutionError(
-                f"end_line ({last}) must be greater than or equal to start_line ({first})."
+                f"start_line {first} is past the end: the text has {total_lines} lines"
+                + (f" so far ({partial_note})." if partial_note else ".")
             )
-        start_idx = max(0, first - 1)
-        end_idx = min(total_lines, last)
+        start_idx = (first or 1) - 1
+        end_idx = min(total_lines, last or total_lines)
         content = '\n'.join(lines[start_idx:end_idx])
         line_info = f" (lines {start_idx + 1}-{end_idx} of {total_lines})"
     else:
         line_info = ""
+    if partial_note:
+        line_info += f" [{partial_note}]"
 
     note = ""
     if len(content) > ATTACHMENT_READ_MAX_CHARS:
@@ -2346,11 +2399,8 @@ def get_pipeline_registry() -> ToolRegistry:
                     status="error",
                 )
             try:
-                # Extraction and decoding are synchronous; keep them off
-                # the event loop.
-                text = await asyncio.to_thread(
-                    read_cached_attachment_text,
-                    ctx.channel_id, filename, start_line, end_line,
+                text = await read_cached_attachment_text(
+                    ctx.channel_id, filename, start_line, end_line
                 )
             except ToolExecutionError as e:
                 return ToolResult(content=str(e), status="error")
@@ -2997,7 +3047,7 @@ async def execute_tool(
         if not channel_id:
             raise ToolExecutionError("Channel context not available for attachment retrieval")
 
-        return read_cached_attachment_text(channel_id, filename, start_line, end_line)
+        return await read_cached_attachment_text(channel_id, filename, start_line, end_line)
 
     elif tool_name == "create_report":
         # Create a report/issue for a project
