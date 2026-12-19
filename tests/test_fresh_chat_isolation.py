@@ -423,7 +423,8 @@ async def test_reply_in_another_channel_is_ignored():
 
 @pytest.mark.parametrize("text", [
     "describe what I just posted",
-    "can you see my upload?",
+    "what I uploaded earlier",
+    "can you see my screenshot?",
     "look at the pic",
     "the screenshot I just sent",
 ])
@@ -437,6 +438,10 @@ def test_new_reference_phrasings(text):
     "what I said earlier was wrong",
     "my point is simple",
     "I just posted in general",
+    "what I posted was a typo",
+    "my upload speed is 10 Mbps",
+    "the upload keeps failing",
+    "rewrite what I sent to the client",
 ])
 def test_ordinary_chat_is_not_an_attachment_reference(text):
     from app.attachment_memory import message_references_attachment
@@ -621,3 +626,76 @@ async def test_idle_eviction_end_is_stored():
     await bot._end_evicted_session(_KEY, s)
     bot.storage.end_llm_session.assert_awaited_once_with(55)
     assert _KEY in bot._route_ended_at
+
+
+def _file_msg(author_id, filename, message_id, created_at=None):
+    msg = make_msg(author_id, created_at or NOW - timedelta(seconds=10), message_id=message_id)
+    msg.attachments = [SimpleNamespace(
+        url=f"https://cdn.example/{filename}", filename=filename,
+        content_type="application/zip", size=100,
+    )]
+    return msg
+
+
+async def test_reply_to_another_members_unsupported_file_recalls_nothing():
+    theirs = _file_msg(2, "archive.zip", 90)
+    mine = make_msg(1, NOW - timedelta(seconds=20), filenames=("mine.png",), message_id=91)
+    channel = FakeChannel([theirs, mine])
+    ref = SimpleNamespace(message_id=90, channel_id=channel.id, resolved=theirs)
+    refs, _ = await get_referenced_attachments(
+        _ask("describe the file", channel, reference=ref), session_started_at=NOW
+    )
+    assert refs == []
+
+
+async def test_reply_to_own_unsupported_file_recalls_nothing():
+    zipped = _file_msg(1, "archive.zip", 92)
+    mine = make_msg(1, NOW - timedelta(seconds=20), filenames=("mine.png",), message_id=93)
+    channel = FakeChannel([zipped, mine])
+    ref = SimpleNamespace(message_id=92, channel_id=channel.id, resolved=zipped)
+    refs, _ = await get_referenced_attachments(
+        _ask("describe the file", channel, reference=ref), session_started_at=NOW
+    )
+    assert refs == []
+
+
+async def test_bare_reply_with_no_words_uses_the_reply_target():
+    target = make_msg(1, NOW - timedelta(hours=1), filenames=("pic.png",), message_id=94)
+    channel = FakeChannel([])
+    ref = SimpleNamespace(message_id=94, channel_id=channel.id, resolved=target)
+    refs, _ = await get_referenced_attachments(
+        _ask("", channel, reference=ref), session_started_at=NOW
+    )
+    assert [r.filename for r in refs] == ["pic.png"]
+
+
+async def test_no_window_when_previous_end_is_the_session_start():
+    # What a thread_on_address turn passes: the search starts at the mention.
+    channel = FakeChannel([
+        make_msg(1, NOW - timedelta(seconds=20), filenames=("before.png",), message_id=95),
+    ])
+    refs, _ = await get_referenced_attachments(
+        _ask("describe the image", channel),
+        session_started_at=NOW,
+        previous_conversation_ended_at=NOW,
+    )
+    assert refs == []
+
+
+async def test_end_llm_session_moves_a_resumed_sessions_end_forward(tmp_path):
+    from app.storage import Storage
+
+    st = Storage(str(tmp_path / "t.db"))
+    await st.init()
+    try:
+        sid = await st.create_llm_session(3, 1, 2, conversation_id="1:2:0:3#a")
+        async with st.get_connection() as db:
+            await db.execute(
+                "UPDATE llm_sessions SET ended_at = '2020-01-01T00:00:00.000000Z' WHERE id = ?", (sid,)
+            )
+            await db.commit()
+        await st.end_llm_session(sid)
+        got = await st.last_route_activity_before(1, "1:2:0:3", "1:2:0:3#b")
+        assert got > "2020-01-01T00:00:00.000000Z"
+    finally:
+        await st.close_all_connections(checkpoint=False)

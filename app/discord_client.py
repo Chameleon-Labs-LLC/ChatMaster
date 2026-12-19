@@ -18546,6 +18546,18 @@ class BBSBot(commands.Bot):
                     await self.storage.end_llm_session(old.session_id)
                 except Exception:
                     pass
+            else:
+                # No stored session to close: store the reset itself as an
+                # ended row, so attachment recall's boundary survives a
+                # restart (ops #172).
+                try:
+                    reset_id = await self.storage.create_llm_session(
+                        interaction.user.id, guild_id, channel.id,
+                        conversation_id=f"{key.to_db_string()}#reset-{uuid.uuid4().hex[:8]}",
+                    )
+                    await self.storage.end_llm_session(reset_id)
+                except Exception:
+                    log.debug("Could not store the reset boundary for %s", key.to_db_string())
             if old is not None:
                 msg = "Conversation reset — your next message starts a fresh chat with no memory of the previous one."
             else:
@@ -25805,7 +25817,9 @@ class BBSBot(commands.Bot):
         attachment_search_time = 0.0
         attachment_download_time = 0.0
 
-        if not attachment_data and content:
+        # A bare mention that replies to the user's own file still looks it
+        # up (ops #172): the reply is the pointer, no words are needed.
+        if not attachment_data and (content or getattr(message, "reference", None) is not None):
             try:
                 from app.attachment_memory import (
                     get_referenced_attachments,
@@ -25830,8 +25844,16 @@ class BBSBot(commands.Bot):
                     search_limit=search_depth,
                     conversation_id=conversation_id,
                     session_started_at=datetime.fromtimestamp(s.started_at, tz=timezone.utc),
-                    previous_conversation_ended_at=await self._previous_conversation_end(
-                        key, s, scope_id, conversation_id
+                    # With thread_on_address the turn runs in a new thread
+                    # whose route has no history, so no earlier end can be
+                    # found for the parent channel that is searched: no
+                    # grace window there (reply targets still work).
+                    previous_conversation_ended_at=(
+                        datetime.fromtimestamp(s.started_at, tz=timezone.utc)
+                        if isinstance(message, _ChannelOverrideMessageProxy)
+                        else await self._previous_conversation_end(
+                            key, s, scope_id, conversation_id
+                        )
                     ),
                 )
                 attachment_search_time = time_module.perf_counter() - attachment_search_start
@@ -28478,6 +28500,8 @@ class BBSBot(commands.Bot):
                         "session_id": sess.session_id if sess.session_id is not None else None,
                         "instance_id": sess.instance_id,
                         "started_at": sess.started_at,
+                        "prev_session_ended_at": sess.prev_session_ended_at,
+                        "prev_session_end_known": sess.prev_session_end_known,
                         "last_active_at": sess.last_active_at,
                         "history": hist,
                         # The history can hold restricted repository content,
@@ -28541,6 +28565,10 @@ class BBSBot(commands.Bot):
                     started_at = item.get("started_at")
                     if started_at is not None:
                         s.started_at = float(started_at)
+                    prev_end = item.get("prev_session_ended_at")
+                    if prev_end is not None:
+                        s.prev_session_ended_at = float(prev_end)
+                    s.prev_session_end_known = bool(item.get("prev_session_end_known", False))
                     s.last_active_at = float(last_active_at)
                     s.last_active = time.monotonic() - max(0.0, idle)
                     hist = item.get("history") or []

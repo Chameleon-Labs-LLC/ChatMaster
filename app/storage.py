@@ -3782,9 +3782,13 @@ class Storage:
         async with self.get_connection() as db:
             from datetime import datetime
             now = now_iso()
+            # Keep the latest end: a hushed session is resumed under the same
+            # id, and its later reset or expiry must move the end forward
+            # (ops #172 recall boundary).
             await db.execute(
-                "UPDATE llm_sessions SET ended_at = ? WHERE id = ? AND ended_at IS NULL",
-                (now, session_id),
+                "UPDATE llm_sessions SET ended_at = ? "
+                "WHERE id = ? AND (ended_at IS NULL OR ended_at < ?)",
+                (now, session_id, now),
             )
             await db.commit()
 

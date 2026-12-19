@@ -18,18 +18,19 @@ log = logging.getLogger(__name__)
 # NOTE: Be careful with overly broad patterns - they cause false positives
 REFERENCE_PATTERNS = [
     # Direct references to files/images (requires file-related noun)
-    r"\b(that|the|this)\s+(image|picture|photo|pic|file|document|pdf|attachment|screenshot|diagram|chart|upload)\b",
+    r"\b(that|the|this)\s+(image|picture|photo|pic|file|document|pdf|attachment|screenshot|diagram|chart)\b",
     # Action verbs + "it" in context of file operations (more specific than bare "\bit\b")
     r"\b(change|modify|edit|update|crop|resize|rotate|flip|convert|compress)\s+it\b",
     r"\b(what('s| is| does))\s+(in\s+)?(it|that)\b",  # "what's in it", "what is that"
     # Previous/earlier references
     r"\b(previous|earlier|last|above|before|my)\s+(image|picture|photo|file|document|attachment)\b",
     r"\b(image|picture|photo|pic|screenshot|file)\s+(i|we)\s+(just\s+)?(sent|shared|uploaded|posted|attached)\b",
-    # "describe what I just posted", "can you see my upload?" (ops #172).
+    # "describe what I just posted", "what I uploaded", "my screenshot"
+    # (ops #172).
     # Tied to a posting verb or an upload noun so ordinary chat ("what I
     # said") does not start a history search (#67).
-    r"\b(what|whatever)\s+(i|we)\s+(just\s+)?(posted|sent|uploaded|shared|attached)\b",
-    r"\bmy\s+(upload|uploads|pic|pics|screenshot|screenshots|attachment|attachments)\b",
+    r"\b(what|whatever)\s+(i|we)\s+(just\s+(posted|sent|shared|uploaded|attached)|uploaded|attached)\b",
+    r"\bmy\s+(pic|pics|screenshot|screenshots|attachment|attachments)\b",
     # Explicit file references
     r"\bthe\s+\w+\.(png|jpg|jpeg|gif|pdf|txt|py|js|json|csv|md)\b",  # "the file.png"
 ]
@@ -453,16 +454,22 @@ async def find_reply_target_attachments(message: Any) -> List["AttachmentRef"]:
         try:
             target = await channel.fetch_message(message_id)
         except Exception as e:  # NotFound, Forbidden, HTTPException
-            log.debug(f"Could not fetch reply target {message_id}: {e}")
+            log.info(f"Could not fetch reply target {message_id}: {e}")
             return []
     author = getattr(target, "author", None)
-    refs = _attachment_refs_from(target, channel.id) if author is not None else []
+    has_files = bool(getattr(target, "attachments", None))
     if author is None or getattr(author, "id", None) != message.author.id:
-        # Pointing at someone else's file: recall nothing. A reply to a
-        # message with no file (often the bot's answer) is no pointer.
-        if refs:
+        # Pointing at someone else's file, of any type: recall nothing. A
+        # reply to a message with no file (often the bot's answer) is no
+        # pointer.
+        if has_files:
             raise _IneligibleReply()
         return []
+    refs = _attachment_refs_from(target, channel.id)
+    if has_files and not refs:
+        # Their own file, but not a type the bot can read: don't substitute
+        # an unrelated earlier file.
+        raise _IneligibleReply()
     return refs
 
 
