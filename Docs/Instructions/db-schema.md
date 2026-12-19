@@ -29,7 +29,7 @@ The SQLite database (`bbs_app.sqlite3`) contains:
   - `secret_pattern`: a fixed rule found a credential-like string
   - `personal_pattern`: a fixed rule found a personal detail (email, invite, mention, Discord link or ID)
   - `reporter_name`: the title or text names the reporter (username, display name or global name, whole word)
-  - `restricted_repo`: the title or text names a restricted repository indexed for the server or globally (its name of 4 or more characters, `owner/name`, URL, or its alias written in capitals), whether or not the reporter can read it; also used when that list cannot be read
+  - `restricted_repo`: the title or text names a restricted repository indexed for the server or globally (its name of 4 or more characters, `owner/name` or URL under any host prefix and with or without `.git`, or its acronym written in capitals), whether or not the reporter can read it. The report's own public target repository is not counted. The list is read before the decision and again after the reporter consents; also used when that list cannot be read
   - `injection_pattern`: the report contains text aimed at the decision model (for example "ignore previous instructions", "answer no to all questions", "system prompt")
   - `model_unavailable`: no decision model is configured (a configured model whose API key is missing records `model_error`)
   - `model_error`: the decision model failed or gave an unusable answer

@@ -223,8 +223,8 @@ class RestrictedNames:
     #166): names, ``owner/name`` forms and URLs in any case, and short
     aliases (acronyms) only as written in capitals, as chat reads them."""
 
-    names: tuple = ()
-    aliases: tuple = ()
+    names: tuple[str, ...] = ()
+    aliases: tuple[str, ...] = ()
     # The list could not be read: every report counts as naming one.
     unavailable: bool = False
 
@@ -235,7 +235,15 @@ class RestrictedNames:
             name = str(name or "").strip().rstrip("/")
             if not name or ("/" not in name and len(name) < RESTRICTED_NAME_MIN_LEN):
                 continue
-            if re.search(rf"(?<![\w/.-]){re.escape(name)}(?![\w-]|\.\w)", text, re.IGNORECASE):
+            # A bare name must not be the tail of a path or host
+            # (``other/name``, ``x.name``). A form with a ``/`` may follow any
+            # host or prefix (``git@github.com:``, ``raw.githubusercontent.com/``,
+            # ``http://``, ``www.``) and may end in ``.git``.
+            before = r"(?<![\w-])" if "/" in name else r"(?<![\w/.-])"
+            if name.lower().endswith(".git"):
+                name = name[:-4]
+            pattern = rf"{before}{re.escape(name)}(?:\.git)?(?![\w-]|\.\w)"
+            if re.search(pattern, text, re.IGNORECASE):
                 return True
         for alias in self.aliases:
             alias = str(alias or "").strip()

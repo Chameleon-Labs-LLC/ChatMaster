@@ -26,6 +26,13 @@ NAMES = restricted_repo_names(ROWS, aliases=["IB"])
     "github.com/acme/API is slow",
     "IB fails on startup",
     "INTERNAL-BILLING breaks",
+    "https://github.com/acme/internal-billing.git",
+    "git clone git@github.com:acme/internal-billing.git",
+    "http://github.com/acme/internal-billing",
+    "www.github.com/acme/internal-billing",
+    "https://raw.githubusercontent.com/acme/internal-billing/main/x.py",
+    "https://api.github.com/repos/acme/internal-billing",
+    "cd internal-billing.git",
 ])
 def test_names_urls_and_aliases_are_found(text):
     assert NAMES.found_in(text)
@@ -36,6 +43,8 @@ def test_names_urls_and_aliases_are_found(text):
     "ib is lower case here",         # an alias counts only in capitals
     "internal-billing-v2 is public", # a longer name is another repository
     "my-internal-billing tool",
+    "notacme/internal-billing-x",
+    "see other.internal-billing.example",
     "nothing to see",
 ])
 def test_ordinary_words_are_not_found(text):
@@ -105,3 +114,57 @@ def test_report_turns_skip_the_indexed_repository_block():
     at = src.index("await self._get_indexed_repos_context(")
     guard = src.rfind("if message.guild", 0, at)
     assert "not is_report_context" in src[guard:at]
+
+
+def test_url_stored_with_git_suffix_matches_plain_url():
+    names = restricted_repo_names([{"repo_owner": "", "repo_name": "",
+                                    "repo_url": "https://github.com/acme/internal-billing.git"}])
+    assert names.found_in("https://github.com/acme/internal-billing")
+
+
+async def test_target_repo_and_shared_acronyms():
+    from app.discord_client import BBSBot
+
+    rows = [
+        {"repo_owner": "acme", "repo_name": "public-site", "is_private": False,
+         "access_level": "unverified", "repo_url": "https://github.com/acme/public-site"},
+        {"repo_owner": "acme", "repo_name": "secret-sauce", "is_private": True,
+         "access_level": "private", "repo_url": "https://github.com/acme/secret-sauce"},
+        {"repo_owner": "acme", "repo_name": "silver-spoon", "is_private": True,
+         "access_level": "private", "repo_url": "https://github.com/acme/silver-spoon"},
+    ]
+    bot = object.__new__(BBSBot)
+    bot.storage = SimpleNamespace(list_indexed_repositories=AsyncMock(
+        side_effect=lambda gid: rows if gid else []))
+    target = ReportTarget(repo="acme/public-site", public=True, private_repo="acme/private")
+    names = await BBSBot._restricted_report_names(bot, SimpleNamespace(id=1), target)
+    # The public target is where reports go, so its name stays allowed.
+    assert not names.found_in("acme/public-site has a typo")
+    # Two restricted repositories share SS: chat drops it, screening keeps it.
+    assert names.found_in("SS crashed")
+
+
+async def test_restricted_after_consent_keeps_the_report_private(monkeypatch):
+    """A repository restricted during the consent wait still keeps the report
+    private: the list is read again once the reporter says public."""
+    import app.discord_client as dc
+    from app.report_visibility import VisibilityDecision
+
+    bot = object.__new__(dc.BBSBot)
+    bot.cfg = SimpleNamespace(github_issues=None)
+    bot.decision_model = None
+    reads = iter([RestrictedNames(), NAMES])
+    bot._restricted_report_names = AsyncMock(side_effect=lambda *a: next(reads))
+    bot._ask_report_consent = AsyncMock(return_value="public")
+    monkeypatch.setattr(dc, "decide_report_visibility",
+                        AsyncMock(return_value=VisibilityDecision("public", "model", {})))
+    interaction = SimpleNamespace(user=SimpleNamespace(name="u", display_name="u", global_name="u"),
+                                  guild=SimpleNamespace(id=1))
+    visibility, reason, _ = await dc.BBSBot._decide_report(
+        bot, interaction,
+        target=ReportTarget(repo="acme/public", public=True, private_repo="acme/private"),
+        text="Crash in internal-billing", title="Crash", category="bug", public_body="Crash",
+        extra_labels=None, reporter_choice=None, has_attachment=False, from_dm=False, ref="r1",
+    )
+    assert (visibility, reason) == ("private", "restricted_repo")
+    assert bot._restricted_report_names.await_count == 2
