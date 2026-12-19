@@ -29,7 +29,7 @@ REFERENCE_PATTERNS = [
     # (ops #172).
     # Tied to a posting verb or an upload noun so ordinary chat ("what I
     # said") does not start a history search (#67).
-    r"\b(what|whatever)\s+(i|we)\s+(just\s+(posted|sent|shared|uploaded|attached)|uploaded|attached)\b",
+    r"\b(what|whatever)\s+(i|we)\s+(just\s+(posted|shared|uploaded|attached)|uploaded|attached)\b",
     r"\bmy\s+(pic|pics|screenshot|screenshots|attachment|attachments)\b",
     # Explicit file references
     r"\bthe\s+\w+\.(png|jpg|jpeg|gif|pdf|txt|py|js|json|csv|md)\b",  # "the file.png"
@@ -431,6 +431,21 @@ class _IneligibleReply(Exception):
     """The reply points at a message recall must not use."""
 
 
+def is_user_reply(message: Any) -> bool:
+    """True for a real Discord reply. Pin notices and forwards also carry a
+    message reference, but the user is not pointing at a file with them."""
+    ref = getattr(message, "reference", None)
+    if ref is None or not getattr(ref, "message_id", None):
+        return False
+    mtype = getattr(message, "type", None)
+    if mtype is not None and mtype != discord.MessageType.reply:
+        return False
+    rtype = getattr(ref, "type", None)
+    if rtype is not None and rtype != discord.MessageReferenceType.default:
+        return False
+    return True
+
+
 async def find_reply_target_attachments(message: Any) -> List["AttachmentRef"]:
     """Attachments of the message this one replies to (ops #172).
 
@@ -439,12 +454,14 @@ async def find_reply_target_attachments(message: Any) -> List["AttachmentRef"]:
     counts, the same requester-only rule as history recall (P1-2). Raises
     _IneligibleReply for a reply to someone else's message with a file, or
     to another channel, so the caller recalls nothing rather than an unrelated file of
-    the requester's. A target that cannot be fetched returns [].
+    the requester's, and likewise when the target cannot be fetched.
     """
-    ref = getattr(message, "reference", None)
-    message_id = getattr(ref, "message_id", None) if ref is not None else None
+    if not is_user_reply(message):
+        return []
+    ref = message.reference
+    message_id = ref.message_id
     channel = _source_channel(message)
-    if not message_id or channel is None:
+    if channel is None:
         return []
     ref_channel_id = getattr(ref, "channel_id", None)
     if ref_channel_id is not None and ref_channel_id != channel.id:
@@ -454,8 +471,9 @@ async def find_reply_target_attachments(message: Any) -> List["AttachmentRef"]:
         try:
             target = await channel.fetch_message(message_id)
         except Exception as e:  # NotFound, Forbidden, HTTPException
+            # The user pointed at one message; don't substitute another file.
             log.info(f"Could not fetch reply target {message_id}: {e}")
-            return []
+            raise _IneligibleReply()
     author = getattr(target, "author", None)
     has_files = bool(getattr(target, "attachments", None))
     if author is None or getattr(author, "id", None) != message.author.id:

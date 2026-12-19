@@ -399,7 +399,7 @@ async def test_reply_to_another_members_image_recalls_nothing():
     assert refs == []
 
 
-async def test_reply_target_that_cannot_be_fetched_falls_back_quietly():
+async def test_reply_target_that_cannot_be_fetched_recalls_nothing():
     channel = FakeChannel([
         make_msg(1, NOW - timedelta(seconds=5), filenames=("recent.png",), message_id=12),
     ])
@@ -408,7 +408,7 @@ async def test_reply_target_that_cannot_be_fetched_falls_back_quietly():
     refs, _ = await get_referenced_attachments(
         _ask("describe the image", channel, reference=ref), session_started_at=NOW
     )
-    assert [r.filename for r in refs] == ["recent.png"]
+    assert refs == []
 
 
 async def test_reply_in_another_channel_is_ignored():
@@ -442,6 +442,7 @@ def test_new_reference_phrasings(text):
     "my upload speed is 10 Mbps",
     "the upload keeps failing",
     "rewrite what I sent to the client",
+    "rewrite what I just sent to the client",
 ])
 def test_ordinary_chat_is_not_an_attachment_reference(text):
     from app.attachment_memory import message_references_attachment
@@ -699,3 +700,35 @@ async def test_end_llm_session_moves_a_resumed_sessions_end_forward(tmp_path):
         assert got > "2020-01-01T00:00:00.000000Z"
     finally:
         await st.close_all_connections(checkpoint=False)
+
+
+@pytest.mark.parametrize("mtype,rtype", [
+    ("pins_add", None),
+    ("reply", "forward"),
+])
+async def test_pin_notices_and_forwards_are_not_replies(mtype, rtype):
+    import discord
+    from app.attachment_memory import is_user_reply
+
+    target = make_msg(1, NOW - timedelta(days=2), filenames=("pinned.png",), message_id=96)
+    channel = FakeChannel([])
+    ref = SimpleNamespace(
+        message_id=96, channel_id=channel.id, resolved=target,
+        type=getattr(discord.MessageReferenceType, rtype) if rtype else discord.MessageReferenceType.default,
+    )
+    msg = _ask("", channel, reference=ref)
+    msg.type = getattr(discord.MessageType, mtype)
+    assert is_user_reply(msg) is False
+    refs, _ = await get_referenced_attachments(msg, session_started_at=NOW)
+    assert refs == []
+
+
+async def test_a_real_reply_is_a_reply():
+    import discord
+    from app.attachment_memory import is_user_reply
+
+    ref = SimpleNamespace(message_id=97, channel_id=123, resolved=None,
+                          type=discord.MessageReferenceType.default)
+    msg = _ask("", FakeChannel([]), reference=ref)
+    msg.type = discord.MessageType.reply
+    assert is_user_reply(msg) is True

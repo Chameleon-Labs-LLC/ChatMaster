@@ -25819,7 +25819,9 @@ class BBSBot(commands.Bot):
 
         # A bare mention that replies to the user's own file still looks it
         # up (ops #172): the reply is the pointer, no words are needed.
-        if not attachment_data and (content or getattr(message, "reference", None) is not None):
+        from app.attachment_memory import is_user_reply
+
+        if not attachment_data and (content or is_user_reply(message)):
             try:
                 from app.attachment_memory import (
                     get_referenced_attachments,
