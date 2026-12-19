@@ -534,3 +534,38 @@ def test_moving_a_reply_into_a_thread_keeps_the_deletion_epoch():
         before = CA.current_scope()
         CA.set_usage_channel(99)
         assert CA.current_scope() == CA.UsageScope(1, 99, 3, "chat", before.epoch)
+
+
+async def test_a_return_waiting_on_the_pool_lock_while_storage_closes_is_not_pooled(tmp_path):
+    """The race CodeRabbit described: the return waits for ``_pool_lock``
+    while a close advances the generation under it."""
+    store = Storage(str(tmp_path / "race.sqlite3"))
+    await store.init()
+    await store.close_all_connections()
+    checked_out, release = asyncio.Event(), asyncio.Event()
+    holder = {}
+
+    async def use():
+        async with store.get_connection() as conn:
+            holder["conn"] = conn
+            checked_out.set()
+            await release.wait()
+
+    task = asyncio.create_task(use())
+    await checked_out.wait()
+    await store._pool_lock.acquire()
+    release.set()
+    await asyncio.sleep(0.05)  # the return now waits for the lock
+    assert not task.done()
+    # What close_all_connections does under the lock.
+    store._pool.clear()
+    store._active_connections = 0
+    store._pool_generation += 1
+    store._pool_lock.release()
+    await task
+    assert holder["conn"] not in store._pool
+    assert store._active_connections == 0
+    async with store.get_connection():  # a new-generation checkout still pools
+        assert store._active_connections == 1
+    assert len(store._pool) == 1 and store._active_connections == 0
+    await store.close_all_connections()
