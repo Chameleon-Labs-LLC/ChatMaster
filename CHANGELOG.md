@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.33.8] - 2026-12-19
+
+- Reading the first line of a PDF whose first page is blank no longer says the PDF has no text.
+
 ## [0.33.7] - 2026-12-19
 
 - Asking for the full text of a large attachment now works. ChatMaster can read text, PDF, DOCX and ODT files over 10 KB in full, or by line range.
