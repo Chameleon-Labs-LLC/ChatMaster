@@ -927,6 +927,30 @@ class TestReadAttachmentTool:
         assert result.status == "error"
 
 
+def _text_pdf(text: str) -> bytes:
+    """A minimal one-page PDF whose page draws ``text``."""
+    stream = f"BT /F1 12 Tf 20 100 Td ({text}) Tj ET".encode()
+    objs = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] "
+        b"/Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>",
+        b"<< /Length " + str(len(stream)).encode() + b" >>\nstream\n" + stream + b"\nendstream",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ]
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = []
+    for i, body in enumerate(objs, 1):
+        offsets.append(len(out))
+        out += f"{i} 0 obj\n".encode() + body + b"\nendobj\n"
+    xref = len(out)
+    out += f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode()
+    for off in offsets:
+        out += f"{off:010d} 00000 n \n".encode()
+    out += f"trailer\n<< /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode()
+    return bytes(out)
+
+
 class TestReadAttachmentFromModuleCache:
     """Production passes attachment_cache=None; the tool must read the
     per-channel module cache that the preview filled (ops #136)."""
@@ -999,6 +1023,116 @@ class TestReadAttachmentFromModuleCache:
         assert result.status == "success"
         assert len(result.content) < ATTACHMENT_READ_MAX_CHARS + 500
         assert "start_line" in result.content
+
+    @pytest.mark.asyncio
+    async def test_cut_pointer_uses_file_line_numbers_inside_a_range(self):
+        from app.tools import ATTACHMENT_READ_MAX_CHARS, cache_attachment
+        line = "y" * 99 + "\n"
+        n = 3 * (ATTACHMENT_READ_MAX_CHARS // 100)
+        cache_attachment(111, "big.txt", (line * n).encode(), "text/plain")
+        result = await self._read({"filename": "big.txt", "start_line": 1000})
+        assert result.status == "success"
+        # About 600 lines fit; the pointer must continue past line 1000.
+        import re as _re
+        m = _re.search(r"start_line=(\d+)", result.content)
+        assert m and int(m.group(1)) > 1000
+        assert f"of {n + 1}" in result.content
+
+    @pytest.mark.asyncio
+    async def test_inverted_range_is_an_error(self):
+        from app.tools import cache_attachment
+        cache_attachment(111, "notes.txt", b"a\nb\nc\nd\ne", "text/plain")
+        result = await self._read({"filename": "notes.txt", "start_line": 5, "end_line": 3})
+        assert result.status == "error"
+        assert "end_line" in result.content
+
+    @pytest.mark.asyncio
+    async def test_content_with_backticks_gets_a_longer_fence(self):
+        from app.tools import cache_attachment
+        cache_attachment(111, "doc.md", b"before\n```\ncode\n```\nafter", "text/markdown")
+        result = await self._read({"filename": "doc.md"})
+        assert result.status == "success"
+        assert "\n````\n" in result.content
+
+    @pytest.mark.asyncio
+    async def test_pdf_text_is_extracted_not_sent_as_bytes(self):
+        from app.tools import cache_attachment
+        cache_attachment(111, "a.pdf", _text_pdf("Hello PDF"), "application/pdf")
+        result = await self._read({"filename": "a.pdf"})
+        assert result.status == "success"
+        assert "Hello PDF" in result.content
+        assert "%PDF" not in result.content
+
+    @pytest.mark.asyncio
+    async def test_pdf_without_text_layer_is_an_error(self):
+        import io
+        from pypdf import PdfWriter
+        from app.tools import cache_attachment
+        w = PdfWriter()
+        w.add_blank_page(width=200, height=200)
+        buf = io.BytesIO()
+        w.write(buf)
+        cache_attachment(111, "scan.pdf", buf.getvalue(), "application/pdf")
+        result = await self._read({"filename": "scan.pdf"})
+        assert result.status == "error"
+        assert "no text layer" in result.content
+        assert "%PDF" not in result.content
+
+    @pytest.mark.asyncio
+    async def test_broken_pdf_is_an_error(self):
+        from app.tools import cache_attachment
+        cache_attachment(111, "bad.pdf", b"%PDF-1.7\n\x00\x9c garbage", "application/pdf")
+        result = await self._read({"filename": "bad.pdf"})
+        assert result.status == "error"
+        assert "\x9c" not in result.content
+
+    @pytest.mark.asyncio
+    async def test_binary_of_unknown_type_is_refused(self):
+        from app.tools import cache_attachment
+        cache_attachment(111, "blob.bin", b"\x89PNG\x00\x01\xff\xfe", "application/octet-stream")
+        result = await self._read({"filename": "blob.bin"})
+        assert result.status == "error"
+        assert "binary" in result.content
+
+    @pytest.mark.asyncio
+    async def test_utf8_source_of_unknown_type_is_read(self):
+        from app.tools import cache_attachment
+        cache_attachment(111, "main.rs", b"fn main() {}", "application/octet-stream")
+        result = await self._read({"filename": "main.rs"})
+        assert result.status == "success"
+        assert "fn main()" in result.content
+
+    @pytest.mark.asyncio
+    async def test_reads_an_odt(self):
+        import io
+        import zipfile
+        from app.tools import cache_attachment
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr(
+                "content.xml",
+                '<office:document-content '
+                'xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" '
+                'xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">'
+                "<office:body><office:text><text:p>Hello odt</text:p>"
+                "</office:text></office:body></office:document-content>",
+            )
+        cache_attachment(111, "a.odt", buf.getvalue(), "application/vnd.oasis.opendocument.text")
+        result = await self._read({"filename": "a.odt"})
+        assert result.status == "success"
+        assert "Hello odt" in result.content
+
+    @pytest.mark.asyncio
+    async def test_legacy_execute_tool_uses_the_same_reader(self):
+        from app.tools import ToolExecutionError, cache_attachment, execute_tool
+        cache_attachment(111, "notes.txt", b"one\ntwo", "text/plain")
+        out = await execute_tool(
+            "read_attachment_content", {"filename": "notes.txt", "start_line": 2}, channel_id=111
+        )
+        assert "two" in out and "one" not in out
+        cache_attachment(111, "blob.bin", b"\x00\xff", "application/octet-stream")
+        with pytest.raises(ToolExecutionError):
+            await execute_tool("read_attachment_content", {"filename": "blob.bin"}, channel_id=111)
 
     @pytest.mark.asyncio
     async def test_other_channels_files_are_not_visible(self):
