@@ -1193,6 +1193,53 @@ class TestReadAttachmentFromModuleCache:
         assert seen == [loop_thread]
 
     @pytest.mark.asyncio
+    async def test_single_long_line_can_be_read_to_the_end(self, monkeypatch):
+        import re as _re
+        import app.tools as tools
+        monkeypatch.setattr(tools, "ATTACHMENT_READ_MAX_CHARS", 10)
+        tools.cache_attachment(111, "min.json", b"0123456789abcdefghijXYZ", "application/json")
+        first = await self._read({"filename": "min.json"})
+        assert first.status == "success" and "0123456789" in first.content
+        m = _re.search(r"start_line=(\d+) and start_char=(\d+)", first.content)
+        assert m and m.groups() == ("1", "10")
+        second = await self._read({"filename": "min.json", "start_line": 1, "start_char": 10})
+        assert "abcdefghij" in second.content and "0123456789" not in second.content
+        m = _re.search(r"start_char=(\d+)", second.content)
+        assert m and m.group(1) == "20"
+        third = await self._read({"filename": "min.json", "start_line": 1, "start_char": 20})
+        assert third.status == "success" and "XYZ" in third.content
+        assert "cut at" not in third.content
+
+    @pytest.mark.asyncio
+    async def test_start_char_past_the_line_is_an_error(self):
+        from app.tools import cache_attachment
+        cache_attachment(111, "notes.txt", b"abc\ndef", "text/plain")
+        result = await self._read({"filename": "notes.txt", "start_line": 1, "start_char": 3})
+        assert result.status == "error"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("args", [
+        {"start_line": 0}, {"start_line": -1}, {"end_line": -1}, {"end_line": 0},
+    ])
+    async def test_nonpositive_bounds_are_errors(self, args):
+        from app.tools import cache_attachment
+        cache_attachment(111, "notes.txt", b"a\nb\nc", "text/plain")
+        result = await self._read({"filename": "notes.txt", **args})
+        assert result.status == "error"
+        assert "1 or more" in result.content
+
+    @pytest.mark.asyncio
+    async def test_explicit_pdf_range_stops_at_the_character_budget(self, monkeypatch):
+        import app.tools as tools
+        monkeypatch.setattr(tools, "ATTACHMENT_READ_MAX_CHARS", 40)
+        pdf = _text_pdf(*(f"Page text number {i}" for i in range(1, 11)))
+        tools.cache_attachment(111, "long.pdf", pdf, "application/pdf")
+        result = await self._read({"filename": "long.pdf", "start_line": 1, "end_line": 10000})
+        assert result.status == "success"
+        assert "of 10" in result.content  # extraction stopped early
+        assert "Page text number 10" not in result.content
+
+    @pytest.mark.asyncio
     async def test_other_channels_files_are_not_visible(self):
         from app.tools import cache_attachment
         cache_attachment(222, "secret.txt", b"other channel", "text/plain")

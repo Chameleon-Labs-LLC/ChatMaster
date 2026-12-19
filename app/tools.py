@@ -168,14 +168,16 @@ def _attachment_text(
     mime_type: str,
     need_line: int = 1,
     need_chars: int = 0,
+    end_line: Optional[int] = None,
 ) -> Tuple[str, str]:
     """Text of one cached attachment and a note ("" unless the text is
     partial). Raises ToolExecutionError for a file that cannot be read as
     text; raw binary is never returned.
 
     Runs in a worker thread: it touches no shared state. A PDF is extracted
-    only until it holds line ``need_line`` and ``need_chars`` characters past
-    it, so a huge PDF is not parsed in full on every read.
+    only until it holds line ``need_line`` and then either ``end_line`` or
+    ``need_chars`` characters past ``need_line``, whichever comes first, so a
+    huge PDF is not parsed in full on every read.
     """
     mime_lower = (mime_type or "").split(";", 1)[0].strip().lower()
 
@@ -223,10 +225,9 @@ def _attachment_text(
                     pages.append(f"--- Page {i + 1} ---\n{text}")
                     text_so_far = "\n\n".join(pages)
                 lines_so_far = text_so_far.split("\n")
-                if (
-                    len(lines_so_far) >= need_line
-                    and len("\n".join(lines_so_far[need_line - 1:])) > need_chars
-                    and i + 1 < total_pages
+                if len(lines_so_far) >= need_line and i + 1 < total_pages and (
+                    (end_line is not None and len(lines_so_far) >= end_line)
+                    or len("\n".join(lines_so_far[need_line - 1:])) > need_chars
                 ):
                     stopped_after = i + 1
                     break
@@ -280,11 +281,14 @@ def _fence_for(content: str) -> str:
 
 
 def _parse_line_range(start_line: Any, end_line: Any) -> Tuple[Optional[int], Optional[int]]:
+    """Validated 1-based bounds; None means the bound was left out."""
     try:
-        first = int(start_line) if start_line else None
-        last = int(end_line) if end_line else None
+        first = int(start_line) if start_line is not None else None
+        last = int(end_line) if end_line is not None else None
     except (TypeError, ValueError):
         raise ToolExecutionError("start_line and end_line must be whole numbers.")
+    if (first is not None and first < 1) or (last is not None and last < 1):
+        raise ToolExecutionError("start_line and end_line must be 1 or more.")
     if first is not None and last is not None and last < first:
         raise ToolExecutionError(
             f"end_line ({last}) must be greater than or equal to start_line ({first})."
@@ -297,9 +301,11 @@ async def read_cached_attachment_text(
     filename: str,
     start_line: Optional[int] = None,
     end_line: Optional[int] = None,
+    start_char: Optional[int] = None,
 ) -> str:
     """Full text of an attachment cached for this channel, optionally a line
-    range. Shared by the pipeline tool and the legacy ``execute_tool`` branch.
+    range. ``start_char`` skips that many characters of the first line, so a
+    read can resume inside a line longer than one read's cap. Shared by the pipeline tool and the legacy ``execute_tool`` branch.
 
     The cache lookup runs on the event loop (the cache is a plain dict that
     cache_attachment() also changes there); only extraction runs in a worker
@@ -308,6 +314,12 @@ async def read_cached_attachment_text(
     its preview, because reading it again fails the same way (ops #136).
     """
     first, last = _parse_line_range(start_line, end_line)
+    try:
+        skip = int(start_char) if start_char is not None else 0
+    except (TypeError, ValueError):
+        raise ToolExecutionError("start_char must be a whole number.")
+    if skip < 0:
+        raise ToolExecutionError("start_char must be 0 or more.")
 
     cached = get_cached_attachment(channel_id, filename)
     if not cached:
@@ -325,13 +337,13 @@ async def read_cached_attachment_text(
     need_line = first or 1
     content, partial_note = await asyncio.to_thread(
         _attachment_text, filename, file_data, mime_type,
-        last or need_line, ATTACHMENT_READ_MAX_CHARS if last is None else 0,
+        need_line, skip + ATTACHMENT_READ_MAX_CHARS, last,
     )
 
     lines = content.split('\n')
     total_lines = len(lines)
     start_idx = 0
-    if first or last:
+    if first or last or skip:
         if (first or 1) > total_lines:
             raise ToolExecutionError(
                 f"start_line {first} is past the end: the text has {total_lines} lines"
@@ -339,8 +351,18 @@ async def read_cached_attachment_text(
             )
         start_idx = (first or 1) - 1
         end_idx = min(total_lines, last or total_lines)
-        content = '\n'.join(lines[start_idx:end_idx])
+        selected = lines[start_idx:end_idx]
+        if skip:
+            if skip >= len(selected[0]):
+                raise ToolExecutionError(
+                    f"start_char {skip} is past the end of line {start_idx + 1} "
+                    f"({len(selected[0])} characters)."
+                )
+            selected[0] = selected[0][skip:]
+        content = '\n'.join(selected)
         line_info = f" (lines {start_idx + 1}-{end_idx} of {total_lines})"
+        if skip:
+            line_info += f" from character {skip} of line {start_idx + 1}"
     else:
         line_info = ""
     if partial_note:
@@ -351,11 +373,20 @@ async def read_cached_attachment_text(
         # One read must not flood the model's context; the rest stays
         # reachable through start_line/end_line. Line numbers are the file's.
         content = content[:ATTACHMENT_READ_MAX_CHARS]
-        last_shown = start_idx + content.count('\n') + 1
+        newlines = content.count('\n')
+        next_line = start_idx + newlines + 1  # the line the cut falls in
+        # Characters of that line already shown (plus any skipped before).
+        shown_of_line = len(content) - (content.rfind('\n') + 1)
+        if newlines == 0:
+            shown_of_line += skip
+        resume = f"start_line={next_line}"
+        if shown_of_line:
+            resume += f" and start_char={shown_of_line}"
         note = (
-            f"\n[... cut at {ATTACHMENT_READ_MAX_CHARS:,} characters, about line "
-            f"{last_shown} of {total_lines}. Read the rest with start_line={last_shown} "
-            f"and end_line.]"
+            f"\n[... cut at {ATTACHMENT_READ_MAX_CHARS:,} characters, in line "
+            f"{next_line} of {total_lines}. Continue with {resume}"
+            + (f" (and end_line={last})" if last else "")
+            + ".]"
         )
 
     log.info("Read attachment: %s%s (%d chars)", filename, line_info, len(content))
@@ -2374,6 +2405,13 @@ def get_pipeline_registry() -> ToolRegistry:
                     "type": "integer",
                     "description": "Optional last line to read (inclusive).",
                 },
+                "start_char": {
+                    "type": "integer",
+                    "description": (
+                        "Optional characters of start_line to skip, to continue "
+                        "inside a very long line (as a cut result says)."
+                    ),
+                },
             },
             "required": ["filename"],
         },
@@ -2385,6 +2423,7 @@ def get_pipeline_registry() -> ToolRegistry:
         ctx: ToolContext,
         start_line: Optional[int] = None,
         end_line: Optional[int] = None,
+        start_char: Optional[int] = None,
     ) -> ToolResult:
         cache = ctx.attachment_cache
         if cache is None:
@@ -2400,7 +2439,7 @@ def get_pipeline_registry() -> ToolRegistry:
                 )
             try:
                 text = await read_cached_attachment_text(
-                    ctx.channel_id, filename, start_line, end_line
+                    ctx.channel_id, filename, start_line, end_line, start_char
                 )
             except ToolExecutionError as e:
                 return ToolResult(content=str(e), status="error")
@@ -3047,7 +3086,9 @@ async def execute_tool(
         if not channel_id:
             raise ToolExecutionError("Channel context not available for attachment retrieval")
 
-        return await read_cached_attachment_text(channel_id, filename, start_line, end_line)
+        return await read_cached_attachment_text(
+            channel_id, filename, start_line, end_line, tool_args.get("start_char")
+        )
 
     elif tool_name == "create_report":
         # Create a report/issue for a project
