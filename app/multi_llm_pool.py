@@ -292,11 +292,6 @@ class ConversationOrchestrator:
         self._message_queues: Dict[int, asyncio.Queue] = {}
         # Extra rounds granted via continue_conversation: {channel_id: count}
         self._extra_rounds: Dict[int, int] = {}
-        # The starter session's live restricted-repository mark set, by
-        # channel (ops #169): an interjection from a marked session adds its
-        # marks here, so the round replies stored under that session carry
-        # them.
-        self._conversation_marks: Dict[int, set] = {}
 
     async def load_personalities(
         self,
@@ -346,8 +341,8 @@ class ConversationOrchestrator:
             username: Username
             message: Message content
             marks: The interjecting member's restricted-repository marks
-                (#42). Their text may quote a private answer, so the
-                conversation's stored replies take these marks (ops #169).
+                (#42). Their text may quote a private answer, so the replies
+                stored after a round reads it take these marks (ops #169).
 
         Returns:
             True if queued successfully, False if no active conversation
@@ -359,19 +354,19 @@ class ConversationOrchestrator:
         await self.storage.add_user_to_conversation(channel_id, user_id)
 
         # Re-read after the await: the conversation may have ended or been
-        # replaced meanwhile. The marks go to the conversation that receives
-        # the message, and only once it is accepted (ops #169).
+        # replaced meanwhile.
         queue = self._message_queues.get(channel_id)
         if queue is None:
             return False
-        if marks:
-            self._conversation_marks.setdefault(channel_id, set()).update(marks)
 
-        # Queue the message (non-blocking)
+        # Queue the message (non-blocking). Its marks travel with it: the
+        # loop that reads it into a round adds them to its own starter
+        # session's set (ops #169).
         await queue.put({
             'user_id': user_id,
             'username': username,
-            'content': message
+            'content': message,
+            'marks': set(marks) if marks else None,
         })
 
         log.info(f"Queued user message from {username} in channel {channel_id}")
@@ -403,7 +398,8 @@ class ConversationOrchestrator:
             on_response: Optional callback(personality_name, response_text)
             conversation_id: Unique ID for isolated conversation track
             marks: The starting session's live restricted-repository mark set
-                (kept by reference); interjections add their marks to it.
+                (kept by reference); an interjection's marks are added to it
+                when a round reads the interjection.
         """
         # Stop any active conversation in this channel
         await self.stop_conversation(channel_id)
@@ -456,7 +452,6 @@ class ConversationOrchestrator:
 
         # Create message queue for this conversation
         self._message_queues[channel_id] = asyncio.Queue()
-        self._conversation_marks[channel_id] = marks if marks is not None else set()
 
         # Start conversation task
         task = asyncio.create_task(self._conversation_loop(
@@ -469,7 +464,8 @@ class ConversationOrchestrator:
             max_rounds=max_rounds,
             compression_threshold=compression_threshold,
             on_response=on_response,
-            conversation_id=conversation_id
+            conversation_id=conversation_id,
+            marks=marks,
         ))
         self._active_conversations[channel_id] = task
 
@@ -484,7 +480,8 @@ class ConversationOrchestrator:
         max_rounds: int,
         compression_threshold: int,
         on_response: Optional[callable],
-        conversation_id: str | None = None
+        conversation_id: str | None = None,
+        marks: Optional[set] = None,
     ) -> None:
         """Internal conversation loop that runs rounds until max_rounds or stop.
 
@@ -508,6 +505,10 @@ class ConversationOrchestrator:
                     while not self._message_queues[channel_id].empty():
                         try:
                             user_msg = self._message_queues[channel_id].get_nowait()
+                            # The replies this round stores use the starter
+                            # session's live set (ops #169).
+                            if user_msg.get('marks') and marks is not None:
+                                marks.update(user_msg['marks'])
                             messages.append({
                                 "role": "user",
                                 "content": f"{user_msg['username']}: {user_msg['content']}"
@@ -577,7 +578,6 @@ class ConversationOrchestrator:
                 del self._message_queues[channel_id]
             # Clean up any continuation grants
             self._extra_rounds.pop(channel_id, None)
-            self._conversation_marks.pop(channel_id, None)
 
     async def continue_conversation(
         self,
@@ -633,7 +633,6 @@ class ConversationOrchestrator:
         # Clean up message queue
         if channel_id in self._message_queues:
             del self._message_queues[channel_id]
-        self._conversation_marks.pop(channel_id, None)
 
         # Clean up any continuation grants
         self._extra_rounds.pop(channel_id, None)
