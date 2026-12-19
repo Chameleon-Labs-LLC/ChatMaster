@@ -6,7 +6,6 @@ session adds ``#<instance>``. ``Storage.get_llm_messages_for_channel`` with
 user's rows in the same channel.
 """
 
-from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -91,7 +90,6 @@ def _m(mid, author, content, reply_to=None):
     return SimpleNamespace(
         id=mid, author=SimpleNamespace(id=author, name=f"u{author}", display_name=f"u{author}"),
         content=content, attachments=[], type=discord.MessageType.default, reference=ref,
-        created_at=datetime(2026, 12, 1, 12, 0, mid, tzinfo=timezone.utc),
     )
 
 
@@ -106,13 +104,9 @@ def _channel(messages):
     return Channel()
 
 
-async def _fallback(messages, filter_user_id, marks_lookup=None, marks_into=None):
+async def _fallback(messages, filter_user_id):
     fake = SimpleNamespace(
-        storage=SimpleNamespace(
-            get_llm_messages_for_channel=AsyncMock(return_value=[]),
-            get_channel_reply_marks_since=marks_lookup or AsyncMock(
-                return_value=([], "2000-01-01T00:00:00.000000Z")),
-        ),
+        storage=SimpleNamespace(get_llm_messages_for_channel=AsyncMock(return_value=[])),
         cfg=SimpleNamespace(llm=SimpleNamespace(channel_history_fetch_limit=150)),
         user=SimpleNamespace(id=BOT),
     )
@@ -120,7 +114,6 @@ async def _fallback(messages, filter_user_id, marks_lookup=None, marks_into=None
     result = await BBSBot._build_conversation_from_channel(
         fake, channel=_channel(messages), current_message=current, model_name="gpt-4o",
         conversation_id=f"{MINE}#new", filter_user_id=filter_user_id, allow_channel_fallback=True,
-        marks_into=marks_into,
     )
     return [r["content"] for r in result]
 
@@ -134,74 +127,29 @@ HISTORY = [  # newest first
 ]
 
 
-async def test_lane_fallback_keeps_only_replies_to_the_requester():
+async def test_lane_fallback_keeps_only_the_requesters_messages():
     contents = await _fallback(HISTORY, filter_user_id=ME)
-    assert contents == ["[u3]: is the export bug fixed?", "the export bug is fixed"]
+    assert contents == ["[u3]: is the export bug fixed?"]
 
 
-async def test_thread_fallback_is_unfiltered():
+async def test_thread_fallback_is_unfiltered_but_leaves_out_bot_answers():
     contents = await _fallback(HISTORY, filter_user_id=None)
-    assert "your shipping address is noted" in contents and len(contents) == 5
+    assert contents == ["[u3]: is the export bug fixed?", "[u4]: my address is 1 Main St"]
 
 
-# --- the fallback keeps private repository marks (#42) ----------------------
+# --- the fallback leaves out the bot's own answers (#42) --------------------
 
-async def test_fallback_takes_the_marks_of_replies_stored_over_the_span_read():
-    from app.repo_access import encode_restricted_marks
+async def test_fallback_never_returns_the_bots_answers():
+    """Discord keeps no record of which private repositories an answer drew
+    on, and its stored row may be gone (retention, /privacy delete), so a
+    reply built from it could be stored unmarked."""
     from app.tools import _restricted_reads, track_restricted_reads
 
-    mark = (5, 77, "full")
-    lookup = AsyncMock(return_value=([encode_restricted_marks({mark})], "2000-01-01T00:00:00.000000Z"))
     turn: set = set()
-    into: set = set()
     token = track_restricted_reads(turn)
     try:
-        out = await _fallback(HISTORY, None, marks_lookup=lookup, marks_into=into)
+        out = await _fallback(HISTORY, None)
     finally:
         _restricted_reads.reset(token)
-    assert "the export bug is fixed" in out
-    assert turn == {mark} and into == {mark}
-    scope, channel, since = lookup.await_args.args
-    assert (scope, channel) == (SCOPE, CHANNEL)
-    assert since < "2026-12-01T12:00:02" and since.endswith("Z")
-
-
-async def test_fallback_drops_the_bots_answers_when_marks_cannot_be_read():
-    lookup = AsyncMock(side_effect=RuntimeError("db gone"))
-    out = await _fallback(HISTORY, None, marks_lookup=lookup)
-    assert out and all(not c.startswith(("your shipping", "status update", "the export")) for c in out)
-
-
-async def test_fallback_drops_answers_older_than_any_stored_reply():
-    """Retention may have removed an old answer's row, so its marks are
-    unknown: only answers from when replies are still stored are kept."""
-    # HISTORY's bot answers are sent at 12:00:06, :04 and :02. The oldest
-    # stored reply is from 12:00:05, so the :04 and :02 answers may have lost
-    # their rows (a row is stored after its answer is sent): left out.
-    lookup = AsyncMock(return_value=([], "2026-12-01T12:00:05.000000Z"))
-    out = await _fallback(HISTORY, None, marks_lookup=lookup)
-    assert "your shipping address is noted" in out
-    assert "status update" not in out and "the export bug is fixed" not in out
-    # A row deleted within seconds of the oldest one left: no tolerance, so
-    # an answer sent a moment before the oldest stored reply is left out.
-    lookup = AsyncMock(return_value=([], "2026-12-01T12:00:06.000001Z"))
-    out = await _fallback(HISTORY, None, marks_lookup=lookup)
-    assert "your shipping address is noted" not in out
-    no_rows = AsyncMock(return_value=([], None))
-    out = await _fallback(HISTORY, None, marks_lookup=no_rows)
-    assert not any(c in out for c in ("your shipping address is noted", "status update"))
-
-
-async def test_channel_reply_marks_since_reads_only_this_channels_marked_replies(store):
-    from app.repo_access import encode_restricted_marks
-    mark = {(5, 77, "full")}
-    await store.log_llm_message(None, 3, SCOPE, CHANNEL, "assistant", "a", restricted_repos=mark)
-    await store.log_llm_message(None, 3, SCOPE, CHANNEL, "assistant", "b")
-    await store.log_llm_message(None, 3, SCOPE, 456, "assistant", "c", restricted_repos={(6, 1, "full")})
-    await store.log_llm_message(None, 3, 2, CHANNEL, "assistant", "d", restricted_repos={(7, 1, "full")})
-    got, earliest = await store.get_channel_reply_marks_since(SCOPE, CHANNEL, "2000-01-01T00:00:00Z")
-    assert got == [encode_restricted_marks(mark)]
-    assert earliest and earliest.startswith("20")
-    got, _ = await store.get_channel_reply_marks_since(SCOPE, CHANNEL, "9999-01-01T00:00:00Z")
-    assert got == []
-    assert (await store.get_channel_reply_marks_since(SCOPE, 789, "2000-01-01T00:00:00Z")) == ([], None)
+    assert out and all(c.startswith("[u") for c in out)
+    assert turn == set()

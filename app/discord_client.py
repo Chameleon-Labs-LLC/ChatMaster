@@ -134,9 +134,7 @@ from app.prompt_tools import (
     repo_priority_context,
 )
 from app.tools import get_pipeline_registry, redact_marked_rows, track_restricted_reads
-from app.repo_access import (
-    decode_restricted_marks, encode_restricted_marks, note_restricted_marks, viewer_requester,
-)
+from app.repo_access import decode_restricted_marks, encode_restricted_marks, viewer_requester
 from app.intent_classifier import IntentClassifier, IntentResult
 from app.auto_thread_manager import AutoThreadManager
 from app.retrieval_service import RetrievalService, RetrievalContext
@@ -3893,27 +3891,24 @@ class BBSBot(commands.Bot):
 
         # Convert from newest-first to process newest-first for budget,
         # then reverse for chronological output
-        kept: list = []  # (result entry, Discord message), for provenance (#42)
+        dropped_answers = 0
         for msg in raw_messages:  # Already newest-first from discord.py
+            # The bot's own earlier answers are left out (#42): Discord keeps
+            # no record of which private repositories an answer drew on, and
+            # its stored row (and marks) may be gone (retention, /privacy
+            # delete), so a reply built from it could reach moderators'
+            # /llm history unmarked.
+            if bot_id and msg.author.id == bot_id:
+                dropped_answers += 1
+                continue
             # Build content string
             content = msg.content or ""
 
-            # Determine role and format content
-            if bot_id and msg.author.id == bot_id:
-                role = "assistant"
-                # Strip personality prefix (e.g. "🎭 _(Claude)_\n") that was added
-                # when sending to Discord, so the LLM doesn't mimic it in replies
-                if content.startswith("🎭 _("):
-                    newline_idx = content.find("\n")
-                    if newline_idx != -1:
-                        content = content[newline_idx + 1:]
-                formatted = content
-            else:
-                role = "user"
-                display_name = (msg.author.display_name
-                                if hasattr(msg.author, 'display_name')
-                                else msg.author.name)
-                formatted = f"[{display_name}]: {content}"
+            role = "user"
+            display_name = (msg.author.display_name
+                            if hasattr(msg.author, 'display_name')
+                            else msg.author.name)
+            formatted = f"[{display_name}]: {content}"
 
             # Check token budget
             msg_tokens = estimate_tokens(formatted)
@@ -3921,52 +3916,15 @@ class BBSBot(commands.Bot):
                 break
             tokens_used += msg_tokens
 
-            entry = {"role": role, "content": formatted}
-            result.append(entry)
-            kept.append((entry, msg))
+            result.append({"role": role, "content": formatted})
 
         # Reverse to chronological order (oldest first)
         result.reverse()
 
-        # The bot's earlier answers read from Discord carry no marks, so the
-        # turn takes the marks of every reply stored in this channel over the
-        # span read (#42). Retention deletes the oldest rows, and a reply's
-        # row is stored after it is sent, so an answer sent before the oldest
-        # reply still stored may have lost its row: it is left out, with no
-        # tolerance. So is every answer when the marks cannot be read.
-        if bot_id and any(m.author.id == bot_id for m in raw_messages):
-            def _stamp(dt) -> str:
-                return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-
-            keep_from = None  # Discord time of the oldest answer kept
-            try:
-                oldest = min(m.created_at for m in raw_messages)
-                stored, earliest = await self.storage.get_channel_reply_marks_since(
-                    current_message.guild.id if current_message.guild else 0,
-                    current_message.channel.id,
-                    _stamp(oldest - timedelta(minutes=5)),
-                )
-                note_restricted_marks(stored)
-                if marks_into is not None:
-                    for text in stored:
-                        marks_into.update(decode_restricted_marks(text) or ())
-                keep_from = earliest
-            except Exception:
-                log.warning("Could not read reply marks for channel-history recall; "
-                            "leaving the bot's earlier answers out", exc_info=True)
-            unknown = {
-                id(entry) for entry, msg in kept
-                if msg.author.id == bot_id
-                and (keep_from is None or _stamp(msg.created_at) < keep_from)
-            }
-            if unknown:
-                log.info("Channel-history recall: left out %d bot answers with no stored "
-                         "provenance", len(unknown))
-                result = [entry for entry in result if id(entry) not in unknown]
-
         log.info(
-            "Built conversation from channel history: %d messages, ~%d tokens (budget: %d)",
-            len(result), tokens_used, history_budget,
+            "Built conversation from channel history: %d messages, ~%d tokens (budget: %d), "
+            "%d bot answers left out",
+            len(result), tokens_used, history_budget, dropped_answers,
         )
         return result
 

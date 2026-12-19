@@ -3965,36 +3965,6 @@ class Storage:
             note_restricted_marks(r[3] for r in rows)
             return [(r[0], r[1], r[2]) for r in rows]
 
-    async def get_channel_reply_marks_since(
-        self, scope_id: int, channel_id: int, since_iso: str,
-    ) -> tuple[list[str], str | None]:
-        """For a recall that reads the bot's earlier messages from live
-        Discord history, which carries no provenance (#42): the stored
-        restricted-repository marks of this channel's bot replies since
-        ``since_iso`` (over-marks, the safe direction), and the time of the
-        oldest bot reply still stored for the channel (None if none). A
-        Discord answer older than that may have lost its row to retention,
-        so its provenance is unknown."""
-        async with self.get_connection() as db:
-            async with db.execute(
-                """
-                SELECT restricted_repos FROM llm_messages
-                WHERE scope_id = ? AND channel_id = ? AND role = 'assistant'
-                  AND restricted_repos IS NOT NULL AND created_at >= ?
-                """,
-                (str(scope_id), str(channel_id), since_iso),
-            ) as cur:
-                marks = [r[0] for r in await cur.fetchall()]
-            async with db.execute(
-                """
-                SELECT MIN(created_at) FROM llm_messages
-                WHERE scope_id = ? AND channel_id = ? AND role = 'assistant'
-                """,
-                (str(scope_id), str(channel_id)),
-            ) as cur:
-                row = await cur.fetchone()
-        return marks, (row[0] if row else None)
-
     async def get_llm_messages_for_user(self, user_id: int, limit: int = 50) -> list[tuple[str, str, int, int, str]]:
         async with self.get_connection() as db:
             async with db.execute(

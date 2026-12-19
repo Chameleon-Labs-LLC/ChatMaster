@@ -13,7 +13,7 @@ The SQLite database (`bbs_app.sqlite3`) contains:
 - `settings`: Per-guild configuration
 - `user_keys`: Temporary capability keys
 - `llm_sessions`: Chat session tracking
-- `llm_messages`: Message history. `restricted_repos` (JSON, NULL when none) marks a reply stored after a restricted repository was read in its session, or after a marked row was read back into its prompt (history reload, FTS or semantic recall, Discord-history recall; `note_restricted_marks` in `app/repo_access.py`). A bot older than this column writes replies without marks, so do not roll back past it against an upgraded database: `[{repo_id, github_id, level}]`. `/llm history` and `/llm export` hide a marked reply unless the viewer is a bot admin or holds a user or role grant covering every mark (`redact_marked_rows` in `app/tools.py`); an unreadable mark hides the reply
+- `llm_messages`: Message history. `restricted_repos` (JSON, NULL when none) marks a reply stored after a restricted repository was read in its session, or after a marked row was read back into its prompt (history reload, FTS or semantic recall; the Discord-history recall fallback leaves the bot's answers out; `note_restricted_marks` in `app/repo_access.py`). A bot older than this column writes replies without marks, so do not roll back past it against an upgraded database: `[{repo_id, github_id, level}]`. `/llm history` and `/llm export` hide a marked reply unless the viewer is a bot admin or holds a user or role grant covering every mark (`redact_marked_rows` in `app/tools.py`); an unreadable mark hides the reply
 - `bot_interactions`: Command usage logs
 - `llm_usage`: Token counts and estimated cost per model call
 - `rate_limits`: Per-user per-guild rate limiting
