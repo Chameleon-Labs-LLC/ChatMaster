@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.33.5] - 2026-12-19
+
+- Multi-personality replies that follow a member's message quoting a private-repository answer are now hidden like that answer.
+- Memory recall no longer brings a private-repository answer into another member's conversation, and in direct messages it searches only your own messages.
+
 ## [0.33.4] - 2026-12-19
 
 - Reports that mention a private repository are now always filed privately.

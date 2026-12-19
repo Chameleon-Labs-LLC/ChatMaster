@@ -290,6 +290,7 @@ class EmbeddingService:
         limit: int = 10,
         threshold: float = 0.7,
         allowed_channel_ids: Optional[List[int]] = None,
+        user_id: Optional[int] = None,
     ) -> List[SemanticResult]:
         """Find semantically similar messages using cosine similarity.
 
@@ -300,6 +301,11 @@ class EmbeddingService:
             limit: Maximum results
             threshold: Minimum cosine similarity (0-1)
             allowed_channel_ids: If set, only return results from these channels
+            user_id: The member asking. A row built from a restricted
+                repository (``restricted_repos``) is returned only from this
+                member's own messages (ops #168); with no ``user_id`` no
+                marked row is returned. In direct messages (scope ``0``)
+                with no channel filter only this member's rows are searched.
 
         Returns:
             List of SemanticResult sorted by similarity (descending)
@@ -308,31 +314,34 @@ class EmbeddingService:
         if query_vec is None:
             return []
 
-        # Fetch all embeddings for scope (with optional channel filter)
-        async with self.storage.get_connection() as db:
-            if channel_id is not None:
-                sql = """SELECT e.message_id, e.embedding, m.content, m.created_at, m.role,
-                                m.restricted_repos
-                         FROM message_embeddings e
-                         JOIN llm_messages m ON e.message_id = m.id
-                         WHERE e.scope_id = ? AND e.channel_id = ?"""
-                params: tuple = (str(scope_id), str(channel_id))
-            elif allowed_channel_ids is not None:
-                placeholders = ",".join("?" for _ in allowed_channel_ids)
-                sql = f"""SELECT e.message_id, e.embedding, m.content, m.created_at, m.role,
-                                m.restricted_repos
-                         FROM message_embeddings e
-                         JOIN llm_messages m ON e.message_id = m.id
-                         WHERE e.scope_id = ? AND e.channel_id IN ({placeholders})"""
-                params = (str(scope_id), *[str(cid) for cid in allowed_channel_ids])
-            else:
-                sql = """SELECT e.message_id, e.embedding, m.content, m.created_at, m.role,
-                                m.restricted_repos
-                         FROM message_embeddings e
-                         JOIN llm_messages m ON e.message_id = m.id
-                         WHERE e.scope_id = ?"""
-                params = (str(scope_id),)
+        where = ["e.scope_id = ?"]
+        params: list = [str(scope_id)]
+        if channel_id is not None:
+            where.append("e.channel_id = ?")
+            params.append(str(channel_id))
+        elif allowed_channel_ids is not None:
+            placeholders = ",".join("?" for _ in allowed_channel_ids) or "NULL"
+            where.append(f"e.channel_id IN ({placeholders})")
+            params.extend(str(cid) for cid in allowed_channel_ids)
+        elif int(scope_id or 0) == 0:
+            # Every direct message shares scope 0: never search other members'.
+            if user_id is None:
+                return []
+            where.append("m.user_id = ?")
+            params.append(str(user_id))
+        # A private-repository answer reaches nobody else's prompt (ops #168).
+        if user_id is None:
+            where.append("m.restricted_repos IS NULL")
+        else:
+            where.append("(m.restricted_repos IS NULL OR m.user_id = ?)")
+            params.append(str(user_id))
+        sql = f"""SELECT e.message_id, e.embedding, m.content, m.created_at, m.role,
+                         m.restricted_repos
+                  FROM message_embeddings e
+                  JOIN llm_messages m ON e.message_id = m.id
+                  WHERE {" AND ".join(where)}"""
 
+        async with self.storage.get_connection() as db:
             async with db.execute(sql, params) as cur:
                 rows = await cur.fetchall()
 
@@ -411,6 +420,7 @@ class EmbeddingService:
                 limit=limit * 2,
                 threshold=threshold,
                 allowed_channel_ids=allowed_channel_ids,
+                user_id=user_id,
             )
         )
 

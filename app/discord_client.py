@@ -22681,6 +22681,11 @@ class BBSBot(commands.Bot):
         reason = decision.reason
         if visibility == "public" and bridge_consent:
             reason = "consented"
+            # The decision-model call can take a while: re-read the list, as
+            # the consent path does (ops #166).
+            rechecked = await self._restricted_report_names(guild, target)
+            if rechecked.found_in("\n".join(t for t in (text, title) if t)):
+                visibility, reason = "private", "restricted_repo"
         elif visibility == "public":
             assert interaction is not None  # decide_report_visibility: no_consent
             choice = await self._ask_report_consent(
@@ -24698,7 +24703,9 @@ class BBSBot(commands.Bot):
                 channel_name=channel_name,
                 guild_id=guild_id,
                 on_response=on_response,
-                conversation_id=conversation_id
+                conversation_id=conversation_id,
+                # The live set, so interjected marks reach the stored replies.
+                marks=session.restricted_repos if session is not None else None,
             )
 
             log.info(f"Started multi-LLM conversation in channel {message.channel.id} with personalities: {mentioned_personalities}")
@@ -25576,7 +25583,10 @@ class BBSBot(commands.Bot):
                         channel_id=message.channel.id,
                         user_id=message.author.id,
                         username=username,
-                        message=content
+                        message=content,
+                        # Ops #169: an interjection from a session that read a
+                        # private repository marks the conversation's replies.
+                        marks=getattr(s, "restricted_repos", None) if s is not None else None,
                     )
                     if queued:
                         log.info(f"Queued message from {username} in active multi-LLM conversation")
@@ -26984,6 +26994,7 @@ class BBSBot(commands.Bot):
                                                 scope_id=message.guild.id if message.guild else 0,
                                                 limit=search_req.max_results,
                                                 allowed_channel_ids=allowed_ids,
+                                                user_id=message.author.id,
                                             )
                                             if sem_results:
                                                 lines = [f"Found {len(sem_results)} semantically similar message(s):\n"]
