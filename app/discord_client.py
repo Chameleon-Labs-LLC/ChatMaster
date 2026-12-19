@@ -22681,6 +22681,11 @@ class BBSBot(commands.Bot):
         reason = decision.reason
         if visibility == "public" and bridge_consent:
             reason = "consented"
+            # The decision-model call can take a while: re-read the list, as
+            # the consent path does (ops #166).
+            rechecked = await self._restricted_report_names(guild, target)
+            if rechecked.found_in("\n".join(t for t in (text, title) if t)):
+                visibility, reason = "private", "restricted_repo"
         elif visibility == "public":
             assert interaction is not None  # decide_report_visibility: no_consent
             choice = await self._ask_report_consent(
