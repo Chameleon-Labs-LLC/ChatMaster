@@ -1459,6 +1459,25 @@ def build_help_entries() -> tuple[dict, set]:
               usages=["/antispam channel channel:#mod-alerts"],
               category="Moderation", requires_moderator=True, ephemeral=True)
 
+    _add_help("antispam suspicious", "Alert moderators about suspicious recruiting posts",
+              "Turns suspicious-poster alerts on or off. When on, posts that look like recruiting "
+              "or business offers, or repeat an earlier post, are scored by the decision model. A "
+              "post that reads like a scam, comes from someone who never answers anyone, or looks "
+              "automated is an offense: the alert channel gets a notice with Dismiss, Timeout and "
+              "Kick buttons. The poster is never told. Off by default.",
+              usages=["/antispam suspicious state:on", "/antispam suspicious state:off"],
+              category="Moderation", requires_moderator=True, ephemeral=True)
+    _add_help("antispam suspicious_action", "Act automatically after repeated suspicious posts",
+              "Sets what happens when a member reaches a number of suspicious-poster offenses in "
+              "30 days: none (alert only, the default), timeout (temporary; ends on its own) or "
+              "kick (removes them; they can rejoin with an invite). Dismissed flags do not count. Once "
+              "a member is at the number, each further offense acts again. Setting timeout or kick "
+              "needs your own Moderate Members or Kick Members permission.",
+              usages=["/antispam suspicious_action action:timeout offenses:3 duration_hours:24",
+                      "/antispam suspicious_action action:kick offenses:5",
+                      "/antispam suspicious_action action:none"],
+              category="Moderation", requires_moderator=True, ephemeral=True)
+
     # ==================== BBS ADMIN ====================
     _add_help(
         name="bbs_admin contest_create",
