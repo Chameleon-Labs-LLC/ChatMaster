@@ -110,7 +110,8 @@ async def _fallback(messages, filter_user_id, marks_lookup=None, marks_into=None
     fake = SimpleNamespace(
         storage=SimpleNamespace(
             get_llm_messages_for_channel=AsyncMock(return_value=[]),
-            get_channel_reply_marks_since=marks_lookup or AsyncMock(return_value=[]),
+            get_channel_reply_marks_since=marks_lookup or AsyncMock(
+                return_value=([], "2000-01-01T00:00:00.000000Z")),
         ),
         cfg=SimpleNamespace(llm=SimpleNamespace(channel_history_fetch_limit=150)),
         user=SimpleNamespace(id=BOT),
@@ -150,7 +151,7 @@ async def test_fallback_takes_the_marks_of_replies_stored_over_the_span_read():
     from app.tools import _restricted_reads, track_restricted_reads
 
     mark = (5, 77, "full")
-    lookup = AsyncMock(return_value=[encode_restricted_marks({mark})])
+    lookup = AsyncMock(return_value=([encode_restricted_marks({mark})], "2000-01-01T00:00:00.000000Z"))
     turn: set = set()
     into: set = set()
     token = track_restricted_reads(turn)
@@ -171,6 +172,20 @@ async def test_fallback_drops_the_bots_answers_when_marks_cannot_be_read():
     assert out and all(not c.startswith(("your shipping", "status update", "the export")) for c in out)
 
 
+async def test_fallback_drops_answers_older_than_any_stored_reply():
+    """Retention may have removed an old answer's row, so its marks are
+    unknown: only answers from when replies are still stored are kept."""
+    # HISTORY's bot answers are at 12:00:06, :04 and :02; rows exist from
+    # 12:05:05, so only the :06 answer is within the 5-minute tolerance.
+    lookup = AsyncMock(return_value=([], "2026-12-01T12:05:05.000000Z"))
+    out = await _fallback(HISTORY, None, marks_lookup=lookup)
+    assert "your shipping address is noted" in out
+    assert "status update" not in out and "the export bug is fixed" not in out
+    no_rows = AsyncMock(return_value=([], None))
+    out = await _fallback(HISTORY, None, marks_lookup=no_rows)
+    assert not any(c in out for c in ("your shipping address is noted", "status update"))
+
+
 async def test_channel_reply_marks_since_reads_only_this_channels_marked_replies(store):
     from app.repo_access import encode_restricted_marks
     mark = {(5, 77, "full")}
@@ -178,6 +193,9 @@ async def test_channel_reply_marks_since_reads_only_this_channels_marked_replies
     await store.log_llm_message(None, 3, SCOPE, CHANNEL, "assistant", "b")
     await store.log_llm_message(None, 3, SCOPE, 456, "assistant", "c", restricted_repos={(6, 1, "full")})
     await store.log_llm_message(None, 3, 2, CHANNEL, "assistant", "d", restricted_repos={(7, 1, "full")})
-    got = await store.get_channel_reply_marks_since(SCOPE, CHANNEL, "2000-01-01T00:00:00Z")
+    got, earliest = await store.get_channel_reply_marks_since(SCOPE, CHANNEL, "2000-01-01T00:00:00Z")
     assert got == [encode_restricted_marks(mark)]
-    assert await store.get_channel_reply_marks_since(SCOPE, CHANNEL, "9999-01-01T00:00:00Z") == []
+    assert earliest and earliest.startswith("20")
+    got, _ = await store.get_channel_reply_marks_since(SCOPE, CHANNEL, "9999-01-01T00:00:00Z")
+    assert got == []
+    assert (await store.get_channel_reply_marks_since(SCOPE, 789, "2000-01-01T00:00:00Z")) == ([], None)

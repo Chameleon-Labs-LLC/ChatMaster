@@ -3893,6 +3893,7 @@ class BBSBot(commands.Bot):
 
         # Convert from newest-first to process newest-first for budget,
         # then reverse for chronological output
+        kept: list = []  # (result entry, Discord message), for provenance (#42)
         for msg in raw_messages:  # Already newest-first from discord.py
             # Build content string
             content = msg.content or ""
@@ -3920,31 +3921,47 @@ class BBSBot(commands.Bot):
                 break
             tokens_used += msg_tokens
 
-            result.append({"role": role, "content": formatted})
+            entry = {"role": role, "content": formatted}
+            result.append(entry)
+            kept.append((entry, msg))
 
         # Reverse to chronological order (oldest first)
         result.reverse()
 
         # The bot's earlier answers read from Discord carry no marks, so the
         # turn takes the marks of every reply stored in this channel over the
-        # span read (#42). If they cannot be read, the answers are dropped.
+        # span read (#42). An answer older than the oldest reply still stored
+        # (retention may have removed its row), or any answer when the marks
+        # cannot be read, has unknown provenance and is left out.
         if bot_id and any(m.author.id == bot_id for m in raw_messages):
+            def _stamp(dt) -> str:
+                return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+            keep_from = None  # Discord time of the oldest answer kept
             try:
                 oldest = min(m.created_at for m in raw_messages)
-                since = (oldest.astimezone(timezone.utc) - timedelta(minutes=5)).strftime(
-                    "%Y-%m-%dT%H:%M:%S.%fZ")
-                stored = await self.storage.get_channel_reply_marks_since(
+                stored, earliest = await self.storage.get_channel_reply_marks_since(
                     current_message.guild.id if current_message.guild else 0,
-                    current_message.channel.id, since,
+                    current_message.channel.id,
+                    _stamp(oldest - timedelta(minutes=5)),
                 )
                 note_restricted_marks(stored)
                 if marks_into is not None:
                     for text in stored:
                         marks_into.update(decode_restricted_marks(text) or ())
+                keep_from = earliest
             except Exception:
                 log.warning("Could not read reply marks for channel-history recall; "
                             "leaving the bot's earlier answers out", exc_info=True)
-                result = [m for m in result if m["role"] != "assistant"]
+            unknown = {
+                id(entry) for entry, msg in kept
+                if msg.author.id == bot_id
+                and (keep_from is None or _stamp(msg.created_at + timedelta(minutes=5)) < keep_from)
+            }
+            if unknown:
+                log.info("Channel-history recall: left out %d bot answers with no stored "
+                         "provenance", len(unknown))
+                result = [entry for entry in result if id(entry) not in unknown]
 
         log.info(
             "Built conversation from channel history: %d messages, ~%d tokens (budget: %d)",
@@ -24619,8 +24636,9 @@ class BBSBot(commands.Bot):
                             f"{personality_name}: {to_store}",
                             message_id=sent_msg.id if sent_msg else None,
                             conversation_id=conversation_id,
-                            # The round's prompt is built from the session,
-                            # so its marks apply to this reply too (#42).
+                            # The session's marks apply to this reply too
+                            # (#42). The round starts from its own messages,
+                            # so this can over-mark, the safe direction.
                             restricted_repos=getattr(session, "restricted_repos", None),
                         )
                     except Exception as e:
