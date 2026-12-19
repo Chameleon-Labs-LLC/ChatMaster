@@ -295,7 +295,8 @@ CREATE TABLE IF NOT EXISTS llm_messages (
     role TEXT NOT NULL, -- 'user' or 'assistant'
     content TEXT,
     created_at TEXT NOT NULL,
-    is_report_context INTEGER DEFAULT 0 -- Flag for report context isolation
+    is_report_context INTEGER DEFAULT 0, -- Flag for report context isolation
+    restricted_repos TEXT -- JSON marks: built from a restricted repository (#42)
 );
 CREATE INDEX IF NOT EXISTS idx_llm_messages_user ON llm_messages(user_id);
 CREATE INDEX IF NOT EXISTS idx_llm_messages_session ON llm_messages(session_id);
@@ -1313,6 +1314,7 @@ class Storage:
 
             # Migrate llm_messages for report context isolation
             await self._migrate_llm_messages_report_context(db)
+            await self._migrate_llm_messages_restricted_repos(db)
 
             # Migration: add deprecated column to memories table
             await self._migrate_memories_deprecated(db)
@@ -1576,6 +1578,35 @@ class Storage:
                 await db.commit()
         except Exception:
             pass  # Table might not exist yet or migration already applied
+
+    async def _migrate_llm_messages_restricted_repos(self, db: aiosqlite.Connection):
+        """Add restricted_repos to llm_messages (#42). Rows stored before it
+        stay unmarked: nothing links an old reply to a repository read."""
+        try:
+            async with db.execute("PRAGMA table_info(llm_messages)") as cur:
+                cols = [r[1] for r in await cur.fetchall()]
+            if not cols:
+                return  # Table doesn't exist yet
+            if "restricted_repos" not in cols:
+                await db.execute("ALTER TABLE llm_messages ADD COLUMN restricted_repos TEXT")
+                await db.commit()
+        except Exception:
+            try:
+                await db.rollback()
+            except Exception:
+                pass
+            # Another process may have added the column between the check and
+            # the ALTER ("duplicate column name"): that is success.
+            try:
+                async with db.execute("PRAGMA table_info(llm_messages)") as cur:
+                    if "restricted_repos" in [r[1] for r in await cur.fetchall()]:
+                        return
+            except Exception:
+                pass
+            # Every message write and history read uses the column, so the
+            # bot must not start without it.
+            log.error("llm_messages.restricted_repos migration failed", exc_info=True)
+            raise
 
     async def _migrate_memories_deprecated(self, db: aiosqlite.Connection):
         """Add deprecated column to memories table and mark existing rows."""
@@ -3838,14 +3869,15 @@ class Storage:
         message_id: int | None = None,  # Discord message ID for tracing
         is_report_context: bool = False,  # Flag for report context isolation
         conversation_id: str | None = None, # Track which conversation track this belongs to
+        restricted_repos: Any = None,  # Marks of restricted repositories read (#42)
     ) -> int:
+        from app.repo_access import encode_restricted_marks
         async with self.get_connection() as db:
-            from datetime import datetime
             now = now_iso()
             cur = await db.execute(
                 """
-                INSERT INTO llm_messages(session_id, scope_id, channel_id, user_id, role, content, created_at, is_report_context, conversation_id)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO llm_messages(session_id, scope_id, channel_id, user_id, role, content, created_at, is_report_context, conversation_id, restricted_repos)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     int(session_id) if session_id is not None else None,
@@ -3857,6 +3889,7 @@ class Storage:
                     now,
                     1 if is_report_context else 0,
                     conversation_id,
+                    encode_restricted_marks(restricted_repos),
                 ),
             )
             await db.commit()
@@ -3876,6 +3909,7 @@ class Storage:
         self, scope_id: int, channel_id: int, limit: int = 20, before_timestamp: str | None = None,
         exclude_report_context: bool = True, conversation_id: str | None = None,
         exclude_id: int | None = None, route_id: str | None = None,
+        marks_into: set | None = None,
     ) -> list[tuple[str, str, str]]:
         """Fetch recent messages for a specific channel (for 'remember' context).
 
@@ -3893,6 +3927,9 @@ class Storage:
                 (``<route>`` or ``<route>#<instance>``). A channel lane's route
                 names its user, so one user never reads another's lane (#55).
                 Rows with no conversation ID are left out.
+            marks_into: Optional set that receives the restricted-repository
+                marks of the rows returned (#42), so a reply built from them
+                is marked too.
 
         Returns:
             List of (created_at, role, content) tuples, ordered by created_at DESC
@@ -3919,7 +3956,7 @@ class Storage:
             params.append(limit)
 
             sql = f"""
-                SELECT created_at, role, content
+                SELECT created_at, role, content, restricted_repos
                 FROM llm_messages
                 WHERE scope_id = ? AND channel_id = ?{report_filter}{conv_filter}{route_filter}{id_filter}
                 { "AND created_at < ?" if before_timestamp else "" }
@@ -3929,6 +3966,11 @@ class Storage:
             
             async with db.execute(sql, tuple(params)) as cur:
                 rows = await cur.fetchall()
+            from app.repo_access import decode_restricted_marks, note_restricted_marks
+            if marks_into is not None:
+                for r in rows:
+                    marks_into.update(decode_restricted_marks(r[3]) or ())
+            note_restricted_marks(r[3] for r in rows)
             return [(r[0], r[1], r[2]) for r in rows]
 
     async def get_llm_messages_for_user(self, user_id: int, limit: int = 50) -> list[tuple[str, str, int, int, str]]:
@@ -3951,13 +3993,17 @@ class Storage:
 
     async def get_llm_messages_for_user_range(
         self, user_id: int, start_iso: str | None, end_iso: str | None, limit: int,
-        scope_id: int | None = None
-    ) -> list[tuple[str, str, int, int, str]]:
+        scope_id: int | None = None, with_marks: bool = False,
+    ) -> list[tuple]:
+        """A user's llm_messages rows, newest first, as (created_at, role,
+        scope_id, channel_id, content), plus the stored restricted-repository
+        marks text (or None) as a sixth item when ``with_marks`` (#42)."""
         async with self.get_connection() as db:
             # Use static queries with CASE statements to avoid dynamic SQL construction
             # This is safer and prevents any potential SQL injection risks
             query = """
-                SELECT created_at, role, CAST(scope_id AS INTEGER), CAST(channel_id AS INTEGER), COALESCE(content, '')
+                SELECT created_at, role, CAST(scope_id AS INTEGER), CAST(channel_id AS INTEGER), COALESCE(content, ''),
+                       restricted_repos
                 FROM llm_messages
                 WHERE user_id = ?
                   AND (? IS NULL OR created_at >= ?)
@@ -3975,14 +4021,17 @@ class Storage:
             ]
             async with db.execute(query, params) as cur:
                 rows = await cur.fetchall()
+                if with_marks:
+                    return [(str(r[0]), str(r[1]), int(r[2]), int(r[3]), str(r[4]), r[5]) for r in rows]
                 return [(str(r[0]), str(r[1]), int(r[2]), int(r[3]), str(r[4])) for r in rows]
 
     async def get_chat_export_data(
         self,
         scope_id: int,
         channel_id: int,
-        limit: int = 500
-    ) -> list[tuple[str, str, int, str]]:
+        limit: int = 500,
+        with_marks: bool = False,
+    ) -> list[tuple]:
         """Get chat export data for a channel including all users.
 
         Args:
@@ -3991,12 +4040,15 @@ class Storage:
             limit: Maximum messages to retrieve
 
         Returns:
-            List of (created_at, role, user_id, content) tuples ordered by created_at ASC
+            List of (created_at, role, user_id, content) tuples ordered by
+            created_at ASC, plus the stored restricted-repository marks text
+            (or None) as a fifth item when ``with_marks`` (#42)
         """
         async with self.get_connection() as db:
             async with db.execute(
                 """
-                SELECT created_at, role, CAST(user_id AS INTEGER), COALESCE(content, '')
+                SELECT created_at, role, CAST(user_id AS INTEGER), COALESCE(content, ''),
+                       restricted_repos
                 FROM llm_messages
                 WHERE scope_id = ? AND channel_id = ?
                 ORDER BY created_at ASC
@@ -4005,6 +4057,8 @@ class Storage:
                 (str(scope_id), str(channel_id), int(limit)),
             ) as cur:
                 rows = await cur.fetchall()
+                if with_marks:
+                    return [(str(r[0]), str(r[1]), int(r[2]), str(r[3]), r[4]) for r in rows]
                 return [(str(r[0]), str(r[1]), int(r[2]), str(r[3])) for r in rows]
 
     def _prepare_fts_query(self, query: str) -> tuple[str, str]:
@@ -4216,7 +4270,7 @@ class Storage:
             # Most specific: search within a specific channel
             user_filter = "AND m.user_id = ? " if user_id is not None else ""
             sql = f"""
-                SELECT m.id, m.created_at, m.role, m.content, {score_expr} as score
+                SELECT m.id, m.created_at, m.role, m.content, {score_expr} as score, m.restricted_repos
                 FROM llm_messages_fts fts
                 JOIN llm_messages m ON fts.rowid = m.id
                 WHERE llm_messages_fts MATCH ? {user_filter}AND m.scope_id = ? AND m.channel_id = ?
@@ -4236,7 +4290,7 @@ class Storage:
             # Guild-wide search
             user_filter = "AND m.user_id = ? " if user_id is not None else ""
             sql = f"""
-                SELECT m.id, m.created_at, m.role, m.content, {score_expr} as score
+                SELECT m.id, m.created_at, m.role, m.content, {score_expr} as score, m.restricted_repos
                 FROM llm_messages_fts fts
                 JOIN llm_messages m ON fts.rowid = m.id
                 WHERE llm_messages_fts MATCH ? {user_filter}AND m.scope_id = ?
@@ -4256,7 +4310,7 @@ class Storage:
             # Cross-guild search (all user messages)
             user_filter = "AND m.user_id = ? " if user_id is not None else ""
             sql = f"""
-                SELECT m.id, m.created_at, m.role, m.content, {score_expr} as score
+                SELECT m.id, m.created_at, m.role, m.content, {score_expr} as score, m.restricted_repos
                 FROM llm_messages_fts fts
                 JOIN llm_messages m ON fts.rowid = m.id
                 WHERE llm_messages_fts MATCH ? {user_filter}
@@ -4275,7 +4329,10 @@ class Storage:
         try:
             async with db.execute(sql, tuple(params)) as cur:
                 rows = await cur.fetchall()
-                return [(int(r[0]), str(r[1]), str(r[2]), str(r[3]) if r[3] else "", float(r[4])) for r in rows]
+            # Recalled text keeps its restricted-repository marks (#42).
+            from app.repo_access import note_restricted_marks
+            note_restricted_marks(r[5] for r in rows)
+            return [(int(r[0]), str(r[1]), str(r[2]), str(r[3]) if r[3] else "", float(r[4])) for r in rows]
         except Exception as e:
             # FTS5 query syntax error or no FTS index
             import logging
@@ -8427,6 +8484,31 @@ class Storage:
                     'metadata': parse_metadata_json(row[13]),
                 })
             return results
+
+    async def get_repository_by_id(self, repo_id: int) -> Optional[dict]:
+        """One repo_index row by its id, in the shape get_repository_by_url
+        returns, or None."""
+        async with self.get_connection() as db:
+            async with db.execute(
+                """
+                SELECT id, guild_id, repo_url, repo_owner, repo_name, commit_sha,
+                       indexed_at, last_updated, is_private, access_level, indexing_mode,
+                       file_count, symbol_count, metadata_json
+                FROM repo_index WHERE id = ?
+                """,
+                (int(repo_id),),
+            ) as cur:
+                row = await cur.fetchone()
+        if not row:
+            return None
+        from app.repo_metadata import parse_metadata_json
+        return {
+            'id': row[0], 'guild_id': row[1], 'repo_url': row[2],
+            'repo_owner': row[3], 'repo_name': row[4], 'commit_sha': row[5],
+            'indexed_at': row[6], 'last_updated': row[7], 'is_private': bool(row[8]),
+            'access_level': row[9], 'indexing_mode': row[10], 'file_count': row[11],
+            'symbol_count': row[12], 'metadata': parse_metadata_json(row[13]),
+        }
 
     async def get_repository_by_url(self, repo_url: str, guild_id: Optional[str] = None) -> Optional[dict]:
         """Get repository information by URL.

@@ -93,6 +93,7 @@ You can also mention @ChatMaster without naming specific personalities. In that 
 3. Between responses, you will see typing indicators and short 2-5 second delays that simulate natural conversation pacing.
 4. After all personalities have responded, that counts as one "round."
 5. The conversation runs for 3 rounds by default, then pauses.
+6. Personalities do not read code repositories during a multi-LLM conversation, whatever their Tools setting says. Ask a personality directly in normal chat for repository questions.
 
 #### Joining an Active Conversation
 

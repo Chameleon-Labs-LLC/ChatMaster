@@ -127,11 +127,29 @@ HISTORY = [  # newest first
 ]
 
 
-async def test_lane_fallback_keeps_only_replies_to_the_requester():
+async def test_lane_fallback_keeps_only_the_requesters_messages():
     contents = await _fallback(HISTORY, filter_user_id=ME)
-    assert contents == ["[u3]: is the export bug fixed?", "the export bug is fixed"]
+    assert contents == ["[u3]: is the export bug fixed?"]
 
 
-async def test_thread_fallback_is_unfiltered():
+async def test_thread_fallback_is_unfiltered_but_leaves_out_bot_answers():
     contents = await _fallback(HISTORY, filter_user_id=None)
-    assert "your shipping address is noted" in contents and len(contents) == 5
+    assert contents == ["[u3]: is the export bug fixed?", "[u4]: my address is 1 Main St"]
+
+
+# --- the fallback leaves out the bot's own answers (#42) --------------------
+
+async def test_fallback_never_returns_the_bots_answers():
+    """Discord keeps no record of which private repositories an answer drew
+    on, and its stored row may be gone (retention, /privacy delete), so a
+    reply built from it could be stored unmarked."""
+    from app.tools import _restricted_reads, track_restricted_reads
+
+    turn: set = set()
+    token = track_restricted_reads(turn)
+    try:
+        out = await _fallback(HISTORY, None)
+    finally:
+        _restricted_reads.reset(token)
+    assert out and all(c.startswith("[u") for c in out)
+    assert turn == set()

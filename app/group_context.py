@@ -33,12 +33,19 @@ def append_entry(
     reply_to_user_id: int | None = None,
     reply_to_username: str | None = None,
     in_lane: bool = False,
+    restricted: bool = False,
+    marks: set | None = None,
 ) -> list[dict]:
     """Append one message to a channel buffer and trim it to ``buffer_size``.
 
     ``reply_to_user_id`` marks a bot reply and names the user it answered.
     ``in_lane`` marks an entry that is also in its author's lane history;
     callers set it later with ``mark_in_lane`` when the bot takes the message.
+    ``restricted`` marks a message from a conversation that read a private
+    repository (#42); it is never shown to other participants. ``marks`` is
+    the author's live session mark set (not a copy): once that conversation
+    reads a private repository, even later in a turn already under way, the
+    entry counts as restricted too.
     Returns the (possibly re-sliced) list; callers should store it back.
     """
     messages.append({
@@ -49,6 +56,8 @@ def append_entry(
         "reply_to_user_id": reply_to_user_id,
         "reply_to_username": reply_to_username,
         "in_lane": in_lane,
+        "restricted": bool(restricted),
+        "marks": marks,
     })
     if buffer_size > 0 and len(messages) > buffer_size:
         messages = messages[-buffer_size:]
@@ -61,16 +70,28 @@ def mark_in_lane(entry: dict | None) -> None:
         entry["in_lane"] = True
 
 
+def is_restricted(entry: dict) -> bool:
+    """True when the entry came from a conversation that read a private
+    repository, at any time up to now (#42)."""
+    return bool(entry.get("restricted") or entry.get("marks"))
+
+
 def others_entries(messages: Iterable[dict], current_user_id: int) -> list[dict]:
     """Entries the current user's lane history does not already hold.
 
     Drops the user's own messages that reached the bot (including the one
-    being answered) and the bot's replies to that user. The user's own
+    being answered), the bot's replies to that user, and other people's
+    restricted messages (``is_restricted``). The user's own
     messages the bot never took (ordinary chat before they mentioned it) are
     not in their lane history, so they stay.
     """
     out = []
     for m in messages:
+        # A message from someone else's conversation that read a private
+        # repository could carry its content into this user's reply, which
+        # would be stored without that repository's marks (#42).
+        if is_restricted(m) and m.get("user_id") != current_user_id:
+            continue
         if m.get("user_id") == current_user_id and m.get("in_lane"):
             continue
         if m.get("reply_to_user_id") == current_user_id:

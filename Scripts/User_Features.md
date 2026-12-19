@@ -256,7 +256,7 @@
 ```
 /chat_export limit:500 format:markdown
 ```
-- Export chat history
+- Export chat history (everyone's messages in the channel; messages built from a private repository you cannot read are hidden)
 
 ```
 /llm_stats

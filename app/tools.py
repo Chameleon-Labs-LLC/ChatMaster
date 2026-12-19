@@ -307,6 +307,16 @@ def _repo_is_restricted(repo_info: Dict[str, Any]) -> bool:
 _repo_reads: contextvars.ContextVar[Optional[List[bool]]] = contextvars.ContextVar(
     "repo_reads", default=None)
 
+# Issue 42: the turn's restricted-repository marks (see app.repo_access).
+from app.repo_access import _restricted_reads  # noqa: E402
+
+
+def track_restricted_reads(marks: Optional[set]) -> contextvars.Token:
+    """Send this context's restricted-repository reads into ``marks``. The
+    returned token undoes it (``_restricted_reads.reset(token)``)."""
+    return _restricted_reads.set(marks)
+
+
 # ToolResult.metadata key: the call succeeded and read verified public
 # repositories only. A chat report may then still be filed publicly.
 PUBLIC_REPO_READ = "public_repo_read"
@@ -819,6 +829,81 @@ async def _effective_grant(
     return best_grant(entries)
 
 
+async def can_view_restricted_marks(
+    storage: Any, marks: Any, viewer_id: Any, requester: Optional[Any],
+    cache: Optional[Dict[Tuple[int, int, str], bool]] = None,
+) -> bool:
+    """True when ``viewer_id`` may read a stored reply carrying ``marks``
+    (issue 42): for every repository named, a current grant at the stored
+    level or higher, for the GitHub id it named then. Fails closed: an
+    unreadable mark, a removed row or a row now naming another GitHub
+    repository hides the reply. A row since made public still needs a grant.
+    ``cache`` is shared within one command run."""
+    from app.repo_access import UNKNOWN_MARK, level_covers
+
+    for mark in marks or ():
+        if mark == UNKNOWN_MARK:
+            return False
+        if cache is not None and mark in cache:
+            ok = cache[mark]
+        else:
+            repo_id, gh_id, needed = mark
+            ok = False
+            try:
+                row = await storage.get_repository_by_id(repo_id)
+                # A repository since made public does not count: the reply
+                # may quote a private revision that was never published.
+                if row is not None and _recorded_github_id(row) == gh_id:
+                    if viewer_id is not None:
+                        level, _why = await _effective_grant(
+                            storage, row, gh_id, viewer_id, requester)
+                        ok = level_covers(level, needed)
+            except Exception:
+                log.warning("restricted mark check failed for row %s", repo_id, exc_info=True)
+                ok = False
+            if cache is not None:
+                cache[mark] = ok
+        if not ok:
+            return False
+    return True
+
+
+# Shown in place of a stored reply the viewer may not read (#42). It names no
+# repository, so it does not tell the viewer what was read.
+HIDDEN_RESTRICTED_TEXT = "[Hidden: built from a private repository you cannot read]"
+
+
+async def redact_marked_rows(
+    storage: Any, rows: List[tuple], viewer_id: Any, requester: Optional[Any],
+    viewer_is_admin: bool, authors: Optional[List[Any]] = None,
+) -> Tuple[List[tuple], int]:
+    """Rows from Storage.get_llm_messages_for_user_range(with_marks=True)
+    as (created_at, role, scope_id, channel_id, content) tuples, with the
+    content of each marked row the viewer may not read replaced by
+    HIDDEN_RESTRICTED_TEXT (#42). A bot admin sees everything. ``authors``,
+    aligned with ``rows``, names each row's user: a viewer always sees the
+    messages they typed themselves (role 'user'). Returns the rows and how
+    many were hidden."""
+    from app.repo_access import decode_restricted_marks
+
+    out: List[tuple] = []
+    hidden = 0
+    cache: Dict[Tuple[int, int, str], bool] = {}
+    for i, (created_at, role, scope_id, channel_id, content, marks_text) in enumerate(rows):
+        marks = decode_restricted_marks(marks_text)
+        own = (
+            role == "user" and authors is not None and viewer_id is not None
+            and str(authors[i]) == str(viewer_id)
+        )
+        if marks and not own and not viewer_is_admin and not await can_view_restricted_marks(
+            storage, marks, viewer_id, requester, cache
+        ):
+            content = HIDDEN_RESTRICTED_TEXT
+            hidden += 1
+        out.append((created_at, role, scope_id, channel_id, content))
+    return out, hidden
+
+
 async def usable_indexed_repos(
     storage: Any, repos: List[Dict[str, Any]], user_id: Optional[Any],
     requester: Optional[Any] = None,
@@ -1025,6 +1110,9 @@ async def _authorize_restricted(
         raise ToolExecutionError(f"You do not have access to {subject}.{hint}")
     repo_info["github_id"] = gh_id
     repo_info["user_access"] = level
+    used = _restricted_reads.get()
+    if used is not None:
+        used.add((int(repo_info["id"]), int(gh_id), level))
 
 
 def _filter_repo_content(content: str, repo_info: Dict[str, Any]) -> str:

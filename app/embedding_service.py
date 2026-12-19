@@ -311,20 +311,23 @@ class EmbeddingService:
         # Fetch all embeddings for scope (with optional channel filter)
         async with self.storage.get_connection() as db:
             if channel_id is not None:
-                sql = """SELECT e.message_id, e.embedding, m.content, m.created_at, m.role
+                sql = """SELECT e.message_id, e.embedding, m.content, m.created_at, m.role,
+                                m.restricted_repos
                          FROM message_embeddings e
                          JOIN llm_messages m ON e.message_id = m.id
                          WHERE e.scope_id = ? AND e.channel_id = ?"""
                 params: tuple = (str(scope_id), str(channel_id))
             elif allowed_channel_ids is not None:
                 placeholders = ",".join("?" for _ in allowed_channel_ids)
-                sql = f"""SELECT e.message_id, e.embedding, m.content, m.created_at, m.role
+                sql = f"""SELECT e.message_id, e.embedding, m.content, m.created_at, m.role,
+                                m.restricted_repos
                          FROM message_embeddings e
                          JOIN llm_messages m ON e.message_id = m.id
                          WHERE e.scope_id = ? AND e.channel_id IN ({placeholders})"""
                 params = (str(scope_id), *[str(cid) for cid in allowed_channel_ids])
             else:
-                sql = """SELECT e.message_id, e.embedding, m.content, m.created_at, m.role
+                sql = """SELECT e.message_id, e.embedding, m.content, m.created_at, m.role,
+                                m.restricted_repos
                          FROM message_embeddings e
                          JOIN llm_messages m ON e.message_id = m.id
                          WHERE e.scope_id = ?"""
@@ -340,12 +343,14 @@ class EmbeddingService:
         results = []
         query_norm = query_vec / (np.linalg.norm(query_vec) + 1e-10)
 
-        for msg_id, blob, content, created_at, role in rows:
+        marks_by_id: dict = {}
+        for msg_id, blob, content, created_at, role, marks in rows:
             stored_vec = self._blob_to_vec(blob)
             stored_norm = stored_vec / (np.linalg.norm(stored_vec) + 1e-10)
             similarity = float(np.dot(query_norm, stored_norm))
 
             if similarity >= threshold:
+                marks_by_id[int(msg_id)] = marks
                 results.append(SemanticResult(
                     message_id=int(msg_id),
                     content=content or "",
@@ -356,7 +361,11 @@ class EmbeddingService:
 
         # Sort by similarity descending
         results.sort(key=lambda r: r.score, reverse=True)
-        return results[:limit]
+        results = results[:limit]
+        # Recalled text keeps its restricted-repository marks (#42).
+        from app.repo_access import note_restricted_marks
+        note_restricted_marks(marks_by_id.get(r.message_id) for r in results)
+        return results
 
     # ── Hybrid Search (FTS5 + Semantic) ──────────────────────────────
 

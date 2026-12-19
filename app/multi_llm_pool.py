@@ -89,7 +89,8 @@ Provide a brief summary that captures the key points and context."""
                 messages=[{"role": "user", "content": summary_prompt}],
                 temperature=0.3,
                 max_tokens=200,
-                system_prompt_override="You are a helpful assistant that summarizes conversations concisely."
+                system_prompt_override="You are a helpful assistant that summarizes conversations concisely.",
+                enable_tools=False,
             )
 
             # Handle tuple returns (when tools are used, complete() returns a tuple)
@@ -159,7 +160,13 @@ Provide a brief summary that captures the key points and context."""
                 username=username,
                 channel_name=channel_name,
                 search_method=personality.search_method,
-                enable_search=personality.enable_search
+                enable_search=personality.enable_search,
+                # The legacy tool list is the repository tools, and no read
+                # made here is tracked as a restricted-repository mark, so a
+                # private repository read could reach moderators' /llm
+                # history (#42). Rounds keep only the text anyway. This
+                # overrides the personality's Tools setting for rounds.
+                enable_tools=False,
             )
             # Handle tuple returns (when tools are used, complete() returns
             # a tuple of (text, files, searches, reports) — multi-LLM
