@@ -1591,13 +1591,21 @@ class Storage:
                 await db.execute("ALTER TABLE llm_messages ADD COLUMN restricted_repos TEXT")
                 await db.commit()
         except Exception:
-            # Every message write and history read uses the column, so the
-            # bot must not start without it.
-            log.error("llm_messages.restricted_repos migration failed", exc_info=True)
             try:
                 await db.rollback()
             except Exception:
                 pass
+            # Another process may have added the column between the check and
+            # the ALTER ("duplicate column name"): that is success.
+            try:
+                async with db.execute("PRAGMA table_info(llm_messages)") as cur:
+                    if "restricted_repos" in [r[1] for r in await cur.fetchall()]:
+                        return
+            except Exception:
+                pass
+            # Every message write and history read uses the column, so the
+            # bot must not start without it.
+            log.error("llm_messages.restricted_repos migration failed", exc_info=True)
             raise
 
     async def _migrate_memories_deprecated(self, db: aiosqlite.Connection):
@@ -4021,8 +4029,9 @@ class Storage:
         self,
         scope_id: int,
         channel_id: int,
-        limit: int = 500
-    ) -> list[tuple[str, str, int, str]]:
+        limit: int = 500,
+        with_marks: bool = False,
+    ) -> list[tuple]:
         """Get chat export data for a channel including all users.
 
         Args:
@@ -4031,12 +4040,15 @@ class Storage:
             limit: Maximum messages to retrieve
 
         Returns:
-            List of (created_at, role, user_id, content) tuples ordered by created_at ASC
+            List of (created_at, role, user_id, content) tuples ordered by
+            created_at ASC, plus the stored restricted-repository marks text
+            (or None) as a fifth item when ``with_marks`` (#42)
         """
         async with self.get_connection() as db:
             async with db.execute(
                 """
-                SELECT created_at, role, CAST(user_id AS INTEGER), COALESCE(content, '')
+                SELECT created_at, role, CAST(user_id AS INTEGER), COALESCE(content, ''),
+                       restricted_repos
                 FROM llm_messages
                 WHERE scope_id = ? AND channel_id = ?
                 ORDER BY created_at ASC
@@ -4045,6 +4057,8 @@ class Storage:
                 (str(scope_id), str(channel_id), int(limit)),
             ) as cur:
                 rows = await cur.fetchall()
+                if with_marks:
+                    return [(str(r[0]), str(r[1]), int(r[2]), str(r[3]), r[4]) for r in rows]
                 return [(str(r[0]), str(r[1]), int(r[2]), str(r[3])) for r in rows]
 
     def _prepare_fts_query(self, query: str) -> tuple[str, str]:

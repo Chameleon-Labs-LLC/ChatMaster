@@ -19678,8 +19678,26 @@ class BBSBot(commands.Bot):
                 messages = await self.storage.get_chat_export_data(
                     scope_id=scope_id,
                     channel_id=channel_id,
-                    limit=limit
+                    limit=limit,
+                    with_marks=True,
                 )
+                # A reply built from a restricted repository is exported only
+                # to a bot admin or to a viewer whose own or role grant covers
+                # every repository it names, as in /llm export (#42).
+                is_admin, _is_mod = self.get_effective_permissions(interaction.user.id, interaction)
+                redacted, hidden = await redact_marked_rows(
+                    self.storage,
+                    [(c, r, scope_id, channel_id, t, m) for c, r, _u, t, m in messages],
+                    interaction.user.id,
+                    viewer_requester(interaction.user, interaction.guild),
+                    is_admin,
+                )
+                messages = [
+                    (c, r, u, row[4]) for (c, r, u, _t, _m), row in zip(messages, redacted)
+                ]
+                if hidden:
+                    log.info("chat_export: hid %d replies built from private repositories "
+                             "(viewer %s)", hidden, interaction.user.id)
 
                 if not messages:
                     await interaction.followup.send("No chat history found for this channel.", ephemeral=True)
@@ -25281,6 +25299,9 @@ class BBSBot(commands.Bot):
                 content=message.content,
                 timestamp=time.monotonic(),
                 buffer_size=getattr(self.cfg.llm, 'group_context_buffer_size', 30),
+                # After a restricted read the member may quote the private
+                # answer back; keep it out of others' context (#42).
+                restricted=bool(s is not None and s.restricted_repos),
             )
             group_ctx_entry = ctx.messages[-1]
             ctx.last_active = time.monotonic()
@@ -25875,7 +25896,11 @@ class BBSBot(commands.Bot):
                             to_store = (content[: max_len - 1] + "…") if len(content) > max_len else content
                         stored_user_msg_id = await self.storage.log_llm_message(
                             s.session_id, message.author.id, scope_id, message.channel.id, "user", to_store,
-                            message_id=message.id, is_report_context=is_report_context, conversation_id=conversation_id
+                            message_id=message.id, is_report_context=is_report_context, conversation_id=conversation_id,
+                            # After a restricted read, the member may quote the
+                            # private answer back, so their rows carry the
+                            # session's marks too (#42).
+                            restricted_repos=s.restricted_repos,
                         )
                     except Exception:
                         log.exception("Failed to store user message in llm_messages")
@@ -27411,6 +27436,9 @@ class BBSBot(commands.Bot):
                             # context, shown to everyone else as [Bot → Name].
                             reply_to_user_id=message.author.id,
                             reply_to_username=getattr(message.author, 'display_name', None) or message.author.name,
+                            # A reply from a session that read a private
+                            # repository never reaches others' context (#42).
+                            restricted=bool(s.restricted_repos),
                         )
                         ctx.last_active = time.monotonic()
     

@@ -236,7 +236,13 @@ async def _commands():
 
         def command(self, *args, **kwargs):
             keep = {k: v for k, v in kwargs.items() if k in ("name", "description")}
-            return app_commands.command(**keep)
+            deco = app_commands.command(**keep)
+
+            def wrap(func):
+                cmd = deco(func)
+                self.added.append(cmd)
+                return cmd
+            return wrap
 
         def __getattr__(self, name):
             return MagicMock()
@@ -261,6 +267,8 @@ async def _commands():
         llm_models.ensure_loaded, model_registry.get_registry = saved
     group = next(c for c in tree.added if getattr(c, "name", None) == "llm")
     _HARVEST.update(bot=bot, llm={c.name: c for c in group.commands})
+    _HARVEST["chat_export"] = next(
+        c for c in tree.added if getattr(c, "name", None) == "chat_export")
     return bot, _HARVEST["llm"]
 
 
@@ -502,3 +510,85 @@ async def test_a_failed_marks_migration_stops_startup():
     with pytest.raises(RuntimeError):
         await Storage._migrate_llm_messages_restricted_repos(object.__new__(Storage), FakeDb())
     assert FakeDb.rolled_back
+
+
+
+async def test_chat_export_hides_a_marked_reply_from_a_moderator_without_a_grant(env):
+    """/chat_export reads every user's rows in the channel (council, PR 85)."""
+    cmd = _HARVEST["chat_export"]
+    env.bot.llm_client = MagicMock()
+    try:
+        for viewer, visible in ((MOD, False), (BOT_ADMIN, True)):
+            inter = _interaction(viewer)
+            inter.channel = SimpleNamespace(id=55, name="general")
+            inter.guild.fetch_member = AsyncMock(side_effect=Exception("no member"))
+            inter.response.defer = AsyncMock()
+            inter.followup = SimpleNamespace(send=AsyncMock())
+            await cmd.callback(inter, limit=50, format="json")
+            data = json.loads(inter.followup.send.await_args.kwargs["file"].fp.getvalue())
+            contents = [m["content"] for m in data["messages"]]
+            assert ("PRIVATE-CODE-EXCERPT" in contents) is visible
+            assert (HIDDEN_RESTRICTED_TEXT in contents) is not visible
+            assert "what does auth.py do?" in contents
+    finally:
+        env.bot.llm_client = None
+
+
+async def test_user_rows_after_a_restricted_read_are_stored_marked():
+    """A member may quote the private answer back (council, PR 85)."""
+    import inspect
+    from app.discord_client import BBSBot
+
+    src = inspect.getsource(BBSBot.on_message)
+    call = src[src.index('stored_user_msg_id = await self.storage.log_llm_message('):]
+    call = call[:call.index("\n                        )")]
+    assert "restricted_repos=s.restricted_repos" in call
+
+
+def test_group_context_never_shows_restricted_messages_to_others():
+    from app.group_context import append_entry, build_group_context_text, others_entries
+
+    buf: list = []
+    buf = append_entry(buf, user_id=MEMBER, username="a", content="what is in auth.py?",
+                       timestamp=1.0, buffer_size=30, restricted=True)
+    buf = append_entry(buf, user_id=99, username="bot", content="PRIVATE-CODE-EXCERPT",
+                       timestamp=2.0, buffer_size=30, reply_to_user_id=MEMBER,
+                       reply_to_username="a", restricted=True)
+    buf = append_entry(buf, user_id=MEMBER, username="a", content="nice weather",
+                       timestamp=3.0, buffer_size=30)
+    assert [m["content"] for m in others_entries(buf, MOD)] == ["nice weather"]
+    text = build_group_context_text(buf, MOD, "mod")
+    assert "PRIVATE-CODE-EXCERPT" not in text and "auth.py" not in text
+
+
+async def test_a_concurrent_column_add_is_not_a_failed_migration():
+    """Two processes starting together: the second ALTER fails with a
+    duplicate column, which is success (council, PR 85)."""
+    from contextlib import asynccontextmanager
+
+    calls = {"pragma": 0}
+
+    class Cur:
+        def __init__(self, cols):
+            self.cols = cols
+
+        async def fetchall(self):
+            return [(i, c) for i, c in enumerate(self.cols)]
+
+    class FakeDb:
+        def execute(self, sql, *a):
+            if sql.startswith("ALTER"):
+                raise RuntimeError("duplicate column name: restricted_repos")
+            calls["pragma"] += 1
+            cols = ["id", "content"] + (["restricted_repos"] if calls["pragma"] > 1 else [])
+
+            @asynccontextmanager
+            async def cm():
+                yield Cur(cols)
+            return cm()
+
+        async def rollback(self):
+            pass
+
+    await Storage._migrate_llm_messages_restricted_repos(object.__new__(Storage), FakeDb())
+    assert calls["pragma"] == 2

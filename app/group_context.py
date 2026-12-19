@@ -33,12 +33,15 @@ def append_entry(
     reply_to_user_id: int | None = None,
     reply_to_username: str | None = None,
     in_lane: bool = False,
+    restricted: bool = False,
 ) -> list[dict]:
     """Append one message to a channel buffer and trim it to ``buffer_size``.
 
     ``reply_to_user_id`` marks a bot reply and names the user it answered.
     ``in_lane`` marks an entry that is also in its author's lane history;
     callers set it later with ``mark_in_lane`` when the bot takes the message.
+    ``restricted`` marks a message from a conversation that read a private
+    repository (#42); it is never shown to other participants.
     Returns the (possibly re-sliced) list; callers should store it back.
     """
     messages.append({
@@ -49,6 +52,7 @@ def append_entry(
         "reply_to_user_id": reply_to_user_id,
         "reply_to_username": reply_to_username,
         "in_lane": in_lane,
+        "restricted": bool(restricted),
     })
     if buffer_size > 0 and len(messages) > buffer_size:
         messages = messages[-buffer_size:]
@@ -65,12 +69,18 @@ def others_entries(messages: Iterable[dict], current_user_id: int) -> list[dict]
     """Entries the current user's lane history does not already hold.
 
     Drops the user's own messages that reached the bot (including the one
-    being answered) and the bot's replies to that user. The user's own
+    being answered), the bot's replies to that user, and every message
+    marked restricted. The user's own
     messages the bot never took (ordinary chat before they mentioned it) are
     not in their lane history, so they stay.
     """
     out = []
     for m in messages:
+        # A message from a conversation that read a private repository could
+        # carry its content into this user's reply, which would be stored
+        # without that repository's marks (#42).
+        if m.get("restricted"):
+            continue
         if m.get("user_id") == current_user_id and m.get("in_lane"):
             continue
         if m.get("reply_to_user_id") == current_user_id:
