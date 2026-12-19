@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.33.2] - 2026-12-19
+
+- Container image: moved to the current Python 3.14 base image (Debian 13.8), which fixes 13 OpenSSL CVEs and one in libzstd.
+
 ## [0.33.1] - 2026-12-18
 
 - PETSCII pictures asked for at a size (such as 80x50) now come back with exactly that many rows.
