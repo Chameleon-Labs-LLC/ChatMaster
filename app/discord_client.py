@@ -930,6 +930,11 @@ class _Session:
     instance_id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])  # Unique per session instance
     started_at: float = field(default_factory=time.time)  # Wall-clock session start
     last_active_at: float = field(default_factory=time.time)  # Wall-clock last activity
+    # When the previous conversation on this route ended (time.time()), so
+    # attachment recall's grace window never reaches into it (ops #172).
+    # None with prev_session_end_known False means not looked up yet.
+    prev_session_ended_at: float | None = None
+    prev_session_end_known: bool = False
 
     def conversation_instance_id(self, route_id: str) -> str:
         """Unique persisted conversation ID for this session instance.
@@ -1446,6 +1451,10 @@ class BBSBot(commands.Bot):
         from app.conversation_router import ConversationRouter, ConversationKey
         self.conversation_router = ConversationRouter()
         self._sessions: Dict[ConversationKey, _Session] = {}
+        # When a conversation on a route last ended (time.time()), kept until
+        # the next session on the route starts. Bounds attachment recall
+        # (ops #172); after a restart the database answers instead.
+        self._route_ended_at: Dict[ConversationKey, float] = {}
         # Per-channel rolling buffer of recent messages for group conversation awareness
         self._channel_contexts: Dict[int, _ChannelContext] = {}
         # Search result cache: {cache_key: (timestamp, formatted_result)}
@@ -18531,11 +18540,24 @@ class BBSBot(commands.Bot):
                     user_id=interaction.user.id,
                 )
             old = self._sessions.pop(key, None)
+            self._mark_route_ended(key)
             if old is not None and old.session_id is not None:
                 try:
                     await self.storage.end_llm_session(old.session_id)
                 except Exception:
                     pass
+            else:
+                # No stored session to close: store the reset itself as an
+                # ended row, so attachment recall's boundary survives a
+                # restart (ops #172).
+                try:
+                    reset_id = await self.storage.create_llm_session(
+                        interaction.user.id, guild_id, channel.id,
+                        conversation_id=f"{key.to_db_string()}#reset-{uuid.uuid4().hex[:8]}",
+                    )
+                    await self.storage.end_llm_session(reset_id)
+                except Exception:
+                    log.debug("Could not store the reset boundary for %s", key.to_db_string())
             if old is not None:
                 msg = "Conversation reset — your next message starts a fresh chat with no memory of the previous one."
             else:
@@ -21112,6 +21134,7 @@ class BBSBot(commands.Bot):
                 # Skip shared thread sessions — no specific user to remove role from
                 if key.user_id == 0 or key.guild_id == 0:
                     del self._sessions[key]
+                    await self._end_evicted_session(key, session)
                     continue
 
                 try:
@@ -21122,6 +21145,7 @@ class BBSBot(commands.Bot):
                         except (discord.NotFound, discord.HTTPException):
                             if _still_idle(key, session):
                                 del self._sessions[key]
+                                await self._end_evicted_session(key, session)
                             continue
                         if member and _still_idle(key, session):
                             await self._remove_chatting_role(member)
@@ -21132,6 +21156,7 @@ class BBSBot(commands.Bot):
 
                 if _still_idle(key, session):
                     del self._sessions[key]
+                    await self._end_evicted_session(key, session)
 
             # Clean up stale locks
             if inactive_keys:
@@ -24396,6 +24421,79 @@ class BBSBot(commands.Bot):
                 )
         return ended
 
+    async def _end_evicted_session(self, key, session: "_Session") -> None:
+        """Record an idle session's end in memory and in llm_sessions, so the
+        boundary for attachment recall survives a restart (ops #172)."""
+        self._mark_route_ended(key)
+        if session.session_id is not None:
+            try:
+                await self.storage.end_llm_session(session.session_id)
+            except Exception:
+                log.debug("Could not record the end of session %s", session.session_id)
+
+    def _mark_route_ended(self, key) -> None:
+        """Record that the conversation on this route just ended (ops #172)."""
+        from app.attachment_memory import ATTACHMENT_RECALL_GRACE_SECONDS
+
+        if not hasattr(self, "_route_ended_at"):
+            self._route_ended_at = {}
+        now = time.time()
+        # An end older than the grace window can no longer bound anything:
+        # drop it so the map stays small.
+        stale = [k for k, t in self._route_ended_at.items()
+                 if now - t > ATTACHMENT_RECALL_GRACE_SECONDS]
+        for k in stale:
+            del self._route_ended_at[k]
+        self._route_ended_at[key] = now
+
+    def _note_previous_conversation_end(self, key, session: "_Session") -> None:
+        """Hand a new session the time the route's last conversation ended,
+        when this process saw it end (reset or expiry). Ops #172."""
+        ended = getattr(self, "_route_ended_at", {}).pop(key, None)
+        if ended is not None:
+            session.prev_session_ended_at = ended
+            session.prev_session_end_known = True
+
+    async def _previous_conversation_end(
+        self, key, session: "_Session", scope_id: int, conversation_id: str
+    ) -> Optional[datetime]:
+        """When the requester's previous conversation on this route ended, as
+        an aware UTC datetime, or None if there was none. Looked up in the
+        database once per session when this process did not see it end (for
+        example after a restart). Ops #172."""
+        if not session.prev_session_end_known:
+            # A reset or expiry this process saw, for a session created on a
+            # path that did not take it (hush lanes, restored sessions).
+            self._note_previous_conversation_end(key, session)
+        if not session.prev_session_end_known:
+            # Resolve into a local first and publish both fields together
+            # after the await, so a concurrent turn never sees "known" with
+            # no boundary set; it runs its own lookup instead.
+            ended_at: float | None = None
+            try:
+                raw = await self.storage.last_route_activity_before(
+                    scope_id, key.to_db_string(), conversation_id
+                )
+            except Exception:
+                log.exception("Could not look up the previous conversation's end")
+                # Fail closed: no grace window before this session's start.
+                ended_at = session.started_at
+                raw = None
+            if raw:
+                try:
+                    ended = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+                    if ended.tzinfo is None:
+                        ended = ended.replace(tzinfo=timezone.utc)
+                    ended_at = ended.timestamp()
+                except ValueError:
+                    ended_at = session.started_at
+            if not session.prev_session_end_known:
+                session.prev_session_ended_at = ended_at
+                session.prev_session_end_known = True
+        if session.prev_session_ended_at is None:
+            return None
+        return datetime.fromtimestamp(session.prev_session_ended_at, tz=timezone.utc)
+
     async def _handle_hush_request(self, message: discord.Message):
         """Handle user request to hush the bot."""
         scope_id = message.guild.id if message.guild else 0
@@ -25296,6 +25394,7 @@ class BBSBot(commands.Bot):
                         s.session_id = None
             else:
                 s = _Session(channel_id=message.channel.id, hush=False)
+                self._note_previous_conversation_end(key, s)
                 try:
                     s.session_id = await self.storage.create_llm_session(message.author.id, scope_id, message.channel.id, conversation_id=s.conversation_instance_id(route_id))
                 except Exception:
@@ -25309,6 +25408,7 @@ class BBSBot(commands.Bot):
             # DMs are always allowed unless hushed
             if s is None:
                 s = _Session(channel_id=message.channel.id, hush=False)
+                self._note_previous_conversation_end(key, s)
                 try:
                     s.session_id = await self.storage.create_llm_session(message.author.id, scope_id, message.channel.id, conversation_id=s.conversation_instance_id(route_id))
                 except Exception:
@@ -25717,7 +25817,11 @@ class BBSBot(commands.Bot):
         attachment_search_time = 0.0
         attachment_download_time = 0.0
 
-        if not attachment_data and content:
+        # A bare mention that replies to the user's own file still looks it
+        # up (ops #172): the reply is the pointer, no words are needed.
+        from app.attachment_memory import is_user_reply
+
+        if not attachment_data and (content or is_user_reply(message)):
             try:
                 from app.attachment_memory import (
                     get_referenced_attachments,
@@ -25742,6 +25846,17 @@ class BBSBot(commands.Bot):
                     search_limit=search_depth,
                     conversation_id=conversation_id,
                     session_started_at=datetime.fromtimestamp(s.started_at, tz=timezone.utc),
+                    # With thread_on_address the turn runs in a new thread
+                    # whose route has no history, so no earlier end can be
+                    # found for the parent channel that is searched: no
+                    # grace window there (reply targets still work).
+                    previous_conversation_ended_at=(
+                        datetime.fromtimestamp(s.started_at, tz=timezone.utc)
+                        if isinstance(message, _ChannelOverrideMessageProxy)
+                        else await self._previous_conversation_end(
+                            key, s, scope_id, conversation_id
+                        )
+                    ),
                 )
                 attachment_search_time = time_module.perf_counter() - attachment_search_start
 
@@ -28387,6 +28502,8 @@ class BBSBot(commands.Bot):
                         "session_id": sess.session_id if sess.session_id is not None else None,
                         "instance_id": sess.instance_id,
                         "started_at": sess.started_at,
+                        "prev_session_ended_at": sess.prev_session_ended_at,
+                        "prev_session_end_known": sess.prev_session_end_known,
                         "last_active_at": sess.last_active_at,
                         "history": hist,
                         # The history can hold restricted repository content,
@@ -28450,6 +28567,10 @@ class BBSBot(commands.Bot):
                     started_at = item.get("started_at")
                     if started_at is not None:
                         s.started_at = float(started_at)
+                    prev_end = item.get("prev_session_ended_at")
+                    if prev_end is not None:
+                        s.prev_session_ended_at = float(prev_end)
+                    s.prev_session_end_known = bool(item.get("prev_session_end_known", False))
                     s.last_active_at = float(last_active_at)
                     s.last_active = time.monotonic() - max(0.0, idle)
                     hist = item.get("history") or []

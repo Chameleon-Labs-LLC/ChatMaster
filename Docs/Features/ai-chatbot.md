@@ -73,6 +73,10 @@ If you shared an image or file earlier in the conversation, you can refer back t
 
 The bot will search recent conversation history to find the attachment you are referring to.
 
+It only finds your own files. It looks back through the current conversation and up to 10 minutes before it began, so you can post an image first and then mention the bot about it. (On a server where the bot answers in a new thread, it looks only from the moment you mention it; reply to the image instead.) It never reaches back into a conversation that has already ended, or one you cleared with `/llm reset`.
+
+To point at one specific file, however old, reply to your own message that holds it and mention the bot in the reply. Replying to someone else's message does not share their file with the bot.
+
 #### Attachment Help
 
 For a quick reference on supported formats and tips, use:
