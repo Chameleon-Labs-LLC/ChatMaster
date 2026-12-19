@@ -2,8 +2,9 @@
 
 One litellm callback sees every completion and embedding call the bot
 makes, wherever it is made, and stores one ``llm_usage`` row per call:
-who and where it was for, the model, the token counts and litellm's cost
-estimate. No message content is stored. It is a best-effort estimate:
+who and where it was for, the model, the token counts and an estimated
+cost, from the model registry's published prices (``app/model_prices``) or,
+for a model the registry does not price, litellm's estimate. No message content is stored. It is a best-effort estimate:
 litellm runs callbacks from a bounded background queue, so rows can be
 dropped under heavy load or at shutdown, and a call made only inside a
 button callback is stored as unattributed. Calls that do not go through
@@ -111,18 +112,25 @@ def usage_row(kwargs: dict, response: Any, scope: UsageScope | None = None) -> d
     cached = _int(_get(_get(usage, "prompt_tokens_details"), "cached_tokens")) or _int(
         _get(usage, "cache_read_input_tokens"))
     reasoning = _int(_get(_get(usage, "completion_tokens_details"), "reasoning_tokens"))
-    cost = kwargs.get("response_cost")
-    try:
-        cost = None if cost is None else float(cost)
-    except (TypeError, ValueError):
-        cost = None
-    if cost is not None and cost < 0:
-        cost = None
     scope = scope or current_scope()
     call_type = str(kwargs.get("call_type") or "")
     feature = "embedding" if "embedding" in call_type else scope.feature
     provider = str(kwargs.get("custom_llm_provider") or "")
     model = str(kwargs.get("model") or _get(response, "model") or "unknown")
+    # The model registry's published prices first (Leland, PR 81); litellm's
+    # own estimate only for a model the registry has no price for.
+    from app import model_prices
+    price = model_prices.lookup(model) or model_prices.lookup(str(_get(response, "model") or ""))
+    if price is not None:
+        cost, source = price.cost(prompt, completion, cached), model_prices.PRICE_SOURCE
+    else:
+        cost, source = kwargs.get("response_cost"), "litellm"
+        try:
+            cost = None if cost is None else float(cost)
+        except (TypeError, ValueError):
+            cost = None
+        if cost is not None and cost < 0:
+            cost = None
     return {
         "scope_id": scope.scope_id,
         "channel_id": scope.channel_id,
@@ -136,7 +144,7 @@ def usage_row(kwargs: dict, response: Any, scope: UsageScope | None = None) -> d
         "reasoning_tokens": reasoning,
         "total_tokens": total,
         "cost_usd": cost,
-        "price_source": "litellm" if cost is not None else None,
+        "price_source": source if cost is not None else None,
     }
 
 

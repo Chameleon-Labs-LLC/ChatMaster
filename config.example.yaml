@@ -253,8 +253,10 @@ llm:
   # Cost auditing: one row of token counts and estimated cost for every model
   # call (no message content). Read it with /llm cost and /llm cost_export.
   # Bot admins and server administrators can always read it; list more
-  # users or roles here. Costs come from litellm's price table and are
-  # estimates; a model it does not know is shown as unpriced.
+  # users or roles here. Costs come from the model registry's published
+  # prices (refreshed daily; MODEL_PRICING_URL overrides the address), then
+  # litellm's price table, and are estimates; a model neither knows is
+  # shown as unpriced.
   cost_audit:
     enabled: true
     # Who may read costs besides bot admins and server administrators.

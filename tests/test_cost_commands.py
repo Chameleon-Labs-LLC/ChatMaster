@@ -408,11 +408,22 @@ async def test_daily_cleanup_purges_usage_with_the_configured_retention(env):
     )
     saved = bot.storage
     bot.storage = storage
+    import app.model_prices as model_prices
+    refreshed = []
+
+    async def refresh():
+        refreshed.append(True)
+        return True
+
+    monkey = pytest.MonkeyPatch()
+    monkey.setattr(model_prices, "refresh", refresh)
     try:
         await BBSBot._data_retention_cleanup.coro(bot)
     finally:
         bot.storage = saved
+        monkey.undo()
     assert seen == [45]
+    assert refreshed == [True]  # the daily job also refreshes registry prices
 
 
 # --- Discovery for server administrators and cost viewers (CodeRabbit on PR 81) ---

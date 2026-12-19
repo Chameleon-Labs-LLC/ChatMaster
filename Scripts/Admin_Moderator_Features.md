@@ -438,8 +438,9 @@ under `llm.cost_audit` in `config.yaml`.
   model, user, channel, feature or day
 - `/llm cost_export` sends the same as a CSV, as totals or one row per model
   call; no message content is included
-- Costs are estimates from public list prices; a model with no known price
-  is shown as unpriced
+- Costs are estimates from the providers' published list prices (from the
+  ChameleonLabs model registry, refreshed daily); a model with no known
+  price is shown as unpriced
 - A bot admin can run either command in a DM to cover all servers
 - Extra viewers are listed per server in `llm.cost_audit.viewer_user_ids`
   (`{server id: [user ids]}`); a plain list reaches every server the user

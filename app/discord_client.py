@@ -5611,6 +5611,14 @@ class BBSBot(commands.Bot):
         except Exception:
             log.exception("Cost auditing could not be set up; model calls are not counted")
             return
+        # The registry's prices load in the background; until they do, a
+        # call is priced by litellm's estimate. The retention job refreshes
+        # them daily.
+        try:
+            from app import model_prices
+            self._model_price_task = asyncio.get_running_loop().create_task(model_prices.refresh())
+        except RuntimeError:
+            log.debug("No running loop to load model prices; litellm prices until the daily refresh")
         tree_check = self.tree.interaction_check
 
         async def _scoped_check(interaction: discord.Interaction) -> bool:
@@ -21087,6 +21095,9 @@ class BBSBot(commands.Bot):
             )
             try:
                 usage_days = int(getattr(self.cfg.llm, "cost_audit_retention_days", 365))
+                if getattr(self.cfg.llm, "cost_audit_enabled", False):
+                    from app import model_prices
+                    await model_prices.refresh()
                 removed = await self.storage.purge_old_llm_usage(usage_days)
                 if removed:
                     log.info("Removed %d model usage rows older than %d days", removed, usage_days)

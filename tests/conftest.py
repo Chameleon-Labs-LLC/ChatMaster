@@ -88,3 +88,8 @@ def _fresh_cost_audit_deletions(monkeypatch):
 
     monkeypatch.setattr(cost_audit, "_deletions", 0)
     monkeypatch.setattr(cost_audit, "_forgotten", {})
+    # No registry prices unless a test loads some: litellm's estimate is the
+    # default, and nothing fetches prices over the network.
+    import app.model_prices as model_prices
+
+    monkeypatch.setattr(model_prices, "_prices", {})

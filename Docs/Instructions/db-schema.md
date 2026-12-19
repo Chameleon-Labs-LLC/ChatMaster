@@ -92,8 +92,10 @@ Tables using `scope_id` (equivalent to guild_id):
 - `memories`, `user_preferences`
 - `llm_usage`: one row per model call (issue 10) with the server, channel,
   user, feature (`chat`, `report`, `command`, `embedding`, `background`),
-  provider, model, token counts and litellm's cost estimate (`cost_usd` is
-  NULL for a model with no known price). No message content. A call made
+  provider, model, token counts and an estimated cost (`price_source`
+  `registry`: the model registry's `pricing/latest.json`; `litellm`: litellm's
+  estimate for a model the registry does not price; `cost_usd` is NULL for a
+  model neither prices). No message content. A call made
   outside a message or command is stored with scope, channel and user `0`.
   Reads (`Storage.llm_usage_summary`, `llm_usage_totals`, `llm_usage_rows`)
   filter on `scope_id`; `scope_id=None` reads every server and the scope `0`
