@@ -10,7 +10,7 @@ import hashlib
 from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Dict, Tuple, List, NamedTuple, Optional, Union
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 import random
 import weakref
@@ -133,7 +133,8 @@ from app.prompt_tools import (
     report_context as build_report_context,
     repo_priority_context,
 )
-from app.tools import get_pipeline_registry
+from app.tools import get_pipeline_registry, redact_marked_rows, track_restricted_reads
+from app.repo_access import decode_restricted_marks, encode_restricted_marks, viewer_requester
 from app.intent_classifier import IntentClassifier, IntentResult
 from app.auto_thread_manager import AutoThreadManager
 from app.retrieval_service import RetrievalService, RetrievalContext
@@ -919,6 +920,11 @@ class _Session:
     # include the screenshot"), by user id: kept until the report ends, so
     # the choice holds after the message leaves the bounded history.
     report_excluded: set = field(default_factory=set)
+    # Restricted repositories read in this session, as (repo_index row id,
+    # GitHub id, level) (#42). Sticky: every later reply of the session is
+    # stored with these marks, since it may carry what was read. A new
+    # session starts clean.
+    restricted_repos: set = field(default_factory=set)
     instance_id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])  # Unique per session instance
     started_at: float = field(default_factory=time.time)  # Wall-clock session start
     last_active_at: float = field(default_factory=time.time)  # Wall-clock last activity
@@ -2606,6 +2612,7 @@ class BBSBot(commands.Bot):
         reply_message_id: int | None,
         is_report_context: bool,
         conversation_id: str | None,
+        restricted_repos: Any = None,
     ) -> None:
         if session_id is None or not reply:
             return
@@ -2627,6 +2634,7 @@ class BBSBot(commands.Bot):
             message_id=reply_message_id,
             is_report_context=is_report_context,
             conversation_id=conversation_id,
+            restricted_repos=restricted_repos,
         )
 
     async def _apply_response_action(
@@ -2691,6 +2699,7 @@ class BBSBot(commands.Bot):
                     reply_message_id=None,
                     is_report_context=is_report_context,
                     conversation_id=conversation_id,
+                    restricted_repos=s.restricted_repos,
                 )
             except Exception:
                 log.exception("Failed to store response action in llm_messages")
@@ -3758,6 +3767,7 @@ class BBSBot(commands.Bot):
         filter_user_id: int | None = None,
         allow_channel_fallback: bool = False,
         current_msg_db_id: int | None = None,
+        marks_into: set | None = None,
     ) -> list[dict]:
         """Build LLM conversation messages from Discord channel history,
         prioritizing the specific conversation track if provided.
@@ -3804,6 +3814,8 @@ class BBSBot(commands.Bot):
                     conversation_id=conversation_id,
                     # The current message is already stored; the caller appends it
                     exclude_id=current_msg_db_id,
+                    # Marks of the rows reloaded go to the session (#42)
+                    marks_into=marks_into,
                 )
                 
                 if db_messages:
@@ -3879,26 +3891,24 @@ class BBSBot(commands.Bot):
 
         # Convert from newest-first to process newest-first for budget,
         # then reverse for chronological output
+        dropped_answers = 0
         for msg in raw_messages:  # Already newest-first from discord.py
+            # The bot's own earlier answers are left out (#42): Discord keeps
+            # no record of which private repositories an answer drew on, and
+            # its stored row (and marks) may be gone (retention, /privacy
+            # delete), so a reply built from it could reach moderators'
+            # /llm history unmarked.
+            if bot_id and msg.author.id == bot_id:
+                dropped_answers += 1
+                continue
             # Build content string
             content = msg.content or ""
 
-            # Determine role and format content
-            if bot_id and msg.author.id == bot_id:
-                role = "assistant"
-                # Strip personality prefix (e.g. "🎭 _(Claude)_\n") that was added
-                # when sending to Discord, so the LLM doesn't mimic it in replies
-                if content.startswith("🎭 _("):
-                    newline_idx = content.find("\n")
-                    if newline_idx != -1:
-                        content = content[newline_idx + 1:]
-                formatted = content
-            else:
-                role = "user"
-                display_name = (msg.author.display_name
-                                if hasattr(msg.author, 'display_name')
-                                else msg.author.name)
-                formatted = f"[{display_name}]: {content}"
+            role = "user"
+            display_name = (msg.author.display_name
+                            if hasattr(msg.author, 'display_name')
+                            else msg.author.name)
+            formatted = f"[{display_name}]: {content}"
 
             # Check token budget
             msg_tokens = estimate_tokens(formatted)
@@ -3912,8 +3922,9 @@ class BBSBot(commands.Bot):
         result.reverse()
 
         log.info(
-            "Built conversation from channel history: %d messages, ~%d tokens (budget: %d)",
-            len(result), tokens_used, history_budget,
+            "Built conversation from channel history: %d messages, ~%d tokens (budget: %d), "
+            "%d bot answers left out",
+            len(result), tokens_used, history_budget, dropped_answers,
         )
         return result
 
@@ -18571,7 +18582,16 @@ class BBSBot(commands.Bot):
             end_iso = _parse_dt(end)
             scope_filter = None if cross_scope else interaction.guild.id
             rows = await self.storage.get_llm_messages_for_user_range(
-                user.id, start_iso, end_iso, limit=limit, scope_id=scope_filter
+                user.id, start_iso, end_iso, limit=limit, scope_id=scope_filter,
+                with_marks=True,
+            )
+            # A reply built from a restricted repository is shown only to a
+            # bot admin or to a viewer whose own or role grant covers every
+            # repository it names (#42).
+            rows, hidden = await redact_marked_rows(
+                self.storage, rows, interaction.user.id,
+                viewer_requester(interaction.user, interaction.guild), is_admin,
+                authors=[user.id] * len(rows),
             )
             import json
             try:
@@ -18587,6 +18607,7 @@ class BBSBot(commands.Bot):
                         "start": start_iso,
                         "end": end_iso,
                         "rows": len(rows),
+                        "hidden": hidden,
                     }),
                     success=1,
                 )
@@ -18669,7 +18690,7 @@ class BBSBot(commands.Bot):
         _add_help(
             name="llm history",
             description="Show LLM message history for a user (admin/mod only).",
-            long="Moderators and admins can view recent LLM prompts and replies for a specific user in the current server, with optional date filters. Bot admins can view across servers and DMs by running the command in a DM with the bot. All reads are audit-logged. Content is truncated for display.",
+            long="Moderators and admins can view recent LLM prompts and replies for a specific user in the current server, with optional date filters. Bot admins can view across servers and DMs by running the command in a DM with the bot. All reads are audit-logged. Content is truncated for display. A reply built from a private repository is hidden unless you are a bot admin or hold a grant on that repository yourself or through a role (a channel grant does not count).",
             usages=["/llm history user:@someone", "/llm history user:@someone limit:100", "/llm history user:@someone start:2025-09-01 end:2025-09-30"],
             category="AI",
             requires_guild=False,
@@ -18705,7 +18726,16 @@ class BBSBot(commands.Bot):
             end_iso = _parse_dt(end)
             scope_filter = None if cross_scope else interaction.guild.id
             rows = await self.storage.get_llm_messages_for_user_range(
-                user.id, start_iso, end_iso, limit=limit, scope_id=scope_filter
+                user.id, start_iso, end_iso, limit=limit, scope_id=scope_filter,
+                with_marks=True,
+            )
+            # A reply built from a restricted repository is shown only to a
+            # bot admin or to a viewer whose own or role grant covers every
+            # repository it names (#42).
+            rows, hidden = await redact_marked_rows(
+                self.storage, rows, interaction.user.id,
+                viewer_requester(interaction.user, interaction.guild), is_admin,
+                authors=[user.id] * len(rows),
             )
             import json
             try:
@@ -18721,6 +18751,7 @@ class BBSBot(commands.Bot):
                         "start": start_iso,
                         "end": end_iso,
                         "rows": len(rows),
+                        "hidden": hidden,
                     }),
                     success=1,
                 )
@@ -18750,7 +18781,7 @@ class BBSBot(commands.Bot):
         _add_help(
             name="llm export",
             description="Export LLM history for a user to CSV (admin/mod only).",
-            long="Exports a CSV containing LLM prompts and replies for the selected user in the current server, with optional date filters. Bot admins can export across servers and DMs by running the command in a DM with the bot. All exports are audit-logged. Sent as an ephemeral message.",
+            long="Exports a CSV containing LLM prompts and replies for the selected user in the current server, with optional date filters. Bot admins can export across servers and DMs by running the command in a DM with the bot. All exports are audit-logged. Sent as an ephemeral message. A reply built from a private repository is hidden unless you are a bot admin or hold a grant on that repository yourself or through a role (a channel grant does not count).",
             usages=["/llm export user:@someone", "/llm export user:@someone limit:500", "/llm export user:@someone start:2025-09-01 end:2025-09-30"],
             category="AI",
             requires_guild=False,
@@ -19649,8 +19680,27 @@ class BBSBot(commands.Bot):
                 messages = await self.storage.get_chat_export_data(
                     scope_id=scope_id,
                     channel_id=channel_id,
-                    limit=limit
+                    limit=limit,
+                    with_marks=True,
                 )
+                # A reply built from a restricted repository is exported only
+                # to a bot admin or to a viewer whose own or role grant covers
+                # every repository it names, as in /llm export (#42).
+                is_admin, _is_mod = self.get_effective_permissions(interaction.user.id, interaction)
+                redacted, hidden = await redact_marked_rows(
+                    self.storage,
+                    [(c, r, scope_id, channel_id, t, m) for c, r, _u, t, m in messages],
+                    interaction.user.id,
+                    viewer_requester(interaction.user, interaction.guild),
+                    is_admin,
+                    authors=[u for _c, _r, u, _t, _m in messages],
+                )
+                messages = [
+                    (c, r, u, row[4]) for (c, r, u, _t, _m), row in zip(messages, redacted)
+                ]
+                if hidden:
+                    log.info("chat_export: hid %d replies built from private repositories "
+                             "(viewer %s)", hidden, interaction.user.id)
 
                 if not messages:
                     await interaction.followup.send("No chat history found for this channel.", ephemeral=True)
@@ -19782,7 +19832,9 @@ class BBSBot(commands.Bot):
             description="Export chat history from this channel.",
             long=(
                 "Downloads all chat messages from the current channel as a file. "
-                "Includes messages from ALL users who participated in conversations.\n\n"
+                "Includes messages from ALL users who participated in conversations. "
+                "A message built from a private repository you cannot read is hidden; "
+                "your own messages are always shown.\n\n"
                 "**Formats:**\n"
                 "• **HTML** (default): Styled webpage with timestamps and user colors\n"
                 "• **Markdown**: Plain text markdown format\n"
@@ -24565,7 +24617,11 @@ class BBSBot(commands.Bot):
                             "assistant",
                             f"{personality_name}: {to_store}",
                             message_id=sent_msg.id if sent_msg else None,
-                            conversation_id=conversation_id
+                            conversation_id=conversation_id,
+                            # The session's marks apply to this reply too
+                            # (#42). The round starts from its own messages,
+                            # so this can over-mark, the safe direction.
+                            restricted_repos=getattr(session, "restricted_repos", None),
                         )
                     except Exception as e:
                         log.exception("Failed to log personality response")
@@ -25248,6 +25304,11 @@ class BBSBot(commands.Bot):
                 content=message.content,
                 timestamp=time.monotonic(),
                 buffer_size=getattr(self.cfg.llm, 'group_context_buffer_size', 30),
+                # After a restricted read the member may quote the private
+                # answer back; keep it out of others' context (#42). The live
+                # mark set also covers reads later in this turn, or in a turn
+                # still running.
+                marks=s.restricted_repos if s is not None else None,
             )
             group_ctx_entry = ctx.messages[-1]
             ctx.last_active = time.monotonic()
@@ -25842,7 +25903,11 @@ class BBSBot(commands.Bot):
                             to_store = (content[: max_len - 1] + "…") if len(content) > max_len else content
                         stored_user_msg_id = await self.storage.log_llm_message(
                             s.session_id, message.author.id, scope_id, message.channel.id, "user", to_store,
-                            message_id=message.id, is_report_context=is_report_context, conversation_id=conversation_id
+                            message_id=message.id, is_report_context=is_report_context, conversation_id=conversation_id,
+                            # After a restricted read, the member may quote the
+                            # private answer back, so their rows carry the
+                            # session's marks too (#42).
+                            restricted_repos=s.restricted_repos,
                         )
                     except Exception:
                         log.exception("Failed to store user message in llm_messages")
@@ -25933,6 +25998,13 @@ class BBSBot(commands.Bot):
                         )
     
                 async with message.channel.typing():
+                    # Restricted repositories whose content can reach this
+                    # reply go into the session's marks (#42): tool reads on
+                    # the pipeline and legacy paths, and the marks of stored
+                    # messages read back into the prompt (history reload,
+                    # Context Intelligence recall, channel search). Set before
+                    # any of those run.
+                    track_restricted_reads(s.restricted_repos)
                     # Build system extras with self-awareness and BBS hints
                     extras = []
                     # Flag set later when Discord channel history is used as primary context
@@ -26304,6 +26376,7 @@ class BBSBot(commands.Bot):
                                     filter_user_id=filter_uid,
                                     allow_channel_fallback=bool(wants_remember or needs_full_context),
                                     current_msg_db_id=stored_user_msg_id,
+                                    marks_into=s.restricted_repos,
                                 )
                             except Exception:
                                 log.exception("Failed to build conversation from channel history")
@@ -26460,6 +26533,8 @@ class BBSBot(commands.Bot):
                                 route_id=route_id,
                                 # The current message is already stored and already in messages_to_send
                                 exclude_id=stored_user_msg_id,
+                                # A reply built from reloaded marked rows is marked too (#42)
+                                marks_into=s.restricted_repos,
                             )
     
                             if history_rows:
@@ -27368,6 +27443,9 @@ class BBSBot(commands.Bot):
                             # context, shown to everyone else as [Bot → Name].
                             reply_to_user_id=message.author.id,
                             reply_to_username=getattr(message.author, 'display_name', None) or message.author.name,
+                            # A reply from a session that read a private
+                            # repository never reaches others' context (#42).
+                            marks=s.restricted_repos,
                         )
                         ctx.last_active = time.monotonic()
     
@@ -27467,6 +27545,7 @@ class BBSBot(commands.Bot):
                                 reply_message_id=reply_msg.id if reply_msg else None,
                                 is_report_context=is_report_context,
                                 conversation_id=conversation_id,
+                                restricted_repos=s.restricted_repos,
                             )
                         except Exception:
                             log.exception("Failed to store assistant message in llm_messages")
@@ -27547,6 +27626,7 @@ class BBSBot(commands.Bot):
                                         reply_message_id=last_msg.id if last_msg else None,
                                         is_report_context=is_report_context,
                                         conversation_id=conversation_id,
+                                        restricted_repos=s.restricted_repos,
                                     )
                                 except Exception:
                                     log.exception("Failed to store chunked assistant message in llm_messages")
@@ -28239,6 +28319,9 @@ class BBSBot(commands.Bot):
                         "started_at": sess.started_at,
                         "last_active_at": sess.last_active_at,
                         "history": hist,
+                        # The history can hold restricted repository content,
+                        # so its marks go with it (#42).
+                        "restricted_repos": encode_restricted_marks(sess.restricted_repos),
                     })
                 except Exception:
                     continue
@@ -28304,6 +28387,9 @@ class BBSBot(commands.Bot):
                         {"role": str(h.get("role", "user")), "content": str(h.get("content", ""))}
                         for h in hist if isinstance(h, dict)
                     ]
+                    s.restricted_repos = set(
+                        decode_restricted_marks(item.get("restricted_repos")) or ()
+                    )
                     self._sessions[key] = s
                 except Exception:
                     continue

@@ -186,7 +186,7 @@ def build_help_entries() -> tuple[dict, set]:
     _add_help(
         name="llm history",
         description="Show LLM message history for a user (mods only).",
-        long="Moderators and admins can view recent LLM prompts and replies for a specific user with optional date filters.",
+        long="Moderators and admins can view recent LLM prompts and replies for a specific user with optional date filters. A reply built from a private repository is hidden unless you are a bot admin or hold a grant on that repository yourself or through a role (a channel grant does not count).",
         usages=["/llm history user:@someone", "/llm history user:@someone limit:100"],
         category="AI",
         requires_manage_roles=True,
@@ -197,7 +197,7 @@ def build_help_entries() -> tuple[dict, set]:
     _add_help(
         name="llm export",
         description="Export LLM history for a user to CSV (mods only).",
-        long="Exports a CSV containing LLM prompts and replies for the selected user, with optional date filters.",
+        long="Exports a CSV containing LLM prompts and replies for the selected user, with optional date filters. A reply built from a private repository is hidden unless you are a bot admin or hold a grant on that repository yourself or through a role (a channel grant does not count).",
         usages=["/llm export user:@someone", "/llm export user:@someone limit:500"],
         category="AI",
         requires_manage_roles=True,
@@ -258,7 +258,7 @@ def build_help_entries() -> tuple[dict, set]:
     _add_help(
         name="chat_export",
         description="Export chat history from this channel.",
-        long="Downloads all chat messages from the current channel as a file.\n\n**Formats:**\n- **HTML** (default): Styled webpage with timestamps and user colors\n- **Markdown**: Plain text markdown format\n- **JSON**: Machine-readable data format",
+        long="Downloads all chat messages from the current channel as a file. A message built from a private repository you cannot read is hidden; your own messages are always shown.\n\n**Formats:**\n- **HTML** (default): Styled webpage with timestamps and user colors\n- **Markdown**: Plain text markdown format\n- **JSON**: Machine-readable data format",
         usages=["/chat_export", "/chat_export limit:1000", "/chat_export format:html"],
         category="AI",
         ephemeral=True,

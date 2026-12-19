@@ -1253,6 +1253,7 @@ async def test_log_assistant_reply_preserves_conversation_id():
         message_id=9999,
         is_report_context=False,
         conversation_id="thread:777",
+        restricted_repos=None,
     )
 
 
