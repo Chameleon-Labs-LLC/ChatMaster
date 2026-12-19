@@ -18,8 +18,9 @@ private channels, and multi-provider LLM chat. It runs headless on a server.
   `Storage.report_repo_named_elsewhere`, which keep full reports out of a
   repository another server protects and return no server, name or setting
   (`Docs/Instructions/db-schema.md`). The third: `/llm cost` and
-  `/llm cost_export` read `llm_usage` for every server (`scope_id=None`)
-  only for a bot administrator in a direct message.
+  `/llm cost_export` read `llm_usage` for every server and for direct
+  messages (`scope_id=None`, which includes the scope `0` rows of DM turns)
+  only for a bot administrator in a direct message; `/privacy info` says so.
 - Do not commit real tokens, guild/role IDs, or `.env`. Use environment
   variables locally.
 - NEVER include API keys, secrets, config values, or internal code in

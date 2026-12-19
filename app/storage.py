@@ -1229,6 +1229,10 @@ class Storage:
         self._group_context_lock = asyncio.Lock()
         self._pool_size = 5
         self._active_connections = 0
+        # Bumped by close_all_connections: a connection checked out before
+        # a close is closed on return, never pooled again (CodeRabbit on PR
+        # 81: a usage write that outlived shutdown's wait).
+        self._pool_generation = 0
         self._embedding_service = None  # Set externally when semantic search enabled
         self._repo_knowledge: Optional[Any] = None  # Cached RepositoryKnowledge instance
 
@@ -1784,6 +1788,7 @@ class Storage:
         """Get a connection from the pool or create a new one."""
         overflow = False
         async with self._pool_lock:
+            generation = self._pool_generation
             # Try to reuse an existing connection from the pool
             while self._pool:
                 conn = self._pool.pop()
@@ -1818,8 +1823,9 @@ class Storage:
                 await conn.rollback()
             except Exception:
                 pass
-            if overflow:
-                # Overflow connections are never pooled or counted
+            if overflow or generation != self._pool_generation:
+                # Overflow connections are never pooled or counted, and one
+                # checked out before close_all_connections is not pooled after.
                 try:
                     await conn.close()
                 except Exception:
@@ -1869,6 +1875,7 @@ class Storage:
                     pass
             self._pool.clear()
             self._active_connections = 0
+            self._pool_generation += 1
 
     # -------------------- Rate Limiting --------------------
     async def record_rate_limit(self, user_id: int, guild_id: int) -> None:

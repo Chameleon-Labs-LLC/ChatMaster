@@ -94,8 +94,9 @@ Tables using `scope_id` (equivalent to guild_id):
   NULL for a model with no known price). No message content. A call made
   outside a message or command is stored with scope, channel and user `0`.
   Reads (`Storage.llm_usage_summary`, `llm_usage_totals`, `llm_usage_rows`)
-  filter on `scope_id`; `scope_id=None` reads every server and is used only
-  for a bot administrator in a direct message. `/privacy delete` sets a
+  filter on `scope_id`; `scope_id=None` reads every server and the scope `0`
+  rows (DM turns, which keep the member and DM channel) and is used only
+  for a bot administrator in a direct message. `/privacy info` tells members. `/privacy delete` sets a
   user's rows to user and channel `0`; rows older than
   `llm.cost_audit.retention_days` are deleted by the retention job.
 

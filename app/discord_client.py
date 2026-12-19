@@ -14773,22 +14773,26 @@ class BBSBot(commands.Bot):
             )
 
             # Per-member model usage (issue 10): who, where, when, which model
-            # and how many tokens. Shown only while it is collected.
-            if getattr(self.cfg.llm, "cost_audit_enabled", False):
-                usage_days = int(getattr(self.cfg.llm, "cost_audit_retention_days", 365) or 365)
-                emb.add_field(
-                    name="🤖 Model Usage Record",
-                    value=(
-                        "• For each AI model call: who it was for, the server and channel, "
-                        "the time, the model, token counts and an estimated cost (never the "
-                        "message text)\n"
-                        f"• Kept **{usage_days} days**, then deleted\n"
-                        "• Server admins and cost viewers can see their server's totals\n"
-                        "• `/privacy export` includes your rows; `/privacy delete` removes "
-                        "your name and channel from them"
-                    ),
-                    inline=False
-                )
+            # and how many tokens. Shown even with collection off, since rows
+            # already kept stay until the retention removes them.
+            usage_days = int(getattr(self.cfg.llm, "cost_audit_retention_days", 365) or 365)
+            collecting = bool(getattr(self.cfg.llm, "cost_audit_enabled", False))
+            emb.add_field(
+                name="🤖 Model Usage Record",
+                value=(
+                    ("• For each AI model call: " if collecting else
+                     "• Not collected now. Earlier records, for each AI model call: ")
+                    + "who it was for, the server or DM channel, the time, the model, token "
+                    "counts and an estimated cost (never the message text)\n"
+                    f"• Kept **{usage_days} days**, then deleted\n"
+                    "• This server's admins and cost viewers can see and download these records "
+                    "for this server, per call; the bot's operators can for every server and "
+                    "for direct messages\n"
+                    "• `/privacy export` includes your rows; `/privacy delete` removes "
+                    "your name and channel from them"
+                ),
+                inline=False
+            )
 
             emb.add_field(
                 name="🛡️ Your Privacy Rights",
@@ -14885,18 +14889,23 @@ class BBSBot(commands.Bot):
                                 for r in rows
                             ]
 
-                    # Model usage attributed to them (token counts, no content)
-                    async with db.execute(
-                        "SELECT created_at, scope_id, feature, model, total_tokens, cost_usd "
-                        "FROM llm_usage WHERE user_id = ? ORDER BY created_at DESC LIMIT 1000",
-                        (str(user_id),)
-                    ) as cur:
-                        rows = await cur.fetchall()
-                        data_export['data']['model_usage'] = [
-                            {'timestamp': r[0], 'server_id': r[1], 'feature': r[2], 'model': r[3],
-                             'tokens': r[4], 'estimated_cost_usd': r[5]}
-                            for r in rows
-                        ]
+                    # Model usage attributed to them (token counts, no content).
+                    # A failure here must not cost them the rest of the export.
+                    try:
+                        async with db.execute(
+                            "SELECT created_at, scope_id, feature, model, total_tokens, cost_usd "
+                            "FROM llm_usage WHERE user_id = ? ORDER BY created_at DESC LIMIT 1000",
+                            (str(user_id),)
+                        ) as cur:
+                            rows = await cur.fetchall()
+                            data_export['data']['model_usage'] = [
+                                {'timestamp': r[0], 'server_id': r[1], 'feature': r[2], 'model': r[3],
+                                 'tokens': r[4], 'estimated_cost_usd': r[5]}
+                                for r in rows
+                            ]
+                    except Exception:
+                        log.exception("Could not read model usage for a privacy export")
+                        data_export['data']['model_usage'] = "unavailable: could not be read, try again later"
 
                 # Create JSON file
                 import json

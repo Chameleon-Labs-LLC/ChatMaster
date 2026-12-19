@@ -341,6 +341,23 @@ async def test_privacy_export_includes_the_members_usage_only(env):
     assert set(usage[0]) == {"timestamp", "server_id", "feature", "model", "tokens", "estimated_cost_usd"}
 
 
+async def test_privacy_export_still_sends_the_rest_when_usage_cannot_be_read(env):
+    async with env.storage.get_connection() as db:
+        await db.execute("ALTER TABLE llm_usage RENAME TO llm_usage_gone")
+        await db.commit()
+    try:
+        inter = _interaction(MEMBER)
+        await _privacy("export").callback(inter)
+        call = inter.followup.send.await_args
+        data = json.loads(call.kwargs["file"].fp.read().decode("utf-8"))
+        assert data["data"]["model_usage"].startswith("unavailable")
+        assert "messages" in data["data"]
+    finally:
+        async with env.storage.get_connection() as db:
+            await db.execute("ALTER TABLE llm_usage_gone RENAME TO llm_usage")
+            await db.commit()
+
+
 async def test_privacy_delete_detaches_old_rows_and_later_use_is_attributed(env):
     import app.cost_audit as CA
 
@@ -367,10 +384,9 @@ async def test_privacy_info_states_the_usage_record_and_its_retention(env, enabl
     await _privacy("info").callback(inter)
     fields = {f.name: f.value for f in inter.response.send_message.await_args.kwargs["embed"].fields}
     record = fields.get("🤖 Model Usage Record")
-    if enabled:
-        assert "**90 days**" in record and "/privacy delete" in record
-    else:
-        assert record is None
+    assert "**90 days**" in record and "/privacy delete" in record
+    assert "direct messages" in record and "download" in record
+    assert ("Not collected now" in record) is (not enabled)
 
 
 async def test_daily_cleanup_purges_usage_with_the_configured_retention(env):

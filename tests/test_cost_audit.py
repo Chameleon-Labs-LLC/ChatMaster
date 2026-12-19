@@ -499,3 +499,19 @@ async def test_bot_close_waits_for_a_usage_write_before_closing_storage(monkeypa
     gate.set()
     await asyncio.gather(write, closing)
     assert order == ["usage written", "storage closed"]
+
+
+
+async def test_a_connection_checked_out_before_close_is_not_pooled_after(tmp_path):
+    """A usage write that outlives shutdown's wait must not refill the pool
+    of a closed storage (CodeRabbit on PR 81)."""
+    store = Storage(str(tmp_path / "late.sqlite3"))
+    await store.init()
+    async with store.get_connection() as conn:
+        await store.close_all_connections()
+        await conn.execute("SELECT 1")
+    assert store._pool == []
+    async with store.get_connection():
+        pass
+    assert len(store._pool) == 1  # a later checkout pools as usual
+    await store.close_all_connections()
