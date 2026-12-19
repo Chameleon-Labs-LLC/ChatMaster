@@ -623,7 +623,7 @@ async def test_a_viewer_always_sees_the_messages_they_typed(db):
     assert hidden == 2
 
 
-async def _embedded_service(db, rows_by_scope):
+async def _embedded_service(db):
     import numpy as np
     from app.embedding_service import EmbeddingService
 
@@ -642,7 +642,7 @@ async def _embedded_service(db, rows_by_scope):
 async def test_semantic_recall_never_gives_another_member_a_marked_row(db):
     """Ops #168: member B's recall leaves out member A's private answer."""
     await _marked_and_plain(db)
-    svc = await _embedded_service(db, None)
+    svc = await _embedded_service(db)
     other_member = MEMBER + 1
     for kwargs in ({"user_id": other_member}, {}, {"user_id": other_member,
                                                    "allowed_channel_ids": [55]}):
@@ -660,7 +660,7 @@ async def test_semantic_recall_in_direct_messages_searches_only_own_rows(db):
                              conversation_id="dm#1")
     await db.log_llm_message(2, other_member, 0, 902, "user", "their dm about vaults",
                              conversation_id="dm#2")
-    svc = await _embedded_service(db, None)
+    svc = await _embedded_service(db)
     mine = await svc.search_similar("vaults", 0, limit=5, threshold=0.5, user_id=MEMBER)
     assert {r.content for r in mine} == {"my dm about vaults"}
     assert await svc.search_similar("vaults", 0, limit=5, threshold=0.5) == []
