@@ -22662,6 +22662,7 @@ class BBSBot(commands.Bot):
             target=target,
             text=text,
             restricted_names=restricted,
+            posted_title=title,
             # The name check covers everything that could be posted.
             posted_text=(title, public_body),
             reporter_names=[
@@ -22690,7 +22691,8 @@ class BBSBot(commands.Bot):
                 # The consent wait can be long: a repository restricted
                 # meanwhile still keeps the report private (ops #166).
                 rechecked = await self._restricted_report_names(guild, target)
-                if rechecked.found_in("\n".join(t for t in (text, title, public_body) if t)):
+                # Not public_body: its fixed footer names ChatMaster.
+                if rechecked.found_in("\n".join(t for t in (text, title) if t)):
                     visibility, reason = "private", "restricted_repo"
             elif choice == "private":
                 visibility, reason = "private", "reporter_choice"
@@ -26338,11 +26340,11 @@ class BBSBot(commands.Bot):
                         personality_enable_tools, self._tool_registry, self.llm_client is not None
                     )
                     # Ops #166: a report draft never sees indexed repository
-                    # names, aliases or URLs, since screening cannot tell a
-                    # restricted one from a public one in the draft text. The
-                    # cost: a report turn still binds the public repository
-                    # tools, but the model has no list to pick a repository
-                    # from and no repository reference is detected for it.
+                    # names, aliases or URLs (defence in depth; the screening
+                    # rule is the control). The cost: a report turn still
+                    # binds the public repository tools, but the model has no
+                    # list to pick a repository from and no repository
+                    # reference is detected for it.
                     if message.guild and not is_report_context:
                         try:
                             repos_context, indexed_repos = await self._get_indexed_repos_context(

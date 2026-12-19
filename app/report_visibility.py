@@ -305,7 +305,12 @@ async def decide_report_visibility(
     reporter_names: Sequence[str] = (),
     posted_text: Sequence[str] = (),
     restricted_names: RestrictedNames | None = None,
+    posted_title: str = "",
 ) -> VisibilityDecision:
+    """``restricted_names`` is matched against ``text`` and ``posted_title``
+    only: ``text`` holds everything the reporter or model wrote, while the
+    posted body adds the bot's own fixed header, headings and footer, which
+    may contain a restricted repository's name ("ChatMaster")."""
     def private(reason: str, probabilities: dict[str, float] | None = None) -> VisibilityDecision:
         return VisibilityDecision("private", reason, probabilities or {})
 
@@ -334,7 +339,7 @@ async def decide_report_visibility(
     if names_reporter("\n".join([text, *(t for t in posted_text if t)]), reporter_names):
         return private("reporter_name")
     if restricted_names is not None and restricted_names.found_in(
-        "\n".join([text, *(t for t in posted_text if t)])
+        "\n".join(t for t in (text, posted_title) if t)
     ):
         return private("restricted_repo")
     if _matches(_INJECTION_PATTERNS, text):

@@ -75,7 +75,7 @@ async def test_posted_title_is_checked_too():
     model = SimpleNamespace(decide=AsyncMock(side_effect=AssertionError("not reached")))
     decision = await decide_report_visibility(
         target=ReportTarget(repo="acme/public", public=True, private_repo="acme/private"),
-        text="plain", posted_text=("About acme/internal-billing",), reporter_choice=None,
+        text="plain", posted_title="About acme/internal-billing", reporter_choice=None,
         labels=[], has_attachment=False, from_dm=False, from_thread=False,
         can_ask_consent=True, decision_model=model, restricted_names=NAMES,
     )
@@ -168,3 +168,33 @@ async def test_restricted_after_consent_keeps_the_report_private(monkeypatch):
     )
     assert (visibility, reason) == ("private", "restricted_repo")
     assert bot._restricted_report_names.await_count == 2
+
+
+async def test_bot_footer_and_template_text_never_trip_the_rule():
+    """A restricted repository named like the bot ("ChatMaster") or a template
+    word must not send every report private through the fixed body text."""
+    from app.report_visibility import build_public_body, build_public_body_for_draft
+
+    names = restricted_repo_names([
+        {"repo_owner": "someone", "repo_name": "ChatMaster",
+         "repo_url": "https://github.com/someone/ChatMaster"},
+        {"repo_owner": "someone", "repo_name": "Details", "repo_url": ""},
+        {"repo_owner": "someone", "repo_name": "Category", "repo_url": ""},
+    ])
+    model = SimpleNamespace(decide=AsyncMock(return_value={}))
+    bodies = [
+        build_public_body(report_id=7, category="error", details="It crashes"),
+        build_public_body_for_draft(report_id=None, draft={
+            "category": "error", "description": "It crashes",
+            "fields": {"steps_to_reproduce": ["open it"]}}),
+    ]
+    for body in bodies:
+        assert "ChatMaster" in body
+        decision = await decide_report_visibility(
+            target=ReportTarget(repo="acme/public", public=True, private_repo="acme/private"),
+            text="It crashes", posted_title="Crash", posted_text=("Crash", body),
+            reporter_choice=None, labels=[], has_attachment=False, from_dm=False,
+            from_thread=False, can_ask_consent=True, decision_model=model,
+            restricted_names=names,
+        )
+        assert decision.reason != "restricted_repo"
