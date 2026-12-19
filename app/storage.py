@@ -1840,9 +1840,8 @@ class Storage:
                 await conn.rollback()
             except Exception:
                 pass
-            if overflow or generation != self._pool_generation:
-                # Overflow connections are never pooled or counted, and one
-                # checked out before close_all_connections is not pooled after.
+            if overflow:
+                # Overflow connections are never pooled or counted
                 try:
                     await conn.close()
                 except Exception:
@@ -1850,16 +1849,25 @@ class Storage:
             else:
                 # Return connection to pool
                 async with self._pool_lock:
-                    if len(self._pool) < self._pool_size:
-                        self._pool.append(conn)
-                    else:
-                        # A failed close must not surface as a failure of the
-                        # work this connection already committed.
+                    if generation != self._pool_generation:
+                        # Checked out before close_all_connections: closed,
+                        # not pooled, and not counted (the close reset the
+                        # count). Compared under the lock the close takes.
                         try:
                             await conn.close()
                         except Exception:
-                            log.warning("Failed to close surplus DB connection", exc_info=True)
-                    self._active_connections = max(0, self._active_connections - 1)
+                            pass
+                    else:
+                        if len(self._pool) < self._pool_size:
+                            self._pool.append(conn)
+                        else:
+                            # A failed close must not surface as a failure of the
+                            # work this connection already committed.
+                            try:
+                                await conn.close()
+                            except Exception:
+                                log.warning("Failed to close surplus DB connection", exc_info=True)
+                        self._active_connections = max(0, self._active_connections - 1)
 
     async def close_all_connections(self, checkpoint: bool = True):
         """Close all pooled connections, after checkpointing WAL by default.

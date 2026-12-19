@@ -511,9 +511,11 @@ async def test_a_connection_checked_out_before_close_is_not_pooled_after(tmp_pat
         await store.close_all_connections()
         await conn.execute("SELECT 1")
     assert store._pool == []
+    assert store._active_connections == 0  # the stale return is not counted
     async with store.get_connection():
-        pass
+        assert store._active_connections == 1
     assert len(store._pool) == 1  # a later checkout pools as usual
+    assert store._active_connections == 0
     await store.close_all_connections()
 
 
