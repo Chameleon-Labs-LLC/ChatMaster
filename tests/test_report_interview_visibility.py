@@ -733,6 +733,26 @@ async def test_thread_conversion_is_private(env, contributors):
     assert_no_private_repo(note)
 
 
+async def test_private_target_edit_during_the_claim_keeps_the_draft_open(env):
+    """#53: the claim is conditional on every target, so an edit that lands
+    between the read and the claim leaves the draft open."""
+    await add_target(env.store, public=False)
+    env.bot.decision_model = FakeModel()
+    draft = await make_draft(env.store)
+    real_claim = env.store.claim_draft_if_unchanged
+
+    async def claim(*args, **kwargs):
+        await env.store.update_report_draft(draft["id"], description="Landed mid-submit")
+        return await real_claim(*args, **kwargs)
+
+    env.store.claim_draft_if_unchanged = claim
+    result = await env.bot._submit_interview_with_consent(make_interaction(), draft)
+
+    assert result == dc.InterviewSubmitResult(dc.INTERVIEW_DRAFT_CHANGED_NOTE, True)
+    assert env.issue_calls == []
+    assert (await env.store.get_report_draft(draft["id"]))["status"] == "active"
+
+
 async def test_thread_flag_is_read_from_storage(env):
     """A stale draft snapshot without the flag still files a thread draft privately."""
     await add_target(env.store, public=True)

@@ -3291,13 +3291,18 @@ class Storage:
             return cur.rowcount > 0
 
     async def get_active_draft_for_user(
-        self, guild_id: int, user_id: int, project: str | None = None
+        self, guild_id: int, user_id: int, project: str | None = None,
+        *, include_submitting: bool = False,
     ) -> dict | None:
         """Get the active draft for a user, optionally filtered by project.
 
-        Returns the most recently updated active draft.
+        Returns the most recently updated active draft. With
+        ``include_submitting``, a draft a Submit holds counts too, after any
+        active one: a message sent meanwhile belongs to it (#53).
         """
         import json
+        # Two placeholders either way; without include_submitting both are 'active'.
+        statuses = ("active", "submitting" if include_submitting else "active")
         async with self.get_connection() as db:
             if project:
                 cur = await db.execute(
@@ -3306,9 +3311,9 @@ class Storage:
                               contributors, status, messages_count, last_extraction,
                               missing_fields, created_at, updated_at, from_thread
                        FROM report_drafts
-                       WHERE guild_id = ? AND user_id = ? AND status = 'active' AND project = ?
-                       ORDER BY updated_at DESC LIMIT 1""",
-                    (str(guild_id), str(user_id), project),
+                       WHERE guild_id = ? AND user_id = ? AND status IN (?, ?) AND project = ?
+                       ORDER BY CASE status WHEN 'active' THEN 0 ELSE 1 END, updated_at DESC LIMIT 1""",
+                    (str(guild_id), str(user_id), *statuses, project),
                 )
             else:
                 cur = await db.execute(
@@ -3317,9 +3322,9 @@ class Storage:
                               contributors, status, messages_count, last_extraction,
                               missing_fields, created_at, updated_at, from_thread
                        FROM report_drafts
-                       WHERE guild_id = ? AND user_id = ? AND status = 'active'
-                       ORDER BY updated_at DESC LIMIT 1""",
-                    (str(guild_id), str(user_id)),
+                       WHERE guild_id = ? AND user_id = ? AND status IN (?, ?)
+                       ORDER BY CASE status WHEN 'active' THEN 0 ELSE 1 END, updated_at DESC LIMIT 1""",
+                    (str(guild_id), str(user_id), *statuses),
                 )
             row = await cur.fetchone()
             if not row:
