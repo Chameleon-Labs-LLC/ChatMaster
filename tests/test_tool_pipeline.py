@@ -1211,6 +1211,19 @@ class TestReadAttachmentFromModuleCache:
         assert "cut at" not in third.content
 
     @pytest.mark.asyncio
+    async def test_cut_at_the_end_of_a_line_resumes_at_the_next(self, monkeypatch):
+        import re as _re
+        import app.tools as tools
+        monkeypatch.setattr(tools, "ATTACHMENT_READ_MAX_CHARS", 10)
+        tools.cache_attachment(111, "t.txt", b"0123456789abcdefghij\nnext", "text/plain")
+        second = await self._read({"filename": "t.txt", "start_line": 1, "start_char": 10})
+        assert "abcdefghij" in second.content
+        m = _re.search(r"Continue with start_line=(\d+)([^.\]]*)", second.content)
+        assert m and m.group(1) == "2" and "start_char" not in m.group(2)
+        third = await self._read({"filename": "t.txt", "start_line": 2})
+        assert third.status == "success" and "next" in third.content
+
+    @pytest.mark.asyncio
     async def test_start_char_past_the_line_is_an_error(self):
         from app.tools import cache_attachment
         cache_attachment(111, "notes.txt", b"abc\ndef", "text/plain")

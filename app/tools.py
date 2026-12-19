@@ -379,6 +379,10 @@ async def read_cached_attachment_text(
         shown_of_line = len(content) - (content.rfind('\n') + 1)
         if newlines == 0:
             shown_of_line += skip
+        if shown_of_line >= len(lines[next_line - 1]):
+            # The cut fell exactly at the end of a line: resume at the next.
+            next_line += 1
+            shown_of_line = 0
         resume = f"start_line={next_line}"
         if shown_of_line:
             resume += f" and start_char={shown_of_line}"
