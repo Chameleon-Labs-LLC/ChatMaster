@@ -927,6 +927,348 @@ class TestReadAttachmentTool:
         assert result.status == "error"
 
 
+def _text_pdf(*texts: str) -> bytes:
+    """A minimal PDF with one page per text, each page drawing its text."""
+    n = len(texts)
+    font_id = 3 + 2 * n
+    kids = " ".join(f"{3 + 2 * i} 0 R" for i in range(n))
+    objs = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        f"<< /Type /Pages /Kids [{kids}] /Count {n} >>".encode(),
+    ]
+    for i, text in enumerate(texts):
+        stream = f"BT /F1 12 Tf 20 100 Td ({text}) Tj ET".encode()
+        objs.append(
+            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] "
+            f"/Resources << /Font << /F1 {font_id} 0 R >> >> /Contents {4 + 2 * i} 0 R >>".encode()
+        )
+        objs.append(
+            b"<< /Length " + str(len(stream)).encode() + b" >>\nstream\n" + stream + b"\nendstream"
+        )
+    objs.append(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = []
+    for i, body in enumerate(objs, 1):
+        offsets.append(len(out))
+        out += f"{i} 0 obj\n".encode() + body + b"\nendobj\n"
+    xref = len(out)
+    out += f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode()
+    for off in offsets:
+        out += f"{off:010d} 00000 n \n".encode()
+    out += f"trailer\n<< /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode()
+    return bytes(out)
+
+
+class TestReadAttachmentFromModuleCache:
+    """Production passes attachment_cache=None; the tool must read the
+    per-channel module cache that the preview filled (ops #136)."""
+
+    @pytest.fixture(autouse=True)
+    def _clean_cache(self):
+        import app.tools as tools
+        tools._attachment_cache.clear()
+        yield
+        tools._attachment_cache.clear()
+
+    async def _read(self, args, channel_id=111):
+        from app.tools import get_pipeline_registry
+        ctx = ToolContext(channel_id=channel_id, attachment_cache=None)
+        return await get_pipeline_registry().execute("read_attachment_content", args, ctx)
+
+    @pytest.mark.asyncio
+    async def test_reads_text_cached_for_the_channel(self):
+        from app.tools import cache_attachment
+        cache_attachment(111, "notes.txt", b"alpha\nbeta\ngamma", "text/plain")
+        result = await self._read({"filename": "notes.txt"})
+        assert result.status == "success"
+        assert "alpha" in result.content and "gamma" in result.content
+
+    @pytest.mark.asyncio
+    async def test_line_range(self):
+        from app.tools import cache_attachment
+        cache_attachment(111, "notes.txt", b"alpha\nbeta\ngamma", "text/plain")
+        result = await self._read({"filename": "notes.txt", "start_line": 2, "end_line": 2})
+        assert result.status == "success"
+        assert "beta" in result.content
+        assert "alpha" not in result.content and "gamma" not in result.content
+        assert "lines 2-2 of 3" in result.content
+
+    @pytest.mark.asyncio
+    async def test_reads_a_docx(self):
+        import io
+        import zipfile
+        from app.tools import cache_attachment
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr(
+                "word/document.xml",
+                '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+                "<w:body><w:p><w:r><w:t>Hello docx</w:t></w:r></w:p></w:body></w:document>",
+            )
+        mime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        cache_attachment(111, "a.docx", buf.getvalue(), mime)
+        result = await self._read({"filename": "a.docx"})
+        assert result.status == "success"
+        assert "Hello docx" in result.content
+
+    @pytest.mark.asyncio
+    async def test_unreadable_docx_asks_for_another_copy(self):
+        from app.tools import cache_attachment
+        mime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        cache_attachment(111, "broken.docx", b"not a zip", mime)
+        result = await self._read({"filename": "broken.docx"})
+        assert result.status == "error"
+        assert "cannot be read" in result.content
+        assert "different copy" in result.content
+
+    @pytest.mark.asyncio
+    async def test_long_file_is_cut_and_points_at_line_range(self):
+        from app.tools import ATTACHMENT_READ_MAX_CHARS, cache_attachment
+        line = "x" * 99 + "\n"
+        data = (line * (ATTACHMENT_READ_MAX_CHARS // 100 + 50)).encode()
+        cache_attachment(111, "big.txt", data, "text/plain")
+        result = await self._read({"filename": "big.txt"})
+        assert result.status == "success"
+        assert len(result.content) < ATTACHMENT_READ_MAX_CHARS + 500
+        assert "start_line" in result.content
+
+    @pytest.mark.asyncio
+    async def test_cut_pointer_uses_file_line_numbers_inside_a_range(self):
+        from app.tools import ATTACHMENT_READ_MAX_CHARS, cache_attachment
+        line = "y" * 99 + "\n"
+        n = 3 * (ATTACHMENT_READ_MAX_CHARS // 100)
+        cache_attachment(111, "big.txt", (line * n).encode(), "text/plain")
+        result = await self._read({"filename": "big.txt", "start_line": 1000})
+        assert result.status == "success"
+        # About 600 lines fit; the pointer must continue past line 1000.
+        import re as _re
+        m = _re.search(r"start_line=(\d+)", result.content)
+        assert m and int(m.group(1)) > 1000
+        assert f"of {n + 1}" in result.content
+
+    @pytest.mark.asyncio
+    async def test_inverted_range_is_an_error(self):
+        from app.tools import cache_attachment
+        cache_attachment(111, "notes.txt", b"a\nb\nc\nd\ne", "text/plain")
+        result = await self._read({"filename": "notes.txt", "start_line": 5, "end_line": 3})
+        assert result.status == "error"
+        assert "end_line" in result.content
+
+    @pytest.mark.asyncio
+    async def test_content_with_backticks_gets_a_longer_fence(self):
+        from app.tools import cache_attachment
+        cache_attachment(111, "doc.md", b"before\n```\ncode\n```\nafter", "text/markdown")
+        result = await self._read({"filename": "doc.md"})
+        assert result.status == "success"
+        assert "\n````\n" in result.content
+
+    @pytest.mark.asyncio
+    async def test_pdf_text_is_extracted_not_sent_as_bytes(self):
+        from app.tools import cache_attachment
+        cache_attachment(111, "a.pdf", _text_pdf("Hello PDF"), "application/pdf")
+        result = await self._read({"filename": "a.pdf"})
+        assert result.status == "success"
+        assert "Hello PDF" in result.content
+        assert "%PDF" not in result.content
+
+    @pytest.mark.asyncio
+    async def test_pdf_without_text_layer_is_an_error(self):
+        import io
+        from pypdf import PdfWriter
+        from app.tools import cache_attachment
+        w = PdfWriter()
+        w.add_blank_page(width=200, height=200)
+        buf = io.BytesIO()
+        w.write(buf)
+        cache_attachment(111, "scan.pdf", buf.getvalue(), "application/pdf")
+        result = await self._read({"filename": "scan.pdf"})
+        assert result.status == "error"
+        assert "no text layer" in result.content
+        assert "%PDF" not in result.content
+
+    @pytest.mark.asyncio
+    async def test_broken_pdf_is_an_error(self):
+        from app.tools import cache_attachment
+        cache_attachment(111, "bad.pdf", b"%PDF-1.7\n\x00\x9c garbage", "application/pdf")
+        result = await self._read({"filename": "bad.pdf"})
+        assert result.status == "error"
+        assert "\x9c" not in result.content
+
+    @pytest.mark.asyncio
+    async def test_binary_of_unknown_type_is_refused(self):
+        from app.tools import cache_attachment
+        cache_attachment(111, "blob.bin", b"\x89PNG\x00\x01\xff\xfe", "application/octet-stream")
+        result = await self._read({"filename": "blob.bin"})
+        assert result.status == "error"
+        assert "binary" in result.content
+
+    @pytest.mark.asyncio
+    async def test_utf8_source_of_unknown_type_is_read(self):
+        from app.tools import cache_attachment
+        cache_attachment(111, "main.rs", b"fn main() {}", "application/octet-stream")
+        result = await self._read({"filename": "main.rs"})
+        assert result.status == "success"
+        assert "fn main()" in result.content
+
+    @pytest.mark.asyncio
+    async def test_reads_an_odt(self):
+        import io
+        import zipfile
+        from app.tools import cache_attachment
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr(
+                "content.xml",
+                '<office:document-content '
+                'xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" '
+                'xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">'
+                "<office:body><office:text><text:p>Hello odt</text:p>"
+                "</office:text></office:body></office:document-content>",
+            )
+        cache_attachment(111, "a.odt", buf.getvalue(), "application/vnd.oasis.opendocument.text")
+        result = await self._read({"filename": "a.odt"})
+        assert result.status == "success"
+        assert "Hello odt" in result.content
+
+    @pytest.mark.asyncio
+    async def test_legacy_execute_tool_uses_the_same_reader(self):
+        from app.tools import ToolExecutionError, cache_attachment, execute_tool
+        cache_attachment(111, "notes.txt", b"one\ntwo", "text/plain")
+        out = await execute_tool(
+            "read_attachment_content", {"filename": "notes.txt", "start_line": 2}, channel_id=111
+        )
+        assert "two" in out and "one" not in out
+        cache_attachment(111, "blob.bin", b"\x00\xff", "application/octet-stream")
+        with pytest.raises(ToolExecutionError):
+            await execute_tool("read_attachment_content", {"filename": "blob.bin"}, channel_id=111)
+
+    @pytest.mark.asyncio
+    async def test_long_pdf_is_extracted_only_as_far_as_needed(self, monkeypatch):
+        import app.tools as tools
+        monkeypatch.setattr(tools, "ATTACHMENT_READ_MAX_CHARS", 40)
+        pdf = _text_pdf(*(f"Page text number {i}" for i in range(1, 11)))
+        tools.cache_attachment(111, "long.pdf", pdf, "application/pdf")
+        result = await self._read({"filename": "long.pdf"})
+        assert result.status == "success"
+        assert "Page text number 1" in result.content
+        assert "Page text number 10" not in result.content
+        assert "of 10" in result.content  # says the PDF was read only partly
+        # A later range reads further into the PDF.
+        later = await self._read({"filename": "long.pdf", "start_line": 28, "end_line": 29})
+        assert later.status == "success"
+        assert "Page text number 10" in later.content
+
+    @pytest.mark.asyncio
+    async def test_start_line_past_the_end_is_an_error(self):
+        from app.tools import cache_attachment
+        cache_attachment(111, "notes.txt", b"a\nb\nc", "text/plain")
+        result = await self._read({"filename": "notes.txt", "start_line": 10})
+        assert result.status == "error"
+        assert "3 lines" in result.content
+
+    @pytest.mark.asyncio
+    async def test_mime_type_with_parameters_is_text(self):
+        from app.tools import cache_attachment
+        cache_attachment(111, "l1.txt", "caf\xe9".encode("latin-1"), "text/plain; charset=latin-1")
+        result = await self._read({"filename": "l1.txt"})
+        assert result.status == "success"
+        assert "caf\xe9" in result.content
+
+    @pytest.mark.asyncio
+    async def test_cache_lookup_runs_on_the_event_loop(self, monkeypatch):
+        import threading
+        import app.tools as tools
+        loop_thread = threading.get_ident()
+        seen = []
+        real = tools.get_cached_attachment
+
+        def spy(*a, **k):
+            seen.append(threading.get_ident())
+            return real(*a, **k)
+
+        monkeypatch.setattr(tools, "get_cached_attachment", spy)
+        tools.cache_attachment(111, "notes.txt", b"x", "text/plain")
+        result = await self._read({"filename": "notes.txt"})
+        assert result.status == "success"
+        assert seen == [loop_thread]
+
+    @pytest.mark.asyncio
+    async def test_single_long_line_can_be_read_to_the_end(self, monkeypatch):
+        import re as _re
+        import app.tools as tools
+        monkeypatch.setattr(tools, "ATTACHMENT_READ_MAX_CHARS", 10)
+        tools.cache_attachment(111, "min.json", b"0123456789abcdefghijXYZ", "application/json")
+        first = await self._read({"filename": "min.json"})
+        assert first.status == "success" and "0123456789" in first.content
+        m = _re.search(r"start_line=(\d+) and start_char=(\d+)", first.content)
+        assert m and m.groups() == ("1", "10")
+        second = await self._read({"filename": "min.json", "start_line": 1, "start_char": 10})
+        assert "abcdefghij" in second.content and "0123456789" not in second.content
+        m = _re.search(r"start_char=(\d+)", second.content)
+        assert m and m.group(1) == "20"
+        third = await self._read({"filename": "min.json", "start_line": 1, "start_char": 20})
+        assert third.status == "success" and "XYZ" in third.content
+        assert "cut at" not in third.content
+
+    @pytest.mark.asyncio
+    async def test_cut_at_the_end_of_a_line_resumes_at_the_next(self, monkeypatch):
+        import re as _re
+        import app.tools as tools
+        monkeypatch.setattr(tools, "ATTACHMENT_READ_MAX_CHARS", 10)
+        tools.cache_attachment(111, "t.txt", b"0123456789abcdefghij\nnext", "text/plain")
+        second = await self._read({"filename": "t.txt", "start_line": 1, "start_char": 10})
+        assert "abcdefghij" in second.content
+        m = _re.search(r"Continue with start_line=(\d+)([^.\]]*)", second.content)
+        assert m and m.group(1) == "2" and "start_char" not in m.group(2)
+        third = await self._read({"filename": "t.txt", "start_line": 2})
+        assert third.status == "success" and "next" in third.content
+
+    @pytest.mark.asyncio
+    async def test_start_char_past_the_line_is_an_error(self):
+        from app.tools import cache_attachment
+        cache_attachment(111, "notes.txt", b"abc\ndef", "text/plain")
+        result = await self._read({"filename": "notes.txt", "start_line": 1, "start_char": 3})
+        assert result.status == "error"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("args", [
+        {"start_line": 0}, {"start_line": -1}, {"end_line": -1}, {"end_line": 0},
+    ])
+    async def test_nonpositive_bounds_are_errors(self, args):
+        from app.tools import cache_attachment
+        cache_attachment(111, "notes.txt", b"a\nb\nc", "text/plain")
+        result = await self._read({"filename": "notes.txt", **args})
+        assert result.status == "error"
+        assert "1 or more" in result.content
+
+    @pytest.mark.asyncio
+    async def test_explicit_pdf_range_stops_at_the_character_budget(self, monkeypatch):
+        import app.tools as tools
+        monkeypatch.setattr(tools, "ATTACHMENT_READ_MAX_CHARS", 40)
+        pdf = _text_pdf(*(f"Page text number {i}" for i in range(1, 11)))
+        tools.cache_attachment(111, "long.pdf", pdf, "application/pdf")
+        result = await self._read({"filename": "long.pdf", "start_line": 1, "end_line": 10000})
+        assert result.status == "success"
+        assert "of 10" in result.content  # extraction stopped early
+        assert "Page text number 10" not in result.content
+
+    @pytest.mark.asyncio
+    async def test_other_channels_files_are_not_visible(self):
+        from app.tools import cache_attachment
+        cache_attachment(222, "secret.txt", b"other channel", "text/plain")
+        result = await self._read({"filename": "secret.txt"}, channel_id=111)
+        assert result.status == "error"
+        assert "other channel" not in result.content
+
+    @pytest.mark.asyncio
+    async def test_missing_file_lists_this_channels_files(self):
+        from app.tools import cache_attachment
+        cache_attachment(111, "here.txt", b"x", "text/plain")
+        result = await self._read({"filename": "gone.txt"})
+        assert result.status == "error"
+        assert "here.txt" in result.content
+
+
 class TestSearchChannelMessagesTool:
     """Tests for the search_channel_messages pipeline tool."""
 
