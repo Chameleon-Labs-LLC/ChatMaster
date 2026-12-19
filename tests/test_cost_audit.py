@@ -168,13 +168,81 @@ async def test_a_call_in_flight_after_privacy_delete_is_written_without_the_user
 
     recorder = CA.make_recorder(Store())
     usage = {"usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7}}
-    try:
-        with CA.usage_scope(scope_id=1, channel_id=2, user_id=4321, feature="chat"):
-            CA.forget_user(4321)
-            await recorder.async_log_success_event({"model": "m"}, usage, None, None)
-    finally:
-        CA._forgotten.discard(4321)
+    with CA.usage_scope(scope_id=1, channel_id=2, user_id=4321, feature="chat"):
+        CA.forget_user(4321)
+        await recorder.async_log_success_event({"model": "m"}, usage, None, None)
     assert (rows[0]["scope_id"], rows[0]["user_id"], rows[0]["channel_id"]) == (1, 0, 0)
+
+
+async def test_a_call_started_after_privacy_delete_is_attributed_again():
+    """The deletion blanks only calls already in flight; the member's later
+    use is theirs (council review of 9b5803d)."""
+    rows = []
+
+    class Store:
+        async def record_llm_usage(self, **kwargs):
+            rows.append(kwargs)
+
+    recorder = CA.make_recorder(Store())
+    usage = {"usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7}}
+    with CA.usage_scope(scope_id=1, channel_id=2, user_id=4321, feature="chat"):
+        in_flight = CA.current_scope()
+    CA.forget_user(4321)
+    with CA.usage_scope(scope_id=1, channel_id=3, user_id=4321, feature="chat"):
+        await recorder.async_log_success_event({"model": "m"}, usage, None, None)
+        with CA.usage_scope(scope_id=1, channel_id=3, user_id=5555, feature="chat"):
+            await recorder.async_log_success_event({"model": "m"}, usage, None, None)
+    token = CA._scope.set(in_flight)
+    try:
+        await recorder.async_log_success_event({"model": "m"}, usage, None, None)
+    finally:
+        CA._scope.reset(token)
+    assert [(r["user_id"], r["channel_id"]) for r in rows] == [(4321, 3), (5555, 3), (0, 0)]
+
+
+async def test_shutdown_waits_for_a_write_and_stops_later_ones():
+    """A callback litellm queued before shutdown must not write after
+    storage closes (council review of 9b5803d)."""
+    rows, gate, entered = [], asyncio.Event(), asyncio.Event()
+
+    class Store:
+        async def record_llm_usage(self, **kwargs):
+            entered.set()
+            await gate.wait()
+            rows.append(kwargs)
+
+    assert CA.install(Store())
+    recorder = CA._installed
+    usage = {"usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7}}
+    first = asyncio.create_task(recorder.async_log_success_event({"model": "m"}, usage, None, None))
+    await entered.wait()
+    stopping = asyncio.create_task(CA.shutdown(timeout=5))
+    await asyncio.sleep(0)
+    assert not stopping.done()  # waits for the write in progress
+    gate.set()
+    await asyncio.gather(first, stopping)
+    await recorder.async_log_success_event({"model": "m"}, usage, None, None)
+    assert len(rows) == 1 and CA._installed is None
+
+
+async def test_shutdown_does_not_hang_on_a_stuck_write(caplog):
+    gate, entered = asyncio.Event(), asyncio.Event()
+
+    class Store:
+        async def record_llm_usage(self, **kwargs):
+            entered.set()
+            await gate.wait()
+
+    assert CA.install(Store())
+    recorder = CA._installed
+    usage = {"usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7}}
+    stuck = asyncio.create_task(recorder.async_log_success_event({"model": "m"}, usage, None, None))
+    await entered.wait()
+    with caplog.at_level("WARNING", logger="app.cost_audit"):
+        await CA.shutdown(timeout=0.05)
+    assert recorder.closed and "still running at shutdown" in caplog.text
+    gate.set()
+    await stuck
 
 
 async def test_a_write_checked_before_a_delete_cannot_land_after_it():
@@ -196,17 +264,14 @@ async def test_a_write_checked_before_a_delete_cannot_land_after_it():
     store = Store()
     recorder = CA.make_recorder(store)
     usage = {"usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7}}
-    try:
-        with CA.usage_scope(scope_id=1, channel_id=2, user_id=9876, feature="chat"):
-            write = asyncio.create_task(
-                recorder.async_log_success_event({"model": "m"}, usage, None, None))
-        await entered.wait()
-        delete = asyncio.create_task(CA.forget_and_anonymize(store, 9876))
-        await asyncio.sleep(0)
-        gate.set()
-        await asyncio.gather(write, delete)
-    finally:
-        CA._forgotten.discard(9876)
+    with CA.usage_scope(scope_id=1, channel_id=2, user_id=9876, feature="chat"):
+        write = asyncio.create_task(
+            recorder.async_log_success_event({"model": "m"}, usage, None, None))
+    await entered.wait()
+    delete = asyncio.create_task(CA.forget_and_anonymize(store, 9876))
+    await asyncio.sleep(0)
+    gate.set()
+    await asyncio.gather(write, delete)
     assert [r["user_id"] for r in rows] == [0]
 
 
@@ -344,6 +409,28 @@ def test_period_reads_dates_and_refuses_what_it_cannot_read():
     assert CA.safe_label("gpt`x") == "gpt'x"
 
 
+def test_period_refuses_a_date_before_the_calendar_in_utc_and_pads_years():
+    from datetime import datetime, timezone
+
+    now = datetime(2026, 12, 18, 12, 0, tzinfo=timezone.utc)
+    with pytest.raises(CA.PeriodError):
+        CA.parse_period("0001-01-01T00:00+14:00", None, 30, now)
+    # Years below 1000 keep four digits, so text order stays time order.
+    assert CA.stamp(datetime(999, 1, 1)) == "0999-01-01T00:00:00.000000Z"
+    assert CA.stamp(datetime(999, 1, 1)) < CA.stamp(datetime(2026, 1, 1))
+
+
+def test_config_refuses_a_role_mapping_and_falsy_per_server_lists(caplog):
+    with caplog.at_level("ERROR"):
+        assert _cost_audit_settings({"viewer_role_ids": {"111": [5]}}) == {}
+        assert _cost_audit_settings({"viewer_user_ids": {"111": 0}}) == {}
+        assert _cost_audit_settings({"viewer_user_ids": {"111": ""}}) == {}
+    assert len(caplog.records) == 3
+    # A server listed with nothing (YAML null) still means no viewers there.
+    assert _cost_audit_settings({"viewer_user_ids": {"111": None}}) == {
+        "cost_audit_viewer_user_ids_by_server": {111: []}}
+
+
 async def test_a_shared_worker_started_from_a_turn_is_not_billed_to_it():
     async def worker():
         CA.set_background_scope()
@@ -378,3 +465,37 @@ async def test_the_embedding_worker_runs_unattributed(monkeypatch):
     svc._worker_task.cancel()
     await asyncio.gather(svc._worker_task, return_exceptions=True)
     assert seen == [CA.UsageScope()]
+
+
+async def test_bot_close_waits_for_a_usage_write_before_closing_storage(monkeypatch):
+    from unittest.mock import AsyncMock
+    from app.discord_client import BBSBot
+
+    order, gate, entered = [], asyncio.Event(), asyncio.Event()
+
+    class Store:
+        async def record_llm_usage(self, **kwargs):
+            entered.set()
+            await gate.wait()
+            order.append("usage written")
+
+        async def close_all_connections(self):
+            order.append("storage closed")
+
+    store = Store()
+    assert CA.install(store)
+    usage = {"usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7}}
+    write = asyncio.create_task(CA._installed.async_log_success_event({"model": "m"}, usage, None, None))
+    await entered.wait()
+
+    bot = BBSBot.__new__(BBSBot)
+    bot._embedding_service = None
+    bot._repo_visibility_heal_task = None
+    bot.storage = store
+    parent = next(c for c in BBSBot.__mro__[1:] if "close" in c.__dict__)
+    monkeypatch.setattr(parent, "close", AsyncMock())
+    closing = asyncio.create_task(BBSBot.close(bot))
+    await asyncio.sleep(0.01)
+    gate.set()
+    await asyncio.gather(write, closing)
+    assert order == ["usage written", "storage closed"]

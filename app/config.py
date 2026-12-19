@@ -479,7 +479,8 @@ def _cost_audit_settings(raw: object) -> dict:
         try:
             by_server = {}
             for guild, ids in users.items():
-                ids = ids or []
+                # Only a missing list means none: 0, "" or false is a typo.
+                ids = [] if ids is None else ids
                 if (isinstance(guild, bool) or not isinstance(ids, (list, tuple))
                         or any(isinstance(u, bool) for u in ids)):
                     raise TypeError("viewer_user_ids")
@@ -489,7 +490,8 @@ def _cost_audit_settings(raw: object) -> dict:
             logging.getLogger(__name__).error(
                 "llm.cost_audit.viewer_user_ids must map server ids to lists of user ids; ignoring it")
     for key in ("viewer_user_ids", "viewer_role_ids"):
-        if raw.get(key) is None or isinstance(raw.get(key), dict):
+        # A mapping is read above for users only; for roles it is an error.
+        if raw.get(key) is None or (key == "viewer_user_ids" and isinstance(raw.get(key), dict)):
             continue
         try:
             # Only a list: a string would be read one character at a time,

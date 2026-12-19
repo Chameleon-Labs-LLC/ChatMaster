@@ -1558,6 +1558,47 @@ class BBSBot(commands.Bot):
             return {"requires_moderator": True}
         return {}
 
+    def _may_view_costs(self, user, guild, is_bot_admin: bool) -> bool:
+        """Whether ``user`` may read this server's model costs: bot admins,
+        server administrators and the configured viewers. Under /emulate the
+        emulated member's standing counts, never the real one (council review
+        of PR 81): an emulated regular user or moderator is neither."""
+        if guild is None:
+            return bool(is_bot_admin)
+        member = user
+        state = (getattr(self, "emulation_state", None) or {}).get(getattr(user, "id", None))
+        if state:
+            member = None
+            if state.get("mode") == "specific_user":
+                member = guild.get_member(int(state.get("target_user_id") or 0))
+        if member is None:
+            return bool(is_bot_admin)
+        perms = getattr(member, "guild_permissions", None)
+        return cost_audit.can_view_costs(
+            is_bot_admin=is_bot_admin,
+            is_discord_admin=bool(perms and perms.administrator),
+            user_id=member.id,
+            role_ids=[r.id for r in getattr(member, "roles", [])],
+            viewer_user_ids=cost_audit.viewer_ids_for(
+                guild.id,
+                getattr(self.cfg.llm, "cost_audit_viewer_user_ids", []) or [],
+                getattr(self.cfg.llm, "cost_audit_viewer_user_ids_by_server", {}) or {},
+            ),
+            viewer_role_ids=getattr(self.cfg.llm, "cost_audit_viewer_role_ids", []) or [],
+        )
+
+    def _cost_guidance_allowed(self, message) -> bool:
+        """Whether chat guidance may name /llm cost to this author: a server
+        administrator or configured cost viewer (CodeRabbit on PR 81)."""
+        if message.guild is None or not getattr(self.cfg.llm, "cost_audit_enabled", False):
+            return False
+        try:
+            author = message.guild.get_member(message.author.id) or message.author
+            return self._may_view_costs(author, message.guild, False)
+        except Exception:
+            log.debug("Could not check cost viewer access for chat guidance", exc_info=True)
+            return False
+
     def _entry_visible_for_user(
         self,
         entry: dict,
@@ -1595,6 +1636,16 @@ class BBSBot(commands.Bot):
             requires_manage_channels = overrides.get("requires_manage_channels", False)
             requires_manage_roles = overrides.get("requires_manage_roles", False)
 
+        if (requires_administrator and not effective_is_admin
+                and cmd_name in ("llm cost", "llm cost_export")
+                and getattr(self.cfg.llm, "cost_audit_enabled", False)):
+            # Server administrators and configured cost viewers may run
+            # these, so /help lists them for them too (CodeRabbit on PR 81).
+            try:
+                if self._may_view_costs(user, guild, False):
+                    return True
+            except Exception:
+                log.debug("Could not check cost viewer access for help", exc_info=True)
         if requires_administrator and not effective_is_admin:
             return False
         if requires_moderator and not (effective_is_mod or effective_is_admin):
@@ -14721,6 +14772,24 @@ class BBSBot(commands.Bot):
                 inline=False
             )
 
+            # Per-member model usage (issue 10): who, where, when, which model
+            # and how many tokens. Shown only while it is collected.
+            if getattr(self.cfg.llm, "cost_audit_enabled", False):
+                usage_days = int(getattr(self.cfg.llm, "cost_audit_retention_days", 365) or 365)
+                emb.add_field(
+                    name="🤖 Model Usage Record",
+                    value=(
+                        "• For each AI model call: who it was for, the server and channel, "
+                        "the time, the model, token counts and an estimated cost (never the "
+                        "message text)\n"
+                        f"• Kept **{usage_days} days**, then deleted\n"
+                        "• Server admins and cost viewers can see their server's totals\n"
+                        "• `/privacy export` includes your rows; `/privacy delete` removes "
+                        "your name and channel from them"
+                    ),
+                    inline=False
+                )
+
             emb.add_field(
                 name="🛡️ Your Privacy Rights",
                 value=(
@@ -14759,6 +14828,9 @@ class BBSBot(commands.Bot):
                 "**Key Information:**\n"
                 "• Messages deleted after 30 days\n"
                 "• Crisis data anonymized after 7 days\n"
+                "• When cost auditing is on, a record of each AI model call made for you "
+                "(server, channel, time, model, tokens; no message text), kept 365 days "
+                "unless the bot's settings say otherwise\n"
                 "• You can export or delete your data anytime\n"
                 "• No sale or sharing of personal data"
             ),
@@ -14863,6 +14935,8 @@ class BBSBot(commands.Bot):
                 "• Profile information (location, settings)\n"
                 "• Recent conversation messages (last 500)\n"
                 "• Active keys and capabilities\n"
+                "• Model usage tied to you (last 1000 calls: time, server, feature, model, "
+                "tokens, estimated cost; no message text)\n"
                 "• Timestamps for all data\n\n"
                 "This fulfills your GDPR 'Right to Access' and CCPA data portability rights."
             ),
@@ -14925,7 +14999,8 @@ class BBSBot(commands.Bot):
                     f"• **{deleted_counts['messages']}** messages deleted\n"
                     f"• **{deleted_counts['sessions']}** conversation sessions deleted\n"
                     f"• **{deleted_counts['interactions']}** command logs deleted\n"
-                    f"• Profile and settings cleared\n\n"
+                    f"• Profile and settings cleared\n"
+                    "• Model usage records kept for cost totals no longer name you or your channel\n\n"
                     "⚠️ **Note:** This action cannot be undone. Your conversation history and preferences are now permanently removed.\n\n"
                     "You can continue using Chameleon Labs, and new data will be stored according to our privacy policy.",
                     ephemeral=True
@@ -18115,19 +18190,7 @@ class BBSBot(commands.Bot):
                         ephemeral=True)
                     return False, None
                 return True, None
-            perms = getattr(interaction.user, "guild_permissions", None)
-            allowed = cost_audit.can_view_costs(
-                is_bot_admin=is_admin,
-                is_discord_admin=bool(perms and perms.administrator),
-                user_id=interaction.user.id,
-                role_ids=[r.id for r in getattr(interaction.user, "roles", [])],
-                viewer_user_ids=cost_audit.viewer_ids_for(
-                    interaction.guild.id,
-                    getattr(self.cfg.llm, "cost_audit_viewer_user_ids", []) or [],
-                    getattr(self.cfg.llm, "cost_audit_viewer_user_ids_by_server", {}) or {},
-                ),
-                viewer_role_ids=getattr(self.cfg.llm, "cost_audit_viewer_role_ids", []) or [],
-            )
+            allowed = self._may_view_costs(interaction.user, interaction.guild, is_admin)
             if not allowed:
                 await interaction.response.send_message(
                     _ephemeral_msg("Requires administrator permissions or a cost viewer role."), ephemeral=True)
@@ -20259,9 +20322,10 @@ class BBSBot(commands.Bot):
         # Stop embedding worker if running
         if self._embedding_service:
             await self._embedding_service.stop_worker()
-        # No usage callback may reopen storage after it is closed.
+        # No usage callback may reopen storage after it is closed: remove the
+        # recorder and wait (bounded) for a write already in progress.
         try:
-            cost_audit.uninstall()
+            await cost_audit.shutdown()
         except Exception:
             log.exception("Could not remove the cost audit recorder on shutdown")
         # Close all storage connections and checkpoint WAL
@@ -25192,11 +25256,16 @@ class BBSBot(commands.Bot):
                             f"Filter your command suggestions accordingly."
                         )
     
+                    can_costs = self._cost_guidance_allowed(message)
+
                     # Base command awareness (always included)
-                    extras.append(get_command_awareness_prompt(is_admin=is_admin, is_moderator=is_mod))
+                    extras.append(get_command_awareness_prompt(
+                        is_admin=is_admin, is_moderator=is_mod, can_view_costs=can_costs))
     
                     # Contextual command help (only when user mentions specific commands)
-                    command_context = build_command_context(content, self.help_entries, is_admin=is_admin, is_moderator=is_mod)
+                    command_context = build_command_context(
+                        content, self.help_entries, is_admin=is_admin, is_moderator=is_mod,
+                        can_view_costs=can_costs)
                     if command_context:
                         extras.append(command_context)
     
@@ -26392,7 +26461,9 @@ class BBSBot(commands.Bot):
     
                     # Only apply filtering if NOT using ADMIN_OVERRIDE
                     if not has_admin_override:
-                        reply = filter_unauthorized_commands(reply, is_admin=effective_is_admin, is_moderator=effective_is_mod)
+                        reply = filter_unauthorized_commands(
+                            reply, is_admin=effective_is_admin, is_moderator=effective_is_mod,
+                            can_view_costs=self._cost_guidance_allowed(message))
                     # else: ADMIN_OVERRIDE present - don't filter bot response, but execution will still use emulated perms
             except LLMBlockedError:
                 if thinking_msg:

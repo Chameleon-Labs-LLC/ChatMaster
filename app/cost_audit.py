@@ -24,7 +24,7 @@ import asyncio
 import weakref
 import logging
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Iterable, Optional
 
 log = logging.getLogger(__name__)
@@ -42,6 +42,10 @@ class UsageScope:
     channel_id: int = 0
     user_id: int = 0
     feature: str = "background"
+    # How many /privacy delete runs had finished when the scope was set. A
+    # deletion blanks only rows whose scope is older than it (council review
+    # of 9b5803d): a call the member starts afterwards is theirs again.
+    epoch: int = 0
 
 
 _UNATTRIBUTED = UsageScope()
@@ -55,13 +59,13 @@ def current_scope() -> UsageScope:
 def set_usage_scope(*, scope_id: int | None, channel_id: int | None, user_id: int | None,
                     feature: str = "chat") -> contextvars.Token:
     """Attribute the model calls of the current task (and tasks it starts)."""
-    return _scope.set(UsageScope(int(scope_id or 0), int(channel_id or 0), int(user_id or 0), feature))
+    return _scope.set(UsageScope(int(scope_id or 0), int(channel_id or 0), int(user_id or 0), feature,
+                                 _deletions))
 
 
 def set_usage_feature(feature: str) -> contextvars.Token:
     """Change only the feature of the current scope (for example ``report``)."""
-    now = _scope.get()
-    return _scope.set(UsageScope(now.scope_id, now.channel_id, now.user_id, feature))
+    return _scope.set(replace(_scope.get(), feature=feature))
 
 
 def set_background_scope() -> contextvars.Token:
@@ -136,16 +140,21 @@ def usage_row(kwargs: dict, response: Any, scope: UsageScope | None = None) -> d
     }
 
 
-# Members who ran /privacy delete while this process runs. A call already in
-# flight when the deletion committed still carries their id in its scope;
-# its row is written without the user and channel (CodeRabbit on PR 81).
-# In memory only: a restart ends every call that was in flight.
-_forgotten: set[int] = set()
+# Members who ran /privacy delete while this process runs, each with the
+# deletion count when theirs finished. A call already in flight then still
+# carries their id in a scope set before it; its row is written without the
+# user and channel (CodeRabbit on PR 81). A scope set after the deletion is
+# newer, so the member's later calls are attributed as usual. In memory only:
+# a restart ends every call that was in flight.
+_deletions: int = 0
+_forgotten: dict[int, int] = {}
 
 
 def forget_user(user_id: int) -> None:
-    """From now on, usage rows never name ``user_id`` or its channel."""
-    _forgotten.add(int(user_id))
+    """Rows from scopes set before now never name ``user_id`` or its channel."""
+    global _deletions
+    _deletions += 1
+    _forgotten[int(user_id)] = _deletions
 
 
 # Held across the recorder's check and write, and across a deletion's mark
@@ -170,8 +179,9 @@ async def forget_and_anonymize(storage, user_id: int) -> None:
         await storage.anonymize_llm_usage_user(user_id)
 
 
-def _without_forgotten(row: dict) -> dict:
-    if row.get("user_id") and int(row["user_id"]) in _forgotten:
+def _without_forgotten(row: dict, scope: UsageScope) -> dict:
+    user = int(row.get("user_id") or 0)
+    if user and scope.epoch < _forgotten.get(user, 0):
         return {**row, "user_id": 0, "channel_id": 0}
     return row
 
@@ -181,12 +191,19 @@ def make_recorder(storage):
     from litellm.integrations.custom_logger import CustomLogger
 
     class UsageRecorder(CustomLogger):
+        # Set by ``shutdown`` under the write lock: a callback litellm had
+        # already queued must not reopen storage once it is closed.
+        closed = False
+
         async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
             try:
-                row = usage_row(kwargs or {}, response_obj)
+                scope = current_scope()
+                row = usage_row(kwargs or {}, response_obj, scope)
                 if row is not None:
                     async with _lock():
-                        await storage.record_llm_usage(**_without_forgotten(row))
+                        if self.closed:
+                            return
+                        await storage.record_llm_usage(**_without_forgotten(row, scope))
             except Exception:
                 log.warning("Could not record model usage", exc_info=True)
 
@@ -227,10 +244,32 @@ def install(storage) -> bool:
     return True
 
 
+async def shutdown(timeout: float = 5.0) -> None:
+    """Remove the recorder and wait for a write in progress, so storage can
+    close. Later callbacks see ``closed`` under the lock and write nothing.
+    The wait is bounded: shutdown never hangs on a slow write."""
+    recorder = _installed
+    uninstall()
+    if recorder is None:
+        return
+    lock = _lock()
+    try:
+        await asyncio.wait_for(lock.acquire(), timeout)
+    except asyncio.TimeoutError:
+        recorder.closed = True
+        log.warning("A model usage write was still running at shutdown")
+        return
+    try:
+        recorder.closed = True
+    finally:
+        lock.release()
+
+
 def uninstall() -> None:
     global _installed
     if _installed is None:
         return
+    _installed.closed = True
     try:
         import litellm
         _remove_everywhere(litellm, _installed)
@@ -256,7 +295,9 @@ def stamp(value) -> str:
     from datetime import timezone
     if value.tzinfo is not None:
         value = value.astimezone(timezone.utc).replace(tzinfo=None)
-    return value.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    # The year by hand: strftime("%Y") does not zero-pad years below 1000
+    # on Linux, which would break the text order (council review of 9b5803d).
+    return f"{value.year:04d}" + value.strftime("-%m-%dT%H:%M:%S.%fZ")
 
 
 class PeriodError(ValueError):
@@ -279,7 +320,11 @@ def parse_period(start: str | None, end: str | None, days: int, now) -> tuple[st
         except ValueError:
             raise PeriodError(f"`{name}` must be a date like 2026-12-01 (UTC)") from None
         if value.tzinfo is not None:
-            value = value.astimezone(timezone.utc).replace(tzinfo=None)
+            try:
+                value = value.astimezone(timezone.utc).replace(tzinfo=None)
+            except OverflowError:
+                # 0001-01-01T00:00+14:00 is before the first day in UTC.
+                raise PeriodError(f"`{name}` is outside the calendar in UTC") from None
         return value
 
     start_dt, end_dt = _parse(start, "start"), _parse(end, "end")

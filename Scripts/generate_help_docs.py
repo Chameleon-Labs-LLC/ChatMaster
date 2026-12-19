@@ -208,8 +208,8 @@ def build_help_entries() -> tuple[dict, set]:
     _add_help(
         name="llm cost",
         description="Show token use and estimated cost of model calls (admins and cost viewers).",
-        long="Shows how many tokens the bot's model calls used and what they cost, grouped by model, user, channel, feature or day, for the last 30 days or a date range. Costs are estimates from public list prices. In a server it covers that server only; a bot admin can run it in a DM for all servers.",
-        usages=["/llm cost", "/llm cost group_by:user days:7", "/llm cost group_by:day start:2026-12-01 end:2026-12-31"],
+        long="Shows how many tokens the bot's model calls used and what they cost, grouped by model, user, channel, feature or day, for the last 30 days or a date range. Covers every model call, including background ones. Costs are estimates from public list prices; a model with no known price is shown as unpriced. In a server it covers that server only; a bot admin can run it in a DM for all servers. Open to bot admins, server administrators and the users and roles listed under llm.cost_audit in the configuration. Every read is audit-logged. The reply is only visible to you.",
+        usages=["/llm cost", "/llm cost group_by:user days:7", "/llm cost group_by:day start:2026-12-01 end:2026-12-31", "/llm cost user:@someone"],
         category="AI",
         requires_guild=False,
         requires_administrator=True,
@@ -220,8 +220,8 @@ def build_help_entries() -> tuple[dict, set]:
     _add_help(
         name="llm cost_export",
         description="Export token use and estimated cost to a CSV file (admins and cost viewers).",
-        long="Sends a CSV of the bot's model usage: totals per model, user, channel, feature or day, or one row per model call with detail:True. Filter by date range, member or model. No message content is included. In a server it covers that server only; a bot admin can run it in a DM for all servers.",
-        usages=["/llm cost_export", "/llm cost_export detail:True days:7"],
+        long="Sends a CSV of the bot's model usage: totals per model, user, channel, feature or day, or with detail:True one row per model call (time, channel, user, feature, model, token counts, estimated cost). Filter by date range, member or model. No message content is included. In a server it covers that server only; a bot admin can run it in a DM for all servers. Open to bot admins, server administrators and the users and roles listed under llm.cost_audit in the configuration. Every export is audit-logged. The reply is only visible to you.",
+        usages=["/llm cost_export", "/llm cost_export detail:True days:7", "/llm cost_export group_by:user start:2026-12-01 end:2026-12-31"],
         category="AI",
         requires_guild=False,
         requires_administrator=True,
@@ -1309,7 +1309,7 @@ def build_help_entries() -> tuple[dict, set]:
     _add_help(
         name="privacy info",
         description="View privacy policy and data retention information.",
-        long="Learn about how your data is handled and stored.",
+        long="Learn about how your data is handled and stored, including the record of AI model calls made for you when cost auditing is on (server, channel, time, model, tokens; no message text), kept 365 days unless the bot's settings say otherwise.",
         usages=["/privacy info"],
         category="Privacy",
         ephemeral=True,

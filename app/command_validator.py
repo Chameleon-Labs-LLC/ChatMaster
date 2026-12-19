@@ -202,13 +202,21 @@ def filter_hallucinated_commands(content: str) -> str:
     return re.sub(pattern, replace_invalid, content, flags=re.MULTILINE)
 
 
-def filter_unauthorized_commands(content: str, is_admin: bool = False, is_moderator: bool = False) -> str:
+# Admin commands that server administrators and configured cost viewers may
+# also run (issue 10); the chat guidance offers them to those members too.
+COST_COMMANDS = ("llm cost", "llm cost_export")
+
+
+def filter_unauthorized_commands(content: str, is_admin: bool = False, is_moderator: bool = False,
+                                 can_view_costs: bool = False) -> str:
     """Filter out admin/moderator commands from bot responses based on user permissions.
 
     Args:
         content: The LLM-generated response text
         is_admin: Whether user has admin permissions
         is_moderator: Whether user has moderator permissions
+        can_view_costs: Whether user may run /llm cost (a server administrator
+            or configured cost viewer who is not a bot admin)
 
     Returns:
         Content with unauthorized commands and sentences mentioning them removed
@@ -227,6 +235,8 @@ def filter_unauthorized_commands(content: str, is_admin: bool = False, is_modera
             "repo remove", "repo access", "repo audit",
             "admin_restart", "admin_fast_restart", "admin_shutdown", "admin_resync_commands",
         ])
+        if can_view_costs:
+            forbidden = [c for c in forbidden if c not in COST_COMMANDS]
 
     # Only forbid moderator commands if user is not a moderator or admin
     if not is_moderator and not is_admin:
@@ -295,7 +305,8 @@ def get_command_list_for_prompt(is_admin: bool = False, is_moderator: bool = Fal
     return ", ".join(f"/{cmd}" for cmd in sorted_commands)
 
 
-def get_command_awareness_prompt(is_admin: bool = False, is_moderator: bool = False) -> str:
+def get_command_awareness_prompt(is_admin: bool = False, is_moderator: bool = False,
+                                 can_view_costs: bool = False) -> str:
     """Generate command awareness prompt filtered by user permissions.
 
     Args:
@@ -315,6 +326,8 @@ def get_command_awareness_prompt(is_admin: bool = False, is_moderator: bool = Fa
     else:
         # Regular users only see user commands
         commands = USER_COMMANDS
+    if can_view_costs and not is_admin:
+        commands = set(commands) | set(COST_COMMANDS)
 
     command_list = ", ".join(f"/{cmd}" for cmd in sorted(commands))
 
@@ -333,6 +346,8 @@ def get_command_awareness_prompt(is_admin: bool = False, is_moderator: bool = Fa
             "/repo remove", "/repo access", "/repo audit",
             "/admin_restart", "/admin_fast_restart", "/admin_shutdown", "/admin_resync_commands",
         ])
+        if can_view_costs:
+            forbidden_commands = [c for c in forbidden_commands if c[1:] not in COST_COMMANDS]
 
     # Add moderator commands to forbidden list for regular users
     if not is_moderator and not is_admin:
@@ -357,7 +372,8 @@ def get_command_awareness_prompt(is_admin: bool = False, is_moderator: bool = Fa
 - Do not work around restrictions by describing what admin commands do without naming them"""
 
 
-def build_command_context(content: str, help_entries: dict, is_admin: bool = False, is_moderator: bool = False) -> str:
+def build_command_context(content: str, help_entries: dict, is_admin: bool = False, is_moderator: bool = False,
+                          can_view_costs: bool = False) -> str:
     """Build contextual command help based on user intent and permissions.
 
     Detects when users mention specific commands and provides appropriate context:
@@ -387,6 +403,9 @@ def build_command_context(content: str, help_entries: dict, is_admin: bool = Fal
             allowed_commands[name] = entry
         # Regular users can only access user commands
         elif name in USER_COMMANDS:
+            allowed_commands[name] = entry
+        # Server administrators and configured cost viewers run the cost commands
+        elif can_view_costs and name in COST_COMMANDS:
             allowed_commands[name] = entry
 
     # Check if user is asking about how to use commands

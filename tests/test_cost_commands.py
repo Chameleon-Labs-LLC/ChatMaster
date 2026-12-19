@@ -76,7 +76,9 @@ async def _commands():
     finally:
         llm_models.ensure_loaded, model_registry.get_registry = saved
     group = next(c for c in tree.added if getattr(c, "name", None) == "llm")
-    _HARVEST.update(bot=bot, llm={c.name: c for c in group.commands})
+    privacy = next(c for c in tree.added if getattr(c, "name", None) == "privacy")
+    _HARVEST.update(bot=bot, llm={c.name: c for c in group.commands},
+                    privacy={c.name: c for c in privacy.commands})
     return bot, _HARVEST["llm"]
 
 
@@ -171,6 +173,32 @@ async def test_admins_and_viewers_see_this_server_only(env, user_id, kwargs):
     assert fields["Estimated cost"] == "$0.75"
     assert "this server" in emb.footer.text
     assert "1 calls used a model with no known price" in emb.footer.text
+
+
+@pytest.mark.parametrize("state", [
+    {"mode": "user"},
+    {"mode": "moderator"},
+    {"mode": "specific_user", "target_user_id": MEMBER},
+])
+async def test_an_admin_under_emulate_is_refused_like_the_emulated_member(env, state):
+    """/emulate changes who the cost commands see (council review of 9b5803d)."""
+    member = SimpleNamespace(id=MEMBER, guild_permissions=SimpleNamespace(administrator=False), roles=[])
+    env.bot.emulation_state = {SERVER_ADMIN: state}
+    inter = _interaction(SERVER_ADMIN, discord_admin=True, roles=(VIEWER_ROLE,))
+    inter.guild.get_member = lambda uid: member if uid == MEMBER else None
+    await env.cost.callback(inter)
+    args, _ = _sent(inter)
+    assert "Requires administrator" in args[0]
+
+
+async def test_emulating_a_cost_viewer_is_allowed(env):
+    viewer = SimpleNamespace(id=VIEWER, guild_permissions=SimpleNamespace(administrator=False), roles=[])
+    env.bot.emulation_state = {MEMBER: {"mode": "specific_user", "target_user_id": VIEWER}}
+    inter = _interaction(MEMBER)
+    inter.guild.get_member = lambda uid: viewer if uid == VIEWER else None
+    await env.cost.callback(inter)
+    _, sent = _followed(inter)
+    assert "gpt-test" in sent["embed"].description
 
 
 async def test_dm_needs_bot_admin_and_then_covers_all_servers(env):
@@ -293,3 +321,118 @@ async def test_slash_commands_are_attributed_to_who_ran_them():
 
     scope = await asyncio.create_task(run_command())
     assert scope == cost_audit.UsageScope(GUILD, 55, MEMBER, "command") == seen["scope"]
+
+
+
+# --- /privacy wiring for the usage record (council review of 9b5803d) ---
+
+def _privacy(name):
+    return _HARVEST["privacy"][name]
+
+
+async def test_privacy_export_includes_the_members_usage_only(env):
+    inter = _interaction(MEMBER)
+    await _privacy("export").callback(inter)
+    call = inter.followup.send.await_args
+    assert "Model usage tied to you" in call.args[0]
+    data = json.loads(call.kwargs["file"].fp.read().decode("utf-8"))
+    usage = data["data"]["model_usage"]
+    assert sorted(u["model"] for u in usage) == ["gpt-test", "mystery-model", "other-model"]
+    assert set(usage[0]) == {"timestamp", "server_id", "feature", "model", "tokens", "estimated_cost_usd"}
+
+
+async def test_privacy_delete_detaches_old_rows_and_later_use_is_attributed(env):
+    import app.cost_audit as CA
+
+    inter = _interaction(MEMBER)
+    await _privacy("delete").callback(inter)
+    assert "no longer name you" in inter.followup.send.await_args.args[0]
+    rows = await env.storage.llm_usage_rows(scope_id=GUILD)
+    assert str(MEMBER) not in {r[3] for r in rows}
+
+    recorder = CA.make_recorder(env.storage)
+    usage = {"usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7}}
+    with CA.usage_scope(scope_id=GUILD, channel_id=56, user_id=MEMBER, feature="chat"):
+        await recorder.async_log_success_event({"model": "after"}, usage, None, None)
+    rows = await env.storage.llm_usage_rows(scope_id=GUILD)
+    assert [(r[2], r[3]) for r in rows if r[3] == str(MEMBER)] == [("56", str(MEMBER))]
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_privacy_info_states_the_usage_record_and_its_retention(env, enabled):
+    env.bot.cfg.llm.cost_audit_enabled = enabled
+    env.bot.cfg.llm.cost_audit_retention_days = 90
+    env.bot._dpo_email = lambda: None
+    inter = _interaction(MEMBER)
+    await _privacy("info").callback(inter)
+    fields = {f.name: f.value for f in inter.response.send_message.await_args.kwargs["embed"].fields}
+    record = fields.get("🤖 Model Usage Record")
+    if enabled:
+        assert "**90 days**" in record and "/privacy delete" in record
+    else:
+        assert record is None
+
+
+async def test_daily_cleanup_purges_usage_with_the_configured_retention(env):
+    from app.discord_client import BBSBot
+
+    bot = env.bot
+    bot.cfg.llm.cost_audit_retention_days = 45
+    seen = []
+
+    async def purge(days):
+        seen.append(days)
+        return 0
+
+    storage = SimpleNamespace(
+        run_full_data_retention_cleanup=AsyncMock(return_value={
+            "messages_deleted": 0, "interactions_deleted": 0, "sessions_deleted": 0,
+            "crisis_events_anonymized": 0}),
+        purge_old_llm_usage=purge,
+    )
+    saved = bot.storage
+    bot.storage = storage
+    try:
+        await BBSBot._data_retention_cleanup.coro(bot)
+    finally:
+        bot.storage = saved
+    assert seen == [45]
+
+
+# --- Discovery for server administrators and cost viewers (CodeRabbit on PR 81) ---
+
+def test_chat_guidance_offers_cost_commands_to_viewers_only():
+    from app.command_validator import (
+        build_command_context, filter_unauthorized_commands, get_command_awareness_prompt,
+    )
+
+    reply = "Run `/llm cost days:7` for the totals.\nOther line."
+    assert filter_unauthorized_commands(reply) == "Other line."
+    assert filter_unauthorized_commands(reply, can_view_costs=True) == reply
+    plain = get_command_awareness_prompt()
+    viewer = get_command_awareness_prompt(can_view_costs=True)
+    assert "/llm cost" in plain.split("FORBIDDEN")[1]
+    assert "FORBIDDEN" not in viewer or "/llm cost" not in viewer.split("FORBIDDEN")[1]
+    assert "/llm cost_export" in viewer.split("FORBIDDEN")[0]
+    entries = {"llm cost": {"description": "Show cost", "long": "Totals.", "usages": ["/llm cost"]}}
+    assert build_command_context("how do i use /llm cost", entries) == ""
+    assert "llm cost" in build_command_context("how do i use /llm cost", entries, can_view_costs=True)
+
+
+@pytest.mark.parametrize("user_id,kwargs,visible", [
+    (VIEWER, {}, True),
+    (ROLE_VIEWER, {"roles": (VIEWER_ROLE,)}, True),
+    (SERVER_ADMIN, {"discord_admin": True}, True),
+    (MEMBER, {}, False),
+])
+async def test_help_lists_cost_commands_for_those_who_may_run_them(env, user_id, kwargs, visible):
+    from app.discord_client import BBSBot
+
+    inter = _interaction(user_id, **kwargs)
+    entry = {"name": "llm cost", "requires_administrator": True, "requires_guild": False}
+    env.bot.emulation_state = {}
+    assert BBSBot._entry_visible_for_user(
+        env.bot, entry, user=inter.user, guild=inter.guild, interaction=inter) is visible
+    other = {"name": "key grant", "requires_administrator": True}
+    assert BBSBot._entry_visible_for_user(
+        env.bot, other, user=inter.user, guild=inter.guild, interaction=inter) is False
