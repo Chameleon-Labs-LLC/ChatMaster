@@ -489,9 +489,13 @@ def test_reset_and_new_session_carry_the_previous_end():
     bot._mark_route_ended(key)
     s = _Session(channel_id=2)
     bot._note_previous_conversation_end(key, s)
-    assert s.prev_session_end_known is True
     assert s.prev_session_ended_at is not None
-    assert key not in bot._route_ended_at
+    # The database is still read once (#93), and a second session racing
+    # right after the reset gets the same boundary.
+    assert s.prev_session_end_known is False
+    other = _Session(channel_id=2)
+    bot._note_previous_conversation_end(key, other)
+    assert other.prev_session_ended_at == s.prev_session_ended_at
 
 
 async def test_thread_on_address_searches_the_channel_the_user_posted_in():
@@ -558,14 +562,39 @@ async def test_previous_end_fails_closed(lookup):
     assert ended == datetime.fromtimestamp(s.started_at, tz=timezone.utc)
 
 
-async def test_previous_end_prefers_an_end_seen_in_memory():
+async def test_previous_end_keeps_an_end_seen_in_memory():
     lookup = AsyncMock(return_value=None)
     bot = _end_bot(lookup)
-    bot._mark_route_ended(_KEY)
+    bot._mark_route_ended(_KEY, ended_at=time.time() - 30)
     s = _Session(channel_id=2)  # created on a path that did not take it
     ended = await bot._previous_conversation_end(_KEY, s, 1, "c")
     assert ended is not None
-    lookup.assert_not_awaited()
+    lookup.assert_awaited_once()
+
+
+async def test_previous_end_takes_later_database_activity_over_memory():
+    # Multi-personality turns stored under the bare route id after the
+    # reset this process saw still bound the window (#93).
+    mem_end = time.time() - 300
+    later = datetime.fromtimestamp(mem_end + 120, tz=timezone.utc)
+    lookup = AsyncMock(return_value=later.isoformat().replace("+00:00", "Z"))
+    bot = _end_bot(lookup)
+    bot._mark_route_ended(_KEY, ended_at=mem_end)
+    s = _Session(channel_id=2)
+    bot._note_previous_conversation_end(_KEY, s)
+    ended = await bot._previous_conversation_end(_KEY, s, 1, "c")
+    assert ended == later
+    lookup.assert_awaited_once()
+
+
+async def test_previous_end_keeps_memory_when_database_is_older():
+    mem_end = time.time() - 60
+    lookup = AsyncMock(return_value="2020-01-01T00:00:00.000000Z")
+    bot = _end_bot(lookup)
+    bot._mark_route_ended(_KEY, ended_at=mem_end)
+    s = _Session(channel_id=2)
+    ended = await bot._previous_conversation_end(_KEY, s, 1, "c")
+    assert ended.timestamp() == pytest.approx(mem_end)
 
 
 async def test_reply_to_another_members_image_does_not_fall_back_to_own_file():
@@ -625,7 +654,7 @@ async def test_idle_eviction_end_is_stored():
     bot.storage = SimpleNamespace(end_llm_session=AsyncMock())
     s = _Session(channel_id=2, session_id=55)
     await bot._end_evicted_session(_KEY, s)
-    bot.storage.end_llm_session.assert_awaited_once_with(55)
+    bot.storage.end_llm_session.assert_awaited_once_with(55, ended_at=None)
     assert _KEY in bot._route_ended_at
 
 
@@ -732,3 +761,348 @@ async def test_a_real_reply_is_a_reply():
     msg = _ask("", FakeChannel([]), reference=ref)
     msg.type = discord.MessageType.reply
     assert is_user_reply(msg) is True
+
+
+# ---------------------------------------------------------------------------
+# #93: follow-ups from the PR 92 council
+# ---------------------------------------------------------------------------
+
+def _marker_storage():
+    return SimpleNamespace(
+        create_llm_session=AsyncMock(return_value=77),
+        end_llm_session=AsyncMock(),
+    )
+
+
+async def test_rowless_idle_eviction_stores_an_end_marker():
+    bot = object.__new__(BBSBot)
+    bot.storage = _marker_storage()
+    s = _Session(channel_id=2, hush=True)  # a hush placeholder: no row
+    await bot._end_evicted_session(_KEY, s)
+    args, kwargs = bot.storage.create_llm_session.await_args
+    assert args == (3, 1, 2)
+    assert kwargs["conversation_id"].startswith(f"{_KEY.to_db_string()}#end-")
+    bot.storage.end_llm_session.assert_awaited_once_with(77, ended_at=None)
+    assert _KEY in bot._route_ended_at
+
+
+async def test_failed_end_writes_are_logged_with_detail(caplog):
+    bot = object.__new__(BBSBot)
+    bot.storage = SimpleNamespace(
+        end_llm_session=AsyncMock(side_effect=RuntimeError("db down")),
+        create_llm_session=AsyncMock(side_effect=RuntimeError("db down")),
+    )
+    with caplog.at_level("WARNING"):
+        await bot._end_evicted_session(_KEY, _Session(channel_id=2, session_id=5))
+        await bot._end_evicted_session(_KEY, _Session(channel_id=2))
+    warned = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warned) == 2
+    assert all(r.exc_info for r in warned)
+
+
+async def test_restore_records_the_end_of_sessions_that_expired_while_down():
+    now = time.time()
+    blob = json.dumps({
+        "saved_at": now,
+        "sessions": [
+            {
+                "guild_id": 1, "channel_id": 2, "thread_id": None, "user_id": 4,
+                "session_channel_id": 2, "session_id": 31,
+                "started_at": now - 9000, "last_active_at": now - 7200,
+            },
+            {
+                "guild_id": 1, "channel_id": 2, "thread_id": None, "user_id": 5,
+                "session_channel_id": 2, "hush": True,
+                "started_at": now - 9000, "last_active_at": now - 7200,
+            },
+        ],
+        "reactions": {},
+    })
+    bot = object.__new__(BBSBot)
+    bot._sessions = {}
+    bot._reaction_profiles = {}
+    bot._session_timeout_seconds = lambda: 1800
+    bot.storage = SimpleNamespace(
+        get_runtime_kv=AsyncMock(return_value=blob),
+        del_runtime_kv=AsyncMock(),
+        **vars(_marker_storage()),
+    )
+    await BBSBot._restore_runtime_state(bot)
+    assert bot._sessions == {}
+    ended_at = datetime.fromtimestamp(now - 7200, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+    calls = bot.storage.end_llm_session.await_args_list
+    assert any(c.args == (31,) and c.kwargs == {"ended_at": ended_at} for c in calls)
+    # The rowless one got a marker, ended at its last activity.
+    assert any(c.args == (77,) and c.kwargs == {"ended_at": ended_at} for c in calls)
+    key5 = ConversationKey(guild_id=1, channel_id=2, thread_id=None, user_id=5)
+    assert bot._route_ended_at[key5] == pytest.approx(now - 7200)
+
+
+async def test_snapshot_round_trips_the_previous_end():
+    key = ConversationKey(guild_id=1, channel_id=2, thread_id=None, user_id=3)
+    sess = _Session(channel_id=2)
+    sess.prev_session_ended_at = time.time() - 120
+    sess.prev_session_end_known = True
+    saved = {}
+
+    async def set_kv(name, value):
+        saved[name] = value
+
+    fake = SimpleNamespace(
+        _sessions={key: sess}, _reaction_profiles={},
+        storage=SimpleNamespace(set_runtime_kv=set_kv),
+    )
+    await BBSBot._save_runtime_state(fake)
+    restored = _restore_fake(saved["bot_state"])
+    await BBSBot._restore_runtime_state(restored)
+    got = restored._sessions[key]
+    assert got.prev_session_ended_at == pytest.approx(sess.prev_session_ended_at)
+    assert got.prev_session_end_known is True
+
+
+async def test_racing_turns_share_one_session_row():
+    import asyncio
+
+    gate = asyncio.Event()
+
+    async def create(*a, **k):
+        await gate.wait()
+        return 41
+
+    bot = object.__new__(BBSBot)
+    bot.storage = SimpleNamespace(create_llm_session=AsyncMock(side_effect=create))
+    s = _Session(channel_id=2)
+    first = asyncio.ensure_future(bot._ensure_llm_session_row(s, 3, 1, 2, "c"))
+    second = asyncio.ensure_future(bot._ensure_llm_session_row(s, 3, 1, 2, "c"))
+    await asyncio.sleep(0)
+    gate.set()
+    await asyncio.gather(first, second)
+    assert s.session_id == 41
+    assert bot.storage.create_llm_session.await_count == 1
+    assert s.row_pending is None
+
+
+async def test_last_route_activity_counts_an_unclosed_sessions_start(tmp_path):
+    from app.storage import Storage
+
+    st = Storage(str(tmp_path / "t.db"))
+    await st.init()
+    route = "1:2:0:3"
+    try:
+        async with st.get_connection() as db:
+            await db.execute(
+                "INSERT INTO llm_sessions(scope_id, channel_id, user_id, conversation_id, started_at) "
+                "VALUES ('1', '2', '3', ?, '2026-12-01T10:45:00.000000Z')",
+                (f"{route}#crashed",),
+            )
+            await db.commit()
+        got = await st.last_route_activity_before(1, route, f"{route}#cur")
+        assert got == "2026-12-01T10:45:00.000000Z"
+    finally:
+        await st.close_all_connections(checkpoint=False)
+
+
+async def test_reset_marker_row_bounds_recall_but_is_not_listed(tmp_path):
+    from app.storage import Storage
+
+    st = Storage(str(tmp_path / "t.db"))
+    await st.init()
+    bot = object.__new__(BBSBot)
+    bot.storage = st
+    try:
+        route = _KEY.to_db_string()
+        real = await st.create_llm_session(3, 1, 2, conversation_id=f"{route}#real")
+        later = time.time() + 60
+        await bot._store_route_end_marker(_KEY, 3, 1, 2, kind="reset", ended_at=later)
+        from app.discord_client import _iso_utc
+        assert await st.last_route_activity_before(1, route, "x") == _iso_utc(later)
+        await bot._store_route_end_marker(_KEY, 3, 1, 2, kind="end", ended_at=later + 60)
+        assert await st.last_route_activity_before(1, route, "x") == _iso_utc(later + 60)
+        async with st.get_connection() as db:
+            cur = await db.execute(
+                "SELECT conversation_id, ended_at FROM llm_sessions WHERE id != ?", (real,)
+            )
+            rows = await cur.fetchall()
+        assert len(rows) == 2 and all(r[1] for r in rows)
+        assert {r[0].split("#")[1].split("-")[0] for r in rows} == {"reset", "end"}
+        # The boundary sees the markers (above), but the user's recent sessions, totals and stats do not.
+        recent = await st.get_llm_user_recent_sessions(3)
+        assert [r[0] for r in recent] == [real]
+        assert await st.get_llm_all_user_totals() == [(3, 0, 0)]
+    finally:
+        await st.close_all_connections(checkpoint=False)
+
+
+async def test_reply_to_a_forward_with_files_does_not_fall_back_to_history():
+    forward = make_msg(1, NOW - timedelta(seconds=5), message_id=97)
+    forward.message_snapshots = [SimpleNamespace(attachments=[SimpleNamespace(
+        url="https://cdn.example/fwd.png", filename="fwd.png",
+        content_type="image/png", size=100,
+    )])]
+    mine = make_msg(1, NOW - timedelta(seconds=20), filenames=("mine.png",), message_id=98)
+    channel = FakeChannel([forward, mine])
+    ref = SimpleNamespace(message_id=97, channel_id=channel.id, resolved=forward)
+    refs, _ = await get_referenced_attachments(
+        _ask("describe the image", channel, reference=ref), session_started_at=NOW
+    )
+    assert refs == []
+
+
+def test_attachment_lookup_gate():
+    from app.attachment_memory import wants_attachment_lookup
+
+    channel = FakeChannel([])
+    ref = SimpleNamespace(message_id=99, channel_id=channel.id, resolved=None)
+    reply = _ask("", channel, reference=ref)
+    assert wants_attachment_lookup("", reply)  # bare reply: the pointer
+    reply.stickers = [SimpleNamespace(id=1)]
+    assert not wants_attachment_lookup("", reply)  # sticker-only reply
+    assert wants_attachment_lookup("what is this", reply)
+    assert not wants_attachment_lookup("", _ask("", channel))
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("what I uploaded to YouTube", False),
+    ("the photo I posted on Instagram yesterday", True),  # "the photo" still points
+    ("what I uploaded", True),
+    ("what I uploaded to this channel", True),
+    ("the pic of the day", False),
+    ("describe the pic", True),
+    ("what I attached to my last message", True),
+    ("what I attached to the message above", True),
+    ("what I just uploaded to you", True),
+    ("whatever we posted on my website", False),
+    ("describe what I uploaded on Monday", True),
+    ("what I uploaded to my server", True),
+])
+def test_reference_patterns_93(text, expected):
+    from app.attachment_memory import message_references_attachment
+
+    assert message_references_attachment(text) is expected
+
+
+async def test_a_cancelled_caller_does_not_lose_the_session_row():
+    import asyncio
+
+    gate = asyncio.Event()
+
+    async def create(*a, **k):
+        await gate.wait()
+        return 52
+
+    bot = object.__new__(BBSBot)
+    bot.storage = SimpleNamespace(create_llm_session=AsyncMock(side_effect=create))
+    s = _Session(channel_id=2)
+    first = asyncio.ensure_future(bot._ensure_llm_session_row(s, 3, 1, 2, "c"))
+    await asyncio.sleep(0)
+    first.cancel()
+    gate.set()
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    # The insert finished after its caller was cancelled: its id is kept,
+    # and a later turn does not insert a second row.
+    assert s.session_id == 52
+    await bot._ensure_llm_session_row(s, 3, 1, 2, "c")
+    assert bot.storage.create_llm_session.await_count == 1
+
+
+async def test_failed_session_insert_logs_once(caplog):
+    import asyncio
+
+    bot = object.__new__(BBSBot)
+    bot.storage = SimpleNamespace(create_llm_session=AsyncMock(side_effect=RuntimeError("db down")))
+    s = _Session(channel_id=2)
+    with caplog.at_level("WARNING"):
+        await asyncio.gather(
+            bot._ensure_llm_session_row(s, 3, 1, 2, "c"),
+            bot._ensure_llm_session_row(s, 3, 1, 2, "c"),
+        )
+    assert s.session_id is None and s.row_pending is None
+    assert len([r for r in caplog.records if r.levelname == "WARNING"]) == 1
+
+
+def test_hush_placeholder_resume_restarts_the_window():
+    bot = object.__new__(BBSBot)
+    placeholder = _Session(channel_id=2, hush=True)
+    placeholder.started_at -= 3600
+    placeholder.prev_session_end_known = True
+    bot._restart_hush_placeholder(_KEY, placeholder, 3)
+    assert time.time() - placeholder.started_at < 5
+    assert placeholder.prev_session_end_known is False
+    # A hushed real session keeps its start.
+    real = _Session(channel_id=2, hush=True, session_id=9)
+    real.started_at -= 3600
+    started = real.started_at
+    bot._restart_hush_placeholder(_KEY, real, 3)
+    assert real.started_at == started
+    # A shared thread's placeholder is hushed per member (CodeRabbit, PR 98).
+    thread = _Session(channel_id=2, hushed_users={3})
+    thread.started_at -= 3600
+    bot._restart_hush_placeholder(_KEY, thread, 3)
+    assert time.time() - thread.started_at < 5
+
+
+def test_iso_utc_always_has_microseconds():
+    from app.discord_client import _iso_utc
+
+    assert _iso_utc(1_800_000_000.0) == "2027-01-15T08:00:00.000000Z"
+    assert _iso_utc(None) is None
+
+
+async def test_a_marker_written_at_restart_is_not_activity(tmp_path):
+    # A session that expired while the bot was down gets a marker ended at
+    # its last activity; the marker's own start (restart time) must not
+    # become the boundary (CodeRabbit, PR 98).
+    from app.storage import Storage
+    from app.discord_client import _iso_utc
+
+    st = Storage(str(tmp_path / "t.db"))
+    await st.init()
+    bot = object.__new__(BBSBot)
+    bot.storage = st
+    try:
+        last_active = time.time() - 7200
+        await bot._store_route_end_marker(_KEY, 3, 1, 2, kind="end", ended_at=last_active)
+        got = await st.last_route_activity_before(1, _KEY.to_db_string(), "x")
+        assert got == _iso_utc(last_active)
+    finally:
+        await st.close_all_connections(checkpoint=False)
+
+
+async def test_reset_ends_the_row_of_a_session_still_being_stored():
+    import asyncio
+
+    gate = asyncio.Event()
+
+    async def create(*a, **k):
+        await gate.wait()
+        return 61
+
+    bot = object.__new__(BBSBot)
+    bot.storage = SimpleNamespace(
+        create_llm_session=AsyncMock(side_effect=create),
+        end_llm_session=AsyncMock(),
+    )
+    s = _Session(channel_id=2)
+    turn = asyncio.ensure_future(bot._ensure_llm_session_row(s, 3, 1, 2, "c"))
+    await asyncio.sleep(0)
+    evict = asyncio.ensure_future(bot._end_evicted_session(_KEY, s))
+    await asyncio.sleep(0)
+    gate.set()
+    await asyncio.gather(turn, evict)
+    # The in-flight row is the one ended; no separate marker is written.
+    bot.storage.end_llm_session.assert_awaited_once_with(61, ended_at=None)
+    assert bot.storage.create_llm_session.await_count == 1
+
+
+async def test_an_insert_that_already_finished_gives_its_id_at_once():
+    import asyncio
+
+    bot = object.__new__(BBSBot)
+    bot.storage = SimpleNamespace()
+    s = _Session(channel_id=2)
+    done = asyncio.get_running_loop().create_future()
+    done.set_result(73)
+    s.row_pending = done  # finished, its done callbacks not yet run
+    await bot._ensure_llm_session_row(s, 3, 1, 2, "c")
+    assert s.session_id == 73

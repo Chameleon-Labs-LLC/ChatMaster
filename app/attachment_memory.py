@@ -16,20 +16,39 @@ log = logging.getLogger(__name__)
 
 # Patterns that suggest user is referencing a previous attachment
 # NOTE: Be careful with overly broad patterns - they cause false positives
+# A posting verb followed by "to/on <an outside site>" is about that site
+# ("what I uploaded to YouTube"), not a file in this chat (#93). Only named
+# sites are excluded: "attached to my last message" or "uploaded to you"
+# still point at a file here.
+_OUTSIDE_SITES = (
+    r"youtube|yt|instagram|insta|ig|tiktok|twitter|x|x\.com|reddit|facebook|fb|"
+    r"imgur|github|gitlab|google\s+drive|drive|dropbox|onedrive|icloud|flickr|"
+    r"pinterest|deviantart|artstation|twitch|vimeo|soundcloud|spotify|bandcamp|"
+    r"itch(?:\.io)?|steam|patreon|threads|bluesky|bsky|mastodon|tumblr|linkedin|"
+    r"my\s+(?:website|site|blog|drive|cloud)"
+)
+_NOT_ELSEWHERE = (
+    r"(?!\s+(?:to|on|onto)\s+(?:the\s+)?(?:" + _OUTSIDE_SITES + r")\b)"
+)
+
 REFERENCE_PATTERNS = [
-    # Direct references to files/images (requires file-related noun)
-    r"\b(that|the|this)\s+(image|picture|photo|pic|file|document|pdf|attachment|screenshot|diagram|chart)\b",
+    # Direct references to files/images (requires file-related noun).
+    # "the pic of the day" is a phrase, not a pointer (#93).
+    r"\b(that|the|this)\s+(image|picture|photo|pic|file|document|pdf|attachment|screenshot|diagram|chart)\b"
+    r"(?!\s+of\s+the\s+(?:day|week|month|year)\b)",
     # Action verbs + "it" in context of file operations (more specific than bare "\bit\b")
     r"\b(change|modify|edit|update|crop|resize|rotate|flip|convert|compress)\s+it\b",
     r"\b(what('s| is| does))\s+(in\s+)?(it|that)\b",  # "what's in it", "what is that"
     # Previous/earlier references
     r"\b(previous|earlier|last|above|before|my)\s+(image|picture|photo|file|document|attachment)\b",
-    r"\b(image|picture|photo|pic|screenshot|file)\s+(i|we)\s+(just\s+)?(sent|shared|uploaded|posted|attached)\b",
+    r"\b(image|picture|photo|pic|screenshot|file)\s+(i|we)\s+(just\s+)?(sent|shared|uploaded|posted|attached)\b"
+    + _NOT_ELSEWHERE,
     # "describe what I just posted", "what I uploaded", "my screenshot"
     # (ops #172).
     # Tied to a posting verb or an upload noun so ordinary chat ("what I
     # said") does not start a history search (#67).
-    r"\b(what|whatever)\s+(i|we)\s+(just\s+(posted|shared|uploaded|attached)|uploaded|attached)\b",
+    r"\b(what|whatever)\s+(i|we)\s+(just\s+(posted|shared|uploaded|attached)|uploaded|attached)\b"
+    + _NOT_ELSEWHERE,
     r"\bmy\s+(pic|pics|screenshot|screenshots|attachment|attachments)\b",
     # Explicit file references
     r"\bthe\s+\w+\.(png|jpg|jpeg|gif|pdf|txt|py|js|json|csv|md)\b",  # "the file.png"
@@ -446,6 +465,16 @@ def is_user_reply(message: Any) -> bool:
     return True
 
 
+def wants_attachment_lookup(content: str, message: Any) -> bool:
+    """Whether a turn without its own files may look for earlier ones: it
+    has words, or it is a bare reply (the reply is the pointer, ops #172).
+    A sticker-only reply is a reaction, not a request about the file it
+    answers, so it looks up nothing (#93)."""
+    if content:
+        return True
+    return is_user_reply(message) and not getattr(message, "stickers", None)
+
+
 async def find_reply_target_attachments(message: Any) -> List["AttachmentRef"]:
     """Attachments of the message this one replies to (ops #172).
 
@@ -475,7 +504,13 @@ async def find_reply_target_attachments(message: Any) -> List["AttachmentRef"]:
             log.info(f"Could not fetch reply target {message_id}: {e}")
             raise _IneligibleReply()
     author = getattr(target, "author", None)
-    has_files = bool(getattr(target, "attachments", None))
+    # A forward keeps its files in message_snapshots: they still count as
+    # the file the user pointed at, so recall doesn't substitute another
+    # one from history (#93).
+    has_files = bool(getattr(target, "attachments", None)) or any(
+        getattr(snap, "attachments", None)
+        for snap in (getattr(target, "message_snapshots", None) or [])
+    )
     if author is None or getattr(author, "id", None) != message.author.id:
         # Pointing at someone else's file, of any type: recall nothing. A
         # reply to a message with no file (often the bot's answer) is no
