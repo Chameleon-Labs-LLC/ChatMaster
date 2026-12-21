@@ -4538,6 +4538,34 @@ class TestOps145:
         assert (clone / "old.txt").read_text(encoding="utf-8") == "earlier repository\n"
         assert not any((knowledge.clone_dir / rk.RECLONE_STAGING_DIR).iterdir())
 
+    async def test_failed_swap_puts_the_old_checkout_back(
+            self, auth_db, knowledge, server_token, monkeypatch):
+        """PR 99 review: when the new clone cannot be moved into place, the
+        old checkout (already moved into staging) is restored, not deleted."""
+        await _insert_repo(auth_db, URL, OWNER, NAME, metadata_json=json.dumps({"id": 5}))
+        calls = []
+        clone = TestAutofixRound19()._checkout(knowledge, calls)  # no recorded id
+
+        async def good_clone(owner, repo, path, token):
+            calls.append("cloned")
+            (path / ".git").mkdir(parents=True)
+
+        knowledge._clone_into = good_clone
+        fake, _ = _scripted([({"private": True, "id": 5}, 200)])
+        knowledge._get_repo_json = fake
+        real_replace = os.replace
+
+        def replace(src, dst):
+            if Path(src).name == "new":
+                raise OSError("swap failed")
+            return real_replace(src, dst)
+
+        monkeypatch.setattr(rk.os, "replace", replace)
+        with pytest.raises(OSError, match="swap failed"):
+            await knowledge.index_repository(URL, guild_id="1", force_refresh=True)
+        assert (clone / "old.txt").read_text(encoding="utf-8") == "earlier repository\n"
+        assert not any((knowledge.clone_dir / rk.RECLONE_STAGING_DIR).iterdir())
+
     async def test_keeping_a_checkout_clears_its_queued_deletion(self, auth_db, knowledge):
         repo_id = await _insert_repo(auth_db, URL, OWNER, NAME)
         clone = knowledge._safe_clone_path(OWNER, NAME)

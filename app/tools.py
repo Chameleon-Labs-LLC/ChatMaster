@@ -1168,8 +1168,8 @@ async def usable_indexed_repos(
         level, _why = await _effective_grant(storage, repo, gh_id, user_id, requester)
         if level is not None:
             # The mark a reply naming this repository takes (ops #167).
-            repo[RESTRICTED_MARK_KEY] = (int(repo["id"]), int(gh_id), level)
-            usable.append(repo)
+            # A copy, so the requester's mark never rides on a shared row.
+            usable.append({**repo, RESTRICTED_MARK_KEY: (int(repo["id"]), int(gh_id), level)})
     return usable
 
 
@@ -1188,6 +1188,9 @@ def restricted_marks_named_in(text: Optional[str], repos: List[Dict[str, Any]]) 
     stored with its mark, and /llm history shows it only to viewers who may
     read that repository. Matching is case-insensitive on word boundaries;
     a short or common repository name can over-mark, the safe direction.
+    Short names (acronyms and configured aliases) are not matched: they are
+    too short to tell apart from ordinary words, and on their own they do
+    not reveal the repository's name.
     """
     found: set = set()
     if not text:

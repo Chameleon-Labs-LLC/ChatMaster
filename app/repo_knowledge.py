@@ -3156,16 +3156,40 @@ class RepositoryKnowledge:
         staging = self.clone_dir / RECLONE_STAGING_DIR / uuid.uuid4().hex
         staging.mkdir(parents=True, exist_ok=False)
         fresh, old = staging / "new", staging / "old"
+        keep_staging = False
         try:
             await self._clone_into(owner, repo, fresh, token)
+            clone_path.parent.mkdir(parents=True, exist_ok=True)
+            moved_old = False
             if clone_path.exists():
                 await _to_thread_drained(os.replace, clone_path, old)
-            await _to_thread_drained(os.replace, fresh, clone_path)
-        finally:
+                moved_old = True
             try:
-                await _rmtree_strict(staging)
-            except Exception as e:
-                log.warning("Could not remove the reclone staging directory %s: %s", staging, e)
+                await _to_thread_drained(os.replace, fresh, clone_path)
+            except BaseException:
+                # Put the old checkout back before the staging directory,
+                # which now holds it, is removed (PR 99 review).
+                if moved_old and clone_path.exists():
+                    keep_staging = True
+                elif moved_old:
+                    try:
+                        await _to_thread_drained(os.replace, old, clone_path)
+                    except Exception as e:
+                        log.error(
+                            "Could not restore the checkout %s after a failed swap: %s",
+                            clone_path, e,
+                        )
+                        # Keep the old checkout rather than delete it.
+                        keep_staging = True
+                raise
+        finally:
+            if keep_staging:
+                log.error("Left the reclone staging directory %s in place: it holds the old checkout", staging)
+            else:
+                try:
+                    await _rmtree_strict(staging)
+                except Exception as e:
+                    log.warning("Could not remove the reclone staging directory %s: %s", staging, e)
         log.info(f"Clone replaced: {clone_path}")
         return clone_path
 
