@@ -962,3 +962,13 @@ def test_history_keeps_a_wide_tile_picture_whole():
     assert P.PICTURE_HISTORY_CHARS >= 12_100
     src = inspect.getsource(dc)
     assert "min(len(stored_reply) + 1, petscii.PICTURE_HISTORY_CHARS)" in src
+
+
+def test_a_picture_too_big_for_the_history_is_an_image():
+    """PR 99 review: posting trims trailing blanks but the history keeps
+    them, so a picture whose placeholders would not fit the history
+    allowance is rendered as one image, never cut before a recolour."""
+    wide = [[("a1", None)] + [(P.BLANK_TILE, None)] * 99 for _ in range(81)]
+    assert P._picture_kind(wide, None) == "image"
+    screen = [[("a1", None)] * 40 for _ in range(25)]
+    assert P._picture_kind(screen, None) == "emoji"

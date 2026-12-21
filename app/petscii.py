@@ -701,9 +701,18 @@ def pack_rows(rows: list[str]) -> list[list[str]] | None:
 def _fits_as_emoji(rows: list[list[tuple[str, int | None]]]) -> bool:
     """Whether a picture can be posted as tiles, counting every tile at its
     longest token."""
+    # The history keeps every tile, trailing blanks included, so a later
+    # recolour copies the whole picture: one that would not fit the history
+    # allowance is rendered as an image instead (PR 99 review).
+    if sum(len(row) * _PLACEHOLDER_MAX + 1 for row in rows) >= PICTURE_HISTORY_CHARS:
+        return False
     estimate = ["x" * (EMOJI_TOKEN_MAX * len(_trimmed([k for k, _ in row]))) for row in rows]
     packed = pack_rows(estimate)
     return packed is not None and len(packed) <= MAX_EMOJI_PICTURE_MESSAGES
+
+
+# The longest placeholder a plain tile picture holds: "{p:a0s}".
+_PLACEHOLDER_MAX = 7
 
 
 def _picture_kind(rows: list[list[tuple[str, int | None]]], background: int | None) -> str:
