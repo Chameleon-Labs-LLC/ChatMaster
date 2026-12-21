@@ -139,6 +139,7 @@ def test_config_reads_repo_aliases(tmp_path):
     assert load(repo_aliases={}) == {}
     assert load(repo_aliases={"Docs": "ChatMaster"}) == {"Docs": "ChatMaster"}
     assert load(repo_aliases=["MA"]) == DEFAULT_EXTRA_ALIASES
+    assert load(repo_aliases=[]) == DEFAULT_EXTRA_ALIASES  # PR 99 review
 
 
 def test_screening_counts_a_word_alias_in_any_case():
@@ -149,3 +150,13 @@ def test_screening_counts_a_word_alias_in_any_case():
     assert names.found_in("maestro login fails")
     assert not names.found_in("cl is lower case")
     assert names.found_in("CL is down")
+
+
+def test_alias_targets_are_repository_names_not_aliases():
+    # PR 99 review: a one-letter or long repository name is a valid target.
+    assert parse_extra_aliases({"Docs": "x"}) == {"Docs": "x"}
+    assert parse_extra_aliases({"Docs": "a" * 60}) == {"Docs": "a" * 60}
+    assert parse_extra_aliases({"Docs": ".."}) is None
+    # A falsey value that is not a mapping is an error, not "turn off".
+    assert parse_extra_aliases([]) is None
+    assert parse_extra_aliases(None) is None

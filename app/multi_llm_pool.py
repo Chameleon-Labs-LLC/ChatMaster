@@ -362,9 +362,14 @@ class ConversationOrchestrator:
         Returns:
             True if queued successfully, False if no active conversation
         """
+        # The conversation this message was sent to, taken before waiting
+        # for the lock: a start that replaces it while we wait must not
+        # receive it (#91, PR 99 review).
+        queue = self._message_queues.get(channel_id)
+        if queue is None:
+            return False
         async with self._lock(channel_id):
-            queue = self._message_queues.get(channel_id)
-            if queue is None:
+            if self._message_queues.get(channel_id) is not queue:
                 return False
 
             # Add user to conversation participants
@@ -696,14 +701,28 @@ class ConversationOrchestrator:
         )
         return True
 
-    async def stop_conversation(self, channel_id: int) -> None:
+    async def stop_conversation(
+        self, channel_id: int, started_by: Optional[int] = None
+    ) -> bool:
         """Stop an active conversation in a channel.
 
         Args:
             channel_id: Discord channel ID
+            started_by: When given (a non-moderator's stop), the conversation
+                is stopped only if this user started the one registered once
+                the lock is held, so a stop that waited behind a replacement
+                start never cancels someone else's conversation (PR 99 review).
+
+        Returns:
+            False when ``started_by`` did not start the current conversation.
         """
         async with self._lock(channel_id):
+            if started_by is not None:
+                state = await self.storage.get_conversation_state(channel_id)
+                if not state or state.get('started_by') != started_by:
+                    return False
             await self._stop_locked(channel_id)
+        return True
 
     async def _stop_locked(self, channel_id: int) -> None:
         """stop_conversation's work, for a caller that holds the channel's

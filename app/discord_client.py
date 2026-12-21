@@ -16740,8 +16740,11 @@ class BBSBot(commands.Bot):
                 query_shown = (f"`{query_text[:50]}…`" if len(query_text) > 50
                                else f"`{query_text}`" if query_text else "—")
                 recorded = _sanitize(entry.get('repo_url') or 'not recorded').replace('`', "'")
+                # A filtered view also matches the repository's GitHub id, so
+                # a row recorded under another (older) name shows that name.
+                same = filter_url and (entry.get('repo_url') or '').lower() == filter_url.lower()
                 repo_line = (
-                    "" if filter_url else
+                    "" if same else
                     f"Repository: `{recorded.removeprefix('https://github.com/')}`\n"
                 )
                 field_value = (
@@ -16766,7 +16769,16 @@ class BBSBot(commands.Bot):
 
             footer = f"Page {page} of {pages} ({total} entries, newest first)."
             if page < pages:
-                footer += f" Use page:{page + 1} for older entries."
+                # The whole command, so the next page keeps this one's size
+                # and filters.
+                parts = [f"page:{page + 1}"]
+                if per_page != 10:
+                    parts.append(f"limit:{per_page}")
+                if filter_url:
+                    parts.append(f"repo_url:{filter_url.removeprefix('https://github.com/')}")
+                if user:
+                    parts.append(f"user:{_sanitize(getattr(user, 'name', '') or str(user.id))}")
+                footer += f" For older entries: /repo audit {' '.join(parts)}"
             embed.set_footer(text=footer)
 
             await interaction.followup.send(embed=embed, ephemeral=True)
@@ -20590,8 +20602,17 @@ class BBSBot(commands.Bot):
                     await interaction.followup.send("Only the conversation starter or moderators can stop it", ephemeral=True)
                     return
 
-                # Stop the conversation
-                await self.conversation_orchestrator.stop_conversation(interaction.channel_id)
+                # Stop the conversation. A non-moderator's stop is checked
+                # again under the channel lock against the conversation
+                # registered then (PR 99 review).
+                stopped = await self.conversation_orchestrator.stop_conversation(
+                    interaction.channel_id,
+                    started_by=None if is_mod else interaction.user.id,
+                )
+                if stopped is False:
+                    await interaction.followup.send(
+                        "Only the conversation starter or moderators can stop it", ephemeral=True)
+                    return
                 await interaction.followup.send("⏹️ Conversation stopped")
 
                 log.info(f"Conversation in channel {interaction.channel_id} stopped by {interaction.user.id}")

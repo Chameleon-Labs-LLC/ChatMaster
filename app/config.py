@@ -759,7 +759,7 @@ class AppConfig:
         if "repo_aliases" in data:
             from app.repo_aliases import parse_extra_aliases
 
-            parsed = parse_extra_aliases(data.get("repo_aliases") or {})
+            parsed = parse_extra_aliases(data.get("repo_aliases"))
             if parsed is None:
                 logging.getLogger(__name__).error(
                     "repo_aliases must map short names to an acronym or repository "

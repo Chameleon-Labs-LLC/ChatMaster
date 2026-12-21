@@ -345,3 +345,34 @@ async def test_late_interjection_gets_a_closing_round():
     # The closing round's reply read the interjection, so it has its marks.
     assert replies == [set(), {(5, 99, "full")}]
     assert storage.stops == 2  # the start's own clean-up, then the natural end
+
+
+@pytest.mark.asyncio
+async def test_interjection_waiting_for_the_lock_never_joins_a_replacement():
+    """PR 99 review: the target queue is taken before waiting for the lock."""
+    storage = SimpleNamespace(add_user_to_conversation=AsyncMock())
+    orch = ConversationOrchestrator(pool=SimpleNamespace(), storage=storage)
+    orch._message_queues[7] = asyncio.Queue()
+    async with orch._lock(7):
+        pending = asyncio.ensure_future(orch.queue_user_message(7, 2, "alice", "hi"))
+        await asyncio.sleep(0)
+        orch._message_queues[7] = replacement = asyncio.Queue()
+    assert await pending is False
+    assert replacement.empty()
+    storage.add_user_to_conversation.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_starters_stop_never_cancels_someone_elses_conversation():
+    """PR 99 review: a non-moderator's stop is checked under the lock."""
+    storage = SimpleNamespace(
+        get_conversation_state=AsyncMock(return_value={"active": True, "started_by": 3}),
+        stop_multi_llm_conversation=AsyncMock(),
+    )
+    orch = ConversationOrchestrator(pool=SimpleNamespace(), storage=storage)
+    orch._message_queues[7] = asyncio.Queue()
+    assert await orch.stop_conversation(7, started_by=2) is False
+    assert 7 in orch._message_queues
+    storage.stop_multi_llm_conversation.assert_not_awaited()
+    assert await orch.stop_conversation(7, started_by=3) is True
+    assert 7 not in orch._message_queues

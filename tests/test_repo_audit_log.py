@@ -385,3 +385,18 @@ async def test_failed_migration_rolls_back_and_keeps_the_old_table(tmp_path, mon
         ) as cur:
             assert await cur.fetchone() is None
     await check.close_all_connections()
+
+
+@pytest.mark.asyncio
+async def test_a_decided_url_without_an_id_never_takes_the_live_id(db):
+    """PR 99 review: the URL a decision used, passed without an id, is not
+    paired with the id the index row has when the row is written."""
+    repo_id = await _insert_repo(db, "owner", "priv", guild_id="1")
+    await db.log_repo_access(
+        repo_id, "42", "1", "q", "search",
+        repo_url="https://github.com/owner/priv",
+    )
+    rows = await db.get_repo_audit_log(guild_id="1")
+    assert [(r["repo_url"], r["repo_github_id"]) for r in rows] == [
+        ("https://github.com/owner/priv", None),
+    ]

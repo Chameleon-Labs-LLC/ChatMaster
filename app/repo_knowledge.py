@@ -3160,29 +3160,26 @@ class RepositoryKnowledge:
         try:
             await self._clone_into(owner, repo, fresh, token)
             clone_path.parent.mkdir(parents=True, exist_ok=True)
-            moved_old = False
             if clone_path.exists():
                 await _to_thread_drained(os.replace, clone_path, old)
-                moved_old = True
-            try:
-                await _to_thread_drained(os.replace, fresh, clone_path)
-            except BaseException:
-                # Put the old checkout back before the staging directory,
-                # which now holds it, is removed (PR 99 review).
-                if moved_old and clone_path.exists():
-                    keep_staging = True
-                elif moved_old:
-                    try:
-                        await _to_thread_drained(os.replace, old, clone_path)
-                    except Exception as e:
-                        log.error(
-                            "Could not restore the checkout %s after a failed swap: %s",
-                            clone_path, e,
-                        )
-                        # Keep the old checkout rather than delete it.
-                        keep_staging = True
-                raise
+            await _to_thread_drained(os.replace, fresh, clone_path)
         finally:
+            # Decided from what is on disk, not from how far the code got: a
+            # cancellation can land after a rename finished but before the
+            # next line runs (PR 99 review). If the old checkout was moved
+            # aside and nothing replaced it, put it back (a plain rename,
+            # done here so no cancellation can interrupt it); if even that
+            # fails, keep the staging directory rather than delete the only
+            # copy.
+            if old.exists() and not clone_path.exists():
+                try:
+                    os.replace(old, clone_path)
+                except OSError as e:
+                    keep_staging = True
+                    log.error(
+                        "Could not restore the checkout %s after a failed swap: %s",
+                        clone_path, e,
+                    )
             if keep_staging:
                 log.error("Left the reclone staging directory %s in place: it holds the old checkout", staging)
             else:

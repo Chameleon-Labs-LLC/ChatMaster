@@ -40,15 +40,19 @@ _STORED_GITHUB_ID_SQL = (
 
 # One repo_audit_log row. Parameters: repo_id, user_id, guild_id, query_text,
 # query_type, blocked, block_reason, results_count, timestamp, then repo_url
-# and repo_id, repo_github_id and repo_id: an identity the caller does not
-# pass is taken from the index row as it is now (#72).
+# and repo_id, repo_github_id and repo_id. A URL the caller does not pass is
+# taken from the index row as it is now (#72); its GitHub id is taken from the
+# index only when the URL is too. A caller that passes the URL it decided on
+# but no id records NULL, never an id the row gained after the decision
+# (PR 99 review). Parameters 10-13 are numbered because ?10 is read twice.
 REPO_AUDIT_INSERT_SQL = (
     "INSERT INTO repo_audit_log "
     "(repo_id, user_id, guild_id, query_text, query_type, blocked, "
     "block_reason, results_count, timestamp, repo_url, repo_github_id) "
     "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, "
-    "COALESCE(?, (SELECT repo_url FROM repo_index WHERE id = ?)), "
-    "COALESCE(?, (SELECT " + _STORED_GITHUB_ID_SQL + " FROM repo_index WHERE id = ?)))"
+    "COALESCE(?10, (SELECT repo_url FROM repo_index WHERE id = ?11)), "
+    "COALESCE(?12, CASE WHEN ?10 IS NULL THEN (SELECT " + _STORED_GITHUB_ID_SQL
+    + " FROM repo_index WHERE id = ?13) END))"
 )
 
 

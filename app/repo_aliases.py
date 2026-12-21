@@ -23,6 +23,8 @@ DEFAULT_EXTRA_ALIASES: Dict[str, str] = {"MA": "CL", "Maestro": "CL"}
 
 _TOKEN_ALIAS = re.compile(r"[A-Z0-9]{2,6}")
 _EXTRA_ALIAS = re.compile(r"[A-Za-z0-9][A-Za-z0-9 _.-]{0,38}[A-Za-z0-9]")
+# An acronym or a repository name (GitHub allows 1-100 of these characters).
+_ALIAS_TARGET = re.compile(r"(?!\.+$)[A-Za-z0-9._-]{1,100}")
 
 
 def is_token_alias(alias: str) -> bool:
@@ -46,7 +48,7 @@ def parse_extra_aliases(raw: Any) -> Optional[Dict[str, str]]:
     out: Dict[str, str] = {}
     for key, target in raw.items():
         key, target = str(key).strip(), str(target).strip()
-        if not _EXTRA_ALIAS.fullmatch(key) or not _EXTRA_ALIAS.fullmatch(target):
+        if not _EXTRA_ALIAS.fullmatch(key) or not _ALIAS_TARGET.fullmatch(target):
             return None
         if key.upper() == key and not is_token_alias(key):
             return None  # capitals but not 2-6 long: neither kind
