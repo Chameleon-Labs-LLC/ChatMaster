@@ -1307,12 +1307,16 @@ async def _audit_repo_access(
     query_type: str, query_text: str, *, blocked: bool = False, reason: Optional[str] = None,
 ) -> None:
     """Write one repo_audit_log row; a failed write is logged, never raised."""
+    from app.repo_metadata import metadata_dict
+
     try:
         await storage.log_repo_access(
             repo_info["id"], str(user_id) if user_id is not None else "unknown",
             str(guild_id) if guild_id is not None else None,
             (query_text or "")[:500], query_type, blocked,
             (reason or "")[:300] or None, 0,
+            repo_url=repo_info.get("repo_url") or None,
+            repo_github_id=metadata_dict(repo_info.get("metadata")).get("id"),
         )
     except Exception:
         log.warning("repo audit write failed for row %s", repo_info.get("id"), exc_info=True)

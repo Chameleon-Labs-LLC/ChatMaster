@@ -338,7 +338,7 @@ this information.
 | List indexed repos | `/repo list` |
 | Check repo status | `/repo status <owner/repo>` |
 | Remove repo | `/repo remove <owner/repo>` |
-| View audit logs | `/repo audit [repo_url] [user]` |
+| View audit logs | `/repo audit [repo_url] [user] [page]` |
 
 ---
 

@@ -38,6 +38,19 @@ _STORED_GITHUB_ID_SQL = (
     "THEN json_extract(metadata_json, '$.id') END)"
 )
 
+# One repo_audit_log row. Parameters: repo_id, user_id, guild_id, query_text,
+# query_type, blocked, block_reason, results_count, timestamp, then repo_url
+# and repo_id, repo_github_id and repo_id: an identity the caller does not
+# pass is taken from the index row as it is now (#72).
+REPO_AUDIT_INSERT_SQL = (
+    "INSERT INTO repo_audit_log "
+    "(repo_id, user_id, guild_id, query_text, query_type, blocked, "
+    "block_reason, results_count, timestamp, repo_url, repo_github_id) "
+    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, "
+    "COALESCE(?, (SELECT repo_url FROM repo_index WHERE id = ?)), "
+    "COALESCE(?, (SELECT " + _STORED_GITHUB_ID_SQL + " FROM repo_index WHERE id = ?)))"
+)
+
 
 # A report draft with contributors: only /report from-thread writes them.
 _HAS_CONTRIBUTORS_SQL = (
@@ -885,10 +898,13 @@ CREATE TABLE IF NOT EXISTS asset_versions (
     CREATE INDEX IF NOT EXISTS idx_repo_docs_repo ON repo_docs(repo_id);
     CREATE INDEX IF NOT EXISTS idx_repo_docs_type ON repo_docs(doc_type);
 
-    -- Repository Security: Audit log for repository access
+    -- Repository Security: Audit log for repository access. No foreign key
+    -- to repo_index: removing an index keeps its rows, and each row records
+    -- the repository it was written for (repo_url, repo_github_id), since an
+    -- index row can later be bound to another repository (#72).
     CREATE TABLE IF NOT EXISTS repo_audit_log (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
-        repo_id INTEGER NOT NULL,
+        repo_id INTEGER NOT NULL,     -- repo_index id at write time (not a reference)
         user_id TEXT NOT NULL,
         guild_id TEXT,
         query_text TEXT NOT NULL,
@@ -897,7 +913,8 @@ CREATE TABLE IF NOT EXISTS asset_versions (
         block_reason TEXT,
         results_count INTEGER,
         timestamp TEXT NOT NULL,
-        FOREIGN KEY(repo_id) REFERENCES repo_index(id) ON DELETE CASCADE
+        repo_url TEXT,                -- the repository's URL when written
+        repo_github_id INTEGER        -- GitHub repository id when known
     );
     CREATE INDEX IF NOT EXISTS idx_audit_log_repo ON repo_audit_log(repo_id);
     CREATE INDEX IF NOT EXISTS idx_audit_log_user ON repo_audit_log(user_id);
@@ -1322,6 +1339,10 @@ class Storage:
             # Migration: fail-close repo_index rows with unverified visibility
             await self._migrate_repo_index_visibility(db)
 
+            # Migration: audit rows outlive their index and record the
+            # repository they were written for (#72)
+            await self._migrate_repo_audit_log_identity(db)
+
             # Clean up old rate limit entries periodically
             await self._cleanup_old_rate_limits(db)
 
@@ -1707,6 +1728,113 @@ class Storage:
                 "public-content proof re-marked private; the startup heal re-checks them",
                 len(updates),
             )
+
+    async def _migrate_repo_audit_log_identity(self, db: aiosqlite.Connection):
+        """Rebuild repo_audit_log without the cascade to repo_index (#72).
+
+        The old table deleted every audit row of a repository when its index
+        was removed, and recorded only the index id, which a rebuild can bind
+        to another repository. The rows are copied into a table with no
+        foreign key and two identity columns, filled from the index each row
+        points at now (the same repository /repo audit showed for it), then
+        swapped in, in one transaction. A copy that loses a row rolls back
+        and fails startup, leaving the old table as it was.
+        """
+        try:
+            async with db.execute("PRAGMA table_info(repo_audit_log)") as cur:
+                cols = [r[1] for r in await cur.fetchall()]
+            async with db.execute("PRAGMA foreign_key_list(repo_audit_log)") as cur:
+                foreign_keys = await cur.fetchall()
+        except Exception:
+            return
+        if not cols:
+            return
+        if {"repo_url", "repo_github_id"} <= set(cols) and not foreign_keys:
+            return
+
+        url_src = "COALESCE(a.repo_url, r.repo_url)" if "repo_url" in cols else "r.repo_url"
+        gh_src = (
+            f"COALESCE(a.repo_github_id, {_STORED_GITHUB_ID_SQL})"
+            if "repo_github_id" in cols else _STORED_GITHUB_ID_SQL
+        )
+        await db.commit()  # end any implicit transaction before BEGIN
+        try:
+            await db.execute("BEGIN IMMEDIATE")
+            async with db.execute("SELECT COUNT(*) FROM repo_audit_log") as cur:
+                count = (await cur.fetchone())[0]
+            await db.execute("DROP TABLE IF EXISTS repo_audit_log_new")
+            await db.execute(
+                """
+                CREATE TABLE repo_audit_log_new (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    repo_id INTEGER NOT NULL,
+                    user_id TEXT NOT NULL,
+                    guild_id TEXT,
+                    query_text TEXT NOT NULL,
+                    query_type TEXT,
+                    blocked INTEGER DEFAULT 0,
+                    block_reason TEXT,
+                    results_count INTEGER,
+                    timestamp TEXT NOT NULL,
+                    repo_url TEXT,
+                    repo_github_id INTEGER
+                )
+                """
+            )
+            await db.execute(
+                f"""
+                INSERT INTO repo_audit_log_new
+                (id, repo_id, user_id, guild_id, query_text, query_type, blocked,
+                 block_reason, results_count, timestamp, repo_url, repo_github_id)
+                SELECT a.id, a.repo_id, a.user_id, a.guild_id, a.query_text,
+                       a.query_type, a.blocked, a.block_reason, a.results_count,
+                       a.timestamp, {url_src}, {gh_src}
+                FROM repo_audit_log a
+                LEFT JOIN repo_index r ON r.id = a.repo_id
+                """
+            )
+            async with db.execute("SELECT COUNT(*) FROM repo_audit_log_new") as cur:
+                copied = (await cur.fetchone())[0]
+            if copied != count:
+                raise RuntimeError(
+                    f"repo_audit_log migration copied {copied} of {count} rows"
+                )
+            # AUTOINCREMENT never reuses an id: carry the old high-water mark
+            # over, so ids of rows the cascade deleted are not handed out again.
+            await db.execute(
+                "INSERT INTO sqlite_sequence(name, seq) "
+                "SELECT 'repo_audit_log_new', seq FROM sqlite_sequence "
+                "WHERE name = 'repo_audit_log' AND NOT EXISTS ("
+                "SELECT 1 FROM sqlite_sequence WHERE name = 'repo_audit_log_new')"
+            )
+            await db.execute(
+                "UPDATE sqlite_sequence SET seq = MAX(seq, COALESCE("
+                "(SELECT seq FROM sqlite_sequence WHERE name = 'repo_audit_log'), 0)) "
+                "WHERE name = 'repo_audit_log_new'"
+            )
+            await db.execute("DROP TABLE repo_audit_log")
+            await db.execute("ALTER TABLE repo_audit_log_new RENAME TO repo_audit_log")
+            for name, column in (
+                ("idx_audit_log_repo", "repo_id"),
+                ("idx_audit_log_user", "user_id"),
+                ("idx_audit_log_timestamp", "timestamp"),
+                ("idx_audit_log_blocked", "blocked"),
+            ):
+                await db.execute(
+                    f"CREATE INDEX IF NOT EXISTS {name} ON repo_audit_log({column})"
+                )
+            await db.commit()
+        except Exception:
+            log.exception("repo_audit_log migration failed; rolling back")
+            try:
+                await db.rollback()
+            except Exception:
+                pass
+            raise
+        log.warning(
+            "repo_audit_log migration: %d rows kept; rows now outlive their index "
+            "and record their repository", count,
+        )
 
     async def _migrate_conversation_isolation(self, db: aiosqlite.Connection):
         """Add conversation_id column to llm_sessions and llm_messages if missing."""
@@ -8637,7 +8765,9 @@ class Storage:
         query_type: str,
         blocked: bool = False,
         block_reason: Optional[str] = None,
-        results_count: int = 0
+        results_count: int = 0,
+        repo_url: Optional[str] = None,
+        repo_github_id: Optional[int] = None,
     ):
         """Log repository access to audit log.
 
@@ -8650,19 +8780,63 @@ class Storage:
             blocked: Whether the query was blocked
             block_reason: Reason for blocking (if blocked)
             results_count: Number of results returned
+            repo_url: The repository the access was decided for; omitted,
+                the index row's URL now is recorded
+            repo_github_id: Its GitHub repository id; omitted (or not a
+                valid id), the index row's stored id is recorded
         """
         from app.time_utils import now_iso
 
+        if not _valid_github_id(repo_github_id):
+            repo_github_id = None
         async with self.get_connection() as db:
             await db.execute(
-                """
-                INSERT INTO repo_audit_log
-                (repo_id, user_id, guild_id, query_text, query_type, blocked, block_reason, results_count, timestamp)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (repo_id, user_id, guild_id, query_text, query_type, int(blocked), block_reason, results_count, now_iso())
+                REPO_AUDIT_INSERT_SQL,
+                (
+                    repo_id, user_id, guild_id, query_text, query_type, int(blocked),
+                    block_reason, results_count, now_iso(),
+                    repo_url, repo_id, repo_github_id, repo_id,
+                ),
             )
             await db.commit()
+
+    @staticmethod
+    def _repo_audit_filter(
+        repo_id: Optional[int],
+        user_id: Optional[str],
+        guild_id: Optional[str],
+        global_only: bool,
+        repo_url: Optional[str],
+        repo_github_id: Optional[int],
+    ) -> Tuple[str, list]:
+        """WHERE clause and parameters shared by the audit log readers."""
+        conditions: list = []
+        params: list = []
+        if repo_id is not None:
+            conditions.append("a.repo_id = ?")
+            params.append(repo_id)
+        if repo_url is not None:
+            # The recorded repository: still found after its index is gone,
+            # and not confused with another repository the index id was
+            # later bound to (#72). A renamed repository keeps its GitHub id.
+            if _valid_github_id(repo_github_id):
+                conditions.append(
+                    "(a.repo_url = ? COLLATE NOCASE OR a.repo_github_id = ?)"
+                )
+                params += [repo_url, repo_github_id]
+            else:
+                conditions.append("a.repo_url = ? COLLATE NOCASE")
+                params.append(repo_url)
+        if user_id is not None:
+            conditions.append("a.user_id = ?")
+            params.append(user_id)
+        if guild_id is not None:
+            conditions.append("a.guild_id = ?")
+            params.append(guild_id)
+        elif global_only:
+            conditions.append("a.guild_id IS NULL")
+        where_clause = "WHERE " + " AND ".join(conditions) if conditions else ""
+        return where_clause, params
 
     async def get_repo_audit_log(
         self,
@@ -8671,71 +8845,87 @@ class Storage:
         guild_id: Optional[str] = None,
         limit: int = 100,
         global_only: bool = False,
+        *,
+        offset: int = 0,
+        repo_url: Optional[str] = None,
+        repo_github_id: Optional[int] = None,
     ) -> List[dict]:
-        """Get audit log entries.
+        """Get audit log entries, newest first.
 
         Args:
-            repo_id: Filter by repository ID (None for all)
+            repo_id: Filter by repository index ID (None for all)
             user_id: Filter by user ID (None for all)
             guild_id: Filter by guild ID (None for all)
             limit: Maximum number of entries to return
             global_only: Only rows with no guild (direct-message reads of
                 global repositories). A caller with no guild must pass it,
                 or the query spans every server.
+            offset: Entries to skip (paging)
+            repo_url: Filter by the repository recorded on each row
+                ('https://github.com/owner/name', any case)
+            repo_github_id: With repo_url, also match rows recorded with
+                this GitHub repository id (the repository renamed)
 
         Returns:
             List of audit log entries
         """
+        where_clause, params = self._repo_audit_filter(
+            repo_id, user_id, guild_id, global_only, repo_url, repo_github_id
+        )
+        params += [limit, max(0, offset)]
+        query = f"""
+            SELECT a.id, a.repo_id, a.user_id, a.guild_id, a.query_text, a.query_type,
+                   a.blocked, a.block_reason, a.results_count, a.timestamp,
+                   COALESCE(a.repo_url, r.repo_url), a.repo_github_id
+            FROM repo_audit_log a
+            LEFT JOIN repo_index r ON r.id = a.repo_id
+            {where_clause}
+            ORDER BY a.timestamp DESC, a.id DESC
+            LIMIT ? OFFSET ?
+        """
         async with self.get_connection() as db:
-            conditions = []
-            params = []
-
-            if repo_id is not None:
-                conditions.append("a.repo_id = ?")
-                params.append(repo_id)
-
-            if user_id is not None:
-                conditions.append("a.user_id = ?")
-                params.append(user_id)
-
-            if guild_id is not None:
-                conditions.append("a.guild_id = ?")
-                params.append(guild_id)
-            elif global_only:
-                conditions.append("a.guild_id IS NULL")
-
-            where_clause = "WHERE " + " AND ".join(conditions) if conditions else ""
-            params.append(limit)
-
-            query = f"""
-                SELECT a.id, a.repo_id, a.user_id, a.guild_id, a.query_text, a.query_type,
-                       a.blocked, a.block_reason, a.results_count, a.timestamp, r.repo_url
-                FROM repo_audit_log a
-                LEFT JOIN repo_index r ON r.id = a.repo_id
-                {where_clause}
-                ORDER BY a.timestamp DESC
-                LIMIT ?
-            """
-
             async with db.execute(query, params) as cur:
                 rows = await cur.fetchall()
-                return [
-                    {
-                        'id': row[0],
-                        'repo_id': row[1],
-                        'user_id': row[2],
-                        'guild_id': row[3],
-                        'query_text': row[4],
-                        'query_type': row[5],
-                        'blocked': bool(row[6]),
-                        'block_reason': row[7],
-                        'results_count': row[8],
-                        'timestamp': row[9],
-                        # The index's URL now, shown with each entry.
-                        'repo_url': row[10],
-                    }
-                    for row in rows
-                ]
+        return [
+            {
+                'id': row[0],
+                'repo_id': row[1],
+                'user_id': row[2],
+                'guild_id': row[3],
+                'query_text': row[4],
+                'query_type': row[5],
+                'blocked': bool(row[6]),
+                'block_reason': row[7],
+                'results_count': row[8],
+                'timestamp': row[9],
+                # The repository recorded when the row was written; for a
+                # row that has none, the index's URL now.
+                'repo_url': row[10],
+                'repo_github_id': row[11],
+            }
+            for row in rows
+        ]
+
+    async def count_repo_audit_log(
+        self,
+        repo_id: Optional[int] = None,
+        user_id: Optional[str] = None,
+        guild_id: Optional[str] = None,
+        global_only: bool = False,
+        *,
+        repo_url: Optional[str] = None,
+        repo_github_id: Optional[int] = None,
+    ) -> int:
+        """Number of audit log entries get_repo_audit_log can page through
+        with the same filters."""
+        where_clause, params = self._repo_audit_filter(
+            repo_id, user_id, guild_id, global_only, repo_url, repo_github_id
+        )
+        async with self.get_connection() as db:
+            async with db.execute(
+                f"SELECT COUNT(*) FROM repo_audit_log a {where_clause}", params
+            ) as cur:
+                return (await cur.fetchone())[0]
 
     async def set_repo_access(
         self,

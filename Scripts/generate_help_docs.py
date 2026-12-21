@@ -1409,8 +1409,8 @@ def build_help_entries() -> tuple[dict, set]:
     _add_help(
         name="repo audit",
         description="[Admin] View repository access audit logs.",
-        long="Review the audit log for repository access.",
-        usages=["/repo audit repo:user/repo", "/repo audit repo:user/repo user:@someone"],
+        long="Review the audit log of access decisions on private repositories, newest first, 10 per page. Entries are kept when a repository's index is removed, and each records the repository it was written for, so `repo_url` also finds a removed repository's entries. `page` reaches older entries.",
+        usages=["/repo audit", "/repo audit repo_url:owner/repo user:@someone", "/repo audit repo_url:owner/repo page:2"],
         category="Repository",
         requires_administrator=True,
         ephemeral=True,
@@ -2012,7 +2012,7 @@ def build_help_entries() -> tuple[dict, set]:
             "* `/repo status <repo_url>` - Show detailed status for a repository\n"
             "* `/repo remove <repo_url> [delete_clone]` - Remove a repository from index (admin)\n"
             "* `/repo access <repo_url> <level> user|role|channel` - Grant/revoke access to a private repo for a member, a role or a channel (admin)\n"
-            "* `/repo audit [repo_url] [user] [limit]` - View repository access audit logs (admin)\n\n"
+            "* `/repo audit [repo_url] [user] [page] [limit]` - View repository access audit logs, 10 per page (admin)\n\n"
             "**Indexing Modes:**\n"
             "* `full` - Index all code, documentation, and symbols (default for a new repository; a re-index keeps the current mode unless you name another, which rebuilds the index in that mode)\n"
             "* `docs_only` - Index only README and documentation files\n"
@@ -2032,7 +2032,7 @@ def build_help_entries() -> tuple[dict, set]:
             "/repo access repo_url:owner/repo access_level:filtered user:@User",
                 "/repo access repo_url:owner/repo access_level:full role:@Developers",
             "/repo audit",
-            "/repo audit repo_url:owner/repo user:@User limit:50"
+            "/repo audit repo_url:owner/repo user:@User page:2"
         ],
         category="Repository",
     )

@@ -16584,15 +16584,17 @@ class BBSBot(commands.Bot):
         # /repo audit command - View audit logs for repository access
         @repo_group.command(name="audit", description="View repository access audit logs")
         @app_commands.describe(
-            repo_url="Optional: Filter by repository URL",
+            repo_url="Optional: Filter by repository (owner/repo or URL), also one whose index was removed",
             user="Optional: Filter by user",
-            limit="Number of entries to show (default: 20)"
+            page="Page of entries, newest first (default: 1)",
+            limit="Entries per page, 1-10 (default: 10)"
         )
         async def repo_audit_cmd(
             interaction: discord.Interaction,
             repo_url: str | None = None,
             user: discord.User | None = None,
-            limit: int = 20
+            page: int = 1,
+            limit: int = 10
         ):
             if not _is_admin_user(interaction.user):
                 await interaction.response.send_message("❌ Only administrators can view audit logs.", ephemeral=True)
@@ -16601,30 +16603,55 @@ class BBSBot(commands.Bot):
             await interaction.response.defer(ephemeral=True)
 
             guild_id = str(interaction.guild.id) if interaction.guild else None
-            repo_id = None
+            filter_url = None
+            filter_github_id = None
 
             if repo_url:
-                repo_info = await self.storage.get_repository_by_url(repo_url, guild_id)
-                if not repo_info and guild_id is not None:
-                    # A global repository read from this server: its rows
-                    # are still filtered to this server below.
-                    repo_info = await self.storage.get_repository_by_url(repo_url, None)
-                if not repo_info:
-                    await interaction.followup.send(f"❌ Repository `{repo_url}` is not indexed.", ephemeral=True)
+                from app.repo_metadata import metadata_dict
+                from app.tools import ToolExecutionError, validate_repo_url
+
+                try:
+                    owner, name = validate_repo_url(repo_url.strip().rstrip("/"))
+                except ToolExecutionError:
+                    await interaction.followup.send(
+                        f"❌ `{_sanitize(repo_url)[:100]}` is not a GitHub repository "
+                        "(use owner/repo or its URL).",
+                        ephemeral=True,
+                    )
                     return
-                repo_id = repo_info['id']
+                filter_url = f"https://github.com/{owner}/{name}"
+                # Rows record their repository, so one whose index was
+                # removed is still found by its URL (#72). An index that is
+                # here adds its GitHub id, which a renamed repository keeps.
+                repo_info = await self.storage.get_repository_by_url(filter_url, guild_id)
+                if not repo_info and guild_id is not None:
+                    repo_info = await self.storage.get_repository_by_url(filter_url, None)
+                if repo_info:
+                    filter_github_id = metadata_dict(repo_info.get("metadata")).get("id")
 
             user_id = str(user.id) if user else None
+            per_page = max(1, min(limit, 10))
+            page = max(1, page)
 
-            # Get audit log entries
             # In a direct message only global rows: no server's log leaks
             # into another place (ops #140 follow-up).
-            logs = await self.storage.get_repo_audit_log(
-                repo_id=repo_id,
+            filters = dict(
                 user_id=user_id,
                 guild_id=guild_id,
-                limit=max(1, min(limit, 100)),
                 global_only=guild_id is None,
+                repo_url=filter_url,
+                repo_github_id=filter_github_id,
+            )
+            total = await self.storage.count_repo_audit_log(**filters)
+            pages = max(1, -(-total // per_page))
+            if total and page > pages:
+                await interaction.followup.send(
+                    f"ℹ️ There are {total} entries on {pages} page(s); page {page} is empty.",
+                    ephemeral=True,
+                )
+                return
+            logs = await self.storage.get_repo_audit_log(
+                limit=per_page, offset=(page - 1) * per_page, **filters
             )
 
             if not logs:
@@ -16637,13 +16664,17 @@ class BBSBot(commands.Bot):
                 color=discord.Color.blue()
             )
 
-            if repo_url:
-                embed.add_field(name="Repository", value=f"`{repo_url}`", inline=False)
+            if filter_url:
+                embed.add_field(
+                    name="Repository",
+                    value=f"`{filter_url.removeprefix('https://github.com/')}`",
+                    inline=False,
+                )
             if user:
                 embed.add_field(name="User", value=user.mention, inline=False)
 
-            # Show first 10 entries in detail
-            for i, entry in enumerate(logs[:10]):
+            first = (page - 1) * per_page
+            for i, entry in enumerate(logs):
                 blocked_marker = "🚫" if entry['blocked'] else "✅"
                 user_mention = (
                     f"<@{entry['user_id']}>" if str(entry.get('user_id') or '').isdigit()
@@ -16651,12 +16682,13 @@ class BBSBot(commands.Bot):
                 )
                 timestamp = entry['timestamp'][:19]  # Trim to YYYY-MM-DD HH:MM:SS
 
-                query_text = (entry['query_text'] or '').replace('`', "'")
+                query_text = _sanitize(entry['query_text'] or '').replace('`', "'")
                 query_shown = (f"`{query_text[:50]}…`" if len(query_text) > 50
                                else f"`{query_text}`" if query_text else "—")
+                recorded = _sanitize(entry.get('repo_url') or 'not recorded').replace('`', "'")
                 repo_line = (
-                    "" if repo_url else
-                    f"Repository: `{(entry.get('repo_url') or 'removed index').removeprefix('https://github.com/')}`\n"
+                    "" if filter_url else
+                    f"Repository: `{recorded.removeprefix('https://github.com/')}`\n"
                 )
                 field_value = (
                     f"{blocked_marker} **{entry['query_type']}**\n"
@@ -16667,21 +16699,21 @@ class BBSBot(commands.Bot):
                 )
 
                 if entry['blocked']:
-                    field_value += f"\nReason: {(entry['block_reason'] or 'not recorded')[:300]}"
+                    reason = _sanitize(entry['block_reason'] or 'not recorded')
+                    field_value += f"\nReason: {reason[:300]}"
                 elif entry['results_count']:
                     field_value += f"\nResults: {entry['results_count']}"
 
                 embed.add_field(
-                    name=f"Entry #{i+1}",
+                    name=f"Entry #{first + i + 1}",
                     value=field_value,
                     inline=False
                 )
 
-            if len(logs) > 10:
-                embed.set_footer(
-                    text=f"Showing the newest 10 of {len(logs)} entries. "
-                    "Narrow with repo_url or user to see others."
-                )
+            footer = f"Page {page} of {pages} ({total} entries, newest first)."
+            if page < pages:
+                footer += f" Use page:{page + 1} for older entries."
+            embed.set_footer(text=footer)
 
             await interaction.followup.send(embed=embed, ephemeral=True)
 
@@ -16697,7 +16729,7 @@ class BBSBot(commands.Bot):
                 "• `/repo status <repo_url>` - Show detailed status for a repository\n"
                 "• `/repo remove <repo_url> [delete_clone]` - Remove a repository from index (admin)\n"
                 "• `/repo access <repo_url> <level> user|role|channel` - Grant/revoke access to a private repo for a member, a role or a channel (admin)\n"
-                "• `/repo audit [repo_url] [user] [limit]` - View repository access audit logs (admin)\n\n"
+                "• `/repo audit [repo_url] [user] [page] [limit]` - View repository access audit logs, 10 per page (admin)\n\n"
                 "**Indexing Modes:**\n"
                 "• `full` - Index all code, documentation, and symbols (default for a new repository; a re-index keeps the current mode unless you name another, which rebuilds the index in that mode)\n"
                 "• `docs_only` - Index only README and documentation files\n"
@@ -16717,7 +16749,7 @@ class BBSBot(commands.Bot):
                 "/repo access repo_url:owner/repo access_level:filtered user:@User",
                 "/repo access repo_url:owner/repo access_level:full role:@Developers",
                 "/repo audit",
-                "/repo audit repo_url:owner/repo user:@User limit:50"
+                "/repo audit repo_url:owner/repo user:@User page:2"
             ],
             category="Repository",
         )
@@ -16784,8 +16816,8 @@ class BBSBot(commands.Bot):
         _add_help(
             name="repo audit",
             description="[Admin] View repository access audit logs.",
-            long="Review the audit log for repository access.",
-            usages=["/repo audit repo:user/repo", "/repo audit repo:user/repo user:@someone"],
+            long="Review the audit log of access decisions on private repositories, newest first, 10 per page. Entries are kept when a repository's index is removed, and each records the repository it was written for, so `repo_url` also finds a removed repository's entries. `page` reaches older entries.",
+            usages=["/repo audit", "/repo audit repo_url:owner/repo user:@someone", "/repo audit repo_url:owner/repo page:2"],
             category="Repository",
             requires_administrator=True,
             ephemeral=True,

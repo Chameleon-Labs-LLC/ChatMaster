@@ -4238,17 +4238,19 @@ class RepositoryKnowledge:
         """
         # Written on this instance's connection (see _user_github_token),
         # under the write lock; same row as Storage.log_repo_access writes.
+        from app.storage import REPO_AUDIT_INSERT_SQL
+
+        # The repository this row is for, not only the index id (#72).
+        gh_id = (repo_info.metadata or {}).get("id")
+        if not (isinstance(gh_id, int) and not isinstance(gh_id, bool) and gh_id > 0):
+            gh_id = None
         async with self._write_tx():
             await self.db.execute(
-                """
-                INSERT INTO repo_audit_log
-                (repo_id, user_id, guild_id, query_text, query_type, blocked,
-                 block_reason, results_count, timestamp)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
+                REPO_AUDIT_INSERT_SQL,
                 (
                     repo_info.id, user_id, guild_id, query_text, query_type,
                     int(blocked), block_reason, results_count, now_iso(),
+                    repo_info.repo_url or None, repo_info.id, gh_id, repo_info.id,
                 ),
             )
             await self.db.commit()
