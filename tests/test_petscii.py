@@ -586,8 +586,9 @@ def test_small_plain_picture_is_not_a_screen():
 def test_c64_size_picture_becomes_a_screen_with_a_caption():
     text = "Look:\n" + "\n".join([_row(40)] * 25) + "\nDone."
     out, screens = P.extract_screens(text)
-    assert out == "Look:\n🖼️ PETSCII picture, 40x25 (image below)\nDone."
+    assert out == "Look:\n🖼️ PETSCII picture, 40x25 (tiles below)\nDone."
     (screen,) = screens
+    assert screen.emoji  # plain: posted as tiles, not an image (ops #173)
     assert (screen.cols, len(screen.rows)) == (P.SCREEN_COLS, P.SCREEN_ROWS)
     assert screen.background == P.DEFAULT_BG
     assert set(c for row in screen.rows for _, c in row) == {P.DEFAULT_FG}
@@ -851,3 +852,131 @@ def test_prompt_keeps_a_picture_in_the_reply_not_in_a_file():
     p = P.petscii_prompt()
     assert "in the reply itself" in p and "never use a file tool" in p
     assert "Never put a PETSCII picture in a file" in p and "still uses the file tool" in p
+
+
+# ── Ops #173: plain pictures of any size are posted as tiles ──────────────
+
+def _tiles(*keys):
+    return {f"petscii_{k}": _emoji(f"petscii_{k}", _REAL_ID) for k in keys}
+
+
+def test_plain_pictures_up_to_a_full_screen_are_tiles_and_colour_is_an_image():
+    for cols, rows in ((9, 2), (20, 12), (40, 25)):
+        _, (screen,) = P.extract_screens("\n".join([_row(cols)] * rows))
+        assert screen.emoji, (cols, rows)
+    _, (coloured,) = P.extract_screens("\n".join([_row(20, ":7")] * 12))
+    assert not coloured.emoji
+    _, (asked_image,) = P.extract_screens("{bg:6}\n" + "\n".join([_row(20)] * 12))
+    assert not asked_image.emoji
+    # Too wide for one embed, or too many messages: an image.
+    # (Blank tiles at a row's end cost nothing, so these use a drawn tile.)
+    _, (wide,) = P.extract_screens("{p:a9}" * 120)
+    _, (tall,) = P.extract_screens("\n".join(["{p:a9}" * 40] * 40))
+    assert not wide.emoji and not tall.emoji
+
+
+def test_a_full_screen_fits_in_the_message_budget_at_real_id_lengths():
+    _, (screen,) = P.extract_screens("\n".join(["{p:a9}" * 40] * 25))
+    messages = P.emoji_picture_messages(screen, {}, _tiles("a9"))
+    assert messages and len(messages) <= P.MAX_EMOJI_PICTURE_MESSAGES
+    for embeds in messages:
+        assert len(embeds) <= P.MAX_EMBEDS_PER_MESSAGE
+        assert sum(len(d) for d in embeds) <= P.MESSAGE_EMBED_LIMIT
+        assert all(len(d) <= P.EMBED_DESCRIPTION_LIMIT for d in embeds)
+    rows = [row for embeds in messages for d in embeds for row in d.split("\n")]
+    assert len(rows) == 25 and all(r.count("<:petscii_a9:") == 40 for r in rows)
+
+
+def test_tile_rows_drop_trailing_blanks_but_keep_the_left_edge_and_height():
+    _, (screen,) = P.extract_screens("\n".join(
+        ["{p:a0}{p:a0}{p:a9}{p:a0}{p:a0}" + "{p:a0}" * 5] * 3 + ["{p:a0}" * 10] * 4))
+    ((desc,),) = P.emoji_picture_messages(screen, _tiles("a9"), _tiles("a0"))
+    rows = desc.split("\n")
+    assert len(rows) == 7
+    assert rows[0] == f"<:petscii_a0:{_REAL_ID}>" * 2 + f"<:petscii_a9:{_REAL_ID}>"
+    assert rows[-1] == f"<:petscii_a0:{_REAL_ID}>"
+
+
+def test_a_tile_that_cannot_be_sent_falls_back_to_an_image():
+    _, (screen,) = P.extract_screens("\n".join(["{p:a9}{p:7b}" * 5] * 7))
+    assert screen.emoji
+    assert P.emoji_picture_messages(screen, {}, _tiles("a9")) is None
+
+
+def test_pack_rows_keeps_rows_whole_and_refuses_an_overlong_row():
+    rows = ["x" * 1400] * 5
+    packed = P.pack_rows(rows)
+    assert [len(m) for m in packed] == [2, 1]  # 2 + 1 rows, then 2 rows
+    assert [d.count("\n") + 1 for m in packed for d in m] == [2, 2, 1]
+    assert P.pack_rows(["x" * (P.EMBED_DESCRIPTION_LIMIT + 1)]) is None
+    assert P.pack_rows([]) == []
+
+
+def test_history_keeps_a_tile_picture_but_captions_an_image():
+    pic = "\n".join([_row(20)] * 12)
+    coloured = "{bg:0}\n{p:a9:1}"
+    text = f"Here:\n{pic}\nand\n{coloured}"
+    kept, screens = P.extract_screens(text, keep_emoji=True)
+    assert len(screens) == 2
+    assert kept == f"Here:\n{pic}\nand\n{P.screen_caption(screens[1])}"
+    assert P.mentions_picture(kept)
+
+
+def test_prompt_makes_tiles_the_default_and_colour_an_image():
+    p = P.petscii_prompt()
+    assert "posted as emoji tiles too" in p and "default at any size" in p
+    assert "Use colour only when the user asks for colour or for an image" in p
+    assert "copy its tiles exactly" in p
+
+
+async def test_send_posts_a_tile_picture_as_embeds():
+    import discord
+    from app.discord_client import BBSBot
+
+    channel = SimpleNamespace(id=1, send=AsyncMock())
+    message = SimpleNamespace(channel=channel, guild=None)
+    _, (screen,) = P.extract_screens("\n".join(["{p:a9}" * 40] * 25))
+    bot = SimpleNamespace(_petscii_app_tiles=_tiles("a9"))
+    await BBSBot._send_petscii_screens(bot, message, [screen])
+    calls = channel.send.await_args_list
+    assert 1 < len(calls) <= P.MAX_EMOJI_PICTURE_MESSAGES
+    embeds = [e for c in calls for e in c.kwargs["embeds"]]
+    assert all(isinstance(e, discord.Embed) for e in embeds)
+    assert sum(e.description.count("\n") + 1 for e in embeds) == 25
+
+    # Without the tiles it is posted as an image instead.
+    channel.send.reset_mock()
+    bot = SimpleNamespace(_petscii_app_tiles={})
+    await BBSBot._send_petscii_screens(bot, message, [screen])
+    (only,) = channel.send.await_args_list
+    assert only.kwargs["file"].filename == "petscii_40x25_1.png"
+
+
+def test_history_keeps_a_wide_tile_picture_whole():
+    """PR 99 review: an 80x25 picture is ~12,000 characters of
+    placeholders; the history allowance covers the whole picture."""
+    import inspect
+
+    import app.discord_client as dc
+
+    assert P.PICTURE_HISTORY_CHARS >= 12_100
+    src = inspect.getsource(dc)
+    assert "min(len(stored_reply) + 1, petscii.PICTURE_HISTORY_LIMIT)" in src
+
+
+def test_history_room_covers_every_picture_a_reply_can_hold():
+    """PR 99 review: eight 40x25 pictures in one reply are ~48,000
+    characters; the history keeps all of them."""
+    per_picture = 40 * 25 * 7 + 25
+    assert 8 * per_picture < P.PICTURE_HISTORY_LIMIT
+    assert P.MAX_SCREENS_PER_REPLY * P.PICTURE_HISTORY_CHARS < P.PICTURE_HISTORY_LIMIT
+
+
+def test_a_picture_too_big_for_the_history_is_an_image():
+    """PR 99 review: posting trims trailing blanks but the history keeps
+    them, so a picture whose placeholders would not fit the history
+    allowance is rendered as one image, never cut before a recolour."""
+    wide = [[("a1", None)] + [(P.BLANK_TILE, None)] * 99 for _ in range(81)]
+    assert P._picture_kind(wide, None) == "image"
+    screen = [[("a1", None)] * 40 for _ in range(25)]
+    assert P._picture_kind(screen, None) == "emoji"

@@ -87,6 +87,10 @@ Most tables include a `guild_id` column to separate data:
   restricted repository (`authorize_indexed_repo` in `app/tools.py`).
   `Storage.get_repo_audit_log` treats `guild_id=None` as "no filter", so a
   caller with no guild passes `global_only=True` (as `/repo audit` does).
+  `repo_id` is the index id at write time, not a foreign key: removing an
+  index keeps its rows. Each row records the repository it was written for
+  (`repo_url`, `repo_github_id`), so a later index of another repository
+  under the same id does not take them over (#72).
 
 ### Isolated by scope_id
 Tables using `scope_id` (equivalent to guild_id):

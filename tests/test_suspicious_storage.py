@@ -95,6 +95,9 @@ async def test_open_list_needs_an_alert_message_and_resets_acting(store):
 
 async def test_recent_offense_for_the_same_post(store):
     await _offense(store)
+    # An offense whose alert never posted does not count (#83).
+    assert not await store.has_recent_suspicious_offense(1, 10, "looking for devs")
+    await _alerted(store)
     assert await store.has_recent_suspicious_offense(1, 10, "looking for devs")
     assert not await store.has_recent_suspicious_offense(1, 10, "other")
     assert not await store.has_recent_suspicious_offense(2, 10, "looking for devs")

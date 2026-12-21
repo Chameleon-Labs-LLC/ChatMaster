@@ -514,6 +514,12 @@ def _cost_audit_settings(raw: object) -> dict:
     return out
 
 
+def _default_repo_aliases() -> dict:
+    from app.repo_aliases import DEFAULT_EXTRA_ALIASES
+
+    return dict(DEFAULT_EXTRA_ALIASES)
+
+
 @dataclass
 class AppConfig:
     discord: DiscordSettings
@@ -530,6 +536,9 @@ class AppConfig:
     retrieval: RetrievalSettings | None
     thread_on_address: ThreadOnAddressSettings
     anti_spam: AntiSpamSettings
+    # Extra names for indexed repositories: alias -> acronym or repository
+    # name (ops #64). See app/repo_aliases.py.
+    repo_aliases: dict = field(default_factory=lambda: _default_repo_aliases())
 
     @staticmethod
     def load(path: str | None = None) -> "AppConfig":
@@ -746,6 +755,18 @@ class AppConfig:
             trusted_bot_ids=[int(x) for x in asp.get("trusted_bot_ids", [])],
         )
 
+        repo_aliases = _default_repo_aliases()
+        if "repo_aliases" in data:
+            from app.repo_aliases import parse_extra_aliases
+
+            parsed = parse_extra_aliases(data.get("repo_aliases"))
+            if parsed is None:
+                logging.getLogger(__name__).error(
+                    "repo_aliases must map short names to an acronym or repository "
+                    "name; using the defaults")
+            else:
+                repo_aliases = parsed
+
         # Unset, 0 or null: elevated help links show to Administrators only
         raw_help_mod_role = d.get("help_moderator_role_id")
         help_moderator_role_id = _optional_id(raw_help_mod_role) or None
@@ -837,4 +858,5 @@ class AppConfig:
             retrieval=retrieval,
             thread_on_address=thread_on_address,
             anti_spam=anti_spam,
+            repo_aliases=repo_aliases,
         )

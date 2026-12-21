@@ -3489,6 +3489,13 @@ class TestAutofixRound17:
             (clone / "marker.txt").write_text(str(len(calls)), encoding="utf-8")
             return clone
 
+        async def clone_into(owner, repo, path, token):
+            # A replacement clone (ops #145) is made elsewhere, then swapped in.
+            calls.append("cloned")
+            (path / ".git").mkdir(parents=True)
+            (path / "marker.txt").write_text(str(len(calls)), encoding="utf-8")
+
+        knowledge._clone_into = clone_into
         knowledge._clone_repository_unlocked = clone_repo
         knowledge._get_commit_sha = AsyncMock(return_value="deadbeef")
         knowledge._reset_worktree = AsyncMock()
@@ -4506,3 +4513,84 @@ class TestAutofixRound27:
                 tmp_path, "a{500,}a{500,}b|a+$", "*", 5, 0, None, notes)
         assert hits == []
         assert notes and "literal text" in notes[0]
+
+
+class TestOps145:
+    """Ops #145 items 3 and 4: a checkout is never lost to a failed
+    replacement, and one kept on removal is never deleted by a stale queue."""
+
+    async def test_failed_replacement_clone_keeps_the_old_checkout(
+            self, auth_db, knowledge, server_token):
+        await _insert_repo(auth_db, URL, OWNER, NAME, metadata_json=json.dumps({"id": 5}))
+        calls = []
+        clone = TestAutofixRound19()._checkout(knowledge, calls)  # no recorded id
+
+        async def failing_clone(owner, repo, path, token):
+            calls.append("clone failed")
+            raise RuntimeError("Git clone failed")
+
+        knowledge._clone_into = failing_clone
+        fake, _ = _scripted([({"private": True, "id": 5}, 200)])
+        knowledge._get_repo_json = fake
+        with pytest.raises(RuntimeError, match="Git clone failed"):
+            await knowledge.index_repository(URL, guild_id="1", force_refresh=True)
+        assert calls == ["reused", "clone failed"]
+        assert (clone / "old.txt").read_text(encoding="utf-8") == "earlier repository\n"
+        assert not any((knowledge.clone_dir / rk.RECLONE_STAGING_DIR).iterdir())
+
+    async def test_failed_swap_puts_the_old_checkout_back(
+            self, auth_db, knowledge, server_token, monkeypatch):
+        """PR 99 review: when the new clone cannot be moved into place, the
+        old checkout (already moved into staging) is restored, not deleted."""
+        await _insert_repo(auth_db, URL, OWNER, NAME, metadata_json=json.dumps({"id": 5}))
+        calls = []
+        clone = TestAutofixRound19()._checkout(knowledge, calls)  # no recorded id
+
+        async def good_clone(owner, repo, path, token):
+            calls.append("cloned")
+            (path / ".git").mkdir(parents=True)
+
+        knowledge._clone_into = good_clone
+        fake, _ = _scripted([({"private": True, "id": 5}, 200)])
+        knowledge._get_repo_json = fake
+        real_replace = os.replace
+
+        def replace(src, dst):
+            if Path(src).name == "new":
+                raise OSError("swap failed")
+            return real_replace(src, dst)
+
+        monkeypatch.setattr(rk.os, "replace", replace)
+        with pytest.raises(OSError, match="swap failed"):
+            await knowledge.index_repository(URL, guild_id="1", force_refresh=True)
+        assert (clone / "old.txt").read_text(encoding="utf-8") == "earlier repository\n"
+        assert not any((knowledge.clone_dir / rk.RECLONE_STAGING_DIR).iterdir())
+
+    async def test_keeping_a_checkout_clears_its_queued_deletion(self, auth_db, knowledge):
+        repo_id = await _insert_repo(auth_db, URL, OWNER, NAME)
+        clone = knowledge._safe_clone_path(OWNER, NAME)
+        clone.mkdir(parents=True)
+        assert await knowledge._add_pending_clone_deletion(OWNER, NAME)
+        # The retry at the start of the removal must not delete it either:
+        # the row still uses it.
+        assert await knowledge.remove_repository(repo_id, delete_clone=False) == rk.CLONE_PRESERVED
+        assert clone.exists()
+        assert knowledge._read_pending_clone_deletions() == []
+        summary = await knowledge.retry_pending_clone_deletions()
+        assert summary["deleted"] == 0 and clone.exists()
+
+    async def test_keeping_fails_and_keeps_the_row_when_the_queue_cannot_be_cleared(
+            self, auth_db, knowledge, monkeypatch):
+        repo_id = await _insert_repo(auth_db, URL, OWNER, NAME)
+        clone = knowledge._safe_clone_path(OWNER, NAME)
+        clone.mkdir(parents=True)
+        assert await knowledge._add_pending_clone_deletion(OWNER, NAME)
+
+        def broken_write(entries):
+            raise OSError("read-only volume")
+
+        monkeypatch.setattr(knowledge, "_write_pending_clone_deletions", broken_write)
+        with pytest.raises(rk.RepoRemovalBlocked, match="was not removed"):
+            await knowledge.remove_repository(repo_id, delete_clone=False)
+        assert await knowledge.get_repository_by_id(repo_id) is not None
+        assert clone.exists()

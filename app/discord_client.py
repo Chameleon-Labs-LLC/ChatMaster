@@ -136,7 +136,12 @@ from app.prompt_tools import (
     report_context as build_report_context,
     repo_priority_context,
 )
-from app.tools import get_pipeline_registry, redact_marked_rows, track_restricted_reads
+from app.tools import (
+    get_pipeline_registry,
+    redact_marked_rows,
+    restricted_marks_named_in,
+    track_restricted_reads,
+)
 from app.repo_access import decode_restricted_marks, encode_restricted_marks, viewer_requester
 from app.intent_classifier import IntentClassifier, IntentResult
 from app.auto_thread_manager import AutoThreadManager
@@ -564,6 +569,15 @@ class InterviewSubmitResult(NamedTuple):
 ALLOWED_BOT_IDS: set[int] = {
     1492196268208816378,  # Hermes
 }
+
+def _repo_extra_aliases(bot) -> dict:
+    """Config ``repo_aliases`` (ops #64); the defaults when the bot has no
+    config (tests)."""
+    from app.repo_aliases import DEFAULT_EXTRA_ALIASES
+
+    aliases = getattr(getattr(bot, "cfg", None), "repo_aliases", None)
+    return aliases if isinstance(aliases, dict) else dict(DEFAULT_EXTRA_ALIASES)
+
 
 def _sanitize(s: str) -> str:
     """Remove any surrogate code points that make JSON invalid.
@@ -1457,6 +1471,8 @@ class BBSBot(commands.Bot):
         # Per draft, set when its Submit press ends (#35); per (guild, user),
         # a suggestion whose text is still being read (#34).
         self._interview_submit_done: dict[int, asyncio.Event] = {}
+        # Drafts found held in submitting with no Submit running (#82).
+        self._orphan_submitting_warned: set[int] = set()
         self._pending_suggestion_seeds: dict[tuple[int, int], object] = {}
         # LLM client (optional; chatbot disabled if missing or failing to import)
         self.llm_client: LLMClient | None = None
@@ -2049,6 +2065,7 @@ class BBSBot(commands.Bot):
                 # (guild, user) -> asyncio.Lock; a lock nobody holds or awaits is dropped
                 "locks": weakref.WeakValueDictionary(),
                 "tasks": set(),
+                "warned": {},       # (kind, guild_id) -> monotonic time of the last warning
                 "last_prune": 0.0,
                 "last_db_prune": time.monotonic(),  # startup prunes; then daily
             }
@@ -2110,6 +2127,18 @@ class BBSBot(commands.Bot):
         except Exception:
             log.exception("suspicious: check failed for message %s", getattr(message, "id", "?"))
 
+    def _suspicious_warn(self, kind: str, guild_id: int, msg: str, *args) -> None:
+        """Log a per-server warning at most once an hour: in a busy server the
+        call cap and a missing alert channel would otherwise log on every
+        message (#83)."""
+        warned = self._suspicious_state().setdefault("warned", {})
+        now_m = time.monotonic()
+        last = warned.get((kind, guild_id))
+        if last is not None and now_m - last < 3600:
+            return
+        warned[(kind, guild_id)] = now_m
+        log.warning(msg + " (logged once an hour)", *args)
+
     def _suspicious_call_allowed(self, guild_id: int, user_id: int, now_m: float) -> bool:
         """The cap on paid decision-model calls: per member and per server."""
         st = self._suspicious_state()
@@ -2120,8 +2149,10 @@ class BBSBot(commands.Bot):
         while calls and now_m - calls[0] > 3600:
             calls.popleft()
         if len(calls) >= self._SUSPICIOUS_GUILD_CALLS_PER_HOUR:
-            log.warning("suspicious: guild %s reached %d decision-model calls this hour; skipping",
-                        guild_id, self._SUSPICIOUS_GUILD_CALLS_PER_HOUR)
+            self._suspicious_warn(
+                "call_cap", guild_id,
+                "suspicious: guild %s reached %d decision-model calls this hour; skipping",
+                guild_id, self._SUSPICIOUS_GUILD_CALLS_PER_HOUR)
             return False
         calls.append(now_m)
         st["member_calls"][(guild_id, user_id)] = now_m
@@ -2182,8 +2213,10 @@ class BBSBot(commands.Bot):
             return
         if await self._suspicious_alert_channel(guild) is None:
             # A flag nobody can see does nothing, so do not pay for a score.
-            log.warning("suspicious: no usable alert channel for guild %s; message %s not checked "
-                        "(set one with /antispam channel)", guild.id, message.id)
+            self._suspicious_warn(
+                "no_channel", guild.id,
+                "suspicious: no usable alert channel for guild %s; message %s not checked "
+                "(set one with /antispam channel)", guild.id, message.id)
             return
         # Checked again after the awaits above; nothing awaits between here and
         # setting the guard, so a second copy of the post cannot slip through.
@@ -2205,8 +2238,17 @@ class BBSBot(commands.Bot):
             answers, engagement_known=observed >= suspicious_mod.ENGAGEMENT_MIN_OBSERVED)
         if not flagged:
             return
-        async with self._suspicious_lock(guild.id, author.id):
-            await self._record_suspicious_offense(guild, author, rec, posts, text, answers, reasons)
+        posted = False
+        try:
+            async with self._suspicious_lock(guild.id, author.id):
+                posted = await self._record_suspicious_offense(
+                    guild, author, rec, posts, text, answers, reasons)
+        finally:
+            # Moderators never saw it (also when recording raised): a later
+            # copy of the post may be checked again (#83, PR 99 council item
+            # 12). The call caps still bound the cost.
+            if not posted:
+                st["guard"].pop(key, None)
 
     async def _prune_suspicious_offenses(self) -> None:
         try:
@@ -2311,7 +2353,9 @@ class BBSBot(commands.Bot):
         embed.set_footer(text="Dismiss if this is wrong; dismissed flags do not count.")
         return embed
 
-    async def _record_suspicious_offense(self, guild, author, rec, posts, text, answers, reasons) -> None:
+    async def _record_suspicious_offense(self, guild, author, rec, posts, text, answers, reasons) -> bool:
+        """Store the offense and post its alert. True once the alert is posted
+        and recorded; False when moderators were not shown it (#83)."""
         links = [p.jump_url for p in posts if suspicious_mod.similar_post(p, rec)][-5:] or [rec.jump_url]
         offense_id = await self.storage.create_suspicious_offense(
             guild_id=guild.id, user_id=author.id,
@@ -2324,22 +2368,22 @@ class BBSBot(commands.Bot):
             # Moderators cannot see it, so it neither counts nor acts.
             log.warning("suspicious: no usable alert channel for guild %s; offense %s not posted, "
                         "not counted (set one with /antispam channel)", guild.id, offense_id)
-            return
+            return False
         count = await self.storage.count_suspicious_offenses(guild.id, author.id) + 1
         settings = await self._suspicious_settings(guild.id, fresh=True)
         if not settings.enabled:
             log.info("suspicious: alerts were turned off for guild %s while offense %s was scored; "
                      "not posted, not counted", guild.id, offense_id)
-            return
+            return False
         embed = self._suspicious_embed(author.id, count, settings, reasons, text, links)
         try:
             sent = await channel.send(embed=embed, view=SuspiciousPosterView(self, offense_id),
                                       allowed_mentions=discord.AllowedMentions.none())
         except Exception:
             log.exception("suspicious: could not post alert for offense %s; it does not count", offense_id)
-            return
+            return False
         if not await self._link_suspicious_alert(offense_id, channel.id, sent):
-            return
+            return False
 
         # The policy and the count as they are now: settings may have changed
         # while the model answered, and a moderator may have dismissed another
@@ -2348,11 +2392,11 @@ class BBSBot(commands.Bot):
         count = await self.storage.count_suspicious_offenses(guild.id, author.id)
         action = suspicious_mod.auto_action(count, settings.action, settings.offenses) if settings.enabled else None
         if not action:
-            return
+            return True
         bot_id = self.user.id if self.user else 0
         if not await self.storage.transition_suspicious_offense(
                 offense_id, guild.id, ("open",), "acting", bot_id):
-            return  # a moderator got to it first
+            return True  # a moderator got to it first
         outcome, detail = await self._act_on_claimed_offense(
             offense_id, guild, author.id, action, settings.duration_hours,
             reason=f"Suspicious poster: {count} offenses (automatic {action})", by_id=bot_id)
@@ -2368,6 +2412,7 @@ class BBSBot(commands.Bot):
                             view=SuspiciousPosterView(self, offense_id, status))
         except Exception:
             log.exception("suspicious: could not update alert for offense %s", offense_id)
+        return True
 
     async def _link_suspicious_alert(self, offense_id: int, channel_id: int, sent) -> bool:
         """Record the posted alert's message on its offense. If storage keeps
@@ -4126,15 +4171,15 @@ class BBSBot(commands.Bot):
             # Each repository's acronym (ops #138) is derived from the names
             # in this list only: this server's repositories that the
             # requester may use.
-            from app.repo_aliases import alias_for, build_alias_map
+            from app.repo_aliases import aliases_for, build_alias_map
 
-            alias_map = build_alias_map(repos)
+            alias_map = build_alias_map(repos, _repo_extra_aliases(self))
             repo_lines = []
             for repo in repos:
                 name = repo.get('repo_name', 'Unknown')
                 url = repo.get('repo_url', '')
-                alias = alias_for(repo, alias_map)
-                short = f" [short name: {alias}]" if alias else ""
+                aliases = aliases_for(repo, alias_map)
+                short = f" [short name: {', '.join(aliases)}]" if aliases else ""
                 repo_lines.append(f"• {name}{short} ({url})")
 
             return indexed_repos_context(
@@ -4257,7 +4302,7 @@ class BBSBot(commands.Bot):
 
         from app.repo_aliases import build_alias_map, find_alias
 
-        alias_map = build_alias_map(repos)
+        alias_map = build_alias_map(repos, _repo_extra_aliases(self))
         alias = find_alias(content, alias_map)
         if alias:
             repo = alias_map[alias]
@@ -4398,14 +4443,59 @@ class BBSBot(commands.Bot):
         self._leave_report_mode_after_llm_failure(s, message.author.id)
 
     async def _send_petscii_screens(self, message, screens, s=None) -> None:
-        """Post each PETSCII screen of a reply as a PNG image (ops issue 165).
+        """Post each PETSCII picture taken out of a reply.
 
-        Rendering is CPU work, so it runs off the event loop. A screen that
-        cannot be rendered or posted gets a short notice; once ChatMaster may
-        no longer post there, the rest is skipped quietly (#120).
+        A plain picture is posted as emoji tiles, a few rows to an embed and
+        as many embeds to a message as fit (ops #173); one that cannot be
+        (a tile not available) falls back to an image. A coloured picture is
+        a PNG image (ops issue 165). Rendering is CPU work, so it runs off
+        the event loop. A picture that cannot be rendered or posted gets a
+        short notice; once ChatMaster may no longer post there, the rest is
+        skipped quietly (#120).
         """
         for n, screen in enumerate(screens, start=1):
             notice = None
+            if getattr(screen, "emoji", False):
+                messages = petscii.emoji_picture_messages(
+                    screen,
+                    petscii.usable_tiles(getattr(message.guild, "emojis", None) or []),
+                    self._petscii_app_tiles,
+                )
+                if messages is None:
+                    log.info(
+                        "PETSCII picture %s posted as an image: not every tile can be sent",
+                        screen.size_text,
+                    )
+                else:
+                    try:
+                        for embeds in messages:
+                            await message.channel.send(embeds=[
+                                discord.Embed(
+                                    description=d,
+                                    colour=discord.Colour.from_rgb(*petscii.BG),
+                                )
+                                for d in embeds
+                            ])
+                        continue
+                    except discord.Forbidden as e:
+                        log.warning(
+                            "PETSCII tiles not sent: no permission in channel %s",
+                            message.channel.id,
+                        )
+                        if s is not None:
+                            self._note_lost_send_permission(message, s, e)
+                        return
+                    except Exception:
+                        log.warning(
+                            "PETSCII picture %s not posted as tiles", screen.size_text,
+                            exc_info=True,
+                        )
+                        notice = f"⚠️ The PETSCII picture ({screen.size_text}) could not be posted in full."
+                        try:
+                            await message.channel.send(notice)
+                        except Exception:
+                            log.warning("PETSCII notice not sent", exc_info=True)
+                        continue
             try:
                 data = await asyncio.to_thread(petscii.screen_file_bytes, screen)
                 await message.channel.send(
@@ -16552,15 +16642,17 @@ class BBSBot(commands.Bot):
         # /repo audit command - View audit logs for repository access
         @repo_group.command(name="audit", description="View repository access audit logs")
         @app_commands.describe(
-            repo_url="Optional: Filter by repository URL",
+            repo_url="Optional: Filter by repository (owner/repo or URL), also one whose index was removed",
             user="Optional: Filter by user",
-            limit="Number of entries to show (default: 20)"
+            page="Page of entries, newest first (default: 1)",
+            limit="Entries per page, 1-10 (default: 10)"
         )
         async def repo_audit_cmd(
             interaction: discord.Interaction,
             repo_url: str | None = None,
             user: discord.User | None = None,
-            limit: int = 20
+            page: int = 1,
+            limit: int = 10
         ):
             if not _is_admin_user(interaction.user):
                 await interaction.response.send_message("❌ Only administrators can view audit logs.", ephemeral=True)
@@ -16569,30 +16661,55 @@ class BBSBot(commands.Bot):
             await interaction.response.defer(ephemeral=True)
 
             guild_id = str(interaction.guild.id) if interaction.guild else None
-            repo_id = None
+            filter_url = None
+            filter_github_id = None
 
             if repo_url:
-                repo_info = await self.storage.get_repository_by_url(repo_url, guild_id)
-                if not repo_info and guild_id is not None:
-                    # A global repository read from this server: its rows
-                    # are still filtered to this server below.
-                    repo_info = await self.storage.get_repository_by_url(repo_url, None)
-                if not repo_info:
-                    await interaction.followup.send(f"❌ Repository `{repo_url}` is not indexed.", ephemeral=True)
+                from app.repo_metadata import metadata_dict
+                from app.tools import ToolExecutionError, validate_repo_url
+
+                try:
+                    owner, name = validate_repo_url(repo_url.strip().rstrip("/"))
+                except ToolExecutionError:
+                    await interaction.followup.send(
+                        f"❌ `{_sanitize(repo_url)[:100]}` is not a GitHub repository "
+                        "(use owner/repo or its URL).",
+                        ephemeral=True,
+                    )
                     return
-                repo_id = repo_info['id']
+                filter_url = f"https://github.com/{owner}/{name}"
+                # Rows record their repository, so one whose index was
+                # removed is still found by its URL (#72). An index that is
+                # here adds its GitHub id, which a renamed repository keeps.
+                repo_info = await self.storage.get_repository_by_url(filter_url, guild_id)
+                if not repo_info and guild_id is not None:
+                    repo_info = await self.storage.get_repository_by_url(filter_url, None)
+                if repo_info:
+                    filter_github_id = metadata_dict(repo_info.get("metadata")).get("id")
 
             user_id = str(user.id) if user else None
+            per_page = max(1, min(limit, 10))
+            page = max(1, page)
 
-            # Get audit log entries
             # In a direct message only global rows: no server's log leaks
             # into another place (ops #140 follow-up).
-            logs = await self.storage.get_repo_audit_log(
-                repo_id=repo_id,
+            filters = dict(
                 user_id=user_id,
                 guild_id=guild_id,
-                limit=max(1, min(limit, 100)),
                 global_only=guild_id is None,
+                repo_url=filter_url,
+                repo_github_id=filter_github_id,
+            )
+            total = await self.storage.count_repo_audit_log(**filters)
+            pages = max(1, -(-total // per_page))
+            if total and page > pages:
+                await interaction.followup.send(
+                    f"ℹ️ There are {total} entries on {pages} page(s); page {page} is empty.",
+                    ephemeral=True,
+                )
+                return
+            logs = await self.storage.get_repo_audit_log(
+                limit=per_page, offset=(page - 1) * per_page, **filters
             )
 
             if not logs:
@@ -16605,13 +16722,17 @@ class BBSBot(commands.Bot):
                 color=discord.Color.blue()
             )
 
-            if repo_url:
-                embed.add_field(name="Repository", value=f"`{repo_url}`", inline=False)
+            if filter_url:
+                embed.add_field(
+                    name="Repository",
+                    value=f"`{filter_url.removeprefix('https://github.com/')}`",
+                    inline=False,
+                )
             if user:
                 embed.add_field(name="User", value=user.mention, inline=False)
 
-            # Show first 10 entries in detail
-            for i, entry in enumerate(logs[:10]):
+            first = (page - 1) * per_page
+            for i, entry in enumerate(logs):
                 blocked_marker = "🚫" if entry['blocked'] else "✅"
                 user_mention = (
                     f"<@{entry['user_id']}>" if str(entry.get('user_id') or '').isdigit()
@@ -16619,12 +16740,24 @@ class BBSBot(commands.Bot):
                 )
                 timestamp = entry['timestamp'][:19]  # Trim to YYYY-MM-DD HH:MM:SS
 
-                query_text = (entry['query_text'] or '').replace('`', "'")
+                query_text = _sanitize(entry['query_text'] or '').replace('`', "'")
                 query_shown = (f"`{query_text[:50]}…`" if len(query_text) > 50
                                else f"`{query_text}`" if query_text else "—")
+                recorded = _sanitize(entry.get('repo_url') or 'not recorded').replace('`', "'")
+                # A filtered view also matches the repository's GitHub id, so
+                # a row recorded under another (older) name shows that name.
+                # A row recorded with another GitHub id is another repository
+                # that once had this name: say so.
+                same = filter_url and (entry.get('repo_url') or '').lower() == filter_url.lower()
+                other_id = (
+                    entry.get('repo_github_id') is not None and filter_github_id is not None
+                    and str(entry.get('repo_github_id')) != str(filter_github_id)
+                )
                 repo_line = (
-                    "" if repo_url else
-                    f"Repository: `{(entry.get('repo_url') or 'removed index').removeprefix('https://github.com/')}`\n"
+                    "" if same and not other_id else
+                    f"Repository: `{recorded.removeprefix('https://github.com/')}`"
+                    + (" (a different repository with this name)" if same and other_id else "")
+                    + "\n"
                 )
                 field_value = (
                     f"{blocked_marker} **{entry['query_type']}**\n"
@@ -16635,21 +16768,32 @@ class BBSBot(commands.Bot):
                 )
 
                 if entry['blocked']:
-                    field_value += f"\nReason: {(entry['block_reason'] or 'not recorded')[:300]}"
+                    reason = _sanitize(entry['block_reason'] or 'not recorded')
+                    field_value += f"\nReason: {reason[:300]}"
                 elif entry['results_count']:
                     field_value += f"\nResults: {entry['results_count']}"
 
                 embed.add_field(
-                    name=f"Entry #{i+1}",
+                    name=f"Entry #{first + i + 1}",
                     value=field_value,
                     inline=False
                 )
 
-            if len(logs) > 10:
-                embed.set_footer(
-                    text=f"Showing the newest 10 of {len(logs)} entries. "
-                    "Narrow with repo_url or user to see others."
-                )
+            footer = f"Page {page} of {pages} ({total} entries, newest first)."
+            if page < pages:
+                # The whole command, so the next page keeps this one's size
+                # and filters.
+                parts = [f"page:{page + 1}"]
+                if per_page != 10:
+                    parts.append(f"limit:{per_page}")
+                if filter_url:
+                    parts.append(f"repo_url:{filter_url.removeprefix('https://github.com/')}")
+                if user:
+                    # The id: usernames are not unique, and the user option
+                    # takes a pasted id.
+                    parts.append(f"user:{user.id}")
+                footer += f" For older entries: /repo audit {' '.join(parts)}"
+            embed.set_footer(text=footer)
 
             await interaction.followup.send(embed=embed, ephemeral=True)
 
@@ -16665,7 +16809,7 @@ class BBSBot(commands.Bot):
                 "• `/repo status <repo_url>` - Show detailed status for a repository\n"
                 "• `/repo remove <repo_url> [delete_clone]` - Remove a repository from index (admin)\n"
                 "• `/repo access <repo_url> <level> user|role|channel` - Grant/revoke access to a private repo for a member, a role or a channel (admin)\n"
-                "• `/repo audit [repo_url] [user] [limit]` - View repository access audit logs (admin)\n\n"
+                "• `/repo audit [repo_url] [user] [page] [limit]` - View repository access audit logs, 10 per page (admin)\n\n"
                 "**Indexing Modes:**\n"
                 "• `full` - Index all code, documentation, and symbols (default for a new repository; a re-index keeps the current mode unless you name another, which rebuilds the index in that mode)\n"
                 "• `docs_only` - Index only README and documentation files\n"
@@ -16685,7 +16829,7 @@ class BBSBot(commands.Bot):
                 "/repo access repo_url:owner/repo access_level:filtered user:@User",
                 "/repo access repo_url:owner/repo access_level:full role:@Developers",
                 "/repo audit",
-                "/repo audit repo_url:owner/repo user:@User limit:50"
+                "/repo audit repo_url:owner/repo user:@User page:2"
             ],
             category="Repository",
         )
@@ -16752,8 +16896,8 @@ class BBSBot(commands.Bot):
         _add_help(
             name="repo audit",
             description="[Admin] View repository access audit logs.",
-            long="Review the audit log for repository access.",
-            usages=["/repo audit repo:user/repo", "/repo audit repo:user/repo user:@someone"],
+            long="Review the audit log of access decisions on private repositories, newest first, 10 per page. Entries are kept when a repository's index is removed, and each records the repository it was written for, so `repo_url` also finds a removed repository's entries. `page` reaches older entries.",
+            usages=["/repo audit", "/repo audit repo_url:owner/repo user:@someone", "/repo audit repo_url:owner/repo page:2"],
             category="Repository",
             requires_administrator=True,
             ephemeral=True,
@@ -20472,8 +20616,17 @@ class BBSBot(commands.Bot):
                     await interaction.followup.send("Only the conversation starter or moderators can stop it", ephemeral=True)
                     return
 
-                # Stop the conversation
-                await self.conversation_orchestrator.stop_conversation(interaction.channel_id)
+                # Stop the conversation. A non-moderator's stop is checked
+                # again under the channel lock against the conversation
+                # registered then (PR 99 review).
+                stopped = await self.conversation_orchestrator.stop_conversation(
+                    interaction.channel_id,
+                    started_by=None if is_mod else interaction.user.id,
+                )
+                if stopped is False:
+                    await interaction.followup.send(
+                        "Only the conversation starter or moderators can stop it", ephemeral=True)
+                    return
                 await interaction.followup.send("⏹️ Conversation stopped")
 
                 log.info(f"Conversation in channel {interaction.channel_id} stopped by {interaction.user.id}")
@@ -22738,6 +22891,13 @@ class BBSBot(commands.Bot):
             alias = derive_acronym(str(row.get("repo_name") or ""))
             if alias and alias not in aliases:
                 aliases.append(alias)
+        # A configured alias (ops #64) of a restricted repository, named by
+        # its acronym or name, is screened too.
+        restricted_names = {str(r.get("repo_name") or "").lower() for r in restricted}
+        for alias, target in _repo_extra_aliases(self).items():
+            if (target.upper() in aliases or target.lower() in restricted_names) \
+                    and alias not in aliases:
+                aliases.append(alias)
         return restricted_repo_names(restricted, aliases)
 
     async def _decide_report(
@@ -23453,14 +23613,18 @@ class BBSBot(commands.Bot):
             format_draft_preview,
             get_missing_fields,
             has_control_word,
+            is_interview_command,
         )
 
         content = (message.content or "").strip()
         content_lower = content.lower()
         guild_id = message.guild.id if message.guild else 0
 
-        # Handle control keywords
-        if has_control_word(content_lower, "cancel", "abandon"):
+        # Handle control keywords. Only a short message is a command (#82):
+        # "I tried to cancel the order and it hung" is a detail, not an
+        # order to throw the draft away.
+        # Throwing a draft away gets a tighter limit than the others.
+        if is_interview_command(content_lower, "cancel", "abandon", max_len=25):
             if await self.storage.transition_draft_status(draft["id"], "active", "abandoned"):
                 text = "🗑️ Draft abandoned."
             else:
@@ -23472,8 +23636,8 @@ class BBSBot(commands.Bot):
         # describe it as open while it may be filed in a moment.
         if draft.get("status") == "submitting" and (
             (has_control_word(content_lower, "preview") and len(content_lower) < 20)
-            or has_control_word(content_lower, "pause", "save for later")
-            or has_control_word(content_lower, "done", "submit", "file it", "that's all", "thats all")
+            or is_interview_command(content_lower, "pause", "save for later")
+            or is_interview_command(content_lower, "done", "submit", "file it", "that's all", "thats all")
         ):
             await message.reply(INTERVIEW_SUBMIT_PENDING_NOTE, mention_author=False)
             return
@@ -23483,7 +23647,7 @@ class BBSBot(commands.Bot):
             await message.reply(preview, mention_author=False)
             return
 
-        if has_control_word(content_lower, "pause", "save for later"):
+        if is_interview_command(content_lower, "pause", "save for later"):
             preview = format_draft_preview(draft)
             msg = (
                 "💾 **Draft Saved!**\n\n"
@@ -23501,7 +23665,7 @@ class BBSBot(commands.Bot):
         if draft.get("status") != "submitting":
             await self._maybe_log_and_notify_report_start(message, draft)
 
-        if has_control_word(content_lower, "done", "submit", "file it", "that's all", "thats all"):
+        if is_interview_command(content_lower, "done", "submit", "file it", "that's all", "thats all"):
             # Show submission preview with buttons
             await self._show_interview_submit_preview(message, draft)
             return
@@ -23597,9 +23761,30 @@ class BBSBot(commands.Bot):
                 return ((await self.storage.get_report_draft(draft["id"])) or {}).get("status") == "active"
 
             if not await self._draft_write_after_submit(draft["id"], is_open):
-                await self._reply_draft_edit_not_saved(
-                    message, draft, attachments_saved=attachments_saved,
-                )
+                if attachments_saved:
+                    await self._reply_draft_edit_not_saved(
+                        message, draft, attachments_saved=attachments_saved,
+                    )
+                    return
+                # Nothing was lost ("thanks!" while it was filed): a plain
+                # note, not a warning (#82). Unknown outcomes keep the
+                # warning, which says only what is known.
+                status = None
+                try:
+                    status = ((await self.storage.get_report_draft(draft["id"])) or {}).get("status")
+                except Exception:
+                    log.exception("Could not read the status of draft %s", draft.get("id"))
+                if status == "submitted":
+                    note = f"✅ Draft #{draft['id']} has been filed."
+                elif status == "abandoned":
+                    note = f"ℹ️ Draft #{draft['id']} was closed."
+                else:
+                    await self._reply_draft_edit_not_saved(message, draft)
+                    return
+                try:
+                    await message.reply(note, mention_author=False)
+                except Exception:
+                    log.exception("Could not reply about draft %s", draft.get("id"))
                 return
             draft = await self.storage.get_report_draft(draft["id"])
 
@@ -23865,21 +24050,35 @@ class BBSBot(commands.Bot):
         takes its owner's messages only while this process has a Submit in
         flight for it; one left in submitting by a restart is no one's, and
         its owner's messages go to ordinary chat."""
+        warned = self._orphan_drafts_warned()
         draft = None
-        for _ in range(3):
+        for attempt in range(3):
             draft = await self.storage.get_active_draft_for_user(
                 guild_id, user_id, include_submitting=True)
             if (not draft or draft.get("status") != "submitting"
                     or draft["id"] in self._interview_submit_events()):
+                if draft:
+                    warned.discard(draft["id"])  # handed back or claimed again
                 return draft
+            if attempt == 0 and draft["id"] in warned:
+                # Already known to be orphaned: one read per message, not
+                # three (#82). The checks above still route it once a
+                # Submit claims it or it is handed back.
+                return None
             # No Submit holds it now, but one may have ended during the read
             # and handed the draft back: read again before calling it orphaned.
-        warned = self.__dict__.setdefault("_orphan_submitting_warned", set())
         if draft["id"] not in warned:
             warned.add(draft["id"])
             log.warning("Report draft %s is held in submitting with no Submit running "
-                        "(left over from a restart?); not routing messages to it", draft["id"])
+                        "(after a restart, or a release that failed after a failed "
+                        "filing); not routing messages to it", draft["id"])
         return None
+
+    def _orphan_drafts_warned(self) -> set:
+        warned = getattr(self, "_orphan_submitting_warned", None)
+        if warned is None:
+            warned = self._orphan_submitting_warned = set()
+        return warned
 
     def _interview_submit_events(self) -> dict:
         events = getattr(self, "_interview_submit_done", None)
@@ -26095,6 +26294,9 @@ class BBSBot(commands.Bot):
                 mark_in_lane(group_ctx_entry)
             if len(s.history) > SESSION_HISTORY_MAX:
                 s.history = s.history[-SESSION_HISTORY_MAX:]
+            # Rows usable_indexed_repos gave this turn, read when the reply is
+            # stored (ops #167); filled in below when the prompt lists them.
+            indexed_repos: list = []
             try:
                 # Increment user chat count for this session
                 if s.session_id is None:
@@ -27677,7 +27879,13 @@ class BBSBot(commands.Bot):
             # Ops issue 165: a picture larger than a small inline one, or in
             # colour, leaves the text here and is posted as an image below.
             petscii_screens: list = []
+            # The history keeps a tile picture's placeholders, so a later
+            # "make it colour" can recolour it rather than redraw (ops #173).
+            history_pictures = None
+            keeps_picture = False
             if reply:
+                if "{p:" in reply.lower():
+                    history_pictures = petscii.extract_screens(reply, keep_emoji=True)[0]
                 reply, petscii_screens = petscii.extract_screens(reply)
                 reply = petscii.expand_placeholders(
                     reply,
@@ -27691,16 +27899,41 @@ class BBSBot(commands.Bot):
             # no text to caveat, so it gets no notice.
             if reply and repo_read_notice:
                 reply = f"{reply}\n\n{REPO_READ_FAILED_FOOTER}"
+                if history_pictures is not None:
+                    history_pictures = f"{history_pictures}\n\n{REPO_READ_FAILED_FOOTER}"
 
             # History and stored messages keep tiles as {p:xx}: shorter, and
             # the model keeps writing placeholders (issue 163).
             stored_reply = petscii.compact_tiles(reply) if reply else reply
+            if reply and history_pictures is not None and any(
+                getattr(sc, "emoji", False) for sc in petscii_screens
+            ):
+                stored_reply = petscii.compact_tiles(history_pictures)
+                keeps_picture = True
+
+            # The prompt lists the requester's restricted repositories by
+            # name, so a reply can repeat one with no tool read: a reply
+            # that names one takes its mark (ops #167). Into the session's
+            # set, like a tool read, so later replies carry it too.
+            if reply and indexed_repos:
+                named = restricted_marks_named_in(reply, indexed_repos)
+                if named:
+                    s.restricted_repos.update(named)
 
             # Send response and append to history
             if reply or file_requests:
                 # Truncate reply for history to prevent memory bloat
                 if reply:
                     max_history_len = max(100, int(getattr(self.cfg.llm, 'max_history_chars', 4000)))
+                    if keeps_picture:
+                        # Room for every tile picture in the reply, whole,
+                        # so any can be recoloured later (ops #173, PR 99
+                        # review). Each is bounded by PICTURE_HISTORY_CHARS
+                        # and a reply holds at most MAX_SCREENS_PER_REPLY.
+                        max_history_len = max(
+                            max_history_len,
+                            min(len(stored_reply) + 1, petscii.PICTURE_HISTORY_LIMIT),
+                        )
                     history_reply = (stored_reply[:max_history_len-1] + "…") if len(stored_reply) > max_history_len else stored_reply
                     s.history.append({"role": "assistant", "content": history_reply})
                     if len(s.history) > SESSION_HISTORY_MAX:

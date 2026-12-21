@@ -131,9 +131,10 @@
 - Level: user
 
 **PETSCII pictures:** ask the bot to draw something "in PETSCII" (or Commodore 64 style), e.g. `@ChatMaster draw me a house in PETSCII`
-- By default the bot draws a full Commodore 64 screen, 40 tiles wide and 25 rows, and posts it as an image
-- Name any size (`draw it 80x50`) and it uses that size; pictures can use all 16 Commodore 64 colours
-- Ask for a small or emoji picture and it draws one inline, up to 6 rows of 8 tiles, out of PETSCII tile emoji
+- By default the bot draws a full Commodore 64 screen, 40 tiles wide and 25 rows, out of PETSCII tile emoji, posted after its reply in a few messages
+- A small picture (up to 6 rows of 8 tiles) sits inline in the reply; any plain picture up to a full screen is posted as tiles
+- Ask for colour, or for an image, and the picture is rendered as one image in the 16 Commodore 64 colours; so is a plain picture too large for tiles (`draw it 80x50`)
+- Ask "make that picture colour" and it recolours the picture it just drew instead of drawing a new one
 - Works in every server; a server's own `petscii_xx` emoji are used when an admin has installed them
 - Level: user
 

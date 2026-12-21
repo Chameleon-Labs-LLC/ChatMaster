@@ -564,6 +564,15 @@ def track_restricted_reads(marks: Optional[set]) -> contextvars.Token:
 PUBLIC_REPO_READ = "public_repo_read"
 
 
+def _transient_failure(cause: Optional[BaseException]) -> bool:
+    """A timeout or lost connection, which the same turn may try again
+    (ops #157). aiohttp's connection errors are not ConnectionError
+    subclasses, so they are named here."""
+    import aiohttp
+
+    return isinstance(cause, (TimeoutError, ConnectionError, aiohttp.ClientConnectionError))
+
+
 async def _repo_tool_result(call) -> ToolResult:
     """Run one repository tool call and say whether it read only public
     repositories. A failed call, or one that reached a restricted row
@@ -573,7 +582,12 @@ async def _repo_tool_result(call) -> ToolResult:
     try:
         content = await call
     except ToolExecutionError as exc:
-        return ToolResult(content=str(exc), status="error")
+        # A timeout or lost connection underneath may be tried again in the
+        # same turn (ops #157).
+        return ToolResult(
+            content=str(exc), status="error",
+            retryable=_transient_failure(exc.__cause__),
+        )
     finally:
         _repo_reads.reset(token)
     return ToolResult(
@@ -861,6 +875,7 @@ async def _confirm_still_public(repo_info: Dict[str, Any], owner: str, repo: str
     headers = {"Accept": "application/vnd.github.v3+json"}
     status: Optional[int] = None
     data: Any = None
+    failure: Optional[BaseException] = None
     try:
         async with aiohttp.ClientSession(
             timeout=aiohttp.ClientTimeout(total=30),
@@ -871,7 +886,7 @@ async def _confirm_still_public(repo_info: Dict[str, Any], owner: str, repo: str
     except Exception as e:
         log.warning("Could not confirm that %s/%s (id %s) is still public: %s",
                     owner, repo, gh_id, e)
-        status, data = None, None
+        status, data, failure = None, None, e
     if status == 200 and isinstance(data, dict):
         found = data.get("id")
         private = data.get("private")
@@ -884,11 +899,13 @@ async def _confirm_still_public(repo_info: Dict[str, Any], owner: str, repo: str
             await _deny_stale_public(repo_info, owner, repo)
     elif status == 404:
         await _deny_stale_public(repo_info, owner, repo)
+    # Chained only for a timeout or lost connection, so that stays
+    # retryable in the same turn (ops #157); an HTTP answer does not.
     raise ToolExecutionError(
         f"Could not confirm with GitHub that '{owner}/{repo}' is still public "
         f"({'HTTP ' + str(status) if status is not None else 'no answer'}), so its "
         "stored content was not returned. Try again in a few minutes."
-    )
+    ) from (failure if _transient_failure(failure) else None)
 
 
 async def _publicly_visible(
@@ -1167,8 +1184,48 @@ async def usable_indexed_repos(
         # Only a grant issued while the row names this GitHub id (#132 review).
         level, _why = await _effective_grant(storage, repo, gh_id, user_id, requester)
         if level is not None:
-            usable.append(repo)
+            # The mark a reply naming this repository takes (ops #167).
+            # A copy, so the requester's mark never rides on a shared row.
+            usable.append({**repo, RESTRICTED_MARK_KEY: (int(repo["id"]), int(gh_id), level)})
     return usable
+
+
+# Key on a usable_indexed_repos row: the (repo_index id, GitHub id, level)
+# mark of a restricted repository the requester may use.
+RESTRICTED_MARK_KEY = "_restricted_mark"
+
+
+def restricted_marks_named_in(text: Optional[str], repos: List[Dict[str, Any]]) -> set:
+    """Marks of the restricted repositories in ``repos`` (rows from
+    usable_indexed_repos) that ``text`` names, by owner/name, URL or
+    repository name (ops #167).
+
+    The system prompt lists these repositories by name, so a reply can
+    repeat a private name without any tool read. A reply that names one is
+    stored with its mark, and /llm history shows it only to viewers who may
+    read that repository. Matching is case-insensitive on word boundaries;
+    a short or common repository name can over-mark, the safe direction.
+    Short names (acronyms and configured aliases) are not matched: they are
+    too short to tell apart from ordinary words, and on their own they do
+    not reveal the repository's name.
+    """
+    found: set = set()
+    if not text:
+        return found
+    low = text.lower()
+    for repo in repos or ():
+        mark = repo.get(RESTRICTED_MARK_KEY)
+        if not mark:
+            continue
+        owner = str(repo.get("repo_owner") or "").strip().lower()
+        name = str(repo.get("repo_name") or "").strip().lower()
+        url = str(repo.get("repo_url") or "").strip().lower().rstrip("/")
+        needles = [n for n in (url, f"{owner}/{name}" if owner and name else "", name) if n]
+        for needle in needles:
+            if re.search(r"(?<![\w.-])" + re.escape(needle) + r"(?![\w-])", low):
+                found.add(mark)
+                break
+    return found
 
 
 async def authorize_indexed_repo(
@@ -1270,12 +1327,16 @@ async def _audit_repo_access(
     query_type: str, query_text: str, *, blocked: bool = False, reason: Optional[str] = None,
 ) -> None:
     """Write one repo_audit_log row; a failed write is logged, never raised."""
+    from app.repo_metadata import metadata_dict
+
     try:
         await storage.log_repo_access(
             repo_info["id"], str(user_id) if user_id is not None else "unknown",
             str(guild_id) if guild_id is not None else None,
             (query_text or "")[:500], query_type, blocked,
             (reason or "")[:300] or None, 0,
+            repo_url=repo_info.get("repo_url") or None,
+            repo_github_id=metadata_dict(repo_info.get("metadata")).get("id"),
         )
     except Exception:
         log.warning("repo audit write failed for row %s", repo_info.get("id"), exc_info=True)
@@ -2078,7 +2139,8 @@ async def search_repository(
         )
     except Exception as e:
         log.error("Repository search failed: %s", e, exc_info=True)
-        raise ToolExecutionError(f"Failed to search repository: {e}")
+        # Chained, so a timeout or lost connection stays retryable (ops #157).
+        raise ToolExecutionError(f"Failed to search repository: {e}") from e
 
 
 # ============================================================================

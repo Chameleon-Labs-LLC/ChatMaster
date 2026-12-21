@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.34.0] - 2026-12-21
+
+- Plain PETSCII pictures up to a full C64 screen are posted as emoji tiles, and stay whole in the history so they can be recoloured.
+- "MA" and "Maestro" are names for the CL repository; servers can add their own short names with `repo_aliases`.
+- `/repo audit` keeps entries after a repository is removed, records which repository each entry was for, and pages through results (`page`).
+- Multi-personality conversations: a new conversation never inherits an interjection or a stop meant for the one it replaced.
+- A failed or cancelled re-clone of a repository no longer deletes the existing checkout, and keeping a checkout on `/repo remove` clears any queued deletion.
+- A tool call that failed is not run again in the same turn (a timeout gets one retry), and private repositories are never looked up on the web.
+- Report drafts: only a short message counts as cancel, done or pause (`@bot cancel` still works), so a sentence that mentions "cancel" is no longer mistaken for one.
+- Anti-spam: an alert that was not posted no longer hides the next copy of the post, and warnings are logged at most once an hour.
+- A reply that names a private repository is stored with that repository's access mark.
+
+https://claude.ai/code/session_01XJ1CDVRG9ZbQKWt5Ehj8Eo
+
 ## [0.33.10] - 2026-12-21
 
 - Security: the bot can no longer ping @everyone or @here; all outgoing messages are guarded.

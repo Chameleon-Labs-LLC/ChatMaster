@@ -22,6 +22,7 @@ import math
 import os
 import re
 import signal
+import uuid
 import tempfile
 from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass
@@ -82,6 +83,11 @@ def _flatten_symbols(symbols: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         flat.append({k: v for k, v in symbol.items() if k != "methods"})
         flat.extend(_flatten_symbols(nested))
     return flat
+
+
+# Inside the clone root, where _reclone_replacing makes a replacement clone
+# before it swaps it in. Starts with a dot, so no owner directory has it.
+RECLONE_STAGING_DIR = ".reclone-staging"
 
 
 def _same_checkout(a: Path, b: Path) -> bool:
@@ -487,6 +493,12 @@ def _row_identity(row: Any) -> Optional[Tuple[Any, ...]]:
         row.id, bool(row.is_private), row.access_level, row.commit_sha,
         json.dumps(row.metadata or {}, sort_keys=True, default=str),
     )
+
+
+class RepoRemovalBlocked(RuntimeError):
+    """A removal that keeps the checkout could not clear the checkout's
+    queued deletion, so the row was kept (ops #145). The message is fit to
+    show the user."""
 
 
 class PendingLedgerUnreadable(OSError):
@@ -1062,8 +1074,9 @@ class RepositoryKnowledge:
                             "GitHub repository id %s",
                             owner, repo, fresh_gh_id,
                         )
-                        await _rmtree_strict(self._safe_clone_path(owner, repo))
-                        clone_path = await self._clone_repository_unlocked(owner, repo, token)
+                        # Cloned before the old checkout is replaced, so a
+                        # failed clone leaves it in place (ops #145).
+                        clone_path = await self._reclone_replacing(owner, repo, token)
                         commit_sha = await checkout_commit(clone_path)
                 # Fail closed: only an explicit False is public
                 is_private = metadata.get("private") is not False
@@ -2402,6 +2415,14 @@ class RepositoryKnowledge:
         # and a clone is never deleted while it is in use.
         lock = _CLONE_LOCKS.setdefault(f"{owner}/{name}".lower(), asyncio.Lock())
         async with lock:
+            if not delete_clone:
+                # Asked to keep the checkout: a deletion queued for it by an
+                # earlier removal must not delete it later. Cleared before the
+                # row goes, under this clone lock (the retry takes it too); if
+                # the ledger cannot be cleared, the row stays and the removal
+                # fails, rather than report "preserved" for a checkout a later
+                # retry would delete (ops #145).
+                await self._unqueue_checkout_deletion(owner, name)
             # Delete from database (CASCADE will handle related tables)
             async with self._write_tx():
                 await self.db.execute("DELETE FROM repo_index WHERE id = ?", (repo_id,))
@@ -2467,6 +2488,46 @@ class RepositoryKnowledge:
                     "it is retried on the next removal or restart"
                 )
                 return CLONE_FAILED
+
+    async def _unqueue_checkout_deletion(self, owner: str, name: str) -> None:
+        """Drop every pending-deletion entry naming owner/name's checkout
+        (any spelling that resolves to the same directory). Raises
+        RepoRemovalBlocked when the ledger cannot be read or written.
+        Caller holds the owner/name clone lock (ops #145)."""
+        try:
+            clone_path = self._safe_clone_path(owner, name)
+        except ValueError:
+            return
+
+        def drop() -> None:
+            entries = self._read_pending_clone_deletions()
+            keep = []
+            for e_owner, e_name in entries:
+                try:
+                    same = (e_owner, e_name) == (owner, name) or _same_checkout(
+                        clone_path, self._safe_clone_path(e_owner, e_name)
+                    )
+                except ValueError:
+                    same = False
+                if not same:
+                    keep.append((e_owner, e_name))
+            if len(keep) != len(entries):
+                self._write_pending_clone_deletions(keep)
+
+        try:
+            async with _PENDING_DELETIONS_LOCK:
+                await _to_thread_drained(drop)
+        except Exception as e:
+            log.error(
+                "Could not clear the queued deletion of %s/%s's checkout: %s",
+                owner, name, e,
+            )
+            raise RepoRemovalBlocked(
+                f"{owner}/{name} was not removed: its checkout is queued for "
+                "deletion and the queue could not be updated, so keeping it "
+                "could not be guaranteed. Try again, or remove it with "
+                "delete_clone:True."
+            ) from e
 
     async def _checkout_in_use(self, owner: str, name: str, clone_path: Path) -> bool:
         """Whether a repo_index row still uses the checkout at clone_path.
@@ -3038,6 +3099,16 @@ class RepositoryKnowledge:
             # and the loop serves every guild (ChatMaster-ops issue 139).
             await _rmtree_strict(clone_path)
 
+        await self._clone_into(owner, repo, clone_path, token)
+        log.info(f"Clone successful: {clone_path}")
+        return clone_path
+
+    async def _clone_into(
+        self, owner: str, repo: str, clone_path: Path, token: Optional[str]
+    ) -> None:
+        """git clone owner/repo into clone_path (which must not exist), with
+        the anonymous retry for a refused token. Raises RuntimeError with a
+        message fit to show the user; a failed attempt leaves no directory."""
         repo_url = f"https://github.com/{owner}/{repo}.git"
         log.info(f"Cloning repository: {repo_url} (token: {'yes' if token else 'no'})")
         # No token: run anonymously, so git cannot fall back to the host's
@@ -3068,7 +3139,55 @@ class RepositoryKnowledge:
             log.error(f"Git clone of {owner}/{repo} failed: {err.strip()[:500]}")
             raise RuntimeError(_clone_failure_message(owner, repo, err, bool(token)))
 
-        log.info(f"Clone successful: {clone_path}")
+    async def _reclone_replacing(
+        self, owner: str, repo: str, token: Optional[str] = None
+    ) -> Path:
+        """Clone owner/repo afresh and only then replace the checkout on disk
+        (ops #145): when the clone fails, the existing checkout, which another
+        row may use, stays as it was. Caller holds the owner/repo clone lock.
+
+        The new clone is made in a staging directory inside the clone root
+        (same filesystem, so the swap is two renames) under a name no owner
+        can have (owners never start with a dot)."""
+        if not token:
+            from app.github_issues import resolve_github_token
+            token = resolve_github_token(f"{owner}/{repo}")
+        clone_path = self._safe_clone_path(owner, repo)
+        staging = self.clone_dir / RECLONE_STAGING_DIR / uuid.uuid4().hex
+        staging.mkdir(parents=True, exist_ok=False)
+        fresh, old = staging / "new", staging / "old"
+        keep_staging = False
+        try:
+            await self._clone_into(owner, repo, fresh, token)
+            clone_path.parent.mkdir(parents=True, exist_ok=True)
+            if clone_path.exists():
+                await _to_thread_drained(os.replace, clone_path, old)
+            await _to_thread_drained(os.replace, fresh, clone_path)
+        finally:
+            # Decided from what is on disk, not from how far the code got: a
+            # cancellation can land after a rename finished but before the
+            # next line runs (PR 99 review). If the old checkout was moved
+            # aside and nothing replaced it, put it back (a plain rename,
+            # done here so no cancellation can interrupt it); if even that
+            # fails, keep the staging directory rather than delete the only
+            # copy.
+            if old.exists() and not clone_path.exists():
+                try:
+                    os.replace(old, clone_path)
+                except OSError as e:
+                    keep_staging = True
+                    log.error(
+                        "Could not restore the checkout %s after a failed swap: %s",
+                        clone_path, e,
+                    )
+            if keep_staging:
+                log.error("Left the reclone staging directory %s in place: it holds the old checkout", staging)
+            else:
+                try:
+                    await _rmtree_strict(staging)
+                except Exception as e:
+                    log.warning("Could not remove the reclone staging directory %s: %s", staging, e)
+        log.info(f"Clone replaced: {clone_path}")
         return clone_path
 
     async def _reset_worktree(self, clone_path: Path, owner: str, repo: str) -> None:
@@ -4140,17 +4259,19 @@ class RepositoryKnowledge:
         """
         # Written on this instance's connection (see _user_github_token),
         # under the write lock; same row as Storage.log_repo_access writes.
+        from app.storage import REPO_AUDIT_INSERT_SQL
+
+        # The repository this row is for, not only the index id (#72).
+        gh_id = (repo_info.metadata or {}).get("id")
+        if not (isinstance(gh_id, int) and not isinstance(gh_id, bool) and gh_id > 0):
+            gh_id = None
         async with self._write_tx():
             await self.db.execute(
-                """
-                INSERT INTO repo_audit_log
-                (repo_id, user_id, guild_id, query_text, query_type, blocked,
-                 block_reason, results_count, timestamp)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
+                REPO_AUDIT_INSERT_SQL,
                 (
                     repo_info.id, user_id, guild_id, query_text, query_type,
                     int(blocked), block_reason, results_count, now_iso(),
+                    repo_info.repo_url or None, repo_info.id, gh_id, repo_info.id,
                 ),
             )
             await self.db.commit()
