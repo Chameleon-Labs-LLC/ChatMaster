@@ -365,6 +365,7 @@ async def find_attachments_cross_channel(
     max_channels: int = 10,
     max_attachments: int = 10,
     since: Optional[datetime] = None,
+    requester: Any = None,
 ) -> List[AttachmentRef]:
     """
     Search across multiple channels in a guild for user's attachments.
@@ -382,6 +383,8 @@ async def find_attachments_cross_channel(
         max_channels: Maximum channels to search
         max_attachments: Maximum total attachments to return
         since: If set, only consider messages created at/after this cutoff
+        requester: The member asking. Only channels they can read now are
+            searched, not every channel the bot can read (#100).
 
     Returns:
         List of AttachmentRef, most recent first, deduplicated
@@ -390,9 +393,14 @@ async def find_attachments_cross_channel(
     searched_channels = set()
 
     # Get text channels accessible to the user
+    def _readable(ch, who) -> bool:
+        perms = ch.permissions_for(who)
+        return bool(perms.view_channel and perms.read_message_history)
+
     text_channels = [
         ch for ch in guild.text_channels
-        if ch.permissions_for(guild.me).read_message_history
+        if _readable(ch, guild.me)
+        and (requester is None or _readable(ch, requester))
     ]
 
     # Prioritize current channel
@@ -695,7 +703,8 @@ async def get_referenced_attachments(
             message.author.id,
             message.channel.id,
             limit_per_channel=search_limit // 3,
-            max_attachments=max_attachments
+            max_attachments=max_attachments,
+            requester=message.author,
         )
     else:
         # Continuation or explicit reference: only the requester's own

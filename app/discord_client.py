@@ -29160,7 +29160,9 @@ class BBSBot(commands.Bot):
             # Errors are logged where the insert ran. A session can start
             # during the wait, so settle until none has an insert in flight,
             # then serialize with no await in between (PR 102 review).
-            while True:
+            # A few passes at most: new turns can keep starting inserts, and
+            # a restart must not wait on them forever (#100).
+            for _ in range(5):
                 waiting = [
                     sess for sess in self._sessions.values()
                     if sess.session_id is None and sess.row_pending is not None
