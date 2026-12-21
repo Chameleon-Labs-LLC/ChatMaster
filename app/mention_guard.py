@@ -56,7 +56,7 @@ SAFE_ALLOWED_MENTIONS = discord.AllowedMentions(
 # Keys whose string values are identifiers or links, not text a reader sees.
 _SKIP_KEYS = frozenset({
     "allowed_mentions", "attachments", "custom_id", "url", "proxy_url",
-    "icon_url", "sticker_ids", "message_reference", "nonce", "id", "type",
+    "icon_url", "avatar_url", "sticker_ids", "message_reference", "nonce", "id", "type",
     "applied_tags", "emoji", "media", "flags",
 })
 

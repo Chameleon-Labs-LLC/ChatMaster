@@ -187,6 +187,14 @@ def test_urls_and_ids_not_rewritten():
     assert payload["embeds"][0]["url"] == "https://example.com/@everyone"
 
 
+def test_webhook_avatar_url_not_rewritten():
+    with discord.webhook.async_.handle_message_parameters(
+        content="ok", avatar_url="https://cdn.example.com/@everyone/avatar.png",
+    ) as params:
+        payload = _parse(params)
+    assert payload["avatar_url"] == "https://cdn.example.com/@everyone/avatar.png"
+
+
 def test_neutralizing_logs_a_warning(caplog):
     with caplog.at_level("WARNING", logger="app.mention_guard"):
         with discord.http.handle_message_parameters(content="@everyone"):
