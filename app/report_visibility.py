@@ -248,7 +248,15 @@ class RestrictedNames:
                 return True
         for alias in self.aliases:
             alias = str(alias or "").strip()
-            if alias and re.search(rf"(?<!\w){re.escape(alias.upper())}(?!\w)", text):
+            if not alias:
+                continue
+            # An acronym counts in capitals only; a word alias ("Maestro",
+            # ops #64) in any case.
+            if alias == alias.upper():
+                hit = re.search(rf"(?<!\w){re.escape(alias)}(?!\w)", text)
+            else:
+                hit = re.search(rf"(?<!\w){re.escape(alias)}(?!\w)", text, re.IGNORECASE)
+            if hit:
                 return True
         return False
 

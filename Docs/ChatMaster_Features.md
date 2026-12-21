@@ -200,7 +200,7 @@ Then ask the AI about the code:
 @ChatMaster How does authentication work in owner/repo?
 ```
 
-You can also use a repository's initials in capitals: with `ImageAI` indexed, "How does IAI resize images?" is understood as a question about ImageAI. Initials shared by two indexed repositories in the server are not used.
+You can also use a repository's initials in capitals: with `ImageAI` indexed, "How does IAI resize images?" is understood as a question about ImageAI. Initials shared by two indexed repositories in the server are not used. A deployment can add other names for a repository in `config.yaml` (`repo_aliases`); by default "MA" and "Maestro" mean the Chameleon Labs website repository (CL), where Maestro lives. A word alias such as Maestro counts in any case.
 
 **Security Features:**
 - Trade secret filtering (redacts API keys, passwords)

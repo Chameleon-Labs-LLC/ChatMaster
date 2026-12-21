@@ -570,6 +570,15 @@ ALLOWED_BOT_IDS: set[int] = {
     1492196268208816378,  # Hermes
 }
 
+def _repo_extra_aliases(bot) -> dict:
+    """Config ``repo_aliases`` (ops #64); the defaults when the bot has no
+    config (tests)."""
+    from app.repo_aliases import DEFAULT_EXTRA_ALIASES
+
+    aliases = getattr(getattr(bot, "cfg", None), "repo_aliases", None)
+    return aliases if isinstance(aliases, dict) else dict(DEFAULT_EXTRA_ALIASES)
+
+
 def _sanitize(s: str) -> str:
     """Remove any surrogate code points that make JSON invalid.
     Discord API rejects JSON with unpaired surrogates. This strips all surrogates
@@ -4158,15 +4167,15 @@ class BBSBot(commands.Bot):
             # Each repository's acronym (ops #138) is derived from the names
             # in this list only: this server's repositories that the
             # requester may use.
-            from app.repo_aliases import alias_for, build_alias_map
+            from app.repo_aliases import aliases_for, build_alias_map
 
-            alias_map = build_alias_map(repos)
+            alias_map = build_alias_map(repos, _repo_extra_aliases(self))
             repo_lines = []
             for repo in repos:
                 name = repo.get('repo_name', 'Unknown')
                 url = repo.get('repo_url', '')
-                alias = alias_for(repo, alias_map)
-                short = f" [short name: {alias}]" if alias else ""
+                aliases = aliases_for(repo, alias_map)
+                short = f" [short name: {', '.join(aliases)}]" if aliases else ""
                 repo_lines.append(f"• {name}{short} ({url})")
 
             return indexed_repos_context(
@@ -4289,7 +4298,7 @@ class BBSBot(commands.Bot):
 
         from app.repo_aliases import build_alias_map, find_alias
 
-        alias_map = build_alias_map(repos)
+        alias_map = build_alias_map(repos, _repo_extra_aliases(self))
         alias = find_alias(content, alias_map)
         if alias:
             repo = alias_map[alias]
@@ -22846,6 +22855,13 @@ class BBSBot(commands.Bot):
         for row in restricted:
             alias = derive_acronym(str(row.get("repo_name") or ""))
             if alias and alias not in aliases:
+                aliases.append(alias)
+        # A configured alias (ops #64) of a restricted repository, named by
+        # its acronym or name, is screened too.
+        restricted_names = {str(r.get("repo_name") or "").lower() for r in restricted}
+        for alias, target in _repo_extra_aliases(self).items():
+            if (target.upper() in aliases or target.lower() in restricted_names) \
+                    and alias not in aliases:
                 aliases.append(alias)
         return restricted_repo_names(restricted, aliases)
 
