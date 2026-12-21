@@ -2425,7 +2425,10 @@ async def test_use_my_wording_updates_the_preview_a_reask_shows(env):
     await add_target(env.store, public=False)
     message, embed, view = await _proofread_preview(env)
     notice = SimpleNamespace(title="Report destination changed")
-    view.message = SimpleNamespace(embeds=[embed, notice], edit=AsyncMock())
+    # The re-ask edits through the interaction, so view.message still holds
+    # the first preview only; the view keeps the notice itself.
+    view.message = SimpleNamespace(embeds=[embed], edit=AsyncMock())
+    view.notice = notice
     assert await view.use_original()
     shown = view.message.edit.await_args.kwargs["embeds"]
     assert shown[0] is embed and shown[1] is notice
@@ -2475,3 +2478,33 @@ async def test_no_proofread_no_button(env):
     )
     view = message.reply.await_args.kwargs["view"]
     assert "Use my wording" not in [getattr(i, "label", None) for i in view.children]
+
+
+async def test_use_my_wording_answers_first_and_holds_presses_during_the_edit(env):
+    """Council review: the press is answered before the preview edit, and a
+    Confirm during that edit is refused rather than interleaved."""
+    await add_target(env.store, public=False)
+    _, embed, view = await _proofread_preview(env)
+    seen = []
+
+    async def slow_edit(**kwargs):
+        seen.append(view.busy)
+
+    view.message = SimpleNamespace(embeds=[embed], edit=AsyncMock(side_effect=slow_edit))
+    interaction = await _press_label(view, "Use my wording")
+    interaction.response.send_message.assert_awaited()
+    assert seen == [True] and view.busy is False
+
+
+async def test_a_refused_orig_keeps_the_preview_reachable(env):
+    """Council review: orig typed while a Confirm is being handled leaves
+    the preview where a later orig finds it."""
+    await add_target(env.store, public=False)
+    _, _, view = await _proofread_preview(env)
+    view.busy = True
+    assert not await view.use_original()
+    assert list(env.bot._proofread_previews.values()) == [view]
+    view.busy = False
+    view.message = None
+    assert await view.use_original()
+    assert env.bot._proofread_previews == {}

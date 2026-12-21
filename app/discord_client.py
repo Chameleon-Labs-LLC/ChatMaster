@@ -5288,15 +5288,19 @@ class BBSBot(commands.Bot):
                     # When the requester was last asked again (#18): a press
                     # made before that never saw the change and is refused.
                     self.reasked_at = None
+                    # The "destination changed" notice on screen, if any.
+                    self.notice = None
                     self.cancelled = False
                     if not _attachments:
                         self.remove_item(self.confirm_no_images_btn)
                     if proofread is None:
                         self.remove_item(self.original_btn)
 
-                async def use_original(self) -> bool:
-                    """Go back to the reporter's own words (ops #65). False
-                    when the preview is already being filed or closed."""
+                def switch_to_original(self) -> bool:
+                    """Go back to the reporter's own words (ops #65), with no
+                    await, so a Confirm press is either before it (and the
+                    switch is refused) or after it (and files the original).
+                    False when the preview is already being filed or closed."""
                     nonlocal _title, _details
                     if self.busy or self.is_finished():
                         return False
@@ -5313,13 +5317,28 @@ class BBSBot(commands.Bot):
                                 i, name="✏️ Proofread",
                                 value="Your original wording will be filed.", inline=False,
                             )
-                    if self.message:
-                        # Any re-ask notice on screen stays.
-                        shown = list(self.message.embeds[1:]) if self.message.embeds else []
-                        try:
-                            await self.message.edit(embeds=[embed, *shown], view=self)
-                        except Exception:
-                            log.warning("Could not update the report preview", exc_info=True)
+                    return True
+
+                async def show_original(self) -> None:
+                    """Show the switched preview. A press meanwhile waits for
+                    it (busy), so its edit cannot undo a Confirm's."""
+                    if not self.message:
+                        return
+                    self.busy = True
+                    try:
+                        # A re-ask notice on screen stays (#18).
+                        shown = [embed, self.notice] if self.notice is not None else [embed]
+                        await self.message.edit(embeds=shown, view=self)
+                    except Exception:
+                        log.warning("Could not update the report preview", exc_info=True)
+                    finally:
+                        self.busy = False
+
+                async def use_original(self) -> bool:
+                    """switch_to_original, then show it (typed orig)."""
+                    if not self.switch_to_original():
+                        return False
+                    await self.show_original()
                     return True
 
                 async def interaction_check(self, interaction: discord.Interaction) -> bool:
@@ -5423,6 +5442,7 @@ class BBSBot(commands.Bot):
                                 await interaction.edit_original_response(
                                     embeds=[embed, notice], view=self,
                                 )
+                                self.notice = notice
                                 # Again now the notice is on screen: a press
                                 # made while the edit was in flight never saw
                                 # it either. (The cutoff above stays, so a
@@ -5704,10 +5724,13 @@ class BBSBot(commands.Bot):
                 # Ops #65: shown only when the preview was proofread.
                 @discord.ui.button(label="Use my wording", style=discord.ButtonStyle.grey, emoji="✏️")
                 async def original_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-                    if await self.use_original():
+                    if self.switch_to_original():
+                        # Answered first, so a slow preview edit cannot make
+                        # the press show as failed.
                         await interaction.response.send_message(
                             "✏️ Your original wording will be filed.", ephemeral=True
                         )
+                        await self.show_original()
                     else:
                         await interaction.response.send_message(
                             "ℹ️ This report is already being filed or was closed.", ephemeral=True
@@ -25936,7 +25959,8 @@ class BBSBot(commands.Bot):
             if preview.is_finished():
                 previews.pop((message.channel.id, message.author.id), None)
             elif asks_for_original(message.content or ""):
-                previews.pop((message.channel.id, message.author.id), None)
+                # The entry stays while the switch is refused (a Confirm
+                # being handled), so a later orig still finds the preview.
                 # Consumed either way: when the report is already being
                 # filed, ℹ️ says the switch came too late.
                 switched = await preview.use_original()

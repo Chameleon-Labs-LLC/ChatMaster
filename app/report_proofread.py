@@ -61,8 +61,18 @@ def _parse(raw: str) -> Optional[dict]:
     return data if isinstance(data, dict) else None
 
 
-def _kept(original: str, corrected: Any) -> Optional[str]:
-    """The corrected text when it is a small change of ``original``."""
+# Code: fenced blocks and inline spans, whatever their backtick count.
+_CODE = re.compile(r"(`{3,})[\s\S]*?\1|(`+)[^`]+?\2")
+_URL = re.compile(r"https?://\S+")
+
+
+def _protected(text: str) -> list:
+    return sorted(m.group(0) for m in _CODE.finditer(text)) + sorted(_URL.findall(text))
+
+
+def _kept(original: str, corrected: Any, max_len: int) -> Optional[str]:
+    """The corrected text when it is a small change of ``original`` that
+    still fits in ``max_len`` (what the preview shows)."""
     if not original.strip():
         # Nothing to proofread: an empty title or details stays as written,
         # whatever the model returned, and does not stop the other field.
@@ -70,7 +80,7 @@ def _kept(original: str, corrected: Any) -> Optional[str]:
     if not isinstance(corrected, str):
         return None
     corrected = corrected.strip()
-    if not corrected:
+    if not corrected or len(corrected) > max_len:
         return None
     if _similar(original, corrected) < MIN_SIMILARITY:
         return None
@@ -79,10 +89,9 @@ def _kept(original: str, corrected: Any) -> Optional[str]:
     if (abs(len(corrected) - len(original)) > 3
             and not 0.8 <= len(corrected) / max(1, len(original)) <= 1.25):
         return None
-    # Backticked code and URLs must survive unchanged.
-    for pattern in (r"`[^`]*`", r"https?://\S+"):
-        if sorted(re.findall(pattern, original)) != sorted(re.findall(pattern, corrected)):
-            return None
+    # Code (any number of backticks) and URLs must survive unchanged.
+    if _protected(original) != _protected(corrected):
+        return None
     return corrected
 
 
@@ -110,8 +119,8 @@ async def proofread_report(classifier: Any, title: str, details: str) -> Optiona
     if data is None:
         log.info("Report proofreading returned no readable JSON; keeping the original")
         return None
-    new_title = _kept(title or "", data.get("title"))
-    new_details = _kept(details or "", data.get("details"))
+    new_title = _kept(title or "", data.get("title"), MAX_PROOFREAD_TITLE_CHARS)
+    new_details = _kept(details or "", data.get("details"), MAX_PROOFREAD_CHARS)
     if new_title is None or new_details is None:
         log.info("Report proofreading changed too much; keeping the original")
         return None
