@@ -110,6 +110,12 @@
 
 "If a spam burst was caught while no usable alert channel was set, the accounts were timed out but nobody saw a review message. Setting the alert channel with `/antispam channel` now posts those earlier incidents there, up to 10 per run, with the usual Ban and Dismiss buttons. `/antispam status` shows how many are still waiting."
 
+- Dismiss lifts only the timeout that incident set. If a moderator or a newer incident has set a different timeout since, it is left in place and the message says so
+- If Ban all or Dismiss cannot act on an account (for example, its role is above the bot's), the incident still closes and the message names the account, so you can finish by hand in Discord
+- A review message the bot posted but did not manage to save is found in the channel's recent history and is not posted a second time
+- If the alert channel is changed while earlier incidents are being posted, the rest go to the new channel
+- Level: moderator
+
 ### 1.2d Suspicious Posters (moderator)
 
 **[SCREEN: Run `/antispam suspicious state:on`]**

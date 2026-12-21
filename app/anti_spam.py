@@ -291,3 +291,121 @@ def build_backfill_payload(incident: dict, sanitize, timeout_expires_at=None) ->
     else:
         footer = "Ignoring this leaves the timeout in place; it expires automatically."
     return {"title": title, "lines": lines, "footer": footer}
+
+
+# ---------- Review follow-ups (ChatMaster issue 45) ----------
+
+# Discord stores a timeout end to the millisecond; the bot sets it from the
+# same datetime it saves on the incident. Anything further apart was set by
+# someone or something else. Kept to rounding only: after a moderator lifts a
+# timeout by hand, a new burst can set another one seconds later, and that one
+# is the newer incident's.
+TIMEOUT_OWNERSHIP_TOLERANCE_SECONDS = 2
+
+_REVIEW_BAN_ID = re.compile(r"^antispam:ban:(\d+)$")
+
+
+def incident_owns_timeout(current_until, incident_expires) -> bool:
+    """Whether a member's current timeout is the one this incident set.
+
+    `current_until` is the member's timeout end now (None when not timed
+    out); `incident_expires` is the end the incident recorded (None when
+    unreadable). A timeout someone set or changed by hand, or one a newer
+    incident set, ends at a different time and is not this incident's to lift.
+    An unreadable recorded end keeps the old behaviour: lift it."""
+    if current_until is None:
+        return False
+    if incident_expires is None:
+        return True
+    delta = abs((current_until - incident_expires).total_seconds())
+    return delta <= TIMEOUT_OWNERSHIP_TOLERANCE_SECONDS
+
+
+def review_message_incident_id(message, bot_user_id) -> int | None:
+    """The incident id of an anti-spam review message the bot posted, read
+    from its Ban button's custom id, or None for any other message."""
+    author = getattr(message, "author", None)
+    if bot_user_id is None or getattr(author, "id", None) != bot_user_id:
+        return None
+    for row in getattr(message, "components", None) or []:
+        for child in getattr(row, "children", None) or []:
+            match = _REVIEW_BAN_ID.match(str(getattr(child, "custom_id", "") or ""))
+            if match:
+                return int(match.group(1))
+    return None
+
+
+def _mentions(user_ids) -> str:
+    return ", ".join(f"<@{int(u)}>" for u in user_ids)
+
+
+def ban_result_text(moderator_mention: str, banned: int, failed, stale: bool) -> str:
+    """The review message's text after Ban all."""
+    text = f"✅ Banned {banned} account(s) — by {moderator_mention}"
+    if stale:
+        text += " (old incident: no message history was deleted)"
+    if failed:
+        text += (f"\n⚠ Could not ban: {_mentions(failed)}. Ban them by hand in Discord; "
+                 "the bot log has the reason.")
+    return text
+
+
+def dismiss_result_text(moderator_mention: str, stale: bool, lifted: int,
+                        kept, failed) -> str:
+    """The review message's text after Dismiss.
+
+    `kept` are accounts whose current timeout was set by something else (a
+    newer incident or a moderator), so it was left; `failed` are accounts
+    whose timeout could not be lifted."""
+    if stale:
+        return (f"✋ Dismissed by {moderator_mention} — its timeout had already ended, "
+                "so no current timeout was changed")
+    text = f"✋ Dismissed — {lifted} timeout(s) lifted by {moderator_mention}"
+    if kept:
+        text += (f"\nℹ Left in place: the current timeout of {_mentions(kept)} was set "
+                 "after this incident, by a newer incident or by hand.")
+    if failed:
+        text += (f"\n⚠ Could not lift the timeout of: {_mentions(failed)}. Remove it by hand "
+                 "in Discord; the bot log has the reason.")
+    return text
+
+
+def backfill_reply(channel_mention: str, posted: int, remaining: int, stopped: str | None) -> str:
+    """The `/antispam channel` reply after posting incidents that had no alert
+    channel. `stopped` is why the run ended early: "send_failed",
+    "record_failed", "channel_changed", or None."""
+    msg = f"Alert channel set to {channel_mention}."
+    if posted:
+        msg += (f" Posted {posted} earlier spam incident(s) there that had no alert "
+                f"channel when they happened.")
+    if stopped == "channel_changed":
+        if remaining:
+            msg += (f" The alert channel was changed again while I was posting, so the other "
+                    f"{remaining} will go to the new channel.")
+        return msg
+    if stopped == "send_failed":
+        if posted:
+            msg += " Then a send there failed."
+        if remaining:
+            msg += (f" {remaining} earlier spam incident(s) are still waiting for review. Check "
+                    f"that I can send messages and embeds in that channel, then run this "
+                    f"command again.")
+        return msg
+    if stopped == "record_failed":
+        msg += (f" I could not save the last review message I posted, so it may be posted "
+                f"again. {remaining} earlier spam incident(s) are still waiting; run this "
+                f"command again." if remaining else
+                " I could not save the last review message I posted; it may be posted again.")
+        return msg
+    if remaining:
+        msg += f" {remaining} more are waiting; run this command again to post them."
+    return msg
+
+
+def unreviewed_status_line(waiting: int) -> str | None:
+    """The `/antispam status` line for incidents still waiting for a review
+    message, or None when there are none."""
+    if not waiting:
+        return None
+    return (f"⚠ **Unreviewed incidents:** {waiting} happened with no usable alert channel. "
+            f"Run `/antispam channel` to post them for review.")

@@ -148,6 +148,8 @@ from app.model_config import (
 from app.anti_spam import (
     MessageBuffer, SpamDetector, DetectorConfig, MsgRecord,
     fingerprint_parts, build_proposal_payload,
+    incident_owns_timeout, review_message_incident_id,
+    ban_result_text, dismiss_result_text, backfill_reply, unreviewed_status_line,
 )
 from app import suspicious as suspicious_mod
 from app.decision_model import DecisionModelError
@@ -1280,7 +1282,7 @@ class SpamBanProposalView(discord.ui.View):
         # /antispam channel) no longer owns the accounts' recent messages or
         # the detector's current entry: ban, but delete no message history.
         delete_seconds = 0 if stale else int(self.client.cfg.anti_spam.ban_delete_history_days) * 86400
-        banned = []
+        banned, failed = [], []
         for uid in inc["account_ids"]:
             try:
                 user = discord.Object(id=uid)
@@ -1288,7 +1290,10 @@ class SpamBanProposalView(discord.ui.View):
                                 delete_message_seconds=delete_seconds)
                 banned.append(uid)
             except Exception:
+                failed.append(uid)
                 log.exception("anti-spam: ban failed for %s", uid)
+        # Closed even when a ban failed (a member above the bot's role fails
+        # every time, so the incident would never close); the reply names them.
         await self.client.storage.resolve_spam_incident(self.incident_id, "banned", interaction.user.id)
         for uid in ([] if stale else inc["account_ids"]):
             try:
@@ -1298,8 +1303,7 @@ class SpamBanProposalView(discord.ui.View):
         for item in self.children:
             item.disabled = True
         await interaction.response.edit_message(
-            content=(f"✅ Banned {len(banned)} account(s) — by {interaction.user.mention}"
-                     + (" (old incident: no message history was deleted)" if stale else "")),
+            content=ban_result_text(interaction.user.mention, len(banned), failed, stale),
             view=self)
         self.stop()
 
@@ -1313,14 +1317,35 @@ class SpamBanProposalView(discord.ui.View):
         # detector's current entry, belong to something newer. Only the
         # record is closed.
         stale = self._timeout_over(inc)
+        raw = inc.get("timeout_expires_at")
+        recorded = parse_stored_timestamp(raw) if raw else None
+        now = utcnow()
+        lifted, kept, failed = 0, [], []
         for uid in ([] if stale else inc["account_ids"]):
             member = guild.get_member(uid)
-            if member is not None:
-                try:
-                    await member.timeout(None, reason="Anti-spam: dismissed by moderator")
-                except Exception:
-                    log.exception("anti-spam: untimeout failed for %s", uid)
+            if member is None:
+                continue
+            current = getattr(member, "timed_out_until", None)
+            if current is not None and current <= now:
+                current = None
+            if current is None:
+                continue  # nothing to lift
+            # Lift only the timeout this incident set: one a newer incident
+            # or a moderator set since then ends at another time.
+            if not incident_owns_timeout(current, recorded):
+                kept.append(uid)
+                continue
+            try:
+                await member.timeout(None, reason="Anti-spam: dismissed by moderator")
+                lifted += 1
+            except Exception:
+                failed.append(uid)
+                log.exception("anti-spam: untimeout failed for %s", uid)
         await self.client.storage.resolve_spam_incident(self.incident_id, "dismissed", interaction.user.id)
+        # The detector entry for this fingerprint is this incident's even
+        # when a newer timeout was kept: while it is set, the same account
+        # and content cannot raise a newer incident. Left set, the account's
+        # repost of it would never be detected again.
         for uid in ([] if stale else inc["account_ids"]):
             try:
                 self.client._spam_detector.clear(inc["guild_id"], uid, inc["fingerprint"])
@@ -1329,9 +1354,7 @@ class SpamBanProposalView(discord.ui.View):
         for item in self.children:
             item.disabled = True
         await interaction.response.edit_message(
-            content=(f"✋ Dismissed by {interaction.user.mention} — its timeout had already ended, "
-                     "so no current timeout was changed" if stale
-                     else f"✋ Dismissed — timeouts lifted by {interaction.user.mention}"),
+            content=dismiss_result_text(interaction.user.mention, stale, lifted, kept, failed),
             view=self)
         self.stop()
 
@@ -2477,18 +2500,87 @@ class BBSBot(commands.Bot):
             locks = self._spam_backfill_locks = {}
         return locks.setdefault(guild_id, asyncio.Lock())
 
-    async def _post_unreported_spam_incidents(self, guild, channel, limit: int = 10) -> tuple[int, int]:
+    async def _posted_review_messages(self, channel, incidents) -> dict[int, int]:
+        """Review messages the bot already posted in `channel` for these
+        incidents, as {incident id: message id}. Finds a post Discord accepted
+        whose id was never saved (a crash or DB error between the send and
+        the save), so it is recorded instead of posted twice. Reads the last
+        200 messages; an unreadable history finds none."""
+        # Incident ids can repeat after a database restore or reset, so a
+        # message older than its incident is someone else's. The slack covers
+        # this host's clock running ahead of Discord's.
+        since = {}
+        for inc in incidents:
+            raw = inc.get("created_at")
+            created_at = parse_stored_timestamp(raw) if raw else None
+            since[inc["id"]] = created_at - timedelta(minutes=5) if created_at else None
+        wanted = set(since)
+        bot_user = getattr(self, "user", None)
+        history = getattr(channel, "history", None)
+        if not wanted or bot_user is None or history is None:
+            return {}
+        found: dict[int, int] = {}
+        try:
+            async for message in history(limit=200):
+                iid = review_message_incident_id(message, bot_user.id)
+                created = getattr(message, "created_at", None)
+                if (iid in wanted and since.get(iid) is not None and created is not None
+                        and created < since[iid]):
+                    continue
+                if iid in wanted and iid not in found:
+                    found[iid] = message.id
+                    if len(found) == len(wanted):
+                        break
+        except Exception:
+            log.warning("anti-spam: could not read channel %s history to find earlier review "
+                        "messages", getattr(channel, "id", "?"))
+        return found
+
+    async def _post_unreported_spam_incidents(self, guild, channel, limit: int = 10) -> tuple[int, int, str | None]:
         """Post this guild's pending incidents that never got a review message
         to `channel`, with the Ban/Dismiss buttons (ChatMaster-ops issue 146).
-        Returns (posted, still_waiting). A send failure stops the run, so the
-        rest stay waiting for the next try."""
+        Returns (posted, still_waiting, stopped): stopped is why the run ended
+        early ("send_failed", "record_failed", "channel_changed") or None. A
+        failure stops the run, so the rest stay waiting for the next try."""
         from datetime import datetime
         from app.anti_spam import build_backfill_payload
         lock = self._spam_backfill_lock(guild.id)
         posted = 0
+        stopped = None
+        # The history read only suggests candidates, so it runs before the
+        # lock: a live alert in this guild does not wait behind it. Each one
+        # is saved under the lock, for an incident still unreported then.
+        candidates = await self.storage.get_unreported_spam_incidents(guild.id, limit=limit)
+        already = await self._posted_review_messages(channel, candidates)
         async with lock:
             incidents = await self.storage.get_unreported_spam_incidents(guild.id, limit=limit)
             for inc in incidents:
+                # A newer /antispam channel waits on this lock and posts the
+                # rest to its own channel.
+                if await self._resolve_spam_alert_channel(guild.id) != channel.id:
+                    stopped = "channel_changed"
+                    break
+                if inc["id"] in already:
+                    try:
+                        await self.storage.set_spam_incident_alert_message(
+                            inc["id"], channel.id, already[inc["id"]])
+                    except Exception:
+                        log.exception("anti-spam: could not record earlier review message of "
+                                      "incident %s", inc["id"])
+                        stopped = "record_failed"
+                        break
+                    # After a restart nothing listens to that message's
+                    # buttons yet: the startup registration skipped it.
+                    try:
+                        self.add_view(SpamBanProposalView(self, inc["id"]),
+                                      message_id=already[inc["id"]])
+                    except Exception:
+                        log.exception("anti-spam: could not re-attach the buttons of incident %s",
+                                      inc["id"])
+                    log.info("anti-spam: incident %s already had review message %s; recorded it",
+                             inc["id"], already[inc["id"]])
+                    posted += 1
+                    continue
                 expires = None
                 try:
                     raw = inc.get("timeout_expires_at")
@@ -2512,21 +2604,24 @@ class BBSBot(commands.Bot):
                 except Exception:
                     log.exception("anti-spam: could not post unreported incident %s to channel %s",
                                   inc["id"], getattr(channel, "id", "?"))
+                    stopped = "send_failed"
                     break
                 posted += 1
                 try:
                     await self.storage.set_spam_incident_alert_message(inc["id"], channel.id, sent.id)
                 except Exception:
                     # Posted but not recorded: stop, so this run still answers
-                    # the moderator. The incident may be posted once more.
+                    # the moderator. The next run finds the message in the
+                    # channel's history and records it.
                     log.exception("anti-spam: posted incident %s but could not record its message",
                                   inc["id"])
+                    stopped = "record_failed"
                     break
             remaining = await self.storage.count_unreported_spam_incidents(guild.id)
         if posted:
             log.info("anti-spam: posted %d unreported incident(s) for guild %s; %d still waiting",
                      posted, guild.id, remaining)
-        return posted, remaining
+        return posted, remaining, stopped
 
     async def _register_pending_spam_views(self) -> None:
         try:
@@ -20578,11 +20673,10 @@ class BBSBot(commands.Bot):
                 lines.append("**Suspicious posters:** off (use `/antispam suspicious`)")
             if missing:
                 lines.append(f"⚠ **Missing permissions:** {', '.join(missing)}")
-            waiting = await self.storage.count_unreported_spam_incidents(interaction.guild_id)
-            if waiting:
-                lines.append(
-                    f"⚠ **Unreviewed incidents:** {waiting} happened with no usable alert channel. "
-                    f"Run `/antispam channel` to post them for review.")
+            waiting_line = unreviewed_status_line(
+                await self.storage.count_unreported_spam_incidents(interaction.guild_id))
+            if waiting_line:
+                lines.append(waiting_line)
             await interaction.response.send_message("\n".join(lines), ephemeral=True)
 
         @antispam_group.command(name="enabled", description="Enable/disable anti-spam here")
@@ -20611,17 +20705,9 @@ class BBSBot(commands.Bot):
             # Incidents from before a usable channel existed have no review
             # message; post them now so they can be banned or dismissed.
             await interaction.response.defer(ephemeral=True)
-            posted, remaining = await self._post_unreported_spam_incidents(interaction.guild, channel)
-            msg = f"Alert channel set to {channel.mention}."
-            if posted:
-                msg += (f" Posted {posted} earlier spam incident(s) there that had no alert "
-                        f"channel when they happened.")
-            if remaining and posted:
-                msg += f" {remaining} more are waiting; run this command again to post them."
-            elif remaining:
-                msg += (f" {remaining} earlier spam incident(s) are waiting for review, but I could "
-                        f"not post there. Check that I can send messages and embeds in that "
-                        f"channel, then run this command again.")
+            posted, remaining, stopped = await self._post_unreported_spam_incidents(
+                interaction.guild, channel)
+            msg = backfill_reply(channel.mention, posted, remaining, stopped)
             await interaction.followup.send(msg, ephemeral=True)
 
         @antispam_group.command(name="suspicious",
