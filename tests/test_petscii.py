@@ -961,7 +961,15 @@ def test_history_keeps_a_wide_tile_picture_whole():
 
     assert P.PICTURE_HISTORY_CHARS >= 12_100
     src = inspect.getsource(dc)
-    assert "min(len(stored_reply) + 1, petscii.PICTURE_HISTORY_CHARS)" in src
+    assert "min(len(stored_reply) + 1, petscii.PICTURE_HISTORY_LIMIT)" in src
+
+
+def test_history_room_covers_every_picture_a_reply_can_hold():
+    """PR 99 review: eight 40x25 pictures in one reply are ~48,000
+    characters; the history keeps all of them."""
+    per_picture = 40 * 25 * 7 + 25
+    assert 8 * per_picture < P.PICTURE_HISTORY_LIMIT
+    assert P.MAX_SCREENS_PER_REPLY * P.PICTURE_HISTORY_CHARS < P.PICTURE_HISTORY_LIMIT
 
 
 def test_a_picture_too_big_for_the_history_is_an_image():

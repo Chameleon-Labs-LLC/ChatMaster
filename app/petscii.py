@@ -654,6 +654,8 @@ MAX_EMOJI_PICTURE_MESSAGES = 8
 # is about 12,000 characters of placeholders. This only caps a runaway reply;
 # an accepted picture is already bounded by MAX_EMOJI_PICTURE_MESSAGES.
 PICTURE_HISTORY_CHARS = 48000
+# History room for a whole reply: every picture it holds, plus its text.
+PICTURE_HISTORY_LIMIT = PICTURE_HISTORY_CHARS * MAX_SCREENS_PER_REPLY + 8000
 
 
 def _trimmed(keys: list[str]) -> list[str]:
