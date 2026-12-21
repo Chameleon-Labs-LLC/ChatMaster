@@ -151,7 +151,23 @@ class LLMClassifier:
 
         try:
             log_interactions.info("CLASSIFIER_QUERY prompt=%s", prompt[:100])
-            resp = await self._litellm.acompletion(**kwargs)
+            try:
+                resp = await self._litellm.acompletion(**kwargs)
+            except Exception as e:
+                msg = str(e)
+                if "temperature" in kwargs and (
+                    "`temperature` is deprecated" in msg
+                    or "'temperature' does not support" in msg
+                ):
+                    retry_kwargs = {k: v for k, v in kwargs.items() if k != "temperature"}
+                    if "max_tokens" in retry_kwargs and "'max_completion_tokens'" in msg:
+                        retry_kwargs["max_completion_tokens"] = retry_kwargs.pop("max_tokens")
+                    log.warning(
+                        "Model %s rejected temperature; retrying without it", kwargs.get("model")
+                    )
+                    resp = await self._litellm.acompletion(**retry_kwargs)
+                else:
+                    raise
             content = resp["choices"][0]["message"]["content"]
             if content is None:
                 log.warning("LLM returned None content (possible refusal or thinking-only response)")

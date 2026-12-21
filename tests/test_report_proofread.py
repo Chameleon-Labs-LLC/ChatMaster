@@ -110,3 +110,43 @@ async def test_a_correction_longer_than_the_preview_is_dropped():
 async def test_code_with_any_backtick_count_is_kept_as_written(original, corrected):
     c = _classifier(_answer("Crash", corrected))
     assert await proofread_report(c, "Crash", original) is None
+
+
+@pytest.mark.parametrize("error, token_key", [
+    ("`temperature` is deprecated for this model.", "max_tokens"),
+    ("'temperature' does not support 0.0; use 'max_completion_tokens'", "max_completion_tokens"),
+])
+async def test_classifier_query_retries_without_temperature(error, token_key):
+    from app.llm_classifier import LLMClassifier
+
+    ok = {"choices": [{"message": {"content": " fixed "}}]}
+    classifier = LLMClassifier.__new__(LLMClassifier)
+    classifier._litellm = SimpleNamespace(
+        acompletion=AsyncMock(side_effect=[Exception(error), ok])
+    )
+    classifier._model = "test/model"
+    classifier._timeout = 10
+    classifier._api_base = None
+
+    assert await classifier.query("hi", max_tokens=40) == "fixed"
+    first, second = classifier._litellm.acompletion.await_args_list
+    assert first.kwargs["temperature"] == 0.0
+    assert "temperature" not in second.kwargs
+    assert second.kwargs[token_key] == 40
+    assert set(second.kwargs) & {"max_tokens", "max_completion_tokens"} == {token_key}
+
+
+async def test_classifier_query_raises_other_errors():
+    from app.llm_classifier import LLMClassifier
+
+    classifier = LLMClassifier.__new__(LLMClassifier)
+    classifier._litellm = SimpleNamespace(
+        acompletion=AsyncMock(side_effect=Exception("402 Payment Required"))
+    )
+    classifier._model = "test/model"
+    classifier._timeout = 10
+    classifier._api_base = None
+
+    with pytest.raises(Exception, match="402"):
+        await classifier.query("hi")
+    classifier._litellm.acompletion.assert_awaited_once()
