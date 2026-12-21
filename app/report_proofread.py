@@ -1,0 +1,118 @@
+"""Light proofreading of a report before it is filed (ChatMaster-ops #65).
+
+Before the preview is shown, a model corrects plain spelling, grammar and
+punctuation mistakes in the title and details. Only small corrections are
+kept: a result that changes much of the text, or that cannot be read, is
+dropped and the reporter's own words are used. The preview always shows
+what will be filed, and the reporter can go back to their exact wording.
+"""
+from __future__ import annotations
+
+import difflib
+import json
+import logging
+import re
+from typing import Any, NamedTuple, Optional
+
+log = logging.getLogger(__name__)
+
+# Details longer than this are filed as written: a long report is costly to
+# proofread and more likely to come back changed.
+MAX_PROOFREAD_CHARS = 4000
+# How close a corrected text must stay to the original, as a difflib ratio
+# over characters, ignoring case. Spelling fixes keep it high; a rewrite
+# does not.
+MIN_SIMILARITY = 0.8
+# Words the reporter can type, or the button names, to keep their wording.
+ORIGINAL_KEYWORDS = ("orig", "original")
+
+PROOFREAD_PROMPT = (
+    "You proofread bug reports and suggestions before they are filed. Fix only "
+    "clear spelling, grammar, capitalization and punctuation mistakes. Never "
+    "change the meaning, add or remove information, reword sentences that are "
+    "already correct, or change the tone. Leave exactly as written: code, "
+    "commands, file names and paths, URLs, error messages, quoted text, names, "
+    "version numbers, and anything inside backticks. If nothing needs fixing, "
+    "return the text unchanged. Reply with only a JSON object: "
+    '{"title": "<title>", "details": "<details>"}'
+)
+
+
+class Proofread(NamedTuple):
+    title: str
+    details: str
+
+
+def _similar(a: str, b: str) -> float:
+    return difflib.SequenceMatcher(None, a.lower(), b.lower(), autojunk=False).ratio()
+
+
+def _parse(raw: str) -> Optional[dict]:
+    text = (raw or "").strip()
+    fence = re.match(r"^```(?:json)?\s*(.*?)\s*```$", text, re.DOTALL)
+    if fence:
+        text = fence.group(1)
+    try:
+        data = json.loads(text)
+    except (TypeError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _kept(original: str, corrected: Any) -> Optional[str]:
+    """The corrected text when it is a small change of ``original``."""
+    if not isinstance(corrected, str):
+        return None
+    corrected = corrected.strip()
+    if not corrected:
+        return None
+    if not original.strip():
+        return original if corrected == original.strip() else None
+    if _similar(original, corrected) < MIN_SIMILARITY:
+        return None
+    if not 0.8 <= len(corrected) / max(1, len(original)) <= 1.25:
+        return None
+    # Backticked code and URLs must survive unchanged.
+    for pattern in (r"`[^`]*`", r"https?://\S+"):
+        if sorted(re.findall(pattern, original)) != sorted(re.findall(pattern, corrected)):
+            return None
+    return corrected
+
+
+async def proofread_report(classifier: Any, title: str, details: str) -> Optional[Proofread]:
+    """The corrected title and details, or None when nothing changed, the
+    result was not a small correction, or the model could not be reached.
+
+    ``classifier`` is an ``LLMClassifier`` (its ``query``); None skips the
+    pass. A failure is logged and never stops the report.
+    """
+    if classifier is None or len(details or "") > MAX_PROOFREAD_CHARS:
+        return None
+    prompt = json.dumps({"title": title or "", "details": details or ""}, ensure_ascii=False)
+    try:
+        raw = await classifier.query(
+            prompt,
+            max_tokens=max(256, (len(title or "") + len(details or "")) // 2 + 200),
+            system_prompt=PROOFREAD_PROMPT,
+        )
+    except Exception:
+        log.warning("Report proofreading failed; filing the reporter's own words", exc_info=True)
+        return None
+    data = _parse(raw)
+    if data is None:
+        log.info("Report proofreading returned no readable JSON; keeping the original")
+        return None
+    new_title = _kept(title or "", data.get("title"))
+    new_details = _kept(details or "", data.get("details"))
+    if new_title is None or new_details is None:
+        log.info("Report proofreading changed too much; keeping the original")
+        return None
+    if new_title == (title or "").strip() and new_details == (details or "").strip():
+        return None
+    return Proofread(new_title, new_details)
+
+
+def asks_for_original(text: str) -> bool:
+    """True when a short message asks to keep the original wording."""
+    words = re.findall(r"[a-z]+", (text or "").lower())
+    return 0 < len(words) <= 4 and any(w in ORIGINAL_KEYWORDS for w in words)

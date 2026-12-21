@@ -8,6 +8,7 @@ layer and Storage is real.
 from __future__ import annotations
 
 import logging
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -2354,3 +2355,75 @@ async def test_chat_draft_naming_the_reporter_stays_private(env, name):
     assert consent_messages(interaction) == []
     rows = await report_rows(env.store)
     assert [r[2:] for r in rows] == [("private", "reporter_name")]
+
+
+# ---- ops #65: a proofread preview files the corrected text unless the
+# reporter asks for their own wording ------------------------------------
+
+
+class _Proofreader:
+    def __init__(self, title, details):
+        self.answer = json.dumps({"title": title, "details": details})
+
+    async def query(self, prompt, max_tokens=50, system_prompt=None):
+        return self.answer
+
+
+async def _proofread_preview(env):
+    env.bot.llm_classifier = _Proofreader(TITLE + ".", DETAILS + ".")
+    user = chat_user()
+    message = chat_message(user)
+    await env.bot._execute_report_creation(
+        ReportCreationRequest(PROJECT, "error", TITLE, DETAILS), GUILD_OBJ, user, message=message,
+        shared_context=False,
+    )
+    embed = message.reply.await_args.kwargs["embed"]
+    view = message.reply.await_args.kwargs["view"]
+    return message, embed, view
+
+
+async def _press_label(view, label):
+    button = next(item for item in view.children if getattr(item, "label", None) == label)
+    interaction = make_interaction()
+    interaction.response.edit_message = AsyncMock()
+    await button.callback(interaction)
+    return interaction
+
+
+async def test_proofread_preview_files_the_corrected_text(env):
+    await add_target(env.store, public=False)
+    env.bot.decision_model = FakeModel()
+    _, embed, view = await _proofread_preview(env)
+    assert embed.fields[0].value == TITLE + "."
+    assert any(f.name == "✏️ Proofread" for f in embed.fields)
+    assert "Use my wording" in [getattr(i, "label", None) for i in view.children]
+    await _press_label(view, "Confirm")
+    (_, kwargs), = env.issue_calls
+    assert kwargs["title"] == TITLE + "." and kwargs["body"].endswith(DETAILS + ".")
+
+
+async def test_use_my_wording_files_the_original(env):
+    await add_target(env.store, public=False)
+    env.bot.decision_model = FakeModel()
+    message, _, view = await _proofread_preview(env)
+    view.message = SimpleNamespace(embeds=[message.reply.await_args.kwargs["embed"]], edit=AsyncMock())
+    await _press_label(view, "Use my wording")
+    assert "Use my wording" not in [getattr(i, "label", None) for i in view.children]
+    edited = view.message.edit.await_args.kwargs["embed"]
+    assert edited.fields[0].value == TITLE
+    await _press_label(view, "Confirm")
+    (_, kwargs), = env.issue_calls
+    assert kwargs["title"] == TITLE and kwargs["body"].endswith(DETAILS)
+
+
+async def test_no_proofread_no_button(env):
+    await add_target(env.store, public=False)
+    env.bot.llm_classifier = _Proofreader(TITLE, DETAILS)  # nothing to fix
+    user = chat_user()
+    message = chat_message(user)
+    await env.bot._execute_report_creation(
+        ReportCreationRequest(PROJECT, "error", TITLE, DETAILS), GUILD_OBJ, user, message=message,
+        shared_context=False,
+    )
+    view = message.reply.await_args.kwargs["view"]
+    assert "Use my wording" not in [getattr(i, "label", None) for i in view.children]

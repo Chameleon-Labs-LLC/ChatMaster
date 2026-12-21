@@ -532,6 +532,7 @@
 ```
 - Send feedback about ChatMaster or any ChameleonLabs product
 - AI routes it to the right team; preview and confirm before anything is sent
+- The preview fixes small spelling and grammar mistakes; **Use my wording** or typing `orig` keeps your exact words
 - Leave `text` empty to open a form instead
 
 ```

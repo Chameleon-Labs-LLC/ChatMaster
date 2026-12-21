@@ -79,6 +79,7 @@ from app.report_caps import format_cap, get_report_caps, set_report_caps
 from app.report_assets import upload_report_asset
 from app.decision_model import DecisionModel, build_decision_model, log_startup_state
 from app.report_consent import ReportConsentView, build_consent_message, public_report_title
+from app.report_proofread import asks_for_original, proofread_report
 from app.report_filing import FilingResult, file_report_issue
 from app.report_visibility import (
     CONTENT_PRIVATE_REASONS,
@@ -1473,6 +1474,9 @@ class BBSBot(commands.Bot):
         self._interview_submit_done: dict[int, asyncio.Event] = {}
         # Drafts found held in submitting with no Submit running (#82).
         self._orphan_submitting_warned: set[int] = set()
+        # Open report previews that were proofread, by (channel, reporter):
+        # typing "orig" there keeps the original wording (ops #65).
+        self._proofread_previews: dict = {}
         self._pending_suggestion_seeds: dict[tuple[int, int], object] = {}
         # LLM client (optional; chatbot disabled if missing or failing to import)
         self.llm_client: LLMClient | None = None
@@ -5129,6 +5133,16 @@ class BBSBot(commands.Bot):
 
         # Show confirmation view if we have a message to reply to (unless skip_confirmation)
         if message and not skip_confirmation:
+            # Ops #65: minor spelling and grammar fixes before the preview.
+            # The preview shows what will be filed; "Use my wording" (or
+            # typing orig) files the reporter's exact words instead.
+            original_title, original_details = title, details
+            proofread = await proofread_report(
+                getattr(self, "llm_classifier", None), title, details
+            )
+            if proofread is not None:
+                title, details = proofread.title, proofread.details
+
             # Build preview embed
             category_emoji = {"error": "🐛", "suggestion": "💡", "other": "📝"}.get(category, "📋")
             embed = discord.Embed(
@@ -5141,6 +5155,15 @@ class BBSBot(commands.Bot):
             # Truncate details for preview
             preview_details = details[:500] + ("..." if len(details) > 500 else "")
             embed.add_field(name="Details", value=preview_details or "(no details)", inline=False)
+            if proofread is not None:
+                embed.add_field(
+                    name="✏️ Proofread",
+                    value=(
+                        "Spelling and grammar were corrected. Press **Use my wording** "
+                        "(or type `orig`) to file it exactly as you wrote it."
+                    ),
+                    inline=False,
+                )
 
             # Show potential duplicates if found
             if potential_duplicates:
@@ -5248,6 +5271,34 @@ class BBSBot(commands.Bot):
                     self.cancelled = False
                     if not _attachments:
                         self.remove_item(self.confirm_no_images_btn)
+                    if proofread is None:
+                        self.remove_item(self.original_btn)
+
+                async def use_original(self) -> bool:
+                    """Go back to the reporter's own words (ops #65). False
+                    when the preview is already being filed or closed."""
+                    nonlocal _title, _details
+                    if self.busy or self.is_finished():
+                        return False
+                    _title, _details = original_title, original_details
+                    self.remove_item(self.original_btn)
+                    if self.message:
+                        new_embed = self.message.embeds[0] if self.message.embeds else None
+                        if new_embed is not None:
+                            new_embed.set_field_at(0, name="Title", value=_title[:200], inline=False)
+                            preview = _details[:500] + ("..." if len(_details) > 500 else "")
+                            new_embed.set_field_at(3, name="Details", value=preview or "(no details)", inline=False)
+                            for i, field in enumerate(new_embed.fields):
+                                if field.name == "✏️ Proofread":
+                                    new_embed.set_field_at(
+                                        i, name="✏️ Proofread",
+                                        value="Your original wording will be filed.", inline=False,
+                                    )
+                        try:
+                            await self.message.edit(embed=new_embed, view=self)
+                        except Exception:
+                            log.warning("Could not update the report preview", exc_info=True)
+                    return True
 
                 async def interaction_check(self, interaction: discord.Interaction) -> bool:
                     if interaction.user.id != self.author_id:
@@ -5618,6 +5669,18 @@ class BBSBot(commands.Bot):
 
                     self.stop()
 
+                # Ops #65: shown only when the preview was proofread.
+                @discord.ui.button(label="Use my wording", style=discord.ButtonStyle.grey, emoji="✏️")
+                async def original_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+                    if await self.use_original():
+                        await interaction.response.send_message(
+                            "✏️ Your original wording will be filed.", ephemeral=True
+                        )
+                    else:
+                        await interaction.response.send_message(
+                            "ℹ️ This report is already being filed or was closed.", ephemeral=True
+                        )
+
                 @discord.ui.button(label="Cancel", style=discord.ButtonStyle.red, emoji="❌")
                 async def cancel_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
                     if self.busy:
@@ -5660,6 +5723,11 @@ class BBSBot(commands.Bot):
                 # Reply to user's message for context
                 confirm_msg = await message.reply(embed=embed, view=view, mention_author=False)
                 view.message = confirm_msg
+                if proofread is not None:
+                    # Typing orig in this channel keeps the original wording.
+                    if not hasattr(self, "_proofread_previews"):
+                        self._proofread_previews = {}
+                    self._proofread_previews[(message.channel.id, user.id)] = view
                 # Return immediately - view callbacks handle everything
                 return ""
             except Exception as e:
@@ -25816,6 +25884,22 @@ class BBSBot(commands.Bot):
                         log.info("Auto-created support thread %s for user %s", thread.id, message.author)
             except Exception as e:
                 log.error("Auto-threading failed: %s", e)
+
+        # Ops #65: "orig" while a proofread report preview of this person is
+        # open in this channel files their own wording instead.
+        previews = getattr(self, "_proofread_previews", None) or {}
+        preview = previews.get((message.channel.id, message.author.id))
+        if preview is not None:
+            if preview.is_finished():
+                previews.pop((message.channel.id, message.author.id), None)
+            elif asks_for_original(message.content or ""):
+                previews.pop((message.channel.id, message.author.id), None)
+                if await preview.use_original():
+                    try:
+                        await message.add_reaction("✏️")
+                    except Exception:
+                        log.debug("Could not react to an orig message", exc_info=True)
+                    return
 
         # ════════════════════════════════════════════════════════════════════
         # REPORT INTERVIEW: Check for active interview draft

@@ -33,7 +33,7 @@ The fastest way to file a report is with the `/report project` command. Fill in 
 **What happens when you submit:**
 
 1. The bot checks for similar existing reports. If duplicates are found, you can choose to add your support to an existing report instead of creating a new one.
-2. If your report is new, a preview is shown for you to confirm or cancel.
+2. If your report is new, a preview is shown for you to confirm or cancel. Small spelling and grammar mistakes in the title and description are corrected first, never the meaning; the preview says so, and **Use my wording** (or typing `orig`) files exactly what you wrote.
 3. Once confirmed, a GitHub issue is created automatically.
 4. Server admins and moderators are notified via DM.
 5. You receive a confirmation message.
