@@ -3,6 +3,7 @@ session timeouts, stale runtime-state rejection, disabled live-history fallback
 for normal chat, and session-bounded attachment recall."""
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from contextlib import asynccontextmanager
@@ -1134,3 +1135,34 @@ def test_on_a_topic_is_not_an_outside_site(text, recalled):
     from app.attachment_memory import REFERENCE_PATTERNS
 
     assert any(re.search(p, text) for p in REFERENCE_PATTERNS) is recalled
+
+
+async def test_snapshot_waits_for_an_insert_in_flight():
+    """#100: a session saved while its insert runs keeps the row id."""
+    gate = asyncio.Event()
+
+    async def create(*a, **k):
+        await gate.wait()
+        return 91
+
+    bot = object.__new__(BBSBot)
+    bot._sessions = {}
+    bot._reaction_profiles = {}
+    saved = {}
+
+    async def set_kv(name, value):
+        saved["blob"] = value
+
+    bot.storage = SimpleNamespace(
+        create_llm_session=AsyncMock(side_effect=create),
+        set_runtime_kv=AsyncMock(side_effect=set_kv),
+    )
+    s = _Session(channel_id=2)
+    bot._sessions[_KEY] = s
+    turn = asyncio.ensure_future(bot._ensure_llm_session_row(s, 3, 1, 2, "c"))
+    await asyncio.sleep(0)
+    save = asyncio.ensure_future(BBSBot._save_runtime_state(bot))
+    await asyncio.sleep(0)
+    gate.set()
+    await asyncio.gather(turn, save)
+    assert json.loads(saved["blob"])["sessions"][0]["session_id"] == 91

@@ -29154,7 +29154,14 @@ class BBSBot(commands.Bot):
         try:
             # Save limited history to keep payload small
             state_sessions: list[dict] = []
-            for key, sess in self._sessions.items():
+            # An insert still in flight would be saved with no row id, and
+            # the restored session would insert a second row (#100).
+            for sess in list(self._sessions.values()):
+                try:
+                    await self._settle_pending_row(sess)
+                except Exception:
+                    pass
+            for key, sess in list(self._sessions.items()):
                 try:
                     hist = sess.history[-10:] if sess.history else []
                     state_sessions.append({
