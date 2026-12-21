@@ -16,9 +16,11 @@ from typing import Any, NamedTuple, Optional
 
 log = logging.getLogger(__name__)
 
-# Details longer than this are filed as written: a long report is costly to
-# proofread and more likely to come back changed.
-MAX_PROOFREAD_CHARS = 4000
+# The preview shows the first 500 characters of the details and 200 of the
+# title. Longer text is filed as written, so every correction is one the
+# reporter can see before Confirm (PR 101 review).
+MAX_PROOFREAD_CHARS = 500
+MAX_PROOFREAD_TITLE_CHARS = 200
 # How close a corrected text must stay to the original, as a difflib ratio
 # over characters, ignoring case. Spelling fixes keep it high; a rewrite
 # does not.
@@ -72,7 +74,10 @@ def _kept(original: str, corrected: Any) -> Optional[str]:
         return None
     if _similar(original, corrected) < MIN_SIMILARITY:
         return None
-    if not 0.8 <= len(corrected) / max(1, len(original)) <= 1.25:
+    # A few characters either way are always fine, so "bug" -> "Bug." in a
+    # short title is not counted as a rewrite.
+    if (abs(len(corrected) - len(original)) > 3
+            and not 0.8 <= len(corrected) / max(1, len(original)) <= 1.25):
         return None
     # Backticked code and URLs must survive unchanged.
     for pattern in (r"`[^`]*`", r"https?://\S+"):
@@ -88,7 +93,8 @@ async def proofread_report(classifier: Any, title: str, details: str) -> Optiona
     ``classifier`` is an ``LLMClassifier`` (its ``query``); None skips the
     pass. A failure is logged and never stops the report.
     """
-    if classifier is None or len(details or "") > MAX_PROOFREAD_CHARS:
+    if (classifier is None or len(details or "") > MAX_PROOFREAD_CHARS
+            or len(title or "") > MAX_PROOFREAD_TITLE_CHARS):
         return None
     prompt = json.dumps({"title": title or "", "details": details or ""}, ensure_ascii=False)
     try:

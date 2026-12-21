@@ -49,7 +49,7 @@ async def test_unchanged_failed_or_skipped_gives_none():
     assert await proofread_report(_classifier(_answer("Fine", "All fine.")), "Fine", "All fine.") is None
     assert await proofread_report(_classifier(exc=RuntimeError("down")), "Fine", "All fine.") is None
     assert await proofread_report(None, "Fine", "All fine.") is None
-    long = "word " * 1000
+    long = "word " * 101  # past the 500 characters the preview shows
     c = _classifier(_answer("Fine", long))
     assert await proofread_report(c, "Fine", long) is None
     c.query.assert_not_awaited()
@@ -77,3 +77,16 @@ async def test_a_report_with_empty_details_is_still_proofread():
     assert await proofread_report(c, "Crash on strat", "") == ("Crash on start", "")
     c = _classifier(_answer("Crash on start", "(nothing)"))
     assert await proofread_report(c, "Crash on strat", "") == ("Crash on start", "")
+
+
+async def test_only_text_the_preview_shows_is_proofread():
+    """PR 101 review: every correction must be visible before Confirm."""
+    c = _classifier(_answer("Fine", "x"))
+    assert await proofread_report(c, "T" * 201, "short") is None
+    assert await proofread_report(c, "Fine", "y" * 501) is None
+    c.query.assert_not_awaited()
+
+
+async def test_a_short_title_keeps_a_small_fix():
+    c = _classifier(_answer("Bug.", "It crashes on start."))
+    assert await proofread_report(c, "bug", "It crashes on strat.") == ("Bug.", "It crashes on start.")

@@ -580,6 +580,13 @@ def _repo_extra_aliases(bot) -> dict:
     return aliases if isinstance(aliases, dict) else dict(DEFAULT_EXTRA_ALIASES)
 
 
+
+def _retro_flair_allowed(*, report: bool, petscii: bool, crisis: Any) -> bool:
+    """Whether a chat reply may end with a retro emoji (ops #89): never in a
+    report, a PETSCII picture, or a reply to someone the crisis check
+    flagged (PR 101 review)."""
+    return not report and not petscii and crisis is None
+
 def _sanitize(s: str) -> str:
     """Remove any surrogate code points that make JSON invalid.
     Discord API rejects JSON with unpaired surrogates. This strips all surrogates
@@ -25930,12 +25937,14 @@ class BBSBot(commands.Bot):
                 previews.pop((message.channel.id, message.author.id), None)
             elif asks_for_original(message.content or ""):
                 previews.pop((message.channel.id, message.author.id), None)
-                if await preview.use_original():
-                    try:
-                        await message.add_reaction("✏️")
-                    except Exception:
-                        log.debug("Could not react to an orig message", exc_info=True)
-                    return
+                # Consumed either way: when the report is already being
+                # filed, ℹ️ says the switch came too late.
+                switched = await preview.use_original()
+                try:
+                    await message.add_reaction("✏️" if switched else "ℹ️")
+                except Exception:
+                    log.debug("Could not react to an orig message", exc_info=True)
+                return
 
         # ════════════════════════════════════════════════════════════════════
         # REPORT INTERVIEW: Check for active interview draft
@@ -28109,7 +28118,10 @@ class BBSBot(commands.Bot):
                         formatted_reply = _format_discord_markdown(reply)
                         # Now and then a retro emoji at the end (ops #89);
                         # never in a report, and not in the history.
-                        if not is_report_context and not petscii_screens:
+                        if _retro_flair_allowed(
+                            report=is_report_context, petscii=bool(petscii_screens),
+                            crisis=crisis_detection,
+                        ):
                             formatted_reply = retro_flair(
                                 formatted_reply,
                                 getattr(self.cfg.llm, "retro_flair_probability", 0.0),

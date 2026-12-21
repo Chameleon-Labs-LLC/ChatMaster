@@ -38,3 +38,17 @@ def test_config_default_and_bad_values(monkeypatch):
     assert _probability(2, 0.15) == 0.15
     assert _probability(True, 0.15) == 0.15
     assert _probability("x", 0.15) == 0.15
+
+
+def test_no_flair_in_reports_pictures_or_crisis_replies():
+    """PR 101 review: a reply to someone the crisis check flagged never
+    gets a playful emoji."""
+    from types import SimpleNamespace
+
+    from app.discord_client import _retro_flair_allowed
+
+    assert _retro_flair_allowed(report=False, petscii=False, crisis=None)
+    assert not _retro_flair_allowed(report=True, petscii=False, crisis=None)
+    assert not _retro_flair_allowed(report=False, petscii=True, crisis=None)
+    flagged = SimpleNamespace(risk_level="high")
+    assert not _retro_flair_allowed(report=False, petscii=False, crisis=flagged)

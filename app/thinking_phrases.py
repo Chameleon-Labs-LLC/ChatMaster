@@ -156,16 +156,6 @@ def format_thinking_message(phrase: str) -> str:
     return f"*{phrase}*"
 
 
-# For quick testing
-if __name__ == "__main__":
-    print("Sample thinking phrases:")
-    for category in ["general", "db", "file", "code", "multi_llm"]:
-        print(f"\n{category.upper()}:")
-        for _ in range(3):
-            phrase = get_thinking_phrase(category)
-            print(f"  {format_thinking_message(phrase)}")
-
-
 # Ops #89: a retro computing emoji now and then at the end of a chat reply.
 RETRO_REPLY_EMOJIS = [
     "💾", "🖥️", "📟", "🕹️", "👾", "📼", "📠", "☎️", "📞",
@@ -190,3 +180,12 @@ def retro_flair(reply: str, probability: float, rng=random) -> str:
         return reply  # already ends in a symbol or emoji
     return f"{tail} {rng.choice(RETRO_REPLY_EMOJIS)}"
 
+
+# For quick testing
+if __name__ == "__main__":
+    print("Sample thinking phrases:")
+    for category in ["general", "db", "file", "code", "multi_llm"]:
+        print(f"\n{category.upper()}:")
+        for _ in range(3):
+            phrase = get_thinking_phrase(category)
+            print(f"  {format_thinking_message(phrase)}")
