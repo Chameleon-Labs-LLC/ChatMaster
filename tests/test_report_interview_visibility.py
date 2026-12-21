@@ -2508,3 +2508,18 @@ async def test_a_refused_orig_keeps_the_preview_reachable(env):
     view.message = None
     assert await view.use_original()
     assert env.bot._proofread_previews == {}
+
+
+async def test_confirm_during_the_wording_acknowledgement_is_refused(env):
+    """CodeRabbit review: the view is busy from the switch until the
+    redraw, and the claim it releases is its own."""
+    await add_target(env.store, public=False)
+    _, embed, view = await _proofread_preview(env)
+    view.message = SimpleNamespace(embeds=[embed], edit=AsyncMock())
+    states = []
+
+    async def acknowledge():
+        states.append(view.busy)
+
+    assert await view.use_original(acknowledge)
+    assert states == [True] and view.busy is False

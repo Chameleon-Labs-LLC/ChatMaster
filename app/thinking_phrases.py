@@ -176,7 +176,8 @@ def retro_flair(reply: str, probability: float, rng=random) -> str:
     if not tail or tail.endswith("```") or tail.endswith(">"):
         return reply
     last = tail[-1]
-    if ord(last) >= 0x2190 and not last.isalnum():
+    # U+20E3 ends a keycap emoji such as 1️⃣.
+    if last == "\u20e3" or (ord(last) >= 0x2190 and not last.isalnum()):
         return reply  # already ends in a symbol or emoji
     return f"{tail} {rng.choice(RETRO_REPLY_EMOJIS)}"
 

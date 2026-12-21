@@ -52,3 +52,16 @@ def test_no_flair_in_reports_pictures_or_crisis_replies():
     assert not _retro_flair_allowed(report=False, petscii=True, crisis=None)
     flagged = SimpleNamespace(risk_level="high")
     assert not _retro_flair_allowed(report=False, petscii=False, crisis=flagged)
+
+
+def test_a_keycap_emoji_ending_is_left_alone():
+    from app.thinking_phrases import retro_flair
+
+    assert retro_flair("Pick option 1\ufe0f\u20e3", 1.0) == "Pick option 1\ufe0f\u20e3"
+    assert retro_flair("Done.", 1.0) != "Done."
+
+
+def test_an_oversized_probability_uses_the_default():
+    from app.config import _probability
+
+    assert _probability(10 ** 400, 0.15) == 0.15

@@ -65,6 +65,7 @@ async def test_urls_must_survive():
     ("the original bug is worse than this one", False), ("", False), ("origin", False),
     ("use original", True), ("keep my original wording", True),
     ("what was the original?", False), ("original what", False),
+    ("orig2", False), ("original_bug", False),
 ])
 def test_asks_for_original(text, expected):
     assert asks_for_original(text) is expected
@@ -104,6 +105,7 @@ async def test_a_correction_longer_than_the_preview_is_dropped():
 @pytest.mark.parametrize("original,corrected", [
     ("Run ``npm strat`` to reproduce it.", "Run ``npm start`` to reproduce it."),
     ("Run:\n```\nnpm strat\n```\nit crashes.", "Run:\n```\nnpm start\n```\nIt crashes."),
+    ("Run ``echo `helo` now`` to reproduce.", "Run ``echo `hello` now`` to reproduce."),
 ])
 async def test_code_with_any_backtick_count_is_kept_as_written(original, corrected):
     c = _classifier(_answer("Crash", corrected))

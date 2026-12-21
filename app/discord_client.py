@@ -5319,26 +5319,34 @@ class BBSBot(commands.Bot):
                             )
                     return True
 
-                async def show_original(self) -> None:
-                    """Show the switched preview. A press meanwhile waits for
-                    it (busy), so its edit cannot undo a Confirm's."""
+                async def _redraw_original(self) -> None:
+                    """Show the switched preview. A re-ask notice on screen
+                    stays (#18)."""
                     if not self.message:
                         return
-                    self.busy = True
                     try:
-                        # A re-ask notice on screen stays (#18).
                         shown = [embed, self.notice] if self.notice is not None else [embed]
                         await self.message.edit(embeds=shown, view=self)
                     except Exception:
                         log.warning("Could not update the report preview", exc_info=True)
-                    finally:
-                        self.busy = False
 
-                async def use_original(self) -> bool:
-                    """switch_to_original, then show it (typed orig)."""
+                async def use_original(self, acknowledge=None) -> bool:
+                    """Switch to the reporter's own words and show them. The
+                    switch has no await; from then on the view is busy until
+                    the preview is redrawn, so a Confirm press in between is
+                    refused, never interleaved. ``acknowledge`` answers the
+                    button press first."""
                     if not self.switch_to_original():
                         return False
-                    await self.show_original()
+                    # switch_to_original succeeds only when not busy, so
+                    # this claim is ours to release.
+                    self.busy = True
+                    try:
+                        if acknowledge is not None:
+                            await acknowledge()
+                        await self._redraw_original()
+                    finally:
+                        self.busy = False
                     return True
 
                 async def interaction_check(self, interaction: discord.Interaction) -> bool:
@@ -5724,14 +5732,14 @@ class BBSBot(commands.Bot):
                 # Ops #65: shown only when the preview was proofread.
                 @discord.ui.button(label="Use my wording", style=discord.ButtonStyle.grey, emoji="✏️")
                 async def original_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-                    if self.switch_to_original():
-                        # Answered first, so a slow preview edit cannot make
-                        # the press show as failed.
+                    async def acknowledge():
+                        # Answered before the redraw, so a slow preview edit
+                        # cannot make the press show as failed.
                         await interaction.response.send_message(
                             "✏️ Your original wording will be filed.", ephemeral=True
                         )
-                        await self.show_original()
-                    else:
+
+                    if not await self.use_original(acknowledge):
                         await interaction.response.send_message(
                             "ℹ️ This report is already being filed or was closed.", ephemeral=True
                         )

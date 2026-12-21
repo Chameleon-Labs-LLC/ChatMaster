@@ -523,7 +523,7 @@ def _probability(value: Any, default: float) -> float:
         return default
     try:
         p = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         p = float("nan")
     if isinstance(value, bool) or not math.isfinite(p) or not 0.0 <= p <= 1.0:
         logging.getLogger(__name__).error(

@@ -62,7 +62,9 @@ def _parse(raw: str) -> Optional[dict]:
 
 
 # Code: fenced blocks and inline spans, whatever their backtick count.
-_CODE = re.compile(r"(`{3,})[\s\S]*?\1|(`+)[^`]+?\2")
+# A run of N backticks opens a span that only a run of exactly N closes, so
+# a span keeps any shorter runs inside it (CommonMark code spans).
+_CODE = re.compile(r"(?<!`)(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)")
 _URL = re.compile(r"https?://\S+")
 
 
@@ -140,7 +142,8 @@ def asks_for_original(text: str) -> bool:
     original, alone or with a few plain words such as "use" or "keep"."""
     if "?" in (text or ""):
         return False
-    words = re.findall(r"[a-z]+", (text or "").lower())
+    # Whole words, digits and any letters included, so "orig2" is not orig.
+    words = re.findall(r"\w+", (text or "").lower())
     return (
         0 < len(words) <= 4
         and any(w in ORIGINAL_KEYWORDS for w in words)
