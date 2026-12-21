@@ -61,6 +61,16 @@ REPO_LIST_UNAVAILABLE_CONTEXT = (
 )
 
 
+# Ops #157: the bot web-searched for an issue number in a private repository.
+# Nothing about a private repository is on the public web, so that search can
+# only fail or find something unrelated.
+NO_WEB_FOR_PRIVATE_RULE = (
+    "Never use web_search for a private repository's code, issues or history: "
+    "none of it is on the public web, so the search can only fail or find "
+    "something unrelated. If a tool cannot reach it, tell the user that."
+)
+
+
 def repo_read_failed(tool_calls_made: Iterable) -> bool:
     """True when repository tools were called this turn and none succeeded.
 
@@ -321,7 +331,7 @@ def indexed_repos_context(
                if has_aliases else "")
             + "When users mention these project names, use search_codebase to find relevant code "
             "instead of doing web searches. Always prefer searching indexed repos over web search "
-            "for questions about these projects.\n\n"
+            "for questions about these projects. " + NO_WEB_FOR_PRIVATE_RULE + "\n\n"
             + REPO_HONESTY_RULE
         )
     # Labels arrive from tool_switch_targets already cleaned, quoted and
@@ -352,6 +362,7 @@ def repo_priority_context(repo_name: str, repo_url: str) -> str:
         f"⚡ PRIORITY: The user is asking about '{repo_name}' which is an INDEXED repository. "
         f"You MUST use the search_codebase tool with repo_url='{repo_url}' to search this repository. "
         f"Do NOT perform web searches for this - search the actual codebase instead. "
+        + NO_WEB_FOR_PRIVATE_RULE + " "
         + REPO_HONESTY_RULE
     )
 

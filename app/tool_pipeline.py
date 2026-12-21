@@ -24,6 +24,9 @@ class ToolResult:
     status: Literal["success", "error"]
     deferred_action: Optional[Any] = None
     metadata: Optional[dict] = None
+    # A failure that may pass on its own (a timeout, a dropped connection):
+    # the same call gets one more try in the turn before it is refused.
+    retryable: bool = False
 
 
 @dataclass
@@ -174,7 +177,11 @@ class ToolRegistry:
             return await tool_def.handler(**arguments, ctx=ctx)
         except Exception as e:
             logger.error("Tool %s failed: %s", tool_name, e, exc_info=True)
-            return ToolResult(content=f"Tool error: {e}", status="error")
+            return ToolResult(
+                content=f"Tool error: {e}",
+                status="error",
+                retryable=isinstance(e, (TimeoutError, ConnectionError)),
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -185,6 +192,26 @@ class ToolRegistry:
 # Prefix on a tool message whose tool failed, so the model cannot mistake the
 # error text for a result.
 TOOL_FAILED_MARKER = "[TOOL FAILED: {name}] "
+
+# Fed back instead of running a call that already failed with the same
+# arguments in this turn (ops #157).
+_REFUSED_REPEAT = (
+    "Not run: this exact call already failed in this turn ({error}). Running "
+    "it again would fail the same way. Change the arguments, use a different "
+    "tool, or tell the user what failed."
+)
+
+# Status recorded in ToolCallRecord for a call refused as a repeat.
+REFUSED_REPEAT_STATUS = "refused_repeat"
+
+
+def tool_call_key(tool_name: str, tool_args: dict) -> str:
+    """The identity of a call: its name and canonical arguments (key order
+    and spacing do not matter; nested objects are sorted too)."""
+    return json.dumps(
+        [tool_name, tool_args], sort_keys=True, default=str, separators=(",", ":")
+    )
+
 
 _FINAL_ANSWER_NOTE = (
     "[System note: no more tool calls are available for this turn. Answer the "
@@ -252,6 +279,11 @@ class AgentLoop:
             whether a brake stopped the loop.
         """
         ctx = tool_context or ToolContext()
+        # Calls that failed in this run, by tool_call_key, with their error
+        # text: the same call is refused instead of run again (ops #157).
+        failed_calls: Dict[str, str] = {}
+        # Retryable failures already given their one extra try.
+        retried_calls: set = set()
         iteration = 0
         deferred_actions: list = []
         tool_calls_made: List[ToolCallRecord] = []
@@ -378,6 +410,7 @@ class AgentLoop:
 
             # Append the assistant message (with tool_calls) to history
             messages.append(message)
+            refused_in_round = 0
 
             # --- Execute each tool call ---
             for tc in tool_calls:
@@ -419,7 +452,11 @@ class AgentLoop:
                     await self._on_tool_start(tool_name, tool_args)
 
                 tool_start = time.monotonic()
+                call_key = None if bad_args else tool_call_key(tool_name, tool_args)
+                refused = False
                 if bad_args:
+                    # Not recorded as a failure: a retry with complete
+                    # arguments is the intended recovery.
                     result = ToolResult(
                         content=(
                             f"Error: the arguments for {tool_name} were not valid JSON "
@@ -427,15 +464,32 @@ class AgentLoop:
                         ),
                         status="error",
                     )
+                elif call_key in failed_calls:
+                    refused = True
+                    refused_in_round += 1
+                    logger.info(
+                        "AgentLoop refused a repeat of failed call %s", tool_name
+                    )
+                    result = ToolResult(
+                        content=_REFUSED_REPEAT.format(error=failed_calls[call_key]),
+                        status="error",
+                    )
                 else:
                     result = await self.registry.execute(tool_name, tool_args, ctx)
+                    if result.status == "error":
+                        if result.retryable and call_key not in retried_calls:
+                            retried_calls.add(call_key)
+                        else:
+                            failed_calls[call_key] = (
+                                " ".join((result.content or "no error text").split())[:300]
+                            )
                 tool_duration = (time.monotonic() - tool_start) * 1000
 
                 tool_calls_made.append(
                     ToolCallRecord(
                         name=tool_name,
                         arguments=tool_args,
-                        result_status=result.status,
+                        result_status=REFUSED_REPEAT_STATUS if refused else result.status,
                         duration_ms=tool_duration,
                         public_repo_read=(
                             result.status == "success"
@@ -467,6 +521,17 @@ class AgentLoop:
                 )
 
             iteration += 1
+
+            if refused_in_round == len(tool_calls):
+                # Every call in the round already failed: stop asking for
+                # tools and let the model tell the user what failed.
+                logger.warning(
+                    "AgentLoop round held only repeats of failed calls; stopping after %d iterations",
+                    iteration,
+                )
+                return await _stopped(
+                    "repeat", "A tool I needed failed, and trying it again would fail the same way."
+                )
 
             if repeated_tool_rounds >= 2:
                 logger.warning(

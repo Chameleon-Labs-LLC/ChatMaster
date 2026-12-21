@@ -1509,3 +1509,216 @@ class TestAgentLoopEmptyFinalResponse:
             "empty" in rec.getMessage().lower() and rec.levelno >= _logging.WARNING
             for rec in caplog.records
         ), "AgentLoop must warn when the final LLM response is empty"
+
+
+# ---- ops #157: a call that failed is not run again in the turn ------------
+
+
+def _registry_with_failing_tool(results):
+    """A registry whose 'flaky' tool returns the given results in order and
+    records each call's arguments."""
+    reg = _build_registry_with_echo()
+    calls = []
+
+    @reg.register(
+        name="flaky",
+        description="Fails",
+        parameters={"type": "object", "properties": {"q": {"type": "object"}}},
+    )
+    async def flaky(*, ctx: ToolContext, **kwargs) -> ToolResult:
+        calls.append(kwargs)
+        item = results[min(len(calls), len(results)) - 1]
+        if isinstance(item, BaseException):
+            raise item
+        return item
+
+    return reg, calls
+
+
+def _tool_round(*calls):
+    return _make_litellm_response(
+        content="working", tool_calls=list(calls), finish_reason="tool_calls"
+    )
+
+
+def _raw_call(name, raw_arguments, call_id):
+    return {"id": call_id, "type": "function",
+            "function": {"name": name, "arguments": raw_arguments}}
+
+
+class TestRefusedRepeats:
+    @pytest.mark.asyncio
+    async def test_failed_call_runs_once_then_the_loop_answers(self):
+        from app.tool_pipeline import REFUSED_REPEAT_STATUS
+
+        reg, calls = _registry_with_failing_tool(
+            [ToolResult(content="permission denied", status="error")]
+        )
+        call = _make_tool_call("flaky", {"q": {"a": 1}}, "c1")
+        mock_llm = MagicMock()
+        mock_llm.acompletion = AsyncMock(side_effect=[
+            _tool_round(call),
+            _tool_round(dict(call, id="c2")),
+            _make_litellm_response(content="It failed: permission denied."),
+        ])
+        result = await AgentLoop(registry=reg, litellm_client=mock_llm).run(
+            messages=[{"role": "user", "content": "go"}], model="m"
+        )
+        assert len(calls) == 1
+        assert [r.result_status for r in result.tool_calls_made] == [
+            "error", REFUSED_REPEAT_STATUS
+        ]
+        assert result.limit_reason == "repeat" and result.hit_limit
+        assert result.text == "It failed: permission denied."
+        # The model saw why the second call was not run.
+        refused_msg = [m for m in mock_llm.acompletion.call_args_list[-1].kwargs["messages"]
+                       if m.get("role") == "tool"][-1]
+        assert "already failed" in refused_msg["content"]
+        assert "permission denied" in refused_msg["content"]
+
+    @pytest.mark.asyncio
+    async def test_same_arguments_in_another_order_and_spacing_are_refused(self):
+        reg, calls = _registry_with_failing_tool(
+            [ToolResult(content="nope", status="error")]
+        )
+        mock_llm = MagicMock()
+        mock_llm.acompletion = AsyncMock(side_effect=[
+            _tool_round(_raw_call("flaky", '{"q": {"a": 1, "b": 2}}', "c1")),
+            _tool_round(_raw_call("flaky", '{ "q":{"b":2,"a":1} }', "c2")),
+            _make_litellm_response(content="done"),
+        ])
+        await AgentLoop(registry=reg, litellm_client=mock_llm).run(
+            messages=[{"role": "user", "content": "go"}], model="m"
+        )
+        assert len(calls) == 1
+
+    @pytest.mark.asyncio
+    async def test_fail_other_call_same_failing_call_is_refused(self):
+        reg, calls = _registry_with_failing_tool(
+            [ToolResult(content="nope", status="error")]
+        )
+        failing = _make_tool_call("flaky", {"q": {"x": 1}}, "c1")
+        mock_llm = MagicMock()
+        mock_llm.acompletion = AsyncMock(side_effect=[
+            _tool_round(failing),
+            _tool_round(_make_tool_call("echo", {"text": "hi"}, "c2")),
+            # With a new call beside it the round still runs the new call.
+            _tool_round(dict(failing, id="c3"), _make_tool_call("echo", {"text": "yo"}, "c4")),
+            _make_litellm_response(content="done"),
+        ])
+        result = await AgentLoop(registry=reg, litellm_client=mock_llm).run(
+            messages=[{"role": "user", "content": "go"}], model="m"
+        )
+        assert len(calls) == 1
+        assert [r.result_status for r in result.tool_calls_made] == [
+            "error", "success", "refused_repeat", "success"
+        ]
+        assert result.text == "done" and not result.hit_limit
+
+    @pytest.mark.asyncio
+    async def test_different_arguments_still_run(self):
+        reg, calls = _registry_with_failing_tool(
+            [ToolResult(content="nope", status="error"),
+             ToolResult(content="found it", status="success")]
+        )
+        mock_llm = MagicMock()
+        mock_llm.acompletion = AsyncMock(side_effect=[
+            _tool_round(_make_tool_call("flaky", {"q": {"x": 1}}, "c1")),
+            _tool_round(_make_tool_call("flaky", {"q": {"x": 2}}, "c2")),
+            _make_litellm_response(content="done"),
+        ])
+        await AgentLoop(registry=reg, litellm_client=mock_llm).run(
+            messages=[{"role": "user", "content": "go"}], model="m"
+        )
+        assert len(calls) == 2
+
+    @pytest.mark.asyncio
+    async def test_a_timeout_gets_one_more_try(self):
+        reg, calls = _registry_with_failing_tool([TimeoutError("slow")])
+        call = _make_tool_call("flaky", {"q": {"x": 1}}, "c1")
+        mock_llm = MagicMock()
+        mock_llm.acompletion = AsyncMock(side_effect=[
+            _tool_round(call),
+            _tool_round(dict(call, id="c2")),
+            _tool_round(dict(call, id="c3")),
+            _make_litellm_response(content="it keeps timing out"),
+        ])
+        result = await AgentLoop(registry=reg, litellm_client=mock_llm).run(
+            messages=[{"role": "user", "content": "go"}], model="m"
+        )
+        assert len(calls) == 2
+        # The second identical round meets the identical-round brake, which
+        # answers from what was gathered.
+        assert [r.result_status for r in result.tool_calls_made] == ["error", "error"]
+        assert result.limit_reason == "repeat"
+
+    @pytest.mark.asyncio
+    async def test_a_retried_timeout_is_refused_after_its_second_failure(self):
+        reg, calls = _registry_with_failing_tool([TimeoutError("slow")])
+        call = _make_tool_call("flaky", {"q": {"x": 1}}, "c1")
+        mock_llm = MagicMock()
+        mock_llm.acompletion = AsyncMock(side_effect=[
+            _tool_round(call),
+            _tool_round(_make_tool_call("echo", {"text": "a"}, "e1"), dict(call, id="c2")),
+            _tool_round(dict(call, id="c3"), _make_tool_call("echo", {"text": "b"}, "e2")),
+            _make_litellm_response(content="it keeps timing out"),
+        ])
+        result = await AgentLoop(registry=reg, litellm_client=mock_llm).run(
+            messages=[{"role": "user", "content": "go"}], model="m"
+        )
+        assert len(calls) == 2
+        assert [r.result_status for r in result.tool_calls_made if r.name == "flaky"] == [
+            "error", "error", "refused_repeat"
+        ]
+
+    @pytest.mark.asyncio
+    async def test_cut_off_arguments_are_never_refused(self):
+        reg, calls = _registry_with_failing_tool(
+            [ToolResult(content="ok", status="success")]
+        )
+        mock_llm = MagicMock()
+        mock_llm.acompletion = AsyncMock(side_effect=[
+            _tool_round(_raw_call("flaky", '{"q": {"x"', "c1")),
+            _tool_round(_raw_call("flaky", '{"q": {"x"', "c2")),
+            _tool_round(_make_tool_call("flaky", {"q": {"x": 1}}, "c3")),
+            _make_litellm_response(content="done"),
+        ])
+        result = await AgentLoop(registry=reg, litellm_client=mock_llm).run(
+            messages=[{"role": "user", "content": "go"}], model="m"
+        )
+        # Two bad-argument rounds hit the identical-round brake, not a refusal.
+        assert "refused_repeat" not in [r.result_status for r in result.tool_calls_made]
+
+    @pytest.mark.asyncio
+    async def test_identical_successful_rounds_still_brake(self):
+        reg, calls = _registry_with_failing_tool(
+            [ToolResult(content="ok", status="success")]
+        )
+        call = _make_tool_call("flaky", {"q": {"x": 1}}, "c1")
+        mock_llm = MagicMock()
+        mock_llm.acompletion = AsyncMock(side_effect=[
+            _tool_round(call), _tool_round(dict(call, id="c2")),
+            _make_litellm_response(content="answer"),
+        ])
+        result = await AgentLoop(registry=reg, litellm_client=mock_llm).run(
+            messages=[{"role": "user", "content": "go"}], model="m"
+        )
+        assert len(calls) == 2 and result.limit_reason == "repeat"
+
+
+def test_tool_call_key_ignores_order_and_spacing():
+    from app.tool_pipeline import tool_call_key
+
+    assert tool_call_key("t", {"a": {"y": 1, "x": [1, 2]}, "b": 2}) == tool_call_key(
+        "t", {"b": 2, "a": {"x": [1, 2], "y": 1}}
+    )
+    assert tool_call_key("t", {"a": 1}) != tool_call_key("u", {"a": 1})
+
+
+def test_repo_guidance_forbids_web_search_for_private_repos():
+    from app.prompt_tools import (
+        NO_WEB_FOR_PRIVATE_RULE, indexed_repos_context, repo_priority_context,
+    )
+
+    assert NO_WEB_FOR_PRIVATE_RULE in repo_priority_context("x", "https://github.com/o/x")
+    assert NO_WEB_FOR_PRIVATE_RULE in indexed_repos_context(["- o/x"], code_search=True)
