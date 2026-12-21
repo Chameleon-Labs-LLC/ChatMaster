@@ -1754,6 +1754,23 @@ class Storage:
         if not cols:
             return
         if {"repo_url", "repo_github_id"} <= set(cols) and not foreign_keys:
+            # Already migrated. Rows an older version wrote after a rollback
+            # carry no identity: fill them from the index they point at, as
+            # the migration did, while that index is still there (PR 99
+            # review). Rows that have an identity are never touched.
+            try:
+                await db.execute(
+                    "UPDATE repo_audit_log SET "
+                    "repo_url = (SELECT r.repo_url FROM repo_index r WHERE r.id = repo_audit_log.repo_id), "
+                    "repo_github_id = COALESCE(repo_github_id, (SELECT "
+                    + _STORED_GITHUB_ID_SQL.replace("metadata_json", "r.metadata_json")
+                    + " FROM repo_index r WHERE r.id = repo_audit_log.repo_id)) "
+                    "WHERE repo_url IS NULL "
+                    "AND EXISTS (SELECT 1 FROM repo_index r WHERE r.id = repo_audit_log.repo_id)"
+                )
+                await db.commit()
+            except Exception:
+                log.exception("Could not fill repository identity on older audit rows")
             return
 
         url_src = "COALESCE(a.repo_url, r.repo_url)" if "repo_url" in cols else "r.repo_url"

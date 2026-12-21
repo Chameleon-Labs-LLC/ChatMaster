@@ -400,3 +400,24 @@ async def test_a_decided_url_without_an_id_never_takes_the_live_id(db):
     assert [(r["repo_url"], r["repo_github_id"]) for r in rows] == [
         ("https://github.com/owner/priv", None),
     ]
+
+
+@pytest.mark.asyncio
+async def test_rows_an_older_version_wrote_are_filled_at_startup(db, tmp_path):
+    """PR 99 review: after an application-only rollback, an older writer's
+    rows have no identity; the next start fills them from their index."""
+    import aiosqlite
+
+    repo_id = await _insert_repo(db, "owner", "priv", guild_id="1")
+    async with aiosqlite.connect(db.db_path) as conn:
+        await conn.execute(
+            "INSERT INTO repo_audit_log (repo_id, user_id, guild_id, query_text, "
+            "query_type, blocked, timestamp) VALUES (?, '42', '1', 'old', 'search', 0, ?)",
+            (repo_id, utcnow().isoformat()),
+        )
+        await conn.commit()
+        await db._migrate_repo_audit_log_identity(conn)
+    rows = await db.get_repo_audit_log(guild_id="1", repo_url="https://github.com/owner/priv")
+    assert [(r["repo_url"], r["repo_github_id"]) for r in rows] == [
+        ("https://github.com/owner/priv", 4242),
+    ]

@@ -16742,10 +16742,18 @@ class BBSBot(commands.Bot):
                 recorded = _sanitize(entry.get('repo_url') or 'not recorded').replace('`', "'")
                 # A filtered view also matches the repository's GitHub id, so
                 # a row recorded under another (older) name shows that name.
+                # A row recorded with another GitHub id is another repository
+                # that once had this name: say so.
                 same = filter_url and (entry.get('repo_url') or '').lower() == filter_url.lower()
+                other_id = (
+                    entry.get('repo_github_id') is not None and filter_github_id is not None
+                    and str(entry.get('repo_github_id')) != str(filter_github_id)
+                )
                 repo_line = (
-                    "" if same else
-                    f"Repository: `{recorded.removeprefix('https://github.com/')}`\n"
+                    "" if same and not other_id else
+                    f"Repository: `{recorded.removeprefix('https://github.com/')}`"
+                    + (" (a different repository with this name)" if same and other_id else "")
+                    + "\n"
                 )
                 field_value = (
                     f"{blocked_marker} **{entry['query_type']}**\n"
