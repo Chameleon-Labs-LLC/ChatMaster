@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.33.10] - 2026-12-21
+
+- Security: the bot can no longer ping @everyone or @here; all outgoing messages are guarded.
+
+https://claude.ai/code/session_01XJ1CDWYWzjQyW5ah5gjZr8
+
 ## [0.33.9] - 2026-12-21
 
 - Dismiss on an anti-spam review message leaves a timeout that a moderator or a newer incident set since, and names the account.

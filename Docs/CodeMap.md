@@ -33,6 +33,7 @@
 - **Multi-LLM Pool**: `app/multi_llm_pool.py:30` — `MultiLLMPool` personality orchestrator
 - **Command Validation**: `app/command_validator.py:6` — `AVAILABLE_COMMANDS`
 - **Cost Auditing**: `app/cost_audit.py` — one litellm callback (`install`, `usage_row`) stores a `llm_usage` row per model call, attributed through `set_usage_scope`; `/llm cost` and `/llm cost_export` in `app/discord_client.py`; reads in `Storage.llm_usage_summary` / `llm_usage_totals` / `llm_usage_rows`; prices from the model registry's `pricing/latest.json` in `app/model_prices.py` (`refresh`, `lookup`, `Price.cost`), litellm's estimate as the fallback
+- **Mention Guard**: `app/mention_guard.py` — the bot never pings `@everyone`/`@here`: `install()` (called in `BBSBot.__init__`) wraps discord.py's `handle_message_parameters` and `interaction_message_response_params` so every send, edit, interaction reply and webhook payload drops `everyone` from `allowed_mentions` and gets the `@` of `@everyone`/`@here` swapped for a same-length `＠` (links and emails untouched); `unpatched_references()` / `is_installed()` check every discord.* module; `SAFE_ALLOWED_MENTIONS` is the client default (no everyone or role pings)
 - **PETSCII Tiles**: `app/petscii.py` — tile catalogue, code parser, PNG tiles, `{p:xx}` placeholder expansion, app-emoji sync, `InstallView` for `/bbs_admin petscii_install`; screens (any size, 16 C64 colours) taken out of a reply by `extract_screens` and drawn as one PNG by `screen_png` / `screen_file_bytes`, posted by `_send_petscii_screens` in `app/discord_client.py`
 
 ## Visual Architecture Overview
@@ -1651,6 +1652,10 @@ Feature modules, compliance subsystem, configuration, and utility helpers under 
 | RepoConfigParser.load (classmethod) | 39 | Finds and parses `.chatmaster.yaml` in a repo root; returns RepoConfig (defaults if absent) |
 | RepoConfigParser._find_config_file | 61 | Locates the config file among accepted names |
 | RepoConfigParser._parse_config_data | 70 | Validates YAML data into RepoConfig |
+
+#### mention_guard
+**Path**: `app/mention_guard.py`
+**Purpose**: Stops the bot from ever pinging `@everyone` or `@here` (ops #174). `install()` patches discord.py's payload builders in every module that imports them; `harden_payload` removes `everyone` from `allowed_mentions` (adding a users-only one when missing) and runs `neutralize_mass_mentions` over message, embed, component and thread-name text (same length, so Discord's limits still hold; select-option values kept); each rewrite logs a warning naming guild, channel and user from `cost_audit.current_scope()`; `install()` logs CRITICAL if any discord.py reference stays unguarded. `SAFE_ALLOWED_MENTIONS` is the client-wide default passed in `BBSBot.__init__`.
 
 #### repo_access
 **Path**: `app/repo_access.py`

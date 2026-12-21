@@ -39,6 +39,7 @@ def _heal_clock() -> float:
 
 from app.storage import Storage
 from app import cost_audit
+from app import mention_guard
 from app import petscii
 from app.config import AppConfig
 from app.llm_client import LLMClient, LLMBlockedError
@@ -1422,7 +1423,15 @@ class BBSBot(commands.Bot):
         intents.reactions = True
         # Required to read message content for follow-up replies and text commands
         intents.message_content = True
-        super().__init__(command_prefix="!", intents=intents)
+        # Never ping @everyone/@here (ops #174): a safe client-wide default
+        # plus a payload guard on every send, edit, interaction and webhook.
+        # install() logs CRITICAL if a discord.py upgrade left it incomplete.
+        mention_guard.install()
+        super().__init__(
+            command_prefix="!",
+            intents=intents,
+            allowed_mentions=mention_guard.SAFE_ALLOWED_MENTIONS,
+        )
         self.cfg = cfg
         self.storage = storage
         asp = self.cfg.anti_spam
