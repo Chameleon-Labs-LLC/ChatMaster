@@ -110,3 +110,54 @@ async def test_cross_round_history_never_ends_with_assistant_message():
         "with 'assistant message prefill' (issue #97 logs)"
     )
     assert "Claude: round reply from Claude" in second_round_history[-1]["content"]
+
+
+
+@pytest.mark.asyncio
+async def test_interjection_marks_reach_the_loop_that_reads_them():
+    """Ops #169: a member whose session read a private repository interjects;
+    the loop that reads the interjection into a round adds its marks to the
+    starter session's set, which the stored replies use."""
+    storage = SimpleNamespace(
+        add_user_to_conversation=AsyncMock(),
+        get_conversation_state=AsyncMock(return_value={"active": True}),
+        update_conversation_round=AsyncMock(),
+        stop_multi_llm_conversation=AsyncMock(),
+    )
+    orchestrator = ConversationOrchestrator(pool=SimpleNamespace(), storage=storage)
+    orchestrator._message_queues[7] = asyncio.Queue()
+    starter_marks: set = set()
+    mark = (5, 99, "full")
+    assert await orchestrator.queue_user_message(7, 2, "alice", "quoting my answer",
+                                                 marks={mark})
+    assert await orchestrator.queue_user_message(7, 3, "carol", "hi", marks=set())
+    # Accepted but not yet read: the starter's set is untouched.
+    assert starter_marks == set()
+
+    seen: list = []
+
+    async def fake_round(channel_id, personalities, messages, **kwargs):
+        seen.append(set(starter_marks))
+        return [("Claude", "reply")]
+
+    orchestrator.pool = SimpleNamespace(orchestrate_conversation_round=fake_round)
+    await orchestrator._conversation_loop(
+        channel_id=7, personalities=[make_personality("Claude")],
+        initial_message="hello", user_id=1, username="bob", channel_name="c",
+        max_rounds=1, compression_threshold=10, on_response=None, marks=starter_marks,
+    )
+    assert seen == [{mark}]
+
+
+@pytest.mark.asyncio
+async def test_interjection_to_an_ended_conversation_is_refused():
+    orchestrator = None
+
+    async def end_during_write(channel_id, user_id):
+        orchestrator._message_queues.pop(channel_id, None)
+
+    storage = SimpleNamespace(add_user_to_conversation=AsyncMock(side_effect=end_during_write))
+    orchestrator = ConversationOrchestrator(pool=SimpleNamespace(), storage=storage)
+    orchestrator._message_queues[7] = asyncio.Queue()
+    assert not await orchestrator.queue_user_message(7, 2, "alice", "quote",
+                                                     marks={(5, 99, "full")})
