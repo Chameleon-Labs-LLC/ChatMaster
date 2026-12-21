@@ -16789,7 +16789,9 @@ class BBSBot(commands.Bot):
                 if filter_url:
                     parts.append(f"repo_url:{filter_url.removeprefix('https://github.com/')}")
                 if user:
-                    parts.append(f"user:{_sanitize(getattr(user, 'name', '') or str(user.id))}")
+                    # The id: usernames are not unique, and the user option
+                    # takes a pasted id.
+                    parts.append(f"user:{user.id}")
                 footer += f" For older entries: /repo audit {' '.join(parts)}"
             embed.set_footer(text=footer)
 
