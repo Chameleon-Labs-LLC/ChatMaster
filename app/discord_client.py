@@ -136,7 +136,12 @@ from app.prompt_tools import (
     report_context as build_report_context,
     repo_priority_context,
 )
-from app.tools import get_pipeline_registry, redact_marked_rows, track_restricted_reads
+from app.tools import (
+    get_pipeline_registry,
+    redact_marked_rows,
+    restricted_marks_named_in,
+    track_restricted_reads,
+)
 from app.repo_access import decode_restricted_marks, encode_restricted_marks, viewer_requester
 from app.intent_classifier import IntentClassifier, IntentResult
 from app.auto_thread_manager import AutoThreadManager
@@ -26095,6 +26100,9 @@ class BBSBot(commands.Bot):
                 mark_in_lane(group_ctx_entry)
             if len(s.history) > SESSION_HISTORY_MAX:
                 s.history = s.history[-SESSION_HISTORY_MAX:]
+            # Rows usable_indexed_repos gave this turn, read when the reply is
+            # stored (ops #167); filled in below when the prompt lists them.
+            indexed_repos: list = []
             try:
                 # Increment user chat count for this session
                 if s.session_id is None:
@@ -27695,6 +27703,15 @@ class BBSBot(commands.Bot):
             # History and stored messages keep tiles as {p:xx}: shorter, and
             # the model keeps writing placeholders (issue 163).
             stored_reply = petscii.compact_tiles(reply) if reply else reply
+
+            # The prompt lists the requester's restricted repositories by
+            # name, so a reply can repeat one with no tool read: a reply
+            # that names one takes its mark (ops #167). Into the session's
+            # set, like a tool read, so later replies carry it too.
+            if reply and indexed_repos:
+                named = restricted_marks_named_in(reply, indexed_repos)
+                if named:
+                    s.restricted_repos.update(named)
 
             # Send response and append to history
             if reply or file_requests:

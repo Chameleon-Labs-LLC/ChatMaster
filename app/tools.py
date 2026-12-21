@@ -1167,8 +1167,45 @@ async def usable_indexed_repos(
         # Only a grant issued while the row names this GitHub id (#132 review).
         level, _why = await _effective_grant(storage, repo, gh_id, user_id, requester)
         if level is not None:
+            # The mark a reply naming this repository takes (ops #167).
+            repo[RESTRICTED_MARK_KEY] = (int(repo["id"]), int(gh_id), level)
             usable.append(repo)
     return usable
+
+
+# Key on a usable_indexed_repos row: the (repo_index id, GitHub id, level)
+# mark of a restricted repository the requester may use.
+RESTRICTED_MARK_KEY = "_restricted_mark"
+
+
+def restricted_marks_named_in(text: Optional[str], repos: List[Dict[str, Any]]) -> set:
+    """Marks of the restricted repositories in ``repos`` (rows from
+    usable_indexed_repos) that ``text`` names, by owner/name, URL or
+    repository name (ops #167).
+
+    The system prompt lists these repositories by name, so a reply can
+    repeat a private name without any tool read. A reply that names one is
+    stored with its mark, and /llm history shows it only to viewers who may
+    read that repository. Matching is case-insensitive on word boundaries;
+    a short or common repository name can over-mark, the safe direction.
+    """
+    found: set = set()
+    if not text:
+        return found
+    low = text.lower()
+    for repo in repos or ():
+        mark = repo.get(RESTRICTED_MARK_KEY)
+        if not mark:
+            continue
+        owner = str(repo.get("repo_owner") or "").strip().lower()
+        name = str(repo.get("repo_name") or "").strip().lower()
+        url = str(repo.get("repo_url") or "").strip().lower().rstrip("/")
+        needles = [n for n in (url, f"{owner}/{name}" if owner and name else "", name) if n]
+        for needle in needles:
+            if re.search(r"(?<![\w.-])" + re.escape(needle) + r"(?![\w-])", low):
+                found.add(mark)
+                break
+    return found
 
 
 async def authorize_indexed_repo(

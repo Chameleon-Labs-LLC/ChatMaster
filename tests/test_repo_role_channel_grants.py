@@ -305,3 +305,25 @@ async def test_pipeline_handlers_pass_the_requester(monkeypatch, target, tool, a
     assert result.status == "success"
     assert seen.get("requester") is marker
 
+
+
+async def test_a_reply_naming_a_listed_private_repository_takes_its_mark(db):
+    """Ops #167: the prompt lists usable restricted repositories by name, so
+    a reply can repeat one with no tool read; it is stored with the mark."""
+    from app.tools import restricted_marks_named_in
+
+    repo_id = await _repo(db, name="secret-project", url="https://github.com/owner/secret-project")
+    await db.set_repo_access(repo_id, role_key(900), "filtered", granted_by="1")
+    repos = await db.list_indexed_repositories(GUILD)
+    usable = await usable_indexed_repos(db, repos, "42", requester=_who(roles=[900]))
+    mark = (repo_id, 4242, "filtered")
+    for text in (
+        "I can search owner/secret-project for you.",
+        "See https://github.com/owner/secret-project/blob/main/x.py",
+        "Secret-Project has a parser.",
+    ):
+        assert restricted_marks_named_in(text, usable) == {mark}, text
+    for text in ("a secret project", "owner/secret-projects", "my-secret-project", "", None):
+        assert restricted_marks_named_in(text, usable) == set(), text
+    # A public row carries no mark and is never matched.
+    assert restricted_marks_named_in("owner/secret-project", [{"repo_name": "secret-project"}]) == set()
