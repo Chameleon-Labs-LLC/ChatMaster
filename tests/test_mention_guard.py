@@ -16,7 +16,7 @@ import discord.webhook.sync
 import pytest
 
 from app import mention_guard
-from app.mention_guard import ZWSP, neutralize_mass_mentions
+from app.mention_guard import SAFE_AT, neutralize_mass_mentions
 
 mention_guard.install()
 
@@ -32,14 +32,26 @@ def _parse(params):
 
 @pytest.mark.parametrize("raw", [
     "@everyone", "@here", "hi @everyone!", "@EVERYONE", "@Here now",
-    "x@everyone", "@everyonefoo", "@here\n@everyone",
+    "@here\n@everyone", "(@everyone)", "**@here**", "@here's the news",
 ])
 def test_neutralize_breaks_mass_mentions(raw):
     out = neutralize_mass_mentions(raw)
     assert "@everyone" not in out.lower()
     assert "@here" not in out.lower()
-    # Reads the same once the zero-width space is removed.
-    assert out.replace(ZWSP, "") == raw
+    assert len(out) == len(raw)
+    assert out.replace(SAFE_AT, "@") == raw
+
+
+@pytest.mark.parametrize("text", [
+    "https://www.youtube.com/@HereTV",
+    "https://medium.com/@heretic",
+    "bob@hereford.co.uk",
+    "mail me at team@everyone.example",
+    "see https://x.com/@here",
+    "@heretic", "@everyoneelse",
+])
+def test_links_emails_and_longer_words_untouched(text):
+    assert neutralize_mass_mentions(text) == text
 
 
 def test_neutralize_leaves_other_text_alone():
@@ -58,6 +70,9 @@ def test_neutralize_is_idempotent():
 
 def test_install_patches_every_module_reference():
     assert mention_guard.is_installed()
+    # Scans every loaded discord.* module, so a builder a future discord.py
+    # imports somewhere new is caught here.
+    assert mention_guard.unpatched_references() == []
     for mod in (discord.http, discord.abc, discord.message, discord.channel,
                 discord.webhook.async_, discord.webhook.sync):
         assert getattr(mod.handle_message_parameters, "__chatmaster_mention_guard__", False), mod
@@ -89,7 +104,7 @@ def test_content_and_embed_text_neutralized():
         payload = _parse(params)
     blob = json.dumps(payload)
     assert "@everyone" not in blob and "@here" not in blob
-    assert payload["content"] == f"hey @{ZWSP}everyone"
+    assert payload["content"] == f"hey {SAFE_AT}everyone"
     # The caller's embed object is untouched.
     assert embed.description == "ping @everyone"
 
@@ -204,3 +219,105 @@ async def test_channel_send_end_to_end():
     payload = captured["payload"]
     assert "@everyone" not in payload["content"]
     assert "everyone" not in payload["allowed_mentions"]["parse"]
+
+
+# --- review follow-ups ---------------------------------------------------
+
+def test_full_length_message_stays_within_limit():
+    content = ("@here " * 400)[:2000]
+    assert len(content) == 2000
+    with discord.http.handle_message_parameters(content=content) as params:
+        payload = _parse(params)
+    assert len(payload["content"]) == 2000
+    assert "@here" not in payload["content"]
+
+
+def test_embed_lengths_unchanged():
+    embed = discord.Embed(title=("@here" * 52)[:256], description="@everyone " * 409)
+    embed.add_field(name="f", value=("@here " * 200)[:1024])
+    with discord.http.handle_message_parameters(embed=embed) as params:
+        e = _parse(params)["embeds"][0]
+    assert len(e["title"]) == 256
+    assert len(e["fields"][0]["value"]) == 1024
+    assert len(e["description"]) == len("@everyone " * 409)
+
+
+def test_select_option_value_kept_but_label_and_field_value_rewritten():
+    view = discord.ui.View()
+    view.add_item(discord.ui.Select(custom_id="s", options=[
+        discord.SelectOption(label="@here label", value="@here"),
+    ]))
+    embed = discord.Embed().add_field(name="n", value="@here")
+    with discord.http.handle_message_parameters(content="x", view=view, embed=embed) as params:
+        payload = _parse(params)
+    option = payload["components"][0]["components"][0]["options"][0]
+    assert option["value"] == "@here"
+    assert option["label"] == f"{SAFE_AT}here label"
+    assert payload["embeds"][0]["fields"][0]["value"] == f"{SAFE_AT}here"
+
+
+def test_log_names_the_scope_and_flags_explicit_everyone(caplog):
+    from app import cost_audit
+    with cost_audit.usage_scope(scope_id=11, channel_id=22, user_id=33, feature="chat"):
+        with caplog.at_level("WARNING", logger="app.mention_guard"):
+            with discord.http.handle_message_parameters(
+                content="hi", allowed_mentions=discord.AllowedMentions(everyone=True),
+            ):
+                pass
+    messages = [r.getMessage() for r in caplog.records]
+    assert any("blocked a message that allowed" in m and "guild=11 channel=22 user=33" in m
+               for m in messages)
+
+
+def test_guard_failure_still_hardens_allowed_mentions(monkeypatch, caplog):
+    def boom(*_a, **_k):
+        raise ValueError("boom")
+    monkeypatch.setattr(mention_guard, "_neutralize_tree", boom)
+    with caplog.at_level("ERROR", logger="app.mention_guard"):
+        with discord.http.handle_message_parameters(
+            content="@everyone", allowed_mentions=discord.AllowedMentions(everyone=True),
+        ) as params:
+            payload = _parse(params)
+    assert "everyone" not in payload["allowed_mentions"]["parse"]
+    assert any("Mention guard failed" in r.getMessage() for r in caplog.records)
+
+
+async def test_message_edit_end_to_end():
+    captured = {}
+
+    async def fake_edit_message(channel_id, message_id, *, params):
+        captured["payload"] = params.payload
+        raise RuntimeError("stop")
+
+    state = MagicMock()
+    state.allowed_mentions = None
+    state.http.edit_message = AsyncMock(side_effect=fake_edit_message)
+    channel = discord.PartialMessageable(state=state, id=1)
+    msg = discord.PartialMessage(channel=channel, id=2)
+    with pytest.raises(RuntimeError):
+        await msg.edit(content="@everyone edited",
+                       allowed_mentions=discord.AllowedMentions(everyone=True))
+    payload = captured["payload"]
+    assert "@everyone" not in payload["content"]
+    assert "everyone" not in payload["allowed_mentions"]["parse"]
+
+
+async def test_webhook_send_end_to_end():
+    captured = {}
+
+    async def fake_execute(*args, **kwargs):
+        captured["payload"] = kwargs.get("payload")
+        raise RuntimeError("stop")
+
+    adapter = MagicMock()
+    adapter.execute_webhook = AsyncMock(side_effect=fake_execute)
+    token = discord.webhook.async_.async_context.set(adapter)
+    try:
+        hook = discord.Webhook.partial(1, "token", session=MagicMock())
+        with pytest.raises(RuntimeError):
+            await hook.send("@here from a webhook")
+    finally:
+        discord.webhook.async_.async_context.reset(token)
+    payload = captured["payload"]
+    assert "@here" not in payload["content"]
+    assert payload["allowed_mentions"]["parse"] == ["users"]

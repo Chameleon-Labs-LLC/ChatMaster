@@ -1425,6 +1425,7 @@ class BBSBot(commands.Bot):
         intents.message_content = True
         # Never ping @everyone/@here (ops #174): a safe client-wide default
         # plus a payload guard on every send, edit, interaction and webhook.
+        # install() logs CRITICAL if a discord.py upgrade left it incomplete.
         mention_guard.install()
         super().__init__(
             command_prefix="!",
