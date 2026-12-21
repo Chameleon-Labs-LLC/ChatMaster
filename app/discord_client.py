@@ -886,7 +886,8 @@ def _is_reportable_image(att) -> bool:
 
 def _iso_utc(ts: float | None) -> str | None:
     """A time.time() value as the ISO-8601 UTC text storage compares as
-    strings (always with microseconds, like now_iso()), or None."""
+    strings, or None. Always with microseconds, so two values compare in
+    time order as text."""
     if ts is None:
         return None
     return (
@@ -24574,11 +24575,13 @@ class BBSBot(commands.Bot):
         pending = session.row_pending
         if session.session_id is None and pending is not None:
             try:
-                await asyncio.shield(pending)
+                sid = await asyncio.shield(pending)
             except asyncio.CancelledError:
                 raise
             except Exception:
-                pass  # logged by _ensure_llm_session_row
+                return  # logged by _ensure_llm_session_row
+            if session.session_id is None:
+                session.session_id = sid
 
     async def _store_route_end_marker(
         self, key, user_id: int, scope_id: int, channel_id: int,
@@ -24639,11 +24642,15 @@ class BBSBot(commands.Bot):
 
             pending.add_done_callback(_settle)
         try:
-            await asyncio.shield(pending)
+            sid = await asyncio.shield(pending)
         except asyncio.CancelledError:
             raise
         except Exception:
-            pass  # logged once by _settle
+            return  # logged once by _settle
+        # An insert that had already finished returns here before _settle
+        # has run: take its id directly (PR 98 review).
+        if s.session_id is None:
+            s.session_id = sid
 
     def _mark_route_ended(self, key, ended_at: float | None = None) -> None:
         """Record that the conversation on this route ended, now or at

@@ -1093,3 +1093,16 @@ async def test_reset_ends_the_row_of_a_session_still_being_stored():
     # The in-flight row is the one ended; no separate marker is written.
     bot.storage.end_llm_session.assert_awaited_once_with(61, ended_at=None)
     assert bot.storage.create_llm_session.await_count == 1
+
+
+async def test_an_insert_that_already_finished_gives_its_id_at_once():
+    import asyncio
+
+    bot = object.__new__(BBSBot)
+    bot.storage = SimpleNamespace()
+    s = _Session(channel_id=2)
+    done = asyncio.get_running_loop().create_future()
+    done.set_result(73)
+    s.row_pending = done  # finished, its done callbacks not yet run
+    await bot._ensure_llm_session_row(s, 3, 1, 2, "c")
+    assert s.session_id == 73
