@@ -3837,11 +3837,14 @@ class Storage:
             last_end = row[0] if row else None
             # A session's start also proves the route was active: after a
             # crash an earlier row can have no end and no messages (#93).
+            # Not an end marker's: it was written when the end was stored
+            # (a restart, for a session that expired while down), which is
+            # not activity; its ended_at is the boundary.
             cur = await db.execute(
                 "SELECT MAX(started_at) FROM llm_sessions "
                 "WHERE scope_id = ? AND (conversation_id = ? OR "
                 "(conversation_id >= ? AND conversation_id < ?)) "
-                "AND conversation_id != ?",
+                "AND conversation_id != ? AND " + _NOT_ROUTE_END_MARKER,
                 (str(scope_id), route_id, lo, hi, exclude_conversation_id),
             )
             row = await cur.fetchone()

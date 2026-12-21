@@ -884,6 +884,17 @@ def _is_reportable_image(att) -> bool:
     return is_supported_image(mime_type) and size <= MAX_IMAGE_SIZE
 
 
+def _iso_utc(ts: float | None) -> str | None:
+    """A time.time() value as the ISO-8601 UTC text storage compares as
+    strings (always with microseconds, like now_iso()), or None."""
+    if ts is None:
+        return None
+    return (
+        datetime.fromtimestamp(ts, tz=timezone.utc)
+        .isoformat(timespec="microseconds").replace("+00:00", "Z")
+    )
+
+
 @dataclass
 class _Session:
     channel_id: int
@@ -18639,6 +18650,10 @@ class BBSBot(commands.Bot):
                 )
             old = self._sessions.pop(key, None)
             self._mark_route_ended(key)
+            if old is not None:
+                # A session published before its row was stored: end that
+                # row, not a separate marker (#93).
+                await self._settle_pending_row(old)
             if old is not None and old.session_id is not None:
                 try:
                     await self.storage.end_llm_session(old.session_id)
@@ -24508,6 +24523,23 @@ class BBSBot(commands.Bot):
                 )
         return ended
 
+    def _restart_hush_placeholder(self, key, s: "_Session", author_id: int) -> None:
+        """A mention that resumes a hush placeholder starts a conversation:
+        recall's grace window counts from now, not from the hush (#93).
+        Call it before the mention clears the hush.
+
+        A placeholder is a session with no stored row that the author hushed:
+        ``hush`` on a member's lane, ``hushed_users`` on a shared thread. A
+        real session whose insert failed before it was hushed looks the
+        same; restarting it only lets recall reach the requester's own
+        files from that session, which it could reach anyway."""
+        hushed = s.hush or author_id in s.hushed_users
+        if hushed and s.session_id is None and s.row_pending is None:
+            s.started_at = time.time()
+            s.prev_session_ended_at = None
+            s.prev_session_end_known = False
+            self._note_previous_conversation_end(key, s)
+
     async def _end_evicted_session(
         self, key, session: "_Session", ended_at: float | None = None
     ) -> None:
@@ -24519,14 +24551,12 @@ class BBSBot(commands.Bot):
         placeholder, or one whose insert failed) gets an end marker row
         instead (#93)."""
         self._mark_route_ended(key, ended_at)
+        await self._settle_pending_row(session)
         if session.session_id is not None:
-            iso = (
-                datetime.fromtimestamp(ended_at, tz=timezone.utc)
-                .isoformat().replace("+00:00", "Z")
-                if ended_at is not None else None
-            )
             try:
-                await self.storage.end_llm_session(session.session_id, ended_at=iso)
+                await self.storage.end_llm_session(
+                    session.session_id, ended_at=_iso_utc(ended_at),
+                )
             except Exception:
                 log.warning(
                     "Could not record the end of session %s", session.session_id,
@@ -24538,6 +24568,18 @@ class BBSBot(commands.Bot):
                 key.thread_id or key.channel_id, kind="end", ended_at=ended_at,
             )
 
+    async def _settle_pending_row(self, session: "_Session") -> None:
+        """Wait for a session's llm_sessions insert still in flight, so the
+        caller ends the row it creates instead of leaving it open (#93)."""
+        pending = session.row_pending
+        if session.session_id is None and pending is not None:
+            try:
+                await asyncio.shield(pending)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass  # logged by _ensure_llm_session_row
+
     async def _store_route_end_marker(
         self, key, user_id: int, scope_id: int, channel_id: int,
         kind: str = "end", ended_at: float | None = None,
@@ -24545,11 +24587,7 @@ class BBSBot(commands.Bot):
         """Store an ended llm_sessions row that only marks where the route's
         conversation ended (ops #172, #93). Listings and counts of sessions
         leave these rows out (``storage.ROUTE_END_MARKERS``)."""
-        iso = (
-            datetime.fromtimestamp(ended_at, tz=timezone.utc)
-            .isoformat().replace("+00:00", "Z")
-            if ended_at is not None else None
-        )
+        iso = _iso_utc(ended_at)
         try:
             row_id = await self.storage.create_llm_session(
                 user_id, scope_id, channel_id,
@@ -24572,21 +24610,40 @@ class BBSBot(commands.Bot):
         if s.session_id is not None:
             return
         pending = s.row_pending
-        sid = None
-        try:
-            if pending is None:
+        if pending is None:
+            try:
                 pending = asyncio.ensure_future(self.storage.create_llm_session(
                     user_id, scope_id, channel_id, conversation_id=conversation_id,
                 ))
-                s.row_pending = pending
-            sid = await asyncio.shield(pending)
+            except Exception:
+                log.warning("Could not store the session for %s", conversation_id, exc_info=True)
+                return
+            s.row_pending = pending
+
+            def _settle(task: "asyncio.Future") -> None:
+                # The insert itself records its id, so a caller cancelled
+                # while it ran cannot lose the row (a later turn would
+                # otherwise insert a second one). Logged once, here.
+                if s.row_pending is task:
+                    s.row_pending = None
+                if task.cancelled():
+                    return
+                exc = task.exception()
+                if exc is not None:
+                    log.warning(
+                        "Could not store the session for %s", conversation_id,
+                        exc_info=exc,
+                    )
+                elif s.session_id is None:
+                    s.session_id = task.result()
+
+            pending.add_done_callback(_settle)
+        try:
+            await asyncio.shield(pending)
+        except asyncio.CancelledError:
+            raise
         except Exception:
-            log.warning("Could not store the session for %s", conversation_id, exc_info=True)
-        finally:
-            if pending is not None and s.row_pending is pending:
-                s.row_pending = None
-        if s.session_id is None and sid is not None:
-            s.session_id = sid
+            pass  # logged once by _settle
 
     def _mark_route_ended(self, key, ended_at: float | None = None) -> None:
         """Record that the conversation on this route ended, now or at
@@ -25504,6 +25561,7 @@ class BBSBot(commands.Bot):
                     # (the documented hush exit), mirroring the normal-mode
                     # unhush so multi-LLM and single-bot state stay in sync.
                     if mentioned and s:
+                        self._restart_hush_placeholder(key, s, message.author.id)
                         s.hush = False
                         s.hushed_users.discard(message.author.id)
 
@@ -25546,6 +25604,8 @@ class BBSBot(commands.Bot):
         channel_switched = False  # Track channel switches for context injection
 
         if mentioned:
+            if s:
+                self._restart_hush_placeholder(key, s, message.author.id)
             # Unhush in shared thread sessions
             if key.user_id == 0:
                 s_existing = self._sessions.get(key)
@@ -25554,14 +25614,6 @@ class BBSBot(commands.Bot):
 
             # Start or resume session in this conversation track
             if s:
-                if s.hush and s.session_id is None and s.row_pending is None:
-                    # A hush placeholder never held a conversation: this
-                    # mention starts one, so recall's grace window counts
-                    # from now, not from the hush (#93).
-                    s.started_at = time.time()
-                    s.prev_session_ended_at = None
-                    s.prev_session_end_known = False
-                    self._note_previous_conversation_end(key, s)
                 s.hush = False
                 s.channel_id = message.channel.id
                 s.last_active = time.monotonic()

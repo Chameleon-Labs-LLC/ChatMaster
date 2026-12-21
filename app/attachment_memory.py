@@ -16,11 +16,19 @@ log = logging.getLogger(__name__)
 
 # Patterns that suggest user is referencing a previous attachment
 # NOTE: Be careful with overly broad patterns - they cause false positives
-# A posting verb followed by "to/on <somewhere>" names another site ("what I
-# uploaded to YouTube"), unless the place is this chat (#93).
+# A posting verb followed by "to/on <an outside site>" is about that site
+# ("what I uploaded to YouTube"), not a file in this chat (#93). Only named
+# sites are excluded: "attached to my last message" or "uploaded to you"
+# still point at a file here.
+_OUTSIDE_SITES = (
+    r"youtube|yt|instagram|insta|ig|tiktok|twitter|x|x\.com|reddit|facebook|fb|"
+    r"imgur|github|gitlab|google\s+drive|drive|dropbox|onedrive|icloud|flickr|"
+    r"pinterest|deviantart|artstation|twitch|vimeo|soundcloud|spotify|bandcamp|"
+    r"itch(?:\.io)?|steam|patreon|threads|bluesky|bsky|mastodon|tumblr|linkedin|"
+    r"my\s+(?:website|site|blog|drive|cloud)"
+)
 _NOT_ELSEWHERE = (
-    r"(?!\s+(?:to|on|onto)\s+"
-    r"(?!(?:here|this|discord|the\s+(?:chat|channel|thread|server))\b))"
+    r"(?!\s+(?:to|on|onto)\s+(?:the\s+)?(?:" + _OUTSIDE_SITES + r")\b)"
 )
 
 REFERENCE_PATTERNS = [
