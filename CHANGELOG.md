@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.33.9] - 2026-12-21
+
+- Dismiss on an anti-spam review message leaves a timeout that a moderator or a newer incident set since, and names the account.
+- Ban all and Dismiss name the accounts they could not act on.
+- `/antispam channel` no longer posts a second review message for an incident that already has one in the channel's recent history, and its buttons work again after a restart.
+- `/antispam channel` stops posting to the old channel if the alert channel is changed while it runs, and says when a send failed.
+
 ## [0.33.8] - 2026-12-19
 
 - Reading the first line of a PDF whose first page is blank no longer says the PDF has no text.
