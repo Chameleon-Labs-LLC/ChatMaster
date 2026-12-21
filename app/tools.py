@@ -564,6 +564,15 @@ def track_restricted_reads(marks: Optional[set]) -> contextvars.Token:
 PUBLIC_REPO_READ = "public_repo_read"
 
 
+def _transient_failure(cause: Optional[BaseException]) -> bool:
+    """A timeout or lost connection, which the same turn may try again
+    (ops #157). aiohttp's connection errors are not ConnectionError
+    subclasses, so they are named here."""
+    import aiohttp
+
+    return isinstance(cause, (TimeoutError, ConnectionError, aiohttp.ClientConnectionError))
+
+
 async def _repo_tool_result(call) -> ToolResult:
     """Run one repository tool call and say whether it read only public
     repositories. A failed call, or one that reached a restricted row
@@ -577,7 +586,7 @@ async def _repo_tool_result(call) -> ToolResult:
         # same turn (ops #157).
         return ToolResult(
             content=str(exc), status="error",
-            retryable=isinstance(exc.__cause__, (TimeoutError, ConnectionError)),
+            retryable=_transient_failure(exc.__cause__),
         )
     finally:
         _repo_reads.reset(token)
@@ -866,6 +875,7 @@ async def _confirm_still_public(repo_info: Dict[str, Any], owner: str, repo: str
     headers = {"Accept": "application/vnd.github.v3+json"}
     status: Optional[int] = None
     data: Any = None
+    failure: Optional[BaseException] = None
     try:
         async with aiohttp.ClientSession(
             timeout=aiohttp.ClientTimeout(total=30),
@@ -876,7 +886,7 @@ async def _confirm_still_public(repo_info: Dict[str, Any], owner: str, repo: str
     except Exception as e:
         log.warning("Could not confirm that %s/%s (id %s) is still public: %s",
                     owner, repo, gh_id, e)
-        status, data = None, None
+        status, data, failure = None, None, e
     if status == 200 and isinstance(data, dict):
         found = data.get("id")
         private = data.get("private")
@@ -889,11 +899,13 @@ async def _confirm_still_public(repo_info: Dict[str, Any], owner: str, repo: str
             await _deny_stale_public(repo_info, owner, repo)
     elif status == 404:
         await _deny_stale_public(repo_info, owner, repo)
+    # Chained only for a timeout or lost connection, so that stays
+    # retryable in the same turn (ops #157); an HTTP answer does not.
     raise ToolExecutionError(
         f"Could not confirm with GitHub that '{owner}/{repo}' is still public "
         f"({'HTTP ' + str(status) if status is not None else 'no answer'}), so its "
         "stored content was not returned. Try again in a few minutes."
-    )
+    ) from (failure if _transient_failure(failure) else None)
 
 
 async def _publicly_visible(
