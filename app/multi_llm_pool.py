@@ -292,6 +292,21 @@ class ConversationOrchestrator:
         self._message_queues: Dict[int, asyncio.Queue] = {}
         # Extra rounds granted via continue_conversation: {channel_id: count}
         self._extra_rounds: Dict[int, int] = {}
+        # One lock per channel, held from a start's stop through its
+        # registration and around an interjection's hand-off, so two starts
+        # never overlap and an interjection never lands in a conversation
+        # that replaced the one it was sent to (#91). Never taken inside
+        # the loop: a stop awaits the loop while holding it.
+        self._channel_locks: Dict[int, asyncio.Lock] = {}
+        # Loops in their closing round, which no longer take interjections
+        # or extra rounds: {channel_id: task}.
+        self._finishing: Dict[int, asyncio.Task] = {}
+
+    def _lock(self, channel_id: int) -> asyncio.Lock:
+        lock = self._channel_locks.get(channel_id)
+        if lock is None:
+            lock = self._channel_locks[channel_id] = asyncio.Lock()
+        return lock
 
     async def load_personalities(
         self,
@@ -347,27 +362,30 @@ class ConversationOrchestrator:
         Returns:
             True if queued successfully, False if no active conversation
         """
-        if channel_id not in self._message_queues:
-            return False
+        async with self._lock(channel_id):
+            queue = self._message_queues.get(channel_id)
+            if queue is None:
+                return False
 
-        # Add user to conversation participants
-        await self.storage.add_user_to_conversation(channel_id, user_id)
+            # Add user to conversation participants
+            await self.storage.add_user_to_conversation(channel_id, user_id)
 
-        # Re-read after the await: the conversation may have ended or been
-        # replaced meanwhile.
-        queue = self._message_queues.get(channel_id)
-        if queue is None:
-            return False
+            # Re-check after the await: the conversation may have ended
+            # meanwhile (a start or stop can't run while the lock is held,
+            # but a loop's own ending can). Only the queue of the
+            # conversation this message was sent to may take it (#91).
+            if self._message_queues.get(channel_id) is not queue:
+                return False
 
-        # Queue the message (non-blocking). Its marks travel with it: the
-        # loop that reads it into a round adds them to its own starter
-        # session's set (ops #169).
-        await queue.put({
-            'user_id': user_id,
-            'username': username,
-            'content': message,
-            'marks': set(marks) if marks else None,
-        })
+            # Queue the message (non-blocking). Its marks travel with it:
+            # the loop that reads it applies them to its starter session's
+            # set when a reply that read it is stored (ops #169, #91).
+            queue.put_nowait({
+                'user_id': user_id,
+                'username': username,
+                'content': message,
+                'marks': set(marks) if marks else None,
+            })
 
         log.info(f"Queued user message from {username} in channel {channel_id}")
         return True
@@ -399,75 +417,80 @@ class ConversationOrchestrator:
             conversation_id: Unique ID for isolated conversation track
             marks: The starting session's live restricted-repository mark set
                 (kept by reference); an interjection's marks are added to it
-                when a round reads the interjection.
+                just before the first reply that read the interjection is
+                handed to on_response, which stores it (#91).
         """
-        # Stop any active conversation in this channel
-        await self.stop_conversation(channel_id)
+        async with self._lock(channel_id):
+            # Stop any active conversation in this channel
+            await self._stop_locked(channel_id)
 
-        # Get conversation settings
-        settings = await self.storage.get_conversation_settings(channel_id)
-        max_rounds = settings.get('max_rounds', 3) if settings else 3
-        compression_threshold = settings.get('compression_threshold', 10) if settings else 10
+            # Get conversation settings
+            settings = await self.storage.get_conversation_settings(channel_id)
+            max_rounds = settings.get('max_rounds', 3) if settings else 3
+            compression_threshold = settings.get('compression_threshold', 10) if settings else 10
 
-        # Load personalities
-        if mentioned_personalities:
-            # Use mentioned personalities in order
-            personalities = await self.load_personalities(mentioned_personalities, guild_id=guild_id)
-        else:
-            # Dynamic mode: check if channel has configured personalities
-            channel_config = await self.storage.get_multi_llm_config(channel_id)
-            if channel_config:
-                # Use personalities from channel config (by alias)
-                personality_names = [m.get('alias') for m in channel_config if m.get('alias')]
-                if personality_names:
-                    log.info(f"Using configured personalities for channel {channel_id}: {personality_names}")
-                    personalities = await self.load_personalities(personality_names, guild_id=guild_id)
-                else:
-                    log.warning(f"Multi-LLM channel {channel_id} has no personalities configured")
-                    return
+            # Load personalities
+            if mentioned_personalities:
+                # Use mentioned personalities in order
+                personalities = await self.load_personalities(mentioned_personalities, guild_id=guild_id)
             else:
-                # No channel config: load all available personalities and select randomly
-                all_profiles = await self.storage.list_personalities(guild_id=guild_id)
-                if all_profiles:
-                    # Randomly select 2-4 personalities
-                    num_personalities = random.randint(2, min(4, len(all_profiles)))
-                    selected = random.sample(all_profiles, num_personalities)
-                    personality_names = [profile[1] for profile in selected]
-                    personalities = await self.load_personalities(personality_names, guild_id=guild_id)
+                # Dynamic mode: check if channel has configured personalities
+                channel_config = await self.storage.get_multi_llm_config(channel_id)
+                if channel_config:
+                    # Use personalities from channel config (by alias)
+                    personality_names = [m.get('alias') for m in channel_config if m.get('alias')]
+                    if personality_names:
+                        log.info(f"Using configured personalities for channel {channel_id}: {personality_names}")
+                        personalities = await self.load_personalities(personality_names, guild_id=guild_id)
+                    else:
+                        log.warning(f"Multi-LLM channel {channel_id} has no personalities configured")
+                        return
                 else:
-                    log.warning(f"No personalities available for channel {channel_id}")
-                    return
+                    # No channel config: load all available personalities and select randomly
+                    all_profiles = await self.storage.list_personalities(guild_id=guild_id)
+                    if all_profiles:
+                        # Randomly select 2-4 personalities
+                        num_personalities = random.randint(2, min(4, len(all_profiles)))
+                        selected = random.sample(all_profiles, num_personalities)
+                        personality_names = [profile[1] for profile in selected]
+                        personalities = await self.load_personalities(personality_names, guild_id=guild_id)
+                    else:
+                        log.warning(f"No personalities available for channel {channel_id}")
+                        return
 
-        if not personalities:
-            log.warning(f"No valid personalities found for channel {channel_id}")
-            return
+            if not personalities:
+                log.warning(f"No valid personalities found for channel {channel_id}")
+                return
 
-        # Initialize conversation state
-        await self.storage.start_multi_llm_conversation(
-            channel_id=channel_id,
-            mentioned_personalities=[p.name for p in personalities],
-            started_by=user_id,
-            max_rounds=max_rounds
-        )
+            # Initialize conversation state
+            await self.storage.start_multi_llm_conversation(
+                channel_id=channel_id,
+                mentioned_personalities=[p.name for p in personalities],
+                started_by=user_id,
+                max_rounds=max_rounds
+            )
 
-        # Create message queue for this conversation
-        self._message_queues[channel_id] = asyncio.Queue()
+            # Create message queue for this conversation; the loop is bound to
+            # this queue object, not to the channel (#91).
+            queue: asyncio.Queue = asyncio.Queue()
+            self._message_queues[channel_id] = queue
 
-        # Start conversation task
-        task = asyncio.create_task(self._conversation_loop(
-            channel_id=channel_id,
-            personalities=personalities,
-            initial_message=initial_message,
-            user_id=user_id,
-            username=username,
-            channel_name=channel_name,
-            max_rounds=max_rounds,
-            compression_threshold=compression_threshold,
-            on_response=on_response,
-            conversation_id=conversation_id,
-            marks=marks,
-        ))
-        self._active_conversations[channel_id] = task
+            # Start conversation task
+            task = asyncio.create_task(self._conversation_loop(
+                channel_id=channel_id,
+                personalities=personalities,
+                initial_message=initial_message,
+                user_id=user_id,
+                username=username,
+                channel_name=channel_name,
+                max_rounds=max_rounds,
+                compression_threshold=compression_threshold,
+                on_response=on_response,
+                conversation_id=conversation_id,
+                marks=marks,
+                queue=queue,
+            ))
+            self._active_conversations[channel_id] = task
 
     async def _conversation_loop(
         self,
@@ -482,102 +505,160 @@ class ConversationOrchestrator:
         on_response: Optional[callable],
         conversation_id: str | None = None,
         marks: Optional[set] = None,
+        queue: Optional[asyncio.Queue] = None,
     ) -> None:
         """Internal conversation loop that runs rounds until max_rounds or stop.
 
         This runs in a background task and can be stopped via stop_conversation().
-        """
-        total_rounds = max_rounds
-        try:
-            messages = [{"role": "user", "content": f"{username}: {initial_message}"}]
 
+        The loop is bound to its own conversation instance: ``queue`` is the
+        queue registered for it (when None, the one registered for the
+        channel when the loop starts). Once another conversation replaces it
+        in the channel, the loop stops, and it never reads, cleans up or
+        deactivates the newer conversation's state (#91).
+        """
+        my_queue = queue if queue is not None else self._message_queues.get(channel_id)
+        me = asyncio.current_task()
+
+        def owns() -> bool:
+            return self._message_queues.get(channel_id) is my_queue
+
+        # An interjection's marks wait here until a reply that read it is
+        # stored: a round stopped before any reply leaves the starter's
+        # session as it was (#91).
+        pending_marks: set = set()
+
+        async def respond(personality_name, response_text):
+            if (
+                pending_marks
+                and marks is not None
+                and personality_name not in (None, "_system_notice")
+                and response_text
+                and str(response_text).strip()
+            ):
+                # Applied before the reply is stored, which reads the set.
+                marks.update(pending_marks)
+                pending_marks.clear()
+            if on_response:
+                await on_response(personality_name, response_text)
+
+        def drain_queue() -> int:
+            """Move queued interjections into the transcript."""
+            taken = 0
+            if my_queue is None:
+                return taken
+            while True:
+                try:
+                    user_msg = my_queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+                if user_msg.get('marks'):
+                    pending_marks.update(user_msg['marks'])
+                messages.append({
+                    "role": "user",
+                    "content": f"{user_msg['username']}: {user_msg['content']}"
+                })
+                taken += 1
+                log.info(f"Injected queued message from {user_msg['username']} in channel {channel_id}")
+            return taken
+
+        async def run_round() -> None:
+            responses = await self.pool.orchestrate_conversation_round(
+                channel_id=channel_id,
+                personalities=personalities,
+                messages=messages,
+                user_id=user_id,
+                username=username,
+                channel_name=channel_name,
+                compression_threshold=compression_threshold,
+                on_response=respond,
+                conversation_id=conversation_id
+            )
+            # Add responses to message history as user-role transcript
+            # lines — a trailing assistant message would make the next
+            # round's Anthropic request fail with "assistant message
+            # prefill" (issue #97 logs).
+            for personality_name, response in responses:
+                messages.append({
+                    "role": "user",
+                    "content": f"{personality_name}: {response}"
+                })
+            await self.storage.update_conversation_round(channel_id)
+
+        total_rounds = max_rounds
+        messages = [{"role": "user", "content": f"{username}: {initial_message}"}]
+        try:
             round_num = 0
+            stopped = False
             while round_num < max_rounds + self._extra_rounds.get(channel_id, 0):
                 total_rounds = max_rounds + self._extra_rounds.get(channel_id, 0)
+                if not owns():
+                    log.info(f"Conversation in channel {channel_id} was replaced at round {round_num}")
+                    stopped = True
+                    break
                 # Check if conversation is still active
                 state = await self.storage.get_conversation_state(channel_id)
                 if not state or not state['active']:
                     log.info(f"Conversation in channel {channel_id} stopped at round {round_num}")
+                    stopped = True
                     break
 
                 # Process any queued user messages before starting the round
-                if channel_id in self._message_queues:
-                    while not self._message_queues[channel_id].empty():
-                        try:
-                            user_msg = self._message_queues[channel_id].get_nowait()
-                            # The replies this round stores use the starter
-                            # session's live set (ops #169).
-                            if user_msg.get('marks') and marks is not None:
-                                marks.update(user_msg['marks'])
-                            messages.append({
-                                "role": "user",
-                                "content": f"{user_msg['username']}: {user_msg['content']}"
-                            })
-                            log.info(f"Injected queued message from {user_msg['username']} in channel {channel_id}")
-                        except asyncio.QueueEmpty:
-                            break
+                drain_queue()
 
                 log.info(f"Starting round {round_num + 1}/{total_rounds} in channel {channel_id}")
-
-                # Run one round
-                responses = await self.pool.orchestrate_conversation_round(
-                    channel_id=channel_id,
-                    personalities=personalities,
-                    messages=messages,
-                    user_id=user_id,
-                    username=username,
-                    channel_name=channel_name,
-                    compression_threshold=compression_threshold,
-                    on_response=on_response,
-                    conversation_id=conversation_id
-                )
-
-                # Add responses to message history as user-role transcript
-                # lines — a trailing assistant message would make the next
-                # round's Anthropic request fail with "assistant message
-                # prefill" (issue #97 logs).
-                for personality_name, response in responses:
-                    messages.append({
-                        "role": "user",
-                        "content": f"{personality_name}: {response}"
-                    })
-
-                # Update conversation round
-                await self.storage.update_conversation_round(channel_id)
+                await run_round()
                 round_num += 1
 
-            # Conversation completed naturally
-            log.info(f"Conversation in channel {channel_id} completed after {round_num} rounds")
-            await self.storage.stop_multi_llm_conversation(channel_id)
+            if not stopped and owns():
+                # Closing: take no more interjections or extra rounds, then
+                # answer any interjection that arrived during the last
+                # round, so an accepted message is never dropped (#91).
+                self._finishing[channel_id] = me
+                if my_queue is not None and self._message_queues.get(channel_id) is my_queue:
+                    del self._message_queues[channel_id]
+                if drain_queue():
+                    log.info(f"Answering late interjections in channel {channel_id}")
+                    await run_round()
+                    round_num += 1
 
-            # Send continuation notice to Discord
-            if on_response:
-                continuation_notice = (
-                    f"💬 **Conversation Complete** ({round_num} rounds)\n\n"
-                    f"✨ Want more? Use `/multi_llm continue` while a conversation is running, "
-                    f"or mention the personalities again to start a new one.\n"
-                    f"📥 Use `/chat_export` to download the full conversation history."
-                )
-                # Send as a special message (callback expects personality_name, response_text)
-                # We'll use a marker to distinguish this from personality responses
-                try:
-                    await on_response("_system_notice", continuation_notice)
-                except Exception as e:
-                    log.error(f"Failed to send continuation notice: {e}")
+                # Conversation completed naturally
+                log.info(f"Conversation in channel {channel_id} completed after {round_num} rounds")
+                await self.storage.stop_multi_llm_conversation(channel_id)
+
+                # Send continuation notice to Discord
+                if on_response:
+                    continuation_notice = (
+                        f"💬 **Conversation Complete** ({round_num} rounds)\n\n"
+                        f"✨ Want more? Use `/multi_llm continue` while a conversation is running, "
+                        f"or mention the personalities again to start a new one.\n"
+                        f"📥 Use `/chat_export` to download the full conversation history."
+                    )
+                    # Send as a special message (callback expects personality_name, response_text)
+                    # We'll use a marker to distinguish this from personality responses
+                    try:
+                        await on_response("_system_notice", continuation_notice)
+                    except Exception as e:
+                        log.error(f"Failed to send continuation notice: {e}")
 
         except Exception as e:
             log.error(f"Error in conversation loop for channel {channel_id}: {e}", exc_info=True)
-            await self.storage.stop_multi_llm_conversation(channel_id)
+            # Only this conversation's row: a newer one in the channel keeps
+            # running (#91).
+            if owns() or self._finishing.get(channel_id) is me:
+                await self.storage.stop_multi_llm_conversation(channel_id)
 
         finally:
-            # Clean up task reference
-            if channel_id in self._active_conversations:
+            # Clean up only this conversation's entries (#91).
+            if self._active_conversations.get(channel_id) is me:
                 del self._active_conversations[channel_id]
-            # Clean up message queue
-            if channel_id in self._message_queues:
-                del self._message_queues[channel_id]
-            # Clean up any continuation grants
-            self._extra_rounds.pop(channel_id, None)
+            if self._finishing.get(channel_id) is me:
+                del self._finishing[channel_id]
+            if owns():
+                if my_queue is not None:
+                    del self._message_queues[channel_id]
+                # Clean up any continuation grants
+                self._extra_rounds.pop(channel_id, None)
 
     async def continue_conversation(
         self,
@@ -600,6 +681,9 @@ class ConversationOrchestrator:
         task = self._active_conversations.get(channel_id)
         if task is None or task.done():
             return False
+        if self._finishing.get(channel_id) is task:
+            # Its last round has run; it no longer reads extra rounds.
+            return False
 
         # Grant extra rounds; the running conversation loop re-reads this
         # before each round and keeps going until the new total is reached.
@@ -618,24 +702,26 @@ class ConversationOrchestrator:
         Args:
             channel_id: Discord channel ID
         """
-        # Cancel the task if running
-        if channel_id in self._active_conversations:
-            task = self._active_conversations[channel_id]
+        async with self._lock(channel_id):
+            await self._stop_locked(channel_id)
+
+    async def _stop_locked(self, channel_id: int) -> None:
+        """stop_conversation's work, for a caller that holds the channel's
+        lock (asyncio.Lock is not re-entrant)."""
+        # Unregister first, so the loop sees it was stopped and its cleanup
+        # leaves the channel's entries alone.
+        task = self._active_conversations.pop(channel_id, None)
+        self._message_queues.pop(channel_id, None)
+        self._extra_rounds.pop(channel_id, None)
+        self._finishing.pop(channel_id, None)
+        if task is not None and task is not asyncio.current_task():
             task.cancel()
             try:
                 await task
             except asyncio.CancelledError:
                 pass
-            # Re-check before deleting (might have been removed by task completion)
-            if channel_id in self._active_conversations:
-                del self._active_conversations[channel_id]
-
-        # Clean up message queue
-        if channel_id in self._message_queues:
-            del self._message_queues[channel_id]
-
-        # Clean up any continuation grants
-        self._extra_rounds.pop(channel_id, None)
+            except Exception:
+                log.exception(f"Conversation task in channel {channel_id} failed while stopping")
 
         # Update database state
         await self.storage.stop_multi_llm_conversation(channel_id)
