@@ -1069,3 +1069,22 @@ async def test_adopt_thread_binds_a_held_draft():
     await bot._adopt_interview_thread(proxy, draft)
     bot.storage.bind_draft_thread.assert_awaited_once_with(5, 99)
     assert draft["thread_id"] == 99
+
+
+def test_a_mention_does_not_count_toward_a_commands_length():
+    """PR 99 council, item 5: "@bot cancel" is still a command."""
+    from app.report_interview import is_interview_command
+
+    assert is_interview_command("<@123456789012345678> cancel", "cancel", max_len=25)
+    assert is_interview_command("<@!123456789012345678> that's all", "that's all")
+    assert not is_interview_command("<@123> I tried to cancel my order and it hung", "cancel")
+
+
+def test_unmentioned_long_chat_is_not_captured():
+    """PR 99 council, item 6: a sentence that mentions a control word is not
+    captured into a draft unless the user mentioned the bot."""
+    d = _draft()
+    assert not interview_should_capture(
+        d, channel_id=10, content="I tried to cancel my order and the page just hung",
+        mentioned=False, now=NOW)
+    assert interview_should_capture(d, channel_id=10, content="cancel", mentioned=False, now=NOW)

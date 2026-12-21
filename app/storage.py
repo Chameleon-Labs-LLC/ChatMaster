@@ -42,17 +42,19 @@ _STORED_GITHUB_ID_SQL = (
 # query_type, blocked, block_reason, results_count, timestamp, then repo_url
 # and repo_id, repo_github_id and repo_id. A URL the caller does not pass is
 # taken from the index row as it is now (#72); its GitHub id is taken from the
-# index only when the URL is too. A caller that passes the URL it decided on
-# but no id records NULL, never an id the row gained after the decision
-# (PR 99 review). Parameters 10-13 are numbered because ?10 is read twice.
+# index only when the URL is too, and the URL only when the id is too, so a
+# row never pairs one repository's URL with another's id (PR 99 review and
+# council). Only an index row of the same server, or a global one, is read.
+# Parameters are numbered where one is read twice.
 REPO_AUDIT_INSERT_SQL = (
     "INSERT INTO repo_audit_log "
     "(repo_id, user_id, guild_id, query_text, query_type, blocked, "
     "block_reason, results_count, timestamp, repo_url, repo_github_id) "
     "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, "
-    "COALESCE(?10, (SELECT repo_url FROM repo_index WHERE id = ?11)), "
+    "COALESCE(?10, CASE WHEN ?12 IS NULL THEN (SELECT repo_url FROM repo_index "
+    "WHERE id = ?11 AND (guild_id IS NULL OR guild_id IS ?3)) END), "
     "COALESCE(?12, CASE WHEN ?10 IS NULL THEN (SELECT " + _STORED_GITHUB_ID_SQL
-    + " FROM repo_index WHERE id = ?13) END))"
+    + " FROM repo_index WHERE id = ?13 AND (guild_id IS NULL OR guild_id IS ?3)) END))"
 )
 
 
@@ -1744,43 +1746,54 @@ class Storage:
         swapped in, in one transaction. A copy that loses a row rolls back
         and fails startup, leaving the old table as it was.
         """
-        try:
+        # The index row an audit row points at, only when it belongs to the
+        # same server or is global: a rebound or reused index id never lends
+        # another server's repository to a row (PR 99 council, item 11).
+        same_scope = "(r.guild_id IS NULL OR r.guild_id IS a.guild_id)"
+
+        async def schema() -> tuple[list, list]:
+            # A read error raises: running on the old table would fail every
+            # audit read and write (PR 99 council, item 4).
             async with db.execute("PRAGMA table_info(repo_audit_log)") as cur:
                 cols = [r[1] for r in await cur.fetchall()]
             async with db.execute("PRAGMA foreign_key_list(repo_audit_log)") as cur:
-                foreign_keys = await cur.fetchall()
-        except Exception:
-            return
+                fks = await cur.fetchall()
+            return cols, fks
+
+        def migrated(cols: list, fks: list) -> bool:
+            return {"repo_url", "repo_github_id"} <= set(cols) and not fks
+
+        cols, foreign_keys = await schema()
         if not cols:
             return
-        if {"repo_url", "repo_github_id"} <= set(cols) and not foreign_keys:
-            # Already migrated. Rows an older version wrote after a rollback
-            # carry no identity: fill them from the index they point at, as
-            # the migration did, while that index is still there (PR 99
-            # review). Rows that have an identity are never touched.
-            try:
-                await db.execute(
-                    "UPDATE repo_audit_log SET "
-                    "repo_url = (SELECT r.repo_url FROM repo_index r WHERE r.id = repo_audit_log.repo_id), "
-                    "repo_github_id = COALESCE(repo_github_id, (SELECT "
-                    + _STORED_GITHUB_ID_SQL.replace("metadata_json", "r.metadata_json")
-                    + " FROM repo_index r WHERE r.id = repo_audit_log.repo_id)) "
-                    "WHERE repo_url IS NULL "
-                    "AND EXISTS (SELECT 1 FROM repo_index r WHERE r.id = repo_audit_log.repo_id)"
-                )
-                await db.commit()
-            except Exception:
-                log.exception("Could not fill repository identity on older audit rows")
+        gh_idx = _STORED_GITHUB_ID_SQL.replace("metadata_json", "r.metadata_json")
+        if migrated(cols, foreign_keys):
+            await self._fill_repo_audit_identity(db, same_scope, gh_idx)
             return
 
-        url_src = "COALESCE(a.repo_url, r.repo_url)" if "repo_url" in cols else "r.repo_url"
-        gh_src = (
-            f"COALESCE(a.repo_github_id, {_STORED_GITHUB_ID_SQL})"
-            if "repo_github_id" in cols else _STORED_GITHUB_ID_SQL
-        )
         await db.commit()  # end any implicit transaction before BEGIN
         try:
             await db.execute("BEGIN IMMEDIATE")
+            # Read again under the write lock: another process may have
+            # migrated the table since the first read (PR 99 council, item 3).
+            cols, foreign_keys = await schema()
+            if migrated(cols, foreign_keys):
+                await db.commit()
+                await self._fill_repo_audit_identity(db, same_scope, gh_idx)
+                return
+            # Both identity fields from the index only when the row has
+            # neither, so a row never pairs one repository's URL with
+            # another's id (PR 99 council, item 10).
+            if "repo_url" in cols and "repo_github_id" in cols:
+                url_src = ("COALESCE(a.repo_url, CASE WHEN a.repo_github_id IS NULL "
+                           "THEN r.repo_url END)")
+                gh_src = (f"COALESCE(a.repo_github_id, CASE WHEN a.repo_url IS NULL "
+                          f"THEN {gh_idx} END)")
+            elif "repo_url" in cols:
+                url_src = "COALESCE(a.repo_url, r.repo_url)"
+                gh_src = f"CASE WHEN a.repo_url IS NULL THEN {gh_idx} END"
+            else:
+                url_src, gh_src = "r.repo_url", gh_idx
             async with db.execute("SELECT COUNT(*) FROM repo_audit_log") as cur:
                 count = (await cur.fetchone())[0]
             await db.execute("DROP TABLE IF EXISTS repo_audit_log_new")
@@ -1811,7 +1824,7 @@ class Storage:
                        a.query_type, a.blocked, a.block_reason, a.results_count,
                        a.timestamp, {url_src}, {gh_src}
                 FROM repo_audit_log a
-                LEFT JOIN repo_index r ON r.id = a.repo_id
+                LEFT JOIN repo_index r ON r.id = a.repo_id AND {same_scope}
                 """
             )
             async with db.execute("SELECT COUNT(*) FROM repo_audit_log_new") as cur:
@@ -1856,6 +1869,27 @@ class Storage:
             "repo_audit_log migration: %d rows kept; rows now outlive their index "
             "and record their repository", count,
         )
+
+    @staticmethod
+    async def _fill_repo_audit_identity(db, same_scope: str, gh_idx: str) -> None:
+        """Fill audit rows that have no recorded repository (written by an
+        older version after a rollback) from the index they point at, while
+        it is there and in the same scope. Rows with any identity are never
+        touched (PR 99 council, item 1)."""
+        # No table alias in UPDATE (older SQLite builds lack it).
+        scope = same_scope.replace("a.guild_id", "repo_audit_log.guild_id")
+        join = f"FROM repo_index r WHERE r.id = repo_audit_log.repo_id AND {scope}"
+        try:
+            await db.execute(
+                "UPDATE repo_audit_log SET "
+                f"repo_url = (SELECT r.repo_url {join}), "
+                f"repo_github_id = (SELECT {gh_idx} {join}) "
+                "WHERE repo_url IS NULL AND repo_github_id IS NULL "
+                f"AND EXISTS (SELECT 1 {join})"
+            )
+            await db.commit()
+        except Exception:
+            log.exception("Could not fill repository identity on older audit rows")
 
     async def _migrate_conversation_isolation(self, db: aiosqlite.Connection):
         """Add conversation_id column to llm_sessions and llm_messages if missing."""
@@ -8841,10 +8875,14 @@ class Storage:
             # and not confused with another repository the index id was
             # later bound to (#72). A renamed repository keeps its GitHub id.
             if _valid_github_id(repo_github_id):
+                # The id decides when a row has one, so another repository
+                # that once had this name is left out; the URL only for rows
+                # with no recorded id (PR 99 council, item 2).
                 conditions.append(
-                    "(a.repo_url = ? COLLATE NOCASE OR a.repo_github_id = ?)"
+                    "(a.repo_github_id = ? OR (a.repo_github_id IS NULL "
+                    "AND a.repo_url = ? COLLATE NOCASE))"
                 )
-                params += [repo_url, repo_github_id]
+                params += [repo_github_id, repo_url]
             else:
                 conditions.append("a.repo_url = ? COLLATE NOCASE")
                 params.append(repo_url)
@@ -8900,6 +8938,7 @@ class Storage:
                    COALESCE(a.repo_url, r.repo_url), a.repo_github_id
             FROM repo_audit_log a
             LEFT JOIN repo_index r ON r.id = a.repo_id
+                AND (r.guild_id IS NULL OR r.guild_id IS a.guild_id)
             {where_clause}
             ORDER BY a.timestamp DESC, a.id DESC
             LIMIT ? OFFSET ?

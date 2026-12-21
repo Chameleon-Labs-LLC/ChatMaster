@@ -421,3 +421,27 @@ async def test_rows_an_older_version_wrote_are_filled_at_startup(db, tmp_path):
     assert [(r["repo_url"], r["repo_github_id"]) for r in rows] == [
         ("https://github.com/owner/priv", 4242),
     ]
+
+
+@pytest.mark.asyncio
+async def test_a_reused_name_with_another_id_is_left_out(db):
+    """PR 99 council, item 2: with the id known, a row recorded under the
+    same name but another GitHub id is another repository."""
+    repo_id = await _insert_repo(db, "owner", "name", guild_id="1")
+    await db.log_repo_access(repo_id, "42", "1", "old", "search",
+                             repo_url="https://github.com/owner/name", repo_github_id=111)
+    await db.log_repo_access(repo_id, "42", "1", "new", "search",
+                             repo_url="https://github.com/owner/name", repo_github_id=222)
+    rows = await db.get_repo_audit_log(
+        guild_id="1", repo_url="https://github.com/owner/name", repo_github_id=222)
+    assert [r["query_text"] for r in rows] == ["new"]
+
+
+@pytest.mark.asyncio
+async def test_another_servers_index_never_lends_its_identity(db):
+    """PR 99 council, item 11: an audit row in server 1 never takes the URL
+    of an index row that belongs to server 2."""
+    other = await _insert_repo(db, "owner", "theirs", guild_id="2")
+    await db.log_repo_access(other, "42", "1", "q", "search")
+    rows = await db.get_repo_audit_log(guild_id="1")
+    assert [(r["repo_url"], r["repo_github_id"]) for r in rows] == [(None, None)]

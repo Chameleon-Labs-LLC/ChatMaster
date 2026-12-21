@@ -2238,13 +2238,17 @@ class BBSBot(commands.Bot):
             answers, engagement_known=observed >= suspicious_mod.ENGAGEMENT_MIN_OBSERVED)
         if not flagged:
             return
-        async with self._suspicious_lock(guild.id, author.id):
-            posted = await self._record_suspicious_offense(
-                guild, author, rec, posts, text, answers, reasons)
-        if not posted:
-            # Moderators never saw it: a later copy of the post may be
-            # checked again (#83). The call caps still bound the cost.
-            st["guard"].pop(key, None)
+        posted = False
+        try:
+            async with self._suspicious_lock(guild.id, author.id):
+                posted = await self._record_suspicious_offense(
+                    guild, author, rec, posts, text, answers, reasons)
+        finally:
+            # Moderators never saw it (also when recording raised): a later
+            # copy of the post may be checked again (#83, PR 99 council item
+            # 12). The call caps still bound the cost.
+            if not posted:
+                st["guard"].pop(key, None)
 
     async def _prune_suspicious_offenses(self) -> None:
         try:
