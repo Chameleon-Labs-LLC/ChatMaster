@@ -4811,12 +4811,15 @@ class Storage:
         self, guild_id: int, user_id: int, fingerprint: str, hours: int = 24,
     ) -> bool:
         """Whether this member already has an offense for the same post (its
-        digest) in the last `hours` hours. Keeps duplicates out across restarts."""
+        digest) in the last `hours` hours. Keeps duplicates out across restarts.
+        Only an offense whose alert was posted counts: one that never reached
+        moderators must not hide the next copy of the post (#83)."""
         cutoff = (utcnow() - timedelta(hours=hours)).isoformat().replace("+00:00", "Z")
         async with self.get_connection() as db:
             async with db.execute(
                 "SELECT 1 FROM suspicious_offenses WHERE guild_id=? AND user_id=? "
-                "AND fingerprint=? AND created_at >= ? LIMIT 1",
+                "AND fingerprint=? AND alert_message_id IS NOT NULL "
+                "AND created_at >= ? LIMIT 1",
                 (str(guild_id), str(user_id), fingerprint, cutoff),
             ) as cur:
                 return await cur.fetchone() is not None

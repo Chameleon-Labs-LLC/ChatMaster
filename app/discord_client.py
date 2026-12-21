@@ -2054,6 +2054,7 @@ class BBSBot(commands.Bot):
                 # (guild, user) -> asyncio.Lock; a lock nobody holds or awaits is dropped
                 "locks": weakref.WeakValueDictionary(),
                 "tasks": set(),
+                "warned": {},       # (kind, guild_id) -> monotonic time of the last warning
                 "last_prune": 0.0,
                 "last_db_prune": time.monotonic(),  # startup prunes; then daily
             }
@@ -2115,6 +2116,18 @@ class BBSBot(commands.Bot):
         except Exception:
             log.exception("suspicious: check failed for message %s", getattr(message, "id", "?"))
 
+    def _suspicious_warn(self, kind: str, guild_id: int, msg: str, *args) -> None:
+        """Log a per-server warning at most once an hour: in a busy server the
+        call cap and a missing alert channel would otherwise log on every
+        message (#83)."""
+        warned = self._suspicious_state().setdefault("warned", {})
+        now_m = time.monotonic()
+        last = warned.get((kind, guild_id))
+        if last is not None and now_m - last < 3600:
+            return
+        warned[(kind, guild_id)] = now_m
+        log.warning(msg + " (logged once an hour)", *args)
+
     def _suspicious_call_allowed(self, guild_id: int, user_id: int, now_m: float) -> bool:
         """The cap on paid decision-model calls: per member and per server."""
         st = self._suspicious_state()
@@ -2125,8 +2138,10 @@ class BBSBot(commands.Bot):
         while calls and now_m - calls[0] > 3600:
             calls.popleft()
         if len(calls) >= self._SUSPICIOUS_GUILD_CALLS_PER_HOUR:
-            log.warning("suspicious: guild %s reached %d decision-model calls this hour; skipping",
-                        guild_id, self._SUSPICIOUS_GUILD_CALLS_PER_HOUR)
+            self._suspicious_warn(
+                "call_cap", guild_id,
+                "suspicious: guild %s reached %d decision-model calls this hour; skipping",
+                guild_id, self._SUSPICIOUS_GUILD_CALLS_PER_HOUR)
             return False
         calls.append(now_m)
         st["member_calls"][(guild_id, user_id)] = now_m
@@ -2187,8 +2202,10 @@ class BBSBot(commands.Bot):
             return
         if await self._suspicious_alert_channel(guild) is None:
             # A flag nobody can see does nothing, so do not pay for a score.
-            log.warning("suspicious: no usable alert channel for guild %s; message %s not checked "
-                        "(set one with /antispam channel)", guild.id, message.id)
+            self._suspicious_warn(
+                "no_channel", guild.id,
+                "suspicious: no usable alert channel for guild %s; message %s not checked "
+                "(set one with /antispam channel)", guild.id, message.id)
             return
         # Checked again after the awaits above; nothing awaits between here and
         # setting the guard, so a second copy of the post cannot slip through.
@@ -2211,7 +2228,12 @@ class BBSBot(commands.Bot):
         if not flagged:
             return
         async with self._suspicious_lock(guild.id, author.id):
-            await self._record_suspicious_offense(guild, author, rec, posts, text, answers, reasons)
+            posted = await self._record_suspicious_offense(
+                guild, author, rec, posts, text, answers, reasons)
+        if not posted:
+            # Moderators never saw it: a later copy of the post may be
+            # checked again (#83). The call caps still bound the cost.
+            st["guard"].pop(key, None)
 
     async def _prune_suspicious_offenses(self) -> None:
         try:
@@ -2316,7 +2338,9 @@ class BBSBot(commands.Bot):
         embed.set_footer(text="Dismiss if this is wrong; dismissed flags do not count.")
         return embed
 
-    async def _record_suspicious_offense(self, guild, author, rec, posts, text, answers, reasons) -> None:
+    async def _record_suspicious_offense(self, guild, author, rec, posts, text, answers, reasons) -> bool:
+        """Store the offense and post its alert. True once the alert is posted
+        and recorded; False when moderators were not shown it (#83)."""
         links = [p.jump_url for p in posts if suspicious_mod.similar_post(p, rec)][-5:] or [rec.jump_url]
         offense_id = await self.storage.create_suspicious_offense(
             guild_id=guild.id, user_id=author.id,
@@ -2329,22 +2353,22 @@ class BBSBot(commands.Bot):
             # Moderators cannot see it, so it neither counts nor acts.
             log.warning("suspicious: no usable alert channel for guild %s; offense %s not posted, "
                         "not counted (set one with /antispam channel)", guild.id, offense_id)
-            return
+            return False
         count = await self.storage.count_suspicious_offenses(guild.id, author.id) + 1
         settings = await self._suspicious_settings(guild.id, fresh=True)
         if not settings.enabled:
             log.info("suspicious: alerts were turned off for guild %s while offense %s was scored; "
                      "not posted, not counted", guild.id, offense_id)
-            return
+            return False
         embed = self._suspicious_embed(author.id, count, settings, reasons, text, links)
         try:
             sent = await channel.send(embed=embed, view=SuspiciousPosterView(self, offense_id),
                                       allowed_mentions=discord.AllowedMentions.none())
         except Exception:
             log.exception("suspicious: could not post alert for offense %s; it does not count", offense_id)
-            return
+            return False
         if not await self._link_suspicious_alert(offense_id, channel.id, sent):
-            return
+            return False
 
         # The policy and the count as they are now: settings may have changed
         # while the model answered, and a moderator may have dismissed another
@@ -2353,11 +2377,11 @@ class BBSBot(commands.Bot):
         count = await self.storage.count_suspicious_offenses(guild.id, author.id)
         action = suspicious_mod.auto_action(count, settings.action, settings.offenses) if settings.enabled else None
         if not action:
-            return
+            return True
         bot_id = self.user.id if self.user else 0
         if not await self.storage.transition_suspicious_offense(
                 offense_id, guild.id, ("open",), "acting", bot_id):
-            return  # a moderator got to it first
+            return True  # a moderator got to it first
         outcome, detail = await self._act_on_claimed_offense(
             offense_id, guild, author.id, action, settings.duration_hours,
             reason=f"Suspicious poster: {count} offenses (automatic {action})", by_id=bot_id)
@@ -2373,6 +2397,7 @@ class BBSBot(commands.Bot):
                             view=SuspiciousPosterView(self, offense_id, status))
         except Exception:
             log.exception("suspicious: could not update alert for offense %s", offense_id)
+        return True
 
     async def _link_suspicious_alert(self, offense_id: int, channel_id: int, sent) -> bool:
         """Record the posted alert's message on its offense. If storage keeps

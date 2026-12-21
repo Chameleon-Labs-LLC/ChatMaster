@@ -702,3 +702,65 @@ async def test_startup_re_adds_live_alerts_and_prunes_old_ones(bot):
     await bot._register_pending_spam_views()
     views = [c.args[0] for c in bot.add_view.call_args_list if isinstance(c.args[0], SuspiciousPosterView)]
     assert [v.offense_id for v in views] == [oid]
+
+
+# --- #83 follow-ups ----------------------------------------------------------
+
+async def test_an_alert_that_never_posted_does_not_hide_the_next_copy(bot):
+    real_send = bot.alert.send
+    fails = {"n": 1}
+
+    async def flaky(**kw):
+        if fails["n"]:
+            fails["n"] -= 1
+            raise discord.HTTPException(MagicMock(status=500), "down")
+        return await real_send(**kw)
+    bot.alert.send = flaky
+    g, m = _guild({}), _member()
+    await _post(bot, g, m, "Looking for developers, DM me")
+    assert bot.alert.sent == []
+    await _post(bot, g, m, "Looking for developers, DM me", channel=8)
+    assert bot.decision_model.calls == 2 and len(bot.alert.sent) == 1
+
+
+async def test_an_unposted_offense_does_not_suppress_after_a_restart(bot):
+    real_send = bot.alert.send
+
+    async def boom(**kw):
+        raise discord.HTTPException(MagicMock(status=500), "down")
+    bot.alert.send = boom
+    g, m = _guild({}), _member()
+    await _post(bot, g, m, "Looking for developers, DM me")
+    bot.__dict__.pop("_suspicious")  # a restart
+    bot.alert.send = real_send
+    await _post(bot, g, m, "Looking for developers, DM me")
+    assert len(bot.alert.sent) == 1
+
+
+async def test_call_cap_warning_is_logged_once_an_hour(bot, caplog):
+    bot._SUSPICIOUS_GUILD_CALLS_PER_HOUR = 1
+    g = _guild({})
+    for uid in (10, 11, 12, 13):
+        await _post(bot, g, _member(uid=uid), "Looking for developers, DM me")
+    assert caplog.text.count("decision-model calls this hour") == 1
+
+
+async def test_missing_channel_warning_is_logged_once_an_hour(bot, caplog):
+    bot.get_channel = lambda cid: None
+    g = _guild({})
+    for uid in (10, 11, 12):
+        await _post(bot, g, _member(uid=uid), "Looking for developers, DM me")
+    assert caplog.text.count("no usable alert channel") == 1
+    assert bot.decision_model.calls == 0
+
+
+async def test_spawned_check_runs_and_posts_the_alert(bot):
+    import asyncio
+
+    m = _member()
+    bot._spawn_suspicious_check(_msg(_guild({10: m}), m, "Looking for developers, DM me"))
+    tasks = list(bot._suspicious_state()["tasks"])
+    assert len(tasks) == 1
+    await asyncio.gather(*tasks)
+    assert len(bot.alert.sent) == 1
+    assert await bot.storage.count_suspicious_offenses(GUILD, 10) == 1
