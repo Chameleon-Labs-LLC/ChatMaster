@@ -1127,6 +1127,12 @@ async def test_an_insert_that_already_finished_gives_its_id_at_once():
     ("what i uploaded on youtube yesterday", False),
     ("what i uploaded to steam", False),
     ("summarize screenshot i uploaded on steam.", False),
+    ("what i posted on reddit about my bug", False),
+    ("what i uploaded on youtube from my trip", False),
+    ("what i uploaded on youtube\u2019s channel", False),
+    ("what i uploaded to steam-powered engines", True),
+    # "and" ends a site phrase, so this topic stays blocked (a trade-off).
+    ("what i uploaded on steam and coal power", False),
 ])
 def test_on_a_topic_is_not_an_outside_site(text, recalled):
     """#100: "on steam engines" is a topic; "on Steam" is a site."""

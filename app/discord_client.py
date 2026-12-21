@@ -24930,7 +24930,8 @@ class BBSBot(commands.Bot):
                 key.thread_id or key.channel_id, kind="end", ended_at=ended_at,
             )
 
-    async def _settle_pending_row(self, session: "_Session") -> None:
+    @staticmethod
+    async def _settle_pending_row(session: "_Session") -> None:
         """Wait for a session's llm_sessions insert still in flight, so the
         caller ends the row it creates instead of leaving it open (#93)."""
         pending = session.row_pending
@@ -29156,11 +29157,11 @@ class BBSBot(commands.Bot):
             state_sessions: list[dict] = []
             # An insert still in flight would be saved with no row id, and
             # the restored session would insert a second row (#100).
-            for sess in list(self._sessions.values()):
-                try:
-                    await self._settle_pending_row(sess)
-                except Exception:
-                    pass
+            # Errors are logged where the insert ran; one wait covers all.
+            await asyncio.gather(*(
+                BBSBot._settle_pending_row(sess)
+                for sess in list(self._sessions.values())
+            ))
             for key, sess in list(self._sessions.items()):
                 try:
                     hist = sess.history[-10:] if sess.history else []
