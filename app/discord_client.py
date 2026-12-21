@@ -5160,7 +5160,8 @@ class BBSBot(commands.Bot):
             # typing orig) files the reporter's exact words instead.
             original_title, original_details = title, details
             proofread = await proofread_report(
-                getattr(self, "llm_classifier", None), title, details
+                getattr(self, "llm_classifier", None), title, details,
+                model=getattr(self.cfg.llm, "feedback_model", None),
             )
             if proofread is not None:
                 title, details = proofread.title, proofread.details

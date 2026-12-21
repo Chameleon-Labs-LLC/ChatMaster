@@ -120,6 +120,7 @@ class LLMClassifier:
         prompt: str,
         max_tokens: int = 50,
         system_prompt: Optional[str] = None,
+        model: Optional[str] = None,
     ) -> str:
         """
         Perform a raw LLM query and return the response text.
@@ -130,6 +131,7 @@ class LLMClassifier:
             prompt: The prompt to send
             max_tokens: Maximum tokens in response (default 50)
             system_prompt: Optional custom system prompt
+            model: Optional model for this one call (default: the classifier's)
 
         Returns:
             Raw response text from the LLM
@@ -140,7 +142,7 @@ class LLMClassifier:
         ]
 
         kwargs = {
-            "model": self._model,
+            "model": model or self._model,
             "messages": messages,
             "timeout": self._timeout,
             "max_tokens": max_tokens,

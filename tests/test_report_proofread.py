@@ -110,3 +110,29 @@ async def test_a_correction_longer_than_the_preview_is_dropped():
 async def test_code_with_any_backtick_count_is_kept_as_written(original, corrected):
     c = _classifier(_answer("Crash", corrected))
     assert await proofread_report(c, "Crash", original) is None
+
+
+async def test_the_given_model_is_used_for_the_call():
+    c = _classifier(_answer("Crash on start", "It crashes on start."))
+    await proofread_report(c, "Crash on strat", "It crashes on strat.", model="anthropic/claude-haiku-4-5")
+    _, kwargs = c.query.await_args
+    assert kwargs["model"] == "anthropic/claude-haiku-4-5"
+
+
+async def test_no_model_leaves_the_classifier_default():
+    c = _classifier(_answer("Crash on start", "It crashes on start."))
+    await proofread_report(c, "Crash on strat", "It crashes on strat.")
+    _, kwargs = c.query.await_args
+    assert "model" not in kwargs
+
+
+async def test_classifier_query_uses_the_per_call_model():
+    from app.llm_classifier import LLMClassifier
+    clf = LLMClassifier.__new__(LLMClassifier)
+    clf._model, clf._timeout, clf._api_base = "gemini/gemini-3-flash-preview", 10, None
+    acompletion = AsyncMock(return_value={"choices": [{"message": {"content": "ok"}}]})
+    clf._litellm = SimpleNamespace(acompletion=acompletion)
+    await clf.query("hi", model="anthropic/claude-haiku-4-5")
+    assert acompletion.await_args.kwargs["model"] == "anthropic/claude-haiku-4-5"
+    await clf.query("hi")
+    assert acompletion.await_args.kwargs["model"] == "gemini/gemini-3-flash-preview"

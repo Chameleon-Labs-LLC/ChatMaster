@@ -97,12 +97,16 @@ def _kept(original: str, corrected: Any, max_len: int) -> Optional[str]:
     return corrected
 
 
-async def proofread_report(classifier: Any, title: str, details: str) -> Optional[Proofread]:
+async def proofread_report(classifier: Any, title: str, details: str,
+                           model: Optional[str] = None) -> Optional[Proofread]:
     """The corrected title and details, or None when nothing changed, the
     result was not a small correction, or the model could not be reached.
 
     ``classifier`` is an ``LLMClassifier`` (its ``query``); None skips the
-    pass. A failure is logged and never stops the report.
+    pass. ``model`` picks the model for this call (the bot passes
+    ``llm.feedback_model``, a small fast model, so proofreading doesn't
+    depend on the default chat model); None uses the classifier's own.
+    A failure is logged and never stops the report.
     """
     if (classifier is None or len(details or "") > MAX_PROOFREAD_CHARS
             or len(title or "") > MAX_PROOFREAD_TITLE_CHARS):
@@ -113,6 +117,7 @@ async def proofread_report(classifier: Any, title: str, details: str) -> Optiona
             prompt,
             max_tokens=max(256, (len(title or "") + len(details or "")) // 2 + 200),
             system_prompt=PROOFREAD_PROMPT,
+            **({"model": model} if model else {}),
         )
     except Exception:
         log.warning("Report proofreading failed; filing the reporter's own words", exc_info=True)
