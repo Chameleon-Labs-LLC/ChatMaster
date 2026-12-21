@@ -28033,7 +28033,12 @@ class BBSBot(commands.Bot):
                             ctx.messages,
                             user_id=self.user.id if self.user else 0,
                             username=bot_name,
-                            content=stored_reply,
+                            # A tile picture stays in the requester's own
+                            # history only; others get its caption (ops #176).
+                            content=(
+                                petscii.compact_tiles(reply)
+                                if keeps_picture else stored_reply
+                            ),
                             timestamp=time.monotonic(),
                             buffer_size=getattr(self.cfg.llm, 'group_context_buffer_size', 30),
                             # Marks a bot reply: left out of this user's group
