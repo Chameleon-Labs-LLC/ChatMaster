@@ -287,6 +287,22 @@ async def test_review_message_older_than_its_incident_is_not_taken(db):
     bot.add_view.assert_not_called()
 
 
+async def test_review_message_just_before_its_incident_is_still_found(db):
+    """Discord stamps the message and this host stamps the incident, so a
+    host clock running ahead makes the message look slightly older."""
+    from datetime import datetime, timedelta, timezone
+
+    iid = await _incident(db)
+    message = _review_message(8001, author_id=99, incident_id=iid)
+    message.created_at = datetime.now(timezone.utc) - timedelta(seconds=30)
+    channel = _HistoryChannel([message])
+
+    assert await _post(db, channel, bot=_bot(db, user_id=99)) == (1, 0, None)
+
+    assert (await db.get_spam_incident(iid))["alert_message_id"] == 8001
+    assert channel.sent == []
+
+
 async def test_unreadable_history_still_posts(db):
     await _incident(db)
 
@@ -450,6 +466,8 @@ def test_incident_owns_timeout():
     t = datetime(2026, 6, 27, 12, tzinfo=timezone.utc)
     assert incident_owns_timeout(t + timedelta(milliseconds=400), t)
     assert not incident_owns_timeout(t + timedelta(days=1), t)
+    # Timeout lifted by hand, then a new burst 20 s later: the newer incident's.
+    assert not incident_owns_timeout(t + timedelta(seconds=20), t)
     assert not incident_owns_timeout(None, t)
     assert incident_owns_timeout(t, None)  # unreadable record: old behaviour
 

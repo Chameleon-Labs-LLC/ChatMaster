@@ -2507,11 +2507,13 @@ class BBSBot(commands.Bot):
         the save), so it is recorded instead of posted twice. Reads the last
         200 messages; an unreadable history finds none."""
         # Incident ids can repeat after a database restore or reset, so a
-        # message older than its incident is someone else's.
+        # message older than its incident is someone else's. The slack covers
+        # this host's clock running ahead of Discord's.
         since = {}
         for inc in incidents:
             raw = inc.get("created_at")
-            since[inc["id"]] = parse_stored_timestamp(raw) if raw else None
+            created_at = parse_stored_timestamp(raw) if raw else None
+            since[inc["id"]] = created_at - timedelta(minutes=5) if created_at else None
         wanted = set(since)
         bot_user = getattr(self, "user", None)
         history = getattr(channel, "history", None)
