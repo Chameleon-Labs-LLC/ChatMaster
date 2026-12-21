@@ -413,12 +413,18 @@ def petscii_prompt(available: Iterable[str] | None = None, *, full_screen_fits: 
         "length; never put tiles inside a code block (they would not render). "
         f"SMALL PICTURES, up to {MAX_PICTURE_ROWS} rows of {MAX_ROW_TILES} tiles with no colours, are "
         "shown inline as square emoji tiles (light blue on blue). "
-        "SCREENS: any picture that is larger, or that uses colour, is rendered "
-        "as one image, so it can be any size. A picture the user asks for is by default a screen at the "
-        f"Commodore 64 size: {SCREEN_COLS} tiles wide and {SCREEN_ROWS} rows. If the user names a size "
+        "TILE PICTURES: a larger picture with no colours is posted as emoji tiles too, "
+        f"right after your reply, in several messages when needed, up to a full {SCREEN_COLS}x{SCREEN_ROWS} "
+        "screen. This is the default at any size. "
+        "IMAGES: a picture that uses colour is rendered as one image of any size. "
+        "Use colour only when the user asks for colour or for an image (for an image "
+        "in the default colours, put {bg:6} on the line before it); a picture too large "
+        "to post as tiles is rendered as an image as well. "
+        "A picture the user asks for is by default the "
+        f"Commodore 64 screen size: {SCREEN_COLS} tiles wide and {SCREEN_ROWS} rows. If the user names a size "
         "(for example 80x50: 80 tiles wide, 50 rows), use exactly that size, counting "
-        "the rows: no more and no fewer; draw a small inline picture "
-        "only when the user asks for a small, inline or emoji picture. "
+        "the rows: no more and no fewer. To recolour a picture you drew earlier, copy its "
+        "tiles exactly and add the colours; do not redraw it. "
         + size_rule +
         "Always write the picture as tile placeholders in the reply itself, "
         "however large: the message length limit does not apply to a screen. "
@@ -610,9 +616,14 @@ _BLANK_BITMAP = ("." * _SIZE,) * _SIZE
 
 @dataclass(frozen=True)
 class Screen:
-    """One picture to render: rows of (tile key, colour index) cells."""
+    """One picture to render: rows of (tile key, colour index) cells.
+
+    ``emoji`` pictures are posted as tiles after the reply (ops #173); the
+    rest are rendered as one image.
+    """
     rows: tuple[tuple[tuple[str, int], ...], ...]
     background: int = DEFAULT_BG
+    emoji: bool = False
 
     @property
     def cols(self) -> int:
@@ -623,12 +634,115 @@ class Screen:
         return f"{self.cols}x{len(self.rows)}"
 
 
-def _is_screen(rows: list[list[tuple[str, int | None]]], background: int | None) -> bool:
-    """A picture block is a screen when the emoji path cannot show it: it is
-    larger than a small inline picture, or it uses colour."""
+# ── Emoji pictures: tiles at any size Discord can carry (ops #173) ──────
+
+# The blank tile: trailing blanks are left off a row (the left edge, which
+# sets alignment, is kept).
+BLANK_TILE = "a0"
+# The longest tile token: "<:petscii_a0s:" + a 20-digit id + ">".
+EMOJI_TOKEN_MAX = 36
+# Discord: an embed description holds 4,096 characters, a message's embeds
+# 6,000 in total, and a message at most 10 embeds.
+EMBED_DESCRIPTION_LIMIT = 4096
+MESSAGE_EMBED_LIMIT = 6000
+MAX_EMBEDS_PER_MESSAGE = 10
+# The most messages one picture is posted in: a 40x25 screen takes about 7.
+# A picture that needs more is rendered as an image instead.
+MAX_EMOJI_PICTURE_MESSAGES = 8
+# History room for a reply that holds a tile picture: a 40x25 screen is about
+# 6,000 characters of placeholders, more than the usual reply allowance.
+PICTURE_HISTORY_CHARS = 8000
+
+
+def _trimmed(keys: list[str]) -> list[str]:
+    """A row's tile keys without its trailing blanks (one blank stays for an
+    empty row, so the picture keeps its height)."""
+    end = len(keys)
+    while end > 1 and keys[end - 1] == BLANK_TILE:
+        end -= 1
+    return keys[:end]
+
+
+def pack_rows(rows: list[str]) -> list[list[str]] | None:
+    """Rows of tiles packed, whole, into messages of embed descriptions.
+
+    Returns one list of descriptions per message, or None when a single row
+    is longer than an embed description can hold.
+    """
+    messages: list[list[str]] = []
+    embeds: list[str] = []
+    desc = ""
+    total = 0  # embed characters in the message being filled
+    for row in rows:
+        if len(row) > EMBED_DESCRIPTION_LIMIT:
+            return None
+        if desc and len(desc) + 1 + len(row) <= EMBED_DESCRIPTION_LIMIT \
+                and total + 1 + len(row) <= MESSAGE_EMBED_LIMIT:
+            desc += "\n" + row
+            total += 1 + len(row)
+            continue
+        if desc:
+            embeds.append(desc)
+        if embeds and (total + len(row) > MESSAGE_EMBED_LIMIT
+                       or len(embeds) >= MAX_EMBEDS_PER_MESSAGE):
+            messages.append(embeds)
+            embeds, total = [], 0
+        desc = row
+        total += len(row)
+    if desc:
+        embeds.append(desc)
+    if embeds:
+        messages.append(embeds)
+    return messages
+
+
+def _fits_as_emoji(rows: list[list[tuple[str, int | None]]]) -> bool:
+    """Whether a picture can be posted as tiles, counting every tile at its
+    longest token."""
+    estimate = ["x" * (EMOJI_TOKEN_MAX * len(_trimmed([k for k, _ in row]))) for row in rows]
+    packed = pack_rows(estimate)
+    return packed is not None and len(packed) <= MAX_EMOJI_PICTURE_MESSAGES
+
+
+def _picture_kind(rows: list[list[tuple[str, int | None]]], background: int | None) -> str:
+    """How a picture block is shown: "inline" (a small plain picture, left
+    in the reply), "emoji" (larger and plain, posted as tiles after the
+    reply) or "image" (any colour, or too large for tiles: one image)."""
     if background is not None or any(c is not None for row in rows for _, c in row):
-        return True
-    return len(rows) > MAX_PICTURE_ROWS or any(len(row) > MAX_ROW_TILES for row in rows)
+        return "image"
+    if len(rows) <= MAX_PICTURE_ROWS and all(len(row) <= MAX_ROW_TILES for row in rows):
+        return "inline"
+    return "emoji" if _fits_as_emoji(rows) else "image"
+
+
+def _is_screen(rows: list[list[tuple[str, int | None]]], background: int | None) -> bool:
+    """A picture block is taken out of the reply text: it is larger than a
+    small inline picture, or it uses colour."""
+    return _picture_kind(rows, background) != "inline"
+
+
+def emoji_picture_messages(screen: Screen, guild_tiles: dict, app_tiles: dict) -> list[list[str]] | None:
+    """An emoji picture as messages of embed descriptions, one row per line.
+
+    Each tile is the server's own first, else the bot's. None when a tile
+    cannot be sent or the picture does not fit: the caller renders it as an
+    image instead.
+    """
+    guild_tiles = guild_tiles or {}
+    app_tiles = app_tiles or {}
+    rows: list[str] = []
+    for row in screen.rows:
+        tokens = []
+        for key in _trimmed([k for k, _ in row]):
+            emoji = guild_tiles.get("petscii_" + key) or app_tiles.get("petscii_" + key)
+            if emoji is None:
+                return None
+            tokens.append(_token(emoji))
+        rows.append("".join(tokens))
+    packed = pack_rows(rows)
+    if packed is None or len(packed) > MAX_EMOJI_PICTURE_MESSAGES:
+        return None
+    return packed
 
 
 CAPTION_PREFIX = "🖼️ PETSCII picture, "
@@ -636,7 +750,8 @@ _FENCE_LINE_RE = re.compile(r"^\s*(```|~~~)")
 
 
 def screen_caption(screen: Screen) -> str:
-    return f"{CAPTION_PREFIX}{screen.size_text} (image below)"
+    where = "tiles below" if screen.emoji else "image below"
+    return f"{CAPTION_PREFIX}{screen.size_text} ({where})"
 
 
 def mentions_picture(text: str) -> bool:
@@ -645,16 +760,22 @@ def mentions_picture(text: str) -> bool:
     return bool(text) and (CAPTION_PREFIX in text or "{p:" in text.lower())
 
 
-def extract_screens(text: str) -> tuple[str, list[Screen]]:
+def extract_screens(text: str, *, keep_emoji: bool = False) -> tuple[str, list[Screen]]:
     """Take the screens out of a reply.
 
     A screen is a run of whole lines that hold only tile placeholders
     (optionally after a ``{bg:N}`` line) and is larger than a small inline
     picture or uses colour. Each is replaced by a one-line caption and
-    returned for rendering. Everything else stays exactly as written: small
-    plain pictures, a line that mixes tiles with words or inline code, and
-    every line inside a fenced code block, including a fence left unclosed.
-    At most ``MAX_SCREENS_PER_REPLY`` are taken.
+    returned for posting: a plain picture that fits as tiles is an emoji
+    picture (ops #173), the rest are rendered as images. Everything else
+    stays exactly as written: small plain pictures, a line that mixes tiles
+    with words or inline code, and every line inside a fenced code block,
+    including a fence left unclosed. At most ``MAX_SCREENS_PER_REPLY`` are
+    taken.
+
+    ``keep_emoji`` leaves emoji pictures in the text as written (still
+    returned), for the history: a later "make it colour" then has the
+    picture to recolour. Images are always captioned.
     """
     if not text or "{p:" not in text.lower():
         return text, []
@@ -688,16 +809,20 @@ def extract_screens(text: str) -> tuple[str, list[Screen]]:
         if not rows:
             out.append(lines[i])
             i += 1
-        elif len(screens) < MAX_SCREENS_PER_REPLY and _is_screen(rows, background):
+        elif len(screens) < MAX_SCREENS_PER_REPLY and (kind := _picture_kind(rows, background)) != "inline":
             screen = Screen(
                 rows=tuple(
                     tuple((key, DEFAULT_FG if colour is None else colour) for key, colour in row)
                     for row in rows
                 ),
                 background=DEFAULT_BG if background is None else background,
+                emoji=kind == "emoji",
             )
             screens.append(screen)
-            out.append(screen_caption(screen))
+            if keep_emoji and screen.emoji:
+                out.extend(lines[start:i])
+            else:
+                out.append(screen_caption(screen))
             # The model ran out of output mid-row: the partial row would
             # only show as stray tiles or raw text.
             if i == len(lines) - 1 and _CUT_ROW_RE.match(lines[i]) and "{" in lines[i]:

@@ -4430,14 +4430,59 @@ class BBSBot(commands.Bot):
         self._leave_report_mode_after_llm_failure(s, message.author.id)
 
     async def _send_petscii_screens(self, message, screens, s=None) -> None:
-        """Post each PETSCII screen of a reply as a PNG image (ops issue 165).
+        """Post each PETSCII picture taken out of a reply.
 
-        Rendering is CPU work, so it runs off the event loop. A screen that
-        cannot be rendered or posted gets a short notice; once ChatMaster may
-        no longer post there, the rest is skipped quietly (#120).
+        A plain picture is posted as emoji tiles, a few rows to an embed and
+        as many embeds to a message as fit (ops #173); one that cannot be
+        (a tile not available) falls back to an image. A coloured picture is
+        a PNG image (ops issue 165). Rendering is CPU work, so it runs off
+        the event loop. A picture that cannot be rendered or posted gets a
+        short notice; once ChatMaster may no longer post there, the rest is
+        skipped quietly (#120).
         """
         for n, screen in enumerate(screens, start=1):
             notice = None
+            if getattr(screen, "emoji", False):
+                messages = petscii.emoji_picture_messages(
+                    screen,
+                    petscii.usable_tiles(getattr(message.guild, "emojis", None) or []),
+                    self._petscii_app_tiles,
+                )
+                if messages is None:
+                    log.info(
+                        "PETSCII picture %s posted as an image: not every tile can be sent",
+                        screen.size_text,
+                    )
+                else:
+                    try:
+                        for embeds in messages:
+                            await message.channel.send(embeds=[
+                                discord.Embed(
+                                    description=d,
+                                    colour=discord.Colour.from_rgb(*petscii.BG),
+                                )
+                                for d in embeds
+                            ])
+                        continue
+                    except discord.Forbidden as e:
+                        log.warning(
+                            "PETSCII tiles not sent: no permission in channel %s",
+                            message.channel.id,
+                        )
+                        if s is not None:
+                            self._note_lost_send_permission(message, s, e)
+                        return
+                    except Exception:
+                        log.warning(
+                            "PETSCII picture %s not posted as tiles", screen.size_text,
+                            exc_info=True,
+                        )
+                        notice = f"⚠️ The PETSCII picture ({screen.size_text}) could not be posted in full."
+                        try:
+                            await message.channel.send(notice)
+                        except Exception:
+                            log.warning("PETSCII notice not sent", exc_info=True)
+                        continue
             try:
                 data = await asyncio.to_thread(petscii.screen_file_bytes, screen)
                 await message.channel.send(
@@ -27783,7 +27828,13 @@ class BBSBot(commands.Bot):
             # Ops issue 165: a picture larger than a small inline one, or in
             # colour, leaves the text here and is posted as an image below.
             petscii_screens: list = []
+            # The history keeps a tile picture's placeholders, so a later
+            # "make it colour" can recolour it rather than redraw (ops #173).
+            history_pictures = None
+            keeps_picture = False
             if reply:
+                if "{p:" in reply.lower():
+                    history_pictures = petscii.extract_screens(reply, keep_emoji=True)[0]
                 reply, petscii_screens = petscii.extract_screens(reply)
                 reply = petscii.expand_placeholders(
                     reply,
@@ -27797,10 +27848,17 @@ class BBSBot(commands.Bot):
             # no text to caveat, so it gets no notice.
             if reply and repo_read_notice:
                 reply = f"{reply}\n\n{REPO_READ_FAILED_FOOTER}"
+                if history_pictures is not None:
+                    history_pictures = f"{history_pictures}\n\n{REPO_READ_FAILED_FOOTER}"
 
             # History and stored messages keep tiles as {p:xx}: shorter, and
             # the model keeps writing placeholders (issue 163).
             stored_reply = petscii.compact_tiles(reply) if reply else reply
+            if reply and history_pictures is not None and any(
+                getattr(sc, "emoji", False) for sc in petscii_screens
+            ):
+                stored_reply = petscii.compact_tiles(history_pictures)
+                keeps_picture = True
 
             # The prompt lists the requester's restricted repositories by
             # name, so a reply can repeat one with no tool read: a reply
@@ -27816,6 +27874,10 @@ class BBSBot(commands.Bot):
                 # Truncate reply for history to prevent memory bloat
                 if reply:
                     max_history_len = max(100, int(getattr(self.cfg.llm, 'max_history_chars', 4000)))
+                    if keeps_picture:
+                        # Room for a whole tile picture, so it can be
+                        # recoloured later (ops #173).
+                        max_history_len = max(max_history_len, petscii.PICTURE_HISTORY_CHARS)
                     history_reply = (stored_reply[:max_history_len-1] + "…") if len(stored_reply) > max_history_len else stored_reply
                     s.history.append({"role": "assistant", "content": history_reply})
                     if len(s.history) > SESSION_HISTORY_MAX:
