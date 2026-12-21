@@ -35,6 +35,25 @@ def has_control_word(content: str, *words: str) -> bool:
     )
 
 
+# A control word counts as a command only in a message about this long or
+# shorter (#82): "ok I'm done, submit it please" is a command,
+# "the submit button does nothing on Safari" is a detail for the draft.
+INTERVIEW_COMMAND_MAX_LEN = 30
+
+
+def is_interview_command(content: str, *words: str, max_len: int = INTERVIEW_COMMAND_MAX_LEN) -> bool:
+    """Whether ``content`` is a short message that uses one of ``words``
+    (see has_control_word): a command, not a sentence that mentions one."""
+    # The bot's mention does not count toward the length: "@bot cancel" is
+    # a command (PR 99 council, item 5).
+    text = _MENTION_RE.sub(" ", content or "").strip()
+    return len(text) <= max_len and has_control_word(text, *words)
+
+
+# A Discord user or role mention, raw (<@123>, <@!123>, <@&123>).
+_MENTION_RE = re.compile(r"<@[!&]?\d+>")
+
+
 # An interview untouched this long no longer captures new messages.
 INTERVIEW_CAPTURE_MAX_AGE = timedelta(hours=24)
 
@@ -72,7 +91,13 @@ def interview_should_capture(
                 return False
         except ValueError:
             pass  # unknown format: keep the old behaviour
-    return mentioned or bool(_INTERVIEW_CONTROL_RE.search(content or ""))
+    if mentioned:
+        return True
+    # Unmentioned chat is captured only when it is a short command, so "I
+    # tried to cancel my order" is not added to a draft (PR 99 council,
+    # item 6).
+    text = _MENTION_RE.sub(" ", content or "").strip()
+    return len(text) <= INTERVIEW_COMMAND_MAX_LEN and bool(_INTERVIEW_CONTROL_RE.search(text))
 
 
 # Category-specific templates defining required and optional fields

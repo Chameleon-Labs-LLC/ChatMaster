@@ -266,6 +266,9 @@ class LLMSettings:
     # Response actions: let the LLM react with an emoji or stay silent instead
     # of being forced into a text reply when a message has no clear request
     enable_response_actions: bool = True
+    # Ops #89: chance (0-1) that a chat reply ends with a retro computing
+    # emoji; 0 turns it off.
+    retro_flair_probability: float = 0.15
     # Channel history: max Discord messages to fetch for conversation context
     channel_history_fetch_limit: int = 150
     # Bot-wide default for /claude thinking messages; a user's own /claude
@@ -514,6 +517,27 @@ def _cost_audit_settings(raw: object) -> dict:
     return out
 
 
+def _probability(value: Any, default: float) -> float:
+    """A 0-1 chance from config; anything else is logged and the default used."""
+    if value is None:
+        return default
+    try:
+        p = float(value)
+    except (TypeError, ValueError, OverflowError):
+        p = float("nan")
+    if isinstance(value, bool) or not math.isfinite(p) or not 0.0 <= p <= 1.0:
+        logging.getLogger(__name__).error(
+            "A probability setting must be a number from 0 to 1 (got %r); using %s", value, default)
+        return default
+    return p
+
+
+def _default_repo_aliases() -> dict:
+    from app.repo_aliases import DEFAULT_EXTRA_ALIASES
+
+    return dict(DEFAULT_EXTRA_ALIASES)
+
+
 @dataclass
 class AppConfig:
     discord: DiscordSettings
@@ -530,6 +554,9 @@ class AppConfig:
     retrieval: RetrievalSettings | None
     thread_on_address: ThreadOnAddressSettings
     anti_spam: AntiSpamSettings
+    # Extra names for indexed repositories: alias -> acronym or repository
+    # name (ops #64). See app/repo_aliases.py.
+    repo_aliases: dict = field(default_factory=lambda: _default_repo_aliases())
 
     @staticmethod
     def load(path: str | None = None) -> "AppConfig":
@@ -746,6 +773,18 @@ class AppConfig:
             trusted_bot_ids=[int(x) for x in asp.get("trusted_bot_ids", [])],
         )
 
+        repo_aliases = _default_repo_aliases()
+        if "repo_aliases" in data:
+            from app.repo_aliases import parse_extra_aliases
+
+            parsed = parse_extra_aliases(data.get("repo_aliases"))
+            if parsed is None:
+                logging.getLogger(__name__).error(
+                    "repo_aliases must map short names to an acronym or repository "
+                    "name; using the defaults")
+            else:
+                repo_aliases = parsed
+
         # Unset, 0 or null: elevated help links show to Administrators only
         raw_help_mod_role = d.get("help_moderator_role_id")
         help_moderator_role_id = _optional_id(raw_help_mod_role) or None
@@ -821,6 +860,7 @@ class AppConfig:
                 group_context_buffer_size=int(l.get("group_context_buffer_size", 30)),
                 group_context_timeout_minutes=int(l.get("group_context_timeout_minutes", 20)),
                 enable_response_actions=bool(l.get("enable_response_actions", True)),
+                retro_flair_probability=_probability(l.get("retro_flair_probability"), 0.15),
                 channel_history_fetch_limit=int(l.get("channel_history_fetch_limit", 150)),
                 thinking_messages_enabled=_thinking_enabled(l.get("thinking_messages_enabled")),
                 thinking_delay_seconds=_thinking_delay(l.get("thinking_delay_seconds")),
@@ -837,4 +877,5 @@ class AppConfig:
             retrieval=retrieval,
             thread_on_address=thread_on_address,
             anti_spam=anti_spam,
+            repo_aliases=repo_aliases,
         )

@@ -97,9 +97,11 @@
 ```
 /repo audit
 /repo audit repo_url:owner/private-repo user:@someone
+/repo audit repo_url:owner/private-repo page:2
 ```
 - Records each access decision on a private repository through the bot (info, file, search, symbols): allowed ✅ or denied 🚫, with the repository, the file or query, and the reason for a denial. ✅ means the bot was allowed to read it, not that the read itself succeeded
-- Shows the newest 10 matching entries; `limit` sets how many are counted (up to 100). To see older ones, narrow with `repo_url` or `user`
+- Shows matching entries newest first, 10 per page; `page:2` and on reach older ones, and `limit` shows fewer per page
+- Entries are kept when a repository's index is removed (`/repo remove`), and each records the repository it was written for, so `repo_url` still finds them, and a later index of another repository under the same entry does not take them over
 - Public repositories are not recorded
 - In a server it shows that server's entries; in a direct message, only global repositories' entries
 - Level: bot administrator

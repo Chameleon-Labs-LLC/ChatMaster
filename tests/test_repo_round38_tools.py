@@ -164,6 +164,39 @@ class TestConfirmStillPublic:
             await tools_mod._confirm_still_public(_row(meta={"id": GH_ID}), OWNER, NAME)
         assert len(denials) == 1
 
+    @pytest.mark.parametrize("failure", [
+        "timeout", "connection",
+    ])
+    async def test_a_lost_connection_stays_retryable(self, monkeypatch, denials, failure):
+        # PR 99 review: the probe's timeout or dropped connection is the
+        # error's cause, so the tool result says it may be tried again.
+        import aiohttp
+
+        cause = (TimeoutError() if failure == "timeout"
+                 else aiohttp.ClientConnectionError("reset"))
+        _patch_token_session(monkeypatch, {(PROBE_URL, False): cause})
+        with pytest.raises(tools_mod.ToolExecutionError) as err:
+            await tools_mod._confirm_still_public(_row(meta={"id": GH_ID}), OWNER, NAME)
+        assert err.value.__cause__ is cause
+        assert denials == []
+
+        async def call():
+            raise err.value
+
+        result = await tools_mod._repo_tool_result(call())
+        assert result.status == "error" and result.retryable
+
+    async def test_an_http_refusal_is_not_retried_in_the_turn(self, monkeypatch, denials):
+        _patch_token_session(monkeypatch, {(PROBE_URL, False): _Resp(503)})
+        with pytest.raises(tools_mod.ToolExecutionError) as err:
+            await tools_mod._confirm_still_public(_row(meta={"id": GH_ID}), OWNER, NAME)
+        assert err.value.__cause__ is None
+
+        async def call():
+            raise err.value
+
+        assert not (await tools_mod._repo_tool_result(call())).retryable
+
     async def test_a_token_only_answer_is_never_used(self, monkeypatch, denials):
         # GitHub would show the repository to the token but not anonymously.
         calls, _ = _patch_token_session(monkeypatch, {

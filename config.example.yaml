@@ -238,6 +238,9 @@ llm:
   # reaction to the message or stay silent instead of replying with text.
   # Reactions only happen for users the bot is actively chatting with.
   enable_response_actions: true
+  # Chance (0-1) that a chat reply ends with a retro computing emoji
+  # (💾 🕹️ 📟 ...); 0 turns it off. Never in reports.
+  retro_flair_probability: 0.15
 
   # ─────────────────────────────────────────────────────────────────────
   # Thinking Messages (/claude)
@@ -570,3 +573,11 @@ anti_spam:
   # Channel for spam reports; 0 = none. A guild can override it.
   alert_channel_id: 0
   trusted_bot_ids: []
+
+# Extra names for indexed repositories (alias: acronym or repository name).
+# An all-capitals alias of 2-6 characters counts only when written in
+# capitals; any other alias is a word, matched in any case. Omit for these
+# defaults; {} turns them off.
+repo_aliases:
+  MA: CL
+  Maestro: CL

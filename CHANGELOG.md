@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.35.0] - 2026-12-21
+
+- Now and then a chat reply ends with a retro computing emoji (`llm.retro_flair_probability`, default 0.15; 0 turns it off). Never in a report, a PETSCII picture, or a reply to someone the crisis check flagged.
+- Reports drafted in chat are proofread for small spelling and grammar mistakes before the preview, when the text fits in the preview. **Use my wording**, or typing `orig`, files the reporter's exact words. Whether a report may be public is decided on both versions.
+- PETSCII pictures stay in the requester's history only; other users' group context gets the caption.
+- Plan for Fish Audio voices (ops #53).
+
+https://claude.ai/code/session_01XJ1CDVRG9ZbQKWt5Ehj8Eo
+
+## [0.34.0] - 2026-12-21
+
+- Plain PETSCII pictures up to a full C64 screen are posted as emoji tiles, and stay whole in the history so they can be recoloured.
+- "MA" and "Maestro" are names for the CL repository; servers can add their own short names with `repo_aliases`.
+- `/repo audit` keeps entries after a repository is removed, records which repository each entry was for, and pages through results (`page`).
+- Multi-personality conversations: a new conversation never inherits an interjection or a stop meant for the one it replaced.
+- A failed or cancelled re-clone of a repository no longer deletes the existing checkout, and keeping a checkout on `/repo remove` clears any queued deletion.
+- A tool call that failed is not run again in the same turn (a timeout gets one retry), and private repositories are never looked up on the web.
+- Report drafts: only a short message counts as cancel, done or pause (`@bot cancel` still works), so a sentence that mentions "cancel" is no longer mistaken for one.
+- Anti-spam: an alert that was not posted no longer hides the next copy of the post, and warnings are logged at most once an hour.
+- A reply that names a private repository is stored with that repository's access mark.
+
+https://claude.ai/code/session_01XJ1CDVRG9ZbQKWt5Ehj8Eo
+
+## [0.33.10] - 2026-12-21
+
+- Security: the bot can no longer ping @everyone or @here; all outgoing messages are guarded.
+
+https://claude.ai/code/session_01XJ1CDWYWzjQyW5ah5gjZr8
+
 ## [0.33.9] - 2026-12-21
 
 - Dismiss on an anti-spam review message leaves a timeout that a moderator or a newer incident set since, and names the account.

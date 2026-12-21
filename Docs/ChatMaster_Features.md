@@ -75,6 +75,11 @@ The chatbot responds when @mentioned or in DMs. It maintains conversation contex
 - Claude Native Google Search (ToS compliant)
 - OpenAI Native Search (ToS compliant)
 
+**Retro flair**: now and then (about one reply in seven by default) a chat reply
+ends with a retro computing emoji such as 💾, 🕹️ or 📟. Never in reports, after a
+code block, or where the reply already ends in an emoji. Set by
+`llm.retro_flair_probability` (0 turns it off).
+
 **Response Actions (react instead of echo)**: When someone the bot is chatting
 with sends a message that isn't a question or request (a joke, an aside, a lone
 word), the bot no longer replies with text — it adds a fitting emoji reaction to
@@ -122,7 +127,7 @@ Classic bulletin board system commands:
 | `/plans` | See everyone's activities |
 | `/away BRB` | Set away status |
 
-**PETSCII tiles.** Ask ChatMaster to draw something in PETSCII and it answers with a picture made of Commodore 64 graphic tiles. By default that is a full C64 screen (40 by 25 tiles) posted as an image; you can name any other size, and pictures can use all 16 C64 colours. A small picture, when you ask for one, is sent inline as emoji. It has its own copy of all 68 tiles and uses them in any server. Admins can also add tiles to their server so members can use them: `/bbs_admin petscii_install codes:a0-af` shows the tiles, their names and the emoji slots they use, and creates nothing until you press Install. `/bbs_admin petscii_list` shows what the server has.
+**PETSCII tiles.** Ask ChatMaster to draw something in PETSCII and it answers with a picture made of Commodore 64 graphic tiles. By default that is a full C64 screen (40 by 25 tiles) posted as emoji tiles, in a few messages after the reply; a small picture sits inline. Ask for colour, or for an image, and it is rendered as one image in the 16 C64 colours, at any size you name; a plain picture too large for tiles becomes an image too. Asking to colour a picture recolours the one it drew. It has its own copy of all 68 tiles and uses them in any server. Admins can also add tiles to their server so members can use them: `/bbs_admin petscii_install codes:a0-af` shows the tiles, their names and the emoji slots they use, and creates nothing until you press Install. `/bbs_admin petscii_list` shows what the server has.
 
 ### Contests & Achievements
 
@@ -200,7 +205,7 @@ Then ask the AI about the code:
 @ChatMaster How does authentication work in owner/repo?
 ```
 
-You can also use a repository's initials in capitals: with `ImageAI` indexed, "How does IAI resize images?" is understood as a question about ImageAI. Initials shared by two indexed repositories in the server are not used.
+You can also use a repository's initials in capitals: with `ImageAI` indexed, "How does IAI resize images?" is understood as a question about ImageAI. Initials shared by two indexed repositories in the server are not used. A deployment can add other names for a repository in `config.yaml` (`repo_aliases`); by default "MA" and "Maestro" mean the Chameleon Labs website repository (CL), where Maestro lives. A word alias such as Maestro counts in any case.
 
 **Security Features:**
 - Trade secret filtering (redacts API keys, passwords)

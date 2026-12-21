@@ -950,7 +950,10 @@ async def test_message_with_nothing_to_save_waits_for_the_submit(monkeypatch, en
     await task
     assert ask.await_count == (1 if follow_up else 0)
     bot._maybe_log_and_notify_report_start.assert_not_awaited()
-    assert ("already submitted" in message.reply.await_args.args[0]) is not follow_up
+    reply = message.reply.await_args.args[0]
+    if not follow_up:
+        # Nothing was lost: a plain note, not a warning (#82).
+        assert reply == "✅ Draft #5 has been filed." and "⚠️" not in reply
 
 
 @pytest.mark.asyncio
@@ -962,3 +965,126 @@ async def test_held_draft_control_words_get_the_pending_note(text):
     message.reply.assert_awaited_once_with(
         discord_client_module.INTERVIEW_SUBMIT_PENDING_NOTE, mention_author=False,
     )
+
+
+# ---------------------------------------------------------------------------
+# #82: control words, the soft note, known orphans
+# ---------------------------------------------------------------------------
+
+def test_only_a_short_message_is_an_interview_command():
+    from app.report_interview import is_interview_command
+
+    assert is_interview_command("submit", "done", "submit")
+    assert is_interview_command("ok I'm done, submit it please", "done", "submit")
+    assert not is_interview_command("the submit button does nothing on Safari", "done", "submit")
+    assert not is_interview_command("I tried to cancel the order and it hung", "cancel", "abandon",
+                                    max_len=25)
+    assert not is_interview_command("submitted", "submit")
+
+
+@pytest.mark.asyncio
+async def test_long_message_with_a_control_word_on_a_held_draft_is_kept(monkeypatch):
+    """It is a detail for the draft, not a command: it waits for the Submit
+    and lands once the draft is handed back."""
+    import asyncio
+    import app.report_interview as ri
+
+    bot, state = _bot_with_draft_status("submitting")
+    bot._maybe_log_and_notify_report_start = AsyncMock()
+    bot.llm_client = None
+    text = "the submit button does nothing on Safari, I clicked it twice"
+    monkeypatch.setattr(ri, "extract_from_message",
+                        AsyncMock(return_value={"description": text}))
+    monkeypatch.setattr(ri, "generate_follow_up", AsyncMock(return_value="Which version?"))
+
+    async def update(draft_id, **kw):
+        return state["status"] == "active"
+    bot.storage.update_report_draft = AsyncMock(side_effect=update)
+    done = bot._interview_submit_events()[5] = asyncio.Event()
+    message = SimpleNamespace(content=text, guild=SimpleNamespace(id=1), attachments=[],
+                              reply=AsyncMock())
+    task = asyncio.create_task(
+        bot._handle_interview_message(message, {"id": 5, "status": "submitting"}))
+    for _ in range(20):
+        await asyncio.sleep(0)
+    assert not task.done()  # waiting, not answered with the pending note
+    message.reply.assert_not_awaited()
+    state["status"] = "active"
+    done.set()
+    await task
+    assert bot.storage.update_report_draft.await_count == 2
+    assert message.reply.await_args.args[0] == "Which version?"
+
+
+@pytest.mark.asyncio
+async def test_a_sentence_mentioning_cancel_does_not_abandon_the_draft(monkeypatch):
+    import app.report_interview as ri
+
+    bot, _state = _bot_with_draft_status("active")
+    bot._maybe_log_and_notify_report_start = AsyncMock()
+    bot.llm_client = None
+    bot.storage.transition_draft_status = AsyncMock(return_value=True)
+    monkeypatch.setattr(ri, "extract_from_message", AsyncMock(return_value={}))
+    monkeypatch.setattr(ri, "generate_follow_up", AsyncMock(return_value="And then?"))
+    message = SimpleNamespace(content="I tried to cancel my order and the page just hung",
+                              guild=SimpleNamespace(id=1), attachments=[], reply=AsyncMock())
+    await bot._handle_interview_message(message, {"id": 5, "status": "active"})
+    bot.storage.transition_draft_status.assert_not_awaited()
+    assert message.reply.await_args.args[0] == "And then?"
+
+
+async def test_a_known_orphan_costs_one_read():
+    calls = []
+    bot = object.__new__(BBSBot)
+
+    async def lookup(guild_id, user_id, *, include_submitting=False):
+        calls.append(1)
+        return {"id": 6, "status": "submitting"}
+    bot.storage = SimpleNamespace(get_active_draft_for_user=lookup)
+    assert await bot._draft_for_message(1, 7) is None
+    assert len(calls) == 3
+    calls.clear()
+    assert await bot._draft_for_message(1, 7) is None
+    assert len(calls) == 1
+
+
+async def test_a_known_orphan_is_routed_again_once_claimed():
+    import asyncio
+    draft = {"id": 6, "status": "submitting"}
+    bot = _routing_bot(draft)
+    assert await bot._draft_for_message(1, 7) is None
+    bot._interview_submit_events()[6] = asyncio.Event()  # a new Submit claims it
+    assert await bot._draft_for_message(1, 7) is draft
+    assert 6 not in bot._orphan_drafts_warned()
+
+
+@pytest.mark.asyncio
+async def test_adopt_thread_binds_a_held_draft():
+    from app.discord_client import _ChannelOverrideMessageProxy
+
+    bot = make_bot()
+    bot.storage.bind_draft_thread = AsyncMock(return_value=True)
+    draft = {"id": 5, "status": "submitting"}
+    proxy = _ChannelOverrideMessageProxy(SimpleNamespace(channel=SimpleNamespace(id=10)), SimpleNamespace(id=99))
+    await bot._adopt_interview_thread(proxy, draft)
+    bot.storage.bind_draft_thread.assert_awaited_once_with(5, 99)
+    assert draft["thread_id"] == 99
+
+
+def test_a_mention_does_not_count_toward_a_commands_length():
+    """PR 99 council, item 5: "@bot cancel" is still a command."""
+    from app.report_interview import is_interview_command
+
+    assert is_interview_command("<@123456789012345678> cancel", "cancel", max_len=25)
+    assert is_interview_command("<@!123456789012345678> that's all", "that's all")
+    assert not is_interview_command("<@123> I tried to cancel my order and it hung", "cancel")
+
+
+def test_unmentioned_long_chat_is_not_captured():
+    """PR 99 council, item 6: a sentence that mentions a control word is not
+    captured into a draft unless the user mentioned the bot."""
+    d = _draft()
+    assert not interview_should_capture(
+        d, channel_id=10, content="I tried to cancel my order and the page just hung",
+        mentioned=False, now=NOW)
+    assert interview_should_capture(d, channel_id=10, content="cancel", mentioned=False, now=NOW)
