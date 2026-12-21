@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.35.0] - 2026-12-21
+
+- Now and then a chat reply ends with a retro computing emoji (`llm.retro_flair_probability`, default 0.15; 0 turns it off). Never in a report, a PETSCII picture, or a reply to someone the crisis check flagged.
+- Reports drafted in chat are proofread for small spelling and grammar mistakes before the preview, when the text fits in the preview. **Use my wording**, or typing `orig`, files the reporter's exact words. Whether a report may be public is decided on both versions.
+- PETSCII pictures stay in the requester's history only; other users' group context gets the caption.
+- Plan for Fish Audio voices (ops #53).
+
+https://claude.ai/code/session_01XJ1CDVRG9ZbQKWt5Ehj8Eo
+
 ## [0.34.0] - 2026-12-21
 
 - Plain PETSCII pictures up to a full C64 screen are posted as emoji tiles, and stay whole in the history so they can be recoloured.

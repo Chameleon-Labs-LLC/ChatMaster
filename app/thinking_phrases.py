@@ -156,6 +156,32 @@ def format_thinking_message(phrase: str) -> str:
     return f"*{phrase}*"
 
 
+# Ops #89: a retro computing emoji now and then at the end of a chat reply.
+RETRO_REPLY_EMOJIS = [
+    "💾", "🖥️", "📟", "🕹️", "👾", "📼", "📠", "☎️", "📞",
+    "📺", "📻", "💽", "💿", "⌨️", "🖲️", "🔌", "📡", "🤖", "⚡",
+]
+
+
+def retro_flair(reply: str, probability: float, rng=random) -> str:
+    """``reply`` with a retro emoji appended, with the given probability.
+
+    Left alone: an empty reply, one that ends in a code block (the emoji
+    would sit after the fence), one that ends in an emoji already, and one
+    that ends in a PETSCII tile or other custom emoji.
+    """
+    if not reply or probability <= 0 or rng.random() >= probability:
+        return reply
+    tail = reply.rstrip()
+    if not tail or tail.endswith("```") or tail.endswith(">"):
+        return reply
+    last = tail[-1]
+    # U+20E3 ends a keycap emoji such as 1️⃣.
+    if last == "\u20e3" or (ord(last) >= 0x2190 and not last.isalnum()):
+        return reply  # already ends in a symbol or emoji
+    return f"{tail} {rng.choice(RETRO_REPLY_EMOJIS)}"
+
+
 # For quick testing
 if __name__ == "__main__":
     print("Sample thinking phrases:")

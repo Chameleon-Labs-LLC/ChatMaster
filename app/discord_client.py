@@ -71,7 +71,7 @@ from app.compliance import (
 )
 from app.time_utils import utcnow, now_iso, to_discord_timestamp, parse_stored_timestamp, format_timestamp
 from app.version import VERSION as CHATMASTER_VERSION
-from app.thinking_phrases import get_thinking_phrase, format_thinking_message
+from app.thinking_phrases import get_thinking_phrase, format_thinking_message, retro_flair
 from app.thinking_settings import clamp_delay, default_thinking, resolve_thinking
 from app.tool_progress import record_tool_lookup
 from app.github_issues import GitHubIssueClient, issue_title, with_skip_agent_marker
@@ -79,6 +79,7 @@ from app.report_caps import format_cap, get_report_caps, set_report_caps
 from app.report_assets import upload_report_asset
 from app.decision_model import DecisionModel, build_decision_model, log_startup_state
 from app.report_consent import ReportConsentView, build_consent_message, public_report_title
+from app.report_proofread import asks_for_original, proofread_report
 from app.report_filing import FilingResult, file_report_issue
 from app.report_visibility import (
     CONTENT_PRIVATE_REASONS,
@@ -577,6 +578,13 @@ def _repo_extra_aliases(bot) -> dict:
 
     aliases = getattr(getattr(bot, "cfg", None), "repo_aliases", None)
     return aliases if isinstance(aliases, dict) else dict(DEFAULT_EXTRA_ALIASES)
+
+
+def _retro_flair_allowed(*, report: bool, petscii: bool, crisis: Any) -> bool:
+    """Whether a chat reply may end with a retro emoji (ops #89): never in a
+    report, a PETSCII picture, or a reply to someone the crisis check
+    flagged (PR 101 review)."""
+    return not report and not petscii and crisis is None
 
 
 def _sanitize(s: str) -> str:
@@ -1473,6 +1481,9 @@ class BBSBot(commands.Bot):
         self._interview_submit_done: dict[int, asyncio.Event] = {}
         # Drafts found held in submitting with no Submit running (#82).
         self._orphan_submitting_warned: set[int] = set()
+        # Open report previews that were proofread, by (channel, reporter):
+        # typing "orig" there keeps the original wording (ops #65).
+        self._proofread_previews: dict = {}
         self._pending_suggestion_seeds: dict[tuple[int, int], object] = {}
         # LLM client (optional; chatbot disabled if missing or failing to import)
         self.llm_client: LLMClient | None = None
@@ -5129,6 +5140,16 @@ class BBSBot(commands.Bot):
 
         # Show confirmation view if we have a message to reply to (unless skip_confirmation)
         if message and not skip_confirmation:
+            # Ops #65: minor spelling and grammar fixes before the preview.
+            # The preview shows what will be filed; "Use my wording" (or
+            # typing orig) files the reporter's exact words instead.
+            original_title, original_details = title, details
+            proofread = await proofread_report(
+                getattr(self, "llm_classifier", None), title, details
+            )
+            if proofread is not None:
+                title, details = proofread.title, proofread.details
+
             # Build preview embed
             category_emoji = {"error": "🐛", "suggestion": "💡", "other": "📝"}.get(category, "📋")
             embed = discord.Embed(
@@ -5141,6 +5162,15 @@ class BBSBot(commands.Bot):
             # Truncate details for preview
             preview_details = details[:500] + ("..." if len(details) > 500 else "")
             embed.add_field(name="Details", value=preview_details or "(no details)", inline=False)
+            if proofread is not None:
+                embed.add_field(
+                    name="✏️ Proofread",
+                    value=(
+                        "Spelling and grammar were corrected. Press **Use my wording** "
+                        "(or type `orig`) to file it exactly as you wrote it."
+                    ),
+                    inline=False,
+                )
 
             # Show potential duplicates if found
             if potential_duplicates:
@@ -5228,7 +5258,20 @@ class BBSBot(commands.Bot):
                 "**Confirm** or **Confirm without images**" if _attachments else "**Confirm**"
             )
 
+            # Ops #65: where typing orig finds this preview; the entry goes
+            # when the preview is finished, so its view is not kept alive.
+            _preview_key = (message.channel.id, user.id)
+
+            def _proofread_done(view) -> None:
+                previews = getattr(_self, "_proofread_previews", None)
+                if previews is not None and previews.get(_preview_key) is view:
+                    previews.pop(_preview_key, None)
+
             class _ReportConfirmView(discord.ui.View):
+                def stop(self) -> None:
+                    _proofread_done(self)
+                    super().stop()
+
                 def __init__(self, author_id: int):
                     super().__init__(timeout=120)
                     self.author_id = author_id
@@ -5245,9 +5288,66 @@ class BBSBot(commands.Bot):
                     # When the requester was last asked again (#18): a press
                     # made before that never saw the change and is refused.
                     self.reasked_at = None
+                    # The "destination changed" notice on screen, if any.
+                    self.notice = None
                     self.cancelled = False
                     if not _attachments:
                         self.remove_item(self.confirm_no_images_btn)
+                    if proofread is None:
+                        self.remove_item(self.original_btn)
+
+                def switch_to_original(self) -> bool:
+                    """Go back to the reporter's own words (ops #65), with no
+                    await, so a Confirm press is either before it (and the
+                    switch is refused) or after it (and files the original).
+                    False when the preview is already being filed or closed."""
+                    nonlocal _title, _details
+                    if self.busy or self.is_finished():
+                        return False
+                    _title, _details = original_title, original_details
+                    self.remove_item(self.original_btn)
+                    _proofread_done(self)
+                    # The preview embed itself (a re-ask shows it again, #18).
+                    embed.set_field_at(0, name="Title", value=_title[:200], inline=False)
+                    preview = _details[:500] + ("..." if len(_details) > 500 else "")
+                    embed.set_field_at(3, name="Details", value=preview or "(no details)", inline=False)
+                    for i, field in enumerate(embed.fields):
+                        if field.name == "✏️ Proofread":
+                            embed.set_field_at(
+                                i, name="✏️ Proofread",
+                                value="Your original wording will be filed.", inline=False,
+                            )
+                    return True
+
+                async def _redraw_original(self) -> None:
+                    """Show the switched preview. A re-ask notice on screen
+                    stays (#18)."""
+                    if not self.message:
+                        return
+                    try:
+                        shown = [embed, self.notice] if self.notice is not None else [embed]
+                        await self.message.edit(embeds=shown, view=self)
+                    except Exception:
+                        log.warning("Could not update the report preview", exc_info=True)
+
+                async def use_original(self, acknowledge=None) -> bool:
+                    """Switch to the reporter's own words and show them. The
+                    switch has no await; from then on the view is busy until
+                    the preview is redrawn, so a Confirm press in between is
+                    refused, never interleaved. ``acknowledge`` answers the
+                    button press first."""
+                    if not self.switch_to_original():
+                        return False
+                    # switch_to_original succeeds only when not busy, so
+                    # this claim is ours to release.
+                    self.busy = True
+                    try:
+                        if acknowledge is not None:
+                            await acknowledge()
+                        await self._redraw_original()
+                    finally:
+                        self.busy = False
+                    return True
 
                 async def interaction_check(self, interaction: discord.Interaction) -> bool:
                     if interaction.user.id != self.author_id:
@@ -5259,6 +5359,7 @@ class BBSBot(commands.Bot):
                     return True
 
                 async def on_timeout(self):
+                    _proofread_done(self)
                     # Delete the confirmation message on timeout
                     if self.message:
                         try:
@@ -5349,6 +5450,7 @@ class BBSBot(commands.Bot):
                                 await interaction.edit_original_response(
                                     embeds=[embed, notice], view=self,
                                 )
+                                self.notice = notice
                                 # Again now the notice is on screen: a press
                                 # made while the edit was in flight never saw
                                 # it either. (The cutoff above stays, so a
@@ -5495,6 +5597,15 @@ class BBSBot(commands.Bot):
                                     repo_config=_repo_config,
                                     title=_title,
                                     details=_details,
+                                    # A proofread version is filed: the screen
+                                    # also reads the reporter's own words, so a
+                                    # name or address the model changed still
+                                    # keeps the report private (ops #65).
+                                    screen_also=(
+                                        screening_text(original_title, original_details)
+                                        if (_title, _details) != (original_title, original_details)
+                                        else None
+                                    ),
                                     category=_category,
                                     extra_labels=_extra_labels,
                                     has_attachment=bool(attachments),
@@ -5618,6 +5729,21 @@ class BBSBot(commands.Bot):
 
                     self.stop()
 
+                # Ops #65: shown only when the preview was proofread.
+                @discord.ui.button(label="Use my wording", style=discord.ButtonStyle.grey, emoji="✏️")
+                async def original_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+                    async def acknowledge():
+                        # Answered before the redraw, so a slow preview edit
+                        # cannot make the press show as failed.
+                        await interaction.response.send_message(
+                            "✏️ Your original wording will be filed.", ephemeral=True
+                        )
+
+                    if not await self.use_original(acknowledge):
+                        await interaction.response.send_message(
+                            "ℹ️ This report is already being filed or was closed.", ephemeral=True
+                        )
+
                 @discord.ui.button(label="Cancel", style=discord.ButtonStyle.red, emoji="❌")
                 async def cancel_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
                     if self.busy:
@@ -5660,6 +5786,12 @@ class BBSBot(commands.Bot):
                 # Reply to user's message for context
                 confirm_msg = await message.reply(embed=embed, view=view, mention_author=False)
                 view.message = confirm_msg
+                if proofread is not None:
+                    # Typing orig in this channel keeps the original wording.
+                    previews = getattr(self, "_proofread_previews", None)
+                    if previews is None:
+                        previews = self._proofread_previews = {}
+                    previews[_preview_key] = view
                 # Return immediately - view callbacks handle everything
                 return ""
             except Exception as e:
@@ -23310,9 +23442,14 @@ class BBSBot(commands.Bot):
         guild_id: int | None = None,
         user_id: int | None = None,
         from_thread: bool = False,
+        screen_also: str | None = None,
     ) -> tuple[FilingResult | None, str | None, bool]:
         """Decide where a saved report's issue goes, ask the reporter when it
         may be public, and file it (/report project and the AI chat tool).
+
+        ``screen_also``: more text the screening reads with the report (the
+        reporter's own wording when a proofread version is filed, ops #65),
+        so a rule either version trips keeps the report private.
 
         Without ``interaction`` nothing is filed publicly (``no_consent``);
         ``guild_id`` and ``user_id`` then say whose report it is (with one,
@@ -23338,7 +23475,10 @@ class BBSBot(commands.Bot):
         visibility, reason, probabilities = await self._decide_report(
             interaction,
             target=target,
-            text=screening_text(title, details),
+            text=(
+                f"{screening_text(title, details)}\n{screen_also}" if screen_also
+                else screening_text(title, details)
+            ),
             title=public_title,
             category=category,
             public_body=public_body,
@@ -23389,6 +23529,7 @@ class BBSBot(commands.Bot):
         confirmed_destination: str | None = None,
         interaction: discord.Interaction | None = None,
         from_thread: bool = False,
+        screen_also: str | None = None,
     ) -> tuple[FilingResult | None, bool, str | None, bool]:
         """File the GitHub issue for a report from the AI chat tool.
 
@@ -23447,6 +23588,7 @@ class BBSBot(commands.Bot):
             guild_id=guild.id,
             user_id=user.id,
             from_thread=from_thread,
+            screen_also=screen_also,
         )
         if filing is not None and filing.url:
             await self._record_issue_url(report_id, filing.url)
@@ -25817,6 +25959,25 @@ class BBSBot(commands.Bot):
             except Exception as e:
                 log.error("Auto-threading failed: %s", e)
 
+        # Ops #65: "orig" while a proofread report preview of this person is
+        # open in this channel files their own wording instead.
+        previews = getattr(self, "_proofread_previews", None) or {}
+        preview = previews.get((message.channel.id, message.author.id))
+        if preview is not None:
+            if preview.is_finished():
+                previews.pop((message.channel.id, message.author.id), None)
+            elif asks_for_original(message.content or ""):
+                # The entry stays while the switch is refused (a Confirm
+                # being handled), so a later orig still finds the preview.
+                # Consumed either way: when the report is already being
+                # filed, ℹ️ says the switch came too late.
+                switched = await preview.use_original()
+                try:
+                    await message.add_reaction("✏️" if switched else "ℹ️")
+                except Exception:
+                    log.debug("Could not react to an orig message", exc_info=True)
+                return
+
         # ════════════════════════════════════════════════════════════════════
         # REPORT INTERVIEW: Check for active interview draft
         # Users with active drafts get interview-mode processing
@@ -27949,7 +28110,12 @@ class BBSBot(commands.Bot):
                             ctx.messages,
                             user_id=self.user.id if self.user else 0,
                             username=bot_name,
-                            content=stored_reply,
+                            # A tile picture stays in the requester's own
+                            # history only; others get its caption (ops #176).
+                            content=(
+                                petscii.compact_tiles(reply)
+                                if keeps_picture else stored_reply
+                            ),
                             timestamp=time.monotonic(),
                             buffer_size=getattr(self.cfg.llm, 'group_context_buffer_size', 30),
                             # Marks a bot reply: left out of this user's group
@@ -27982,6 +28148,16 @@ class BBSBot(commands.Bot):
                     if reply:
                         # Format markdown for Discord rendering
                         formatted_reply = _format_discord_markdown(reply)
+                        # Now and then a retro emoji at the end (ops #89);
+                        # never in a report, and not in the history.
+                        if _retro_flair_allowed(
+                            report=is_report_context, petscii=bool(petscii_screens),
+                            crisis=crisis_detection,
+                        ):
+                            formatted_reply = retro_flair(
+                                formatted_reply,
+                                getattr(self.cfg.llm, "retro_flair_probability", 0.0),
+                            )
 
                         # Add personality indicator if available
                         response_text = formatted_reply

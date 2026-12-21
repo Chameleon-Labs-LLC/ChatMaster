@@ -980,3 +980,28 @@ def test_a_picture_too_big_for_the_history_is_an_image():
     assert P._picture_kind(wide, None) == "image"
     screen = [[("a1", None)] * 40 for _ in range(25)]
     assert P._picture_kind(screen, None) == "emoji"
+
+
+def test_group_context_gets_caption_not_tile_picture():
+    """Ops #176: a tile picture stays in the requester's history only.
+
+    The shared group-context buffer gets the captioned reply, so other
+    users' prompts never carry a picture's placeholders.
+    """
+    import inspect
+
+    import app.discord_client as dc
+
+    src = inspect.getsource(dc)
+    i = src.index("ctx.messages = append_entry(", src.index("bot_name = self.user.display_name"))
+    call = src[i:src.index("buffer_size=", i)]
+    assert "petscii.compact_tiles(reply)" in call
+    assert "if keeps_picture else stored_reply" in call
+
+    # The caption form carries no tile placeholders; the history form does.
+    text = "Look:\n" + "\n".join([_row(40)] * 25) + "\nDone."
+    full = P.extract_screens(text, keep_emoji=True)[0]
+    caption, (screen,) = P.extract_screens(text)
+    assert screen.emoji
+    assert "{p:" not in P.compact_tiles(caption)
+    assert "{p:" in P.compact_tiles(full)
