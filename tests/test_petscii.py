@@ -950,3 +950,15 @@ async def test_send_posts_a_tile_picture_as_embeds():
     await BBSBot._send_petscii_screens(bot, message, [screen])
     (only,) = channel.send.await_args_list
     assert only.kwargs["file"].filename == "petscii_40x25_1.png"
+
+
+def test_history_keeps_a_wide_tile_picture_whole():
+    """PR 99 review: an 80x25 picture is ~12,000 characters of
+    placeholders; the history allowance covers the whole picture."""
+    import inspect
+
+    import app.discord_client as dc
+
+    assert P.PICTURE_HISTORY_CHARS >= 12_100
+    src = inspect.getsource(dc)
+    assert "min(len(stored_reply) + 1, petscii.PICTURE_HISTORY_CHARS)" in src

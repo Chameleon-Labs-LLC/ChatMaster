@@ -27924,9 +27924,12 @@ class BBSBot(commands.Bot):
                 if reply:
                     max_history_len = max(100, int(getattr(self.cfg.llm, 'max_history_chars', 4000)))
                     if keeps_picture:
-                        # Room for a whole tile picture, so it can be
+                        # Room for the whole tile picture, so it can be
                         # recoloured later (ops #173).
-                        max_history_len = max(max_history_len, petscii.PICTURE_HISTORY_CHARS)
+                        max_history_len = max(
+                            max_history_len,
+                            min(len(stored_reply) + 1, petscii.PICTURE_HISTORY_CHARS),
+                        )
                     history_reply = (stored_reply[:max_history_len-1] + "…") if len(stored_reply) > max_history_len else stored_reply
                     s.history.append({"role": "assistant", "content": history_reply})
                     if len(s.history) > SESSION_HISTORY_MAX:

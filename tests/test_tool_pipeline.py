@@ -1722,3 +1722,21 @@ def test_repo_guidance_forbids_web_search_for_private_repos():
 
     assert NO_WEB_FOR_PRIVATE_RULE in repo_priority_context("x", "https://github.com/o/x")
     assert NO_WEB_FOR_PRIVATE_RULE in indexed_repos_context(["- o/x"], code_search=True)
+
+
+async def test_repo_search_timeout_stays_retryable():
+    """PR 99 review: a timeout under a repository tool may be retried."""
+    from app import tools
+    from app.tools import ToolExecutionError
+
+    async def timed_out():
+        try:
+            raise TimeoutError("slow")
+        except Exception as e:
+            raise ToolExecutionError(f"Failed to search repository: {e}") from e
+
+    async def denied():
+        raise ToolExecutionError("Access denied.")
+
+    assert (await tools._repo_tool_result(timed_out())).retryable is True
+    assert (await tools._repo_tool_result(denied())).retryable is False

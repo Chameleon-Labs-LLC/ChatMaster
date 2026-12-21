@@ -573,7 +573,12 @@ async def _repo_tool_result(call) -> ToolResult:
     try:
         content = await call
     except ToolExecutionError as exc:
-        return ToolResult(content=str(exc), status="error")
+        # A timeout or lost connection underneath may be tried again in the
+        # same turn (ops #157).
+        return ToolResult(
+            content=str(exc), status="error",
+            retryable=isinstance(exc.__cause__, (TimeoutError, ConnectionError)),
+        )
     finally:
         _repo_reads.reset(token)
     return ToolResult(
@@ -2122,7 +2127,8 @@ async def search_repository(
         )
     except Exception as e:
         log.error("Repository search failed: %s", e, exc_info=True)
-        raise ToolExecutionError(f"Failed to search repository: {e}")
+        # Chained, so a timeout or lost connection stays retryable (ops #157).
+        raise ToolExecutionError(f"Failed to search repository: {e}") from e
 
 
 # ============================================================================

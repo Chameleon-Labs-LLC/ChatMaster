@@ -649,9 +649,11 @@ MAX_EMBEDS_PER_MESSAGE = 10
 # The most messages one picture is posted in: a 40x25 screen takes about 7.
 # A picture that needs more is rendered as an image instead.
 MAX_EMOJI_PICTURE_MESSAGES = 8
-# History room for a reply that holds a tile picture: a 40x25 screen is about
-# 6,000 characters of placeholders, more than the usual reply allowance.
-PICTURE_HISTORY_CHARS = 8000
+# A reply that holds a tile picture keeps the whole picture in history, so a
+# later recolour copies all of it (ops #173, PR 99 review): an 80x25 picture
+# is about 12,000 characters of placeholders. This only caps a runaway reply;
+# an accepted picture is already bounded by MAX_EMOJI_PICTURE_MESSAGES.
+PICTURE_HISTORY_CHARS = 48000
 
 
 def _trimmed(keys: list[str]) -> list[str]:
