@@ -35,6 +35,19 @@ def has_control_word(content: str, *words: str) -> bool:
     )
 
 
+# A control word counts as a command only in a message about this long or
+# shorter (#82): "ok I'm done, submit it please" is a command,
+# "the submit button does nothing on Safari" is a detail for the draft.
+INTERVIEW_COMMAND_MAX_LEN = 30
+
+
+def is_interview_command(content: str, *words: str, max_len: int = INTERVIEW_COMMAND_MAX_LEN) -> bool:
+    """Whether ``content`` is a short message that uses one of ``words``
+    (see has_control_word): a command, not a sentence that mentions one."""
+    text = (content or "").strip()
+    return len(text) <= max_len and has_control_word(text, *words)
+
+
 # An interview untouched this long no longer captures new messages.
 INTERVIEW_CAPTURE_MAX_AGE = timedelta(hours=24)
 

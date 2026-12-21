@@ -1462,6 +1462,8 @@ class BBSBot(commands.Bot):
         # Per draft, set when its Submit press ends (#35); per (guild, user),
         # a suggestion whose text is still being read (#34).
         self._interview_submit_done: dict[int, asyncio.Event] = {}
+        # Drafts found held in submitting with no Submit running (#82).
+        self._orphan_submitting_warned: set[int] = set()
         self._pending_suggestion_seeds: dict[tuple[int, int], object] = {}
         # LLM client (optional; chatbot disabled if missing or failing to import)
         self.llm_client: LLMClient | None = None
@@ -23483,14 +23485,18 @@ class BBSBot(commands.Bot):
             format_draft_preview,
             get_missing_fields,
             has_control_word,
+            is_interview_command,
         )
 
         content = (message.content or "").strip()
         content_lower = content.lower()
         guild_id = message.guild.id if message.guild else 0
 
-        # Handle control keywords
-        if has_control_word(content_lower, "cancel", "abandon"):
+        # Handle control keywords. Only a short message is a command (#82):
+        # "I tried to cancel the order and it hung" is a detail, not an
+        # order to throw the draft away.
+        # Throwing a draft away gets a tighter limit than the others.
+        if is_interview_command(content_lower, "cancel", "abandon", max_len=25):
             if await self.storage.transition_draft_status(draft["id"], "active", "abandoned"):
                 text = "🗑️ Draft abandoned."
             else:
@@ -23502,8 +23508,8 @@ class BBSBot(commands.Bot):
         # describe it as open while it may be filed in a moment.
         if draft.get("status") == "submitting" and (
             (has_control_word(content_lower, "preview") and len(content_lower) < 20)
-            or has_control_word(content_lower, "pause", "save for later")
-            or has_control_word(content_lower, "done", "submit", "file it", "that's all", "thats all")
+            or is_interview_command(content_lower, "pause", "save for later")
+            or is_interview_command(content_lower, "done", "submit", "file it", "that's all", "thats all")
         ):
             await message.reply(INTERVIEW_SUBMIT_PENDING_NOTE, mention_author=False)
             return
@@ -23513,7 +23519,7 @@ class BBSBot(commands.Bot):
             await message.reply(preview, mention_author=False)
             return
 
-        if has_control_word(content_lower, "pause", "save for later"):
+        if is_interview_command(content_lower, "pause", "save for later"):
             preview = format_draft_preview(draft)
             msg = (
                 "💾 **Draft Saved!**\n\n"
@@ -23531,7 +23537,7 @@ class BBSBot(commands.Bot):
         if draft.get("status") != "submitting":
             await self._maybe_log_and_notify_report_start(message, draft)
 
-        if has_control_word(content_lower, "done", "submit", "file it", "that's all", "thats all"):
+        if is_interview_command(content_lower, "done", "submit", "file it", "that's all", "thats all"):
             # Show submission preview with buttons
             await self._show_interview_submit_preview(message, draft)
             return
@@ -23627,9 +23633,30 @@ class BBSBot(commands.Bot):
                 return ((await self.storage.get_report_draft(draft["id"])) or {}).get("status") == "active"
 
             if not await self._draft_write_after_submit(draft["id"], is_open):
-                await self._reply_draft_edit_not_saved(
-                    message, draft, attachments_saved=attachments_saved,
-                )
+                if attachments_saved:
+                    await self._reply_draft_edit_not_saved(
+                        message, draft, attachments_saved=attachments_saved,
+                    )
+                    return
+                # Nothing was lost ("thanks!" while it was filed): a plain
+                # note, not a warning (#82). Unknown outcomes keep the
+                # warning, which says only what is known.
+                status = None
+                try:
+                    status = ((await self.storage.get_report_draft(draft["id"])) or {}).get("status")
+                except Exception:
+                    log.exception("Could not read the status of draft %s", draft.get("id"))
+                if status == "submitted":
+                    note = f"✅ Draft #{draft['id']} has been filed."
+                elif status == "abandoned":
+                    note = f"ℹ️ Draft #{draft['id']} was closed."
+                else:
+                    await self._reply_draft_edit_not_saved(message, draft)
+                    return
+                try:
+                    await message.reply(note, mention_author=False)
+                except Exception:
+                    log.exception("Could not reply about draft %s", draft.get("id"))
                 return
             draft = await self.storage.get_report_draft(draft["id"])
 
@@ -23895,21 +23922,35 @@ class BBSBot(commands.Bot):
         takes its owner's messages only while this process has a Submit in
         flight for it; one left in submitting by a restart is no one's, and
         its owner's messages go to ordinary chat."""
+        warned = self._orphan_drafts_warned()
         draft = None
-        for _ in range(3):
+        for attempt in range(3):
             draft = await self.storage.get_active_draft_for_user(
                 guild_id, user_id, include_submitting=True)
             if (not draft or draft.get("status") != "submitting"
                     or draft["id"] in self._interview_submit_events()):
+                if draft:
+                    warned.discard(draft["id"])  # handed back or claimed again
                 return draft
+            if attempt == 0 and draft["id"] in warned:
+                # Already known to be orphaned: one read per message, not
+                # three (#82). The checks above still route it once a
+                # Submit claims it or it is handed back.
+                return None
             # No Submit holds it now, but one may have ended during the read
             # and handed the draft back: read again before calling it orphaned.
-        warned = self.__dict__.setdefault("_orphan_submitting_warned", set())
         if draft["id"] not in warned:
             warned.add(draft["id"])
             log.warning("Report draft %s is held in submitting with no Submit running "
-                        "(left over from a restart?); not routing messages to it", draft["id"])
+                        "(after a restart, or a release that failed after a failed "
+                        "filing); not routing messages to it", draft["id"])
         return None
+
+    def _orphan_drafts_warned(self) -> set:
+        warned = getattr(self, "_orphan_submitting_warned", None)
+        if warned is None:
+            warned = self._orphan_submitting_warned = set()
+        return warned
 
     def _interview_submit_events(self) -> dict:
         events = getattr(self, "_interview_submit_done", None)
