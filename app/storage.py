@@ -9,6 +9,17 @@ from contextlib import asynccontextmanager
 from app.time_utils import utcnow, now_iso
 from app.cost_audit import stamp as usage_stamp
 
+# llm_sessions rows that only record where a route's conversation ended
+# (``/llm reset`` with no session, an idle or stale session that never got a
+# row). Attachment recall reads them as boundaries (ops #172); listings and
+# counts of real sessions leave them out (#93).
+ROUTE_END_MARKERS = ("#reset-", "#end-")
+_NOT_ROUTE_END_MARKER = (
+    "(conversation_id IS NULL OR ("
+    + " AND ".join(f"conversation_id NOT LIKE '%{m}%'" for m in ROUTE_END_MARKERS)
+    + "))"
+)
+
 _last_draft_stamp = ""
 
 
@@ -3778,10 +3789,11 @@ class Storage:
             await db.commit()
             return int(cur.lastrowid)
 
-    async def end_llm_session(self, session_id: int):
+    async def end_llm_session(self, session_id: int, ended_at: str | None = None):
+        """Record a session's end. ``ended_at`` (ISO-8601, UTC) defaults to
+        now; a restart passes the session's last activity instead (#93)."""
         async with self.get_connection() as db:
-            from datetime import datetime
-            now = now_iso()
+            now = ended_at or now_iso()
             # Keep the latest end: a hushed session is resumed under the same
             # id, and its later reset or expiry must move the end forward
             # (ops #172 recall boundary).
@@ -3823,7 +3835,18 @@ class Storage:
             )
             row = await cur.fetchone()
             last_end = row[0] if row else None
-        found = [v for v in (last_msg, last_end) if v]
+            # A session's start also proves the route was active: after a
+            # crash an earlier row can have no end and no messages (#93).
+            cur = await db.execute(
+                "SELECT MAX(started_at) FROM llm_sessions "
+                "WHERE scope_id = ? AND (conversation_id = ? OR "
+                "(conversation_id >= ? AND conversation_id < ?)) "
+                "AND conversation_id != ?",
+                (str(scope_id), route_id, lo, hi, exclude_conversation_id),
+            )
+            row = await cur.fetchone()
+            last_start = row[0] if row else None
+        found = [v for v in (last_msg, last_end, last_start) if v]
         return max(found) if found else None
 
     async def incr_llm_user_chat(self, session_id: int):
@@ -3859,7 +3882,7 @@ class Storage:
                 """
                 SELECT id, scope_id, channel_id, started_at, ended_at, user_chats, bot_replies
                 FROM llm_sessions
-                WHERE user_id = ?
+                WHERE user_id = ? AND """ + _NOT_ROUTE_END_MARKER + """
                 ORDER BY id DESC
                 LIMIT ?
                 """,
@@ -3877,6 +3900,7 @@ class Storage:
                 """
                 SELECT user_id, COALESCE(SUM(user_chats),0) AS chats, COALESCE(SUM(bot_replies),0) AS replies
                 FROM llm_sessions
+                WHERE """ + _NOT_ROUTE_END_MARKER + """
                 GROUP BY user_id
                 ORDER BY chats DESC
                 LIMIT ?
@@ -8419,6 +8443,7 @@ class Storage:
                     MIN(started_at) as oldest,
                     MAX(started_at) as newest
                 FROM llm_sessions
+                WHERE """ + _NOT_ROUTE_END_MARKER + """
             """) as cur:
                 row = await cur.fetchone()
                 if row:

@@ -937,6 +937,9 @@ class _Session:
     # None with prev_session_end_known False means not looked up yet.
     prev_session_ended_at: float | None = None
     prev_session_end_known: bool = False
+    # The llm_sessions insert in flight, so two turns that race on a new
+    # session share one row (#93). Not persisted.
+    row_pending: Any = field(default=None, repr=False, compare=False)
 
     def conversation_instance_id(self, route_id: str) -> str:
         """Unique persisted conversation ID for this session instance.
@@ -17307,7 +17310,7 @@ class BBSBot(commands.Bot):
                     try:
                         await self.storage.end_llm_session(session_id)
                     except Exception:
-                        pass
+                        log.warning("Could not record the end of hushed session %s", session_id, exc_info=True)
 
                 # Remove chatting role if in a guild
                 if interaction.guild and interaction.user:
@@ -18640,19 +18643,17 @@ class BBSBot(commands.Bot):
                 try:
                     await self.storage.end_llm_session(old.session_id)
                 except Exception:
-                    pass
+                    log.warning(
+                        "Could not record the end of session %s on reset",
+                        old.session_id, exc_info=True,
+                    )
             else:
                 # No stored session to close: store the reset itself as an
                 # ended row, so attachment recall's boundary survives a
                 # restart (ops #172).
-                try:
-                    reset_id = await self.storage.create_llm_session(
-                        interaction.user.id, guild_id, channel.id,
-                        conversation_id=f"{key.to_db_string()}#reset-{uuid.uuid4().hex[:8]}",
-                    )
-                    await self.storage.end_llm_session(reset_id)
-                except Exception:
-                    log.debug("Could not store the reset boundary for %s", key.to_db_string())
+                await self._store_route_end_marker(
+                    key, interaction.user.id, guild_id, channel.id, kind="reset",
+                )
             if old is not None:
                 msg = "Conversation reset — your next message starts a fresh chat with no memory of the previous one."
             else:
@@ -24507,18 +24508,89 @@ class BBSBot(commands.Bot):
                 )
         return ended
 
-    async def _end_evicted_session(self, key, session: "_Session") -> None:
-        """Record an idle session's end in memory and in llm_sessions, so the
-        boundary for attachment recall survives a restart (ops #172)."""
-        self._mark_route_ended(key)
-        if session.session_id is not None:
-            try:
-                await self.storage.end_llm_session(session.session_id)
-            except Exception:
-                log.debug("Could not record the end of session %s", session.session_id)
+    async def _end_evicted_session(
+        self, key, session: "_Session", ended_at: float | None = None
+    ) -> None:
+        """Record a session's end in memory and in llm_sessions, so the
+        boundary for attachment recall survives a restart (ops #172).
 
-    def _mark_route_ended(self, key) -> None:
-        """Record that the conversation on this route just ended (ops #172)."""
+        ``ended_at`` (time.time()) defaults to now; a restart passes the
+        stale session's last activity. A session with no stored row (a hush
+        placeholder, or one whose insert failed) gets an end marker row
+        instead (#93)."""
+        self._mark_route_ended(key, ended_at)
+        if session.session_id is not None:
+            iso = (
+                datetime.fromtimestamp(ended_at, tz=timezone.utc)
+                .isoformat().replace("+00:00", "Z")
+                if ended_at is not None else None
+            )
+            try:
+                await self.storage.end_llm_session(session.session_id, ended_at=iso)
+            except Exception:
+                log.warning(
+                    "Could not record the end of session %s", session.session_id,
+                    exc_info=True,
+                )
+        else:
+            await self._store_route_end_marker(
+                key, key.user_id, key.guild_id,
+                key.thread_id or key.channel_id, kind="end", ended_at=ended_at,
+            )
+
+    async def _store_route_end_marker(
+        self, key, user_id: int, scope_id: int, channel_id: int,
+        kind: str = "end", ended_at: float | None = None,
+    ) -> None:
+        """Store an ended llm_sessions row that only marks where the route's
+        conversation ended (ops #172, #93). Listings and counts of sessions
+        leave these rows out (``storage.ROUTE_END_MARKERS``)."""
+        iso = (
+            datetime.fromtimestamp(ended_at, tz=timezone.utc)
+            .isoformat().replace("+00:00", "Z")
+            if ended_at is not None else None
+        )
+        try:
+            row_id = await self.storage.create_llm_session(
+                user_id, scope_id, channel_id,
+                conversation_id=f"{key.to_db_string()}#{kind}-{uuid.uuid4().hex[:8]}",
+            )
+            await self.storage.end_llm_session(row_id, ended_at=iso)
+        except Exception:
+            log.warning(
+                "Could not store the conversation end for %s", key.to_db_string(),
+                exc_info=True,
+            )
+
+    async def _ensure_llm_session_row(
+        self, s: "_Session", user_id: int, scope_id: int, channel_id: int,
+        conversation_id: str,
+    ) -> None:
+        """Give the session its llm_sessions row, once. Two turns that race
+        on a new session wait for the same insert instead of each storing a
+        row (#93)."""
+        if s.session_id is not None:
+            return
+        pending = s.row_pending
+        sid = None
+        try:
+            if pending is None:
+                pending = asyncio.ensure_future(self.storage.create_llm_session(
+                    user_id, scope_id, channel_id, conversation_id=conversation_id,
+                ))
+                s.row_pending = pending
+            sid = await asyncio.shield(pending)
+        except Exception:
+            log.warning("Could not store the session for %s", conversation_id, exc_info=True)
+        finally:
+            if pending is not None and s.row_pending is pending:
+                s.row_pending = None
+        if s.session_id is None and sid is not None:
+            s.session_id = sid
+
+    def _mark_route_ended(self, key, ended_at: float | None = None) -> None:
+        """Record that the conversation on this route ended, now or at
+        ``ended_at`` (time.time()). Ops #172."""
         from app.attachment_memory import ATTACHMENT_RECALL_GRACE_SECONDS
 
         if not hasattr(self, "_route_ended_at"):
@@ -24530,15 +24602,22 @@ class BBSBot(commands.Bot):
                  if now - t > ATTACHMENT_RECALL_GRACE_SECONDS]
         for k in stale:
             del self._route_ended_at[k]
-        self._route_ended_at[key] = now
+        at = now if ended_at is None else ended_at
+        prev = self._route_ended_at.get(key)
+        self._route_ended_at[key] = at if prev is None else max(prev, at)
 
     def _note_previous_conversation_end(self, key, session: "_Session") -> None:
-        """Hand a new session the time the route's last conversation ended,
-        when this process saw it end (reset or expiry). Ops #172."""
-        ended = getattr(self, "_route_ended_at", {}).pop(key, None)
-        if ended is not None:
-            session.prev_session_ended_at = ended
-            session.prev_session_end_known = True
+        """Hand a session the time the route's last conversation ended, when
+        this process saw it end (reset or expiry). Ops #172.
+
+        Read, not popped: two sessions that race right after a reset both
+        get the boundary (#93). _mark_route_ended's sweep drops old entries,
+        and the database lookup still runs once per session, so a newer end
+        stored there wins."""
+        ended = getattr(self, "_route_ended_at", {}).get(key)
+        if ended is not None and ended <= session.started_at:
+            prev = session.prev_session_ended_at
+            session.prev_session_ended_at = ended if prev is None else max(prev, ended)
 
     async def _previous_conversation_end(
         self, key, session: "_Session", scope_id: int, conversation_id: str
@@ -24551,7 +24630,9 @@ class BBSBot(commands.Bot):
             # A reset or expiry this process saw, for a session created on a
             # path that did not take it (hush lanes, restored sessions).
             self._note_previous_conversation_end(key, session)
-        if not session.prev_session_end_known:
+            # The database is read once per session even when this process
+            # saw an end: activity stored after it (multi-personality turns
+            # under the bare route id) moves the boundary forward (#93).
             # Resolve into a local first and publish both fields together
             # after the await, so a concurrent turn never sees "known" with
             # no boundary set; it runs its own lookup instead.
@@ -24574,7 +24655,11 @@ class BBSBot(commands.Bot):
                 except ValueError:
                     ended_at = session.started_at
             if not session.prev_session_end_known:
-                session.prev_session_ended_at = ended_at
+                found = [
+                    v for v in (session.prev_session_ended_at, ended_at)
+                    if v is not None
+                ]
+                session.prev_session_ended_at = max(found) if found else None
                 session.prev_session_end_known = True
         if session.prev_session_ended_at is None:
             return None
@@ -24589,7 +24674,7 @@ class BBSBot(commands.Bot):
             try:
                 await self.storage.end_llm_session(session_id)
             except Exception:
-                pass
+                log.warning("Could not record the end of hushed session %s", session_id, exc_info=True)
 
         # Remove chatting role if in a guild
         if message.guild:
@@ -25469,23 +25554,32 @@ class BBSBot(commands.Bot):
 
             # Start or resume session in this conversation track
             if s:
+                if s.hush and s.session_id is None and s.row_pending is None:
+                    # A hush placeholder never held a conversation: this
+                    # mention starts one, so recall's grace window counts
+                    # from now, not from the hush (#93).
+                    s.started_at = time.time()
+                    s.prev_session_ended_at = None
+                    s.prev_session_end_known = False
+                    self._note_previous_conversation_end(key, s)
                 s.hush = False
                 s.channel_id = message.channel.id
                 s.last_active = time.monotonic()
                 s.last_active_at = time.time()
-                if s.session_id is None:
-                    try:
-                        s.session_id = await self.storage.create_llm_session(message.author.id, scope_id, message.channel.id, conversation_id=s.conversation_instance_id(route_id))
-                    except Exception:
-                        s.session_id = None
+                await self._ensure_llm_session_row(
+                    s, message.author.id, scope_id, message.channel.id,
+                    s.conversation_instance_id(route_id),
+                )
             else:
                 s = _Session(channel_id=message.channel.id, hush=False)
                 self._note_previous_conversation_end(key, s)
-                try:
-                    s.session_id = await self.storage.create_llm_session(message.author.id, scope_id, message.channel.id, conversation_id=s.conversation_instance_id(route_id))
-                except Exception:
-                    s.session_id = None
+                # Publish before the insert's await, so a second message in
+                # the meantime joins this session (#93).
                 self._sessions[key] = s
+                await self._ensure_llm_session_row(
+                    s, message.author.id, scope_id, message.channel.id,
+                    s.conversation_instance_id(route_id),
+                )
             if allowlisted_bot_chat:
                 s.bot_loop_enabled = True
                 s.bot_loop_remaining = await self._get_allowlisted_bot_conversation_round_limit(message.channel.id)
@@ -25495,11 +25589,11 @@ class BBSBot(commands.Bot):
             if s is None:
                 s = _Session(channel_id=message.channel.id, hush=False)
                 self._note_previous_conversation_end(key, s)
-                try:
-                    s.session_id = await self.storage.create_llm_session(message.author.id, scope_id, message.channel.id, conversation_id=s.conversation_instance_id(route_id))
-                except Exception:
-                    s.session_id = None
-                self._sessions[key] = s
+                self._sessions[key] = s  # before the await (#93)
+                await self._ensure_llm_session_row(
+                    s, message.author.id, scope_id, message.channel.id,
+                    s.conversation_instance_id(route_id),
+                )
             should_respond = not s.hush
         elif s and not s.hush:
             # Follow-up in same channel/conversation
@@ -25905,9 +25999,9 @@ class BBSBot(commands.Bot):
 
         # A bare mention that replies to the user's own file still looks it
         # up (ops #172): the reply is the pointer, no words are needed.
-        from app.attachment_memory import is_user_reply
+        from app.attachment_memory import wants_attachment_lookup
 
-        if not attachment_data and (content or is_user_reply(message)):
+        if not attachment_data and wants_attachment_lookup(content, message):
             try:
                 from app.attachment_memory import (
                     get_referenced_attachments,
@@ -26088,11 +26182,9 @@ class BBSBot(commands.Bot):
                 s.history = s.history[-SESSION_HISTORY_MAX:]
             try:
                 # Increment user chat count for this session
-                if s.session_id is None:
-                    try:
-                        s.session_id = await self.storage.create_llm_session(message.author.id, scope_id, message.channel.id, conversation_id=conversation_id)
-                    except Exception:
-                        s.session_id = None
+                await self._ensure_llm_session_row(
+                    s, message.author.id, scope_id, message.channel.id, conversation_id,
+                )
                 if s.session_id is not None:
                     try:
                         await self.storage.incr_llm_user_chat(s.session_id)
@@ -28640,6 +28732,12 @@ class BBSBot(commands.Bot):
                         continue
                     idle = now_wall - float(last_active_at)
                     if idle > timeout_seconds:
+                        # Expired while the bot was down: record where it
+                        # ended, as idle eviction would have (#93).
+                        sid = item.get("session_id")
+                        stale = _Session(channel_id=int(item.get("session_channel_id", item.get("channel_id", 0))))
+                        stale.session_id = int(sid) if sid is not None else None
+                        await self._end_evicted_session(key, stale, ended_at=float(last_active_at))
                         continue
                     s = _Session(channel_id=int(item.get("session_channel_id", item.get("channel_id", 0))))
                     s.hush = bool(item.get("hush", False))
