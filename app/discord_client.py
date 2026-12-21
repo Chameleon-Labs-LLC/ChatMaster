@@ -580,12 +580,12 @@ def _repo_extra_aliases(bot) -> dict:
     return aliases if isinstance(aliases, dict) else dict(DEFAULT_EXTRA_ALIASES)
 
 
-
 def _retro_flair_allowed(*, report: bool, petscii: bool, crisis: Any) -> bool:
     """Whether a chat reply may end with a retro emoji (ops #89): never in a
     report, a PETSCII picture, or a reply to someone the crisis check
     flagged (PR 101 review)."""
     return not report and not petscii and crisis is None
+
 
 def _sanitize(s: str) -> str:
     """Remove any surrogate code points that make JSON invalid.
