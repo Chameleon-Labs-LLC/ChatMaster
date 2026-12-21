@@ -7,14 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.35.1] - 2026-12-21
+
+- Attachment recall keeps to the current conversation in more cases: after a restart, an idle timeout, a hush or a reset.
+- Phrases like "what I uploaded to YouTube" or "the pic of the day" no longer make the bot search for a file.
+- `/llm reset` no longer adds empty sessions to your session list and stats.
+
 ## [0.35.0] - 2026-12-21
 
 - Now and then a chat reply ends with a retro computing emoji (`llm.retro_flair_probability`, default 0.15; 0 turns it off). Never in a report, a PETSCII picture, or a reply to someone the crisis check flagged.
 - Reports drafted in chat are proofread for small spelling and grammar mistakes before the preview, when the text fits in the preview. **Use my wording**, or typing `orig`, files the reporter's exact words. Whether a report may be public is decided on both versions.
 - PETSCII pictures stay in the requester's history only; other users' group context gets the caption.
 - Plan for Fish Audio voices (ops #53).
-
-https://claude.ai/code/session_01XJ1CDVRG9ZbQKWt5Ehj8Eo
 
 ## [0.34.0] - 2026-12-21
 
@@ -28,13 +32,9 @@ https://claude.ai/code/session_01XJ1CDVRG9ZbQKWt5Ehj8Eo
 - Anti-spam: an alert that was not posted no longer hides the next copy of the post, and warnings are logged at most once an hour.
 - A reply that names a private repository is stored with that repository's access mark.
 
-https://claude.ai/code/session_01XJ1CDVRG9ZbQKWt5Ehj8Eo
-
 ## [0.33.10] - 2026-12-21
 
 - Security: the bot can no longer ping @everyone or @here; all outgoing messages are guarded.
-
-https://claude.ai/code/session_01XJ1CDWYWzjQyW5ah5gjZr8
 
 ## [0.33.9] - 2026-12-21
 
@@ -97,14 +97,10 @@ https://claude.ai/code/session_01XJ1CDWYWzjQyW5ah5gjZr8
 - fix: a PETSCII picture asked for at 80x50 is drawn at that size.
 - fix: Submit on a report draft files your latest saved edits on every project, and an edit sent during a Submit can no longer overwrite a later correction.
 
-https://claude.ai/code/session_01XJ1CDXJhZa32qEHPJF6UmU
-
 ## [0.31.1] - 2026-12-18
 
 - fix: a report drafted in AI chat can still be filed publicly when the AI looked something up in a public repository while drafting. Reading a repository that is not public keeps the report private.
 - fix: a large PETSCII picture (for example 80x50) is drawn as an image instead of being attached as a file.
-
-https://claude.ai/code/session_01XJ1CDXJhZa32qEHPJF6UmU
 
 ## [0.31.0] - 2026-12-18
 
