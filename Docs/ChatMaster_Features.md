@@ -75,6 +75,11 @@ The chatbot responds when @mentioned or in DMs. It maintains conversation contex
 - Claude Native Google Search (ToS compliant)
 - OpenAI Native Search (ToS compliant)
 
+**Retro flair**: now and then (about one reply in seven by default) a chat reply
+ends with a retro computing emoji such as 💾, 🕹️ or 📟. Never in reports, after a
+code block, or where the reply already ends in an emoji. Set by
+`llm.retro_flair_probability` (0 turns it off).
+
 **Response Actions (react instead of echo)**: When someone the bot is chatting
 with sends a message that isn't a question or request (a joke, an aside, a lone
 word), the bot no longer replies with text — it adds a fitting emoji reaction to

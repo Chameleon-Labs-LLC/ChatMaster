@@ -238,6 +238,9 @@ llm:
   # reaction to the message or stay silent instead of replying with text.
   # Reactions only happen for users the bot is actively chatting with.
   enable_response_actions: true
+  # Chance (0-1) that a chat reply ends with a retro computing emoji
+  # (💾 🕹️ 📟 ...); 0 turns it off. Never in reports.
+  retro_flair_probability: 0.15
 
   # ─────────────────────────────────────────────────────────────────────
   # Thinking Messages (/claude)

@@ -71,7 +71,7 @@ from app.compliance import (
 )
 from app.time_utils import utcnow, now_iso, to_discord_timestamp, parse_stored_timestamp, format_timestamp
 from app.version import VERSION as CHATMASTER_VERSION
-from app.thinking_phrases import get_thinking_phrase, format_thinking_message
+from app.thinking_phrases import get_thinking_phrase, format_thinking_message, retro_flair
 from app.thinking_settings import clamp_delay, default_thinking, resolve_thinking
 from app.tool_progress import record_tool_lookup
 from app.github_issues import GitHubIssueClient, issue_title, with_skip_agent_marker
@@ -27982,6 +27982,13 @@ class BBSBot(commands.Bot):
                     if reply:
                         # Format markdown for Discord rendering
                         formatted_reply = _format_discord_markdown(reply)
+                        # Now and then a retro emoji at the end (ops #89);
+                        # never in a report, and not in the history.
+                        if not is_report_context and not petscii_screens:
+                            formatted_reply = retro_flair(
+                                formatted_reply,
+                                getattr(self.cfg.llm, "retro_flair_probability", 0.0),
+                            )
 
                         # Add personality indicator if available
                         response_text = formatted_reply
