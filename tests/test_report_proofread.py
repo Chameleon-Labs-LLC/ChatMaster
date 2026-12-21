@@ -63,6 +63,17 @@ async def test_urls_must_survive():
 @pytest.mark.parametrize("text,expected", [
     ("orig", True), ("Original", True), ("use orig please", True), ("ORIG!", True),
     ("the original bug is worse than this one", False), ("", False), ("origin", False),
+    ("use original", True), ("keep my original wording", True),
+    ("what was the original?", False), ("original what", False),
 ])
 def test_asks_for_original(text, expected):
     assert asks_for_original(text) is expected
+
+
+async def test_a_report_with_empty_details_is_still_proofread():
+    """PR 101 review: an empty field stays empty and does not stop the
+    other one from being corrected."""
+    c = _classifier(_answer("Crash on start", ""))
+    assert await proofread_report(c, "Crash on strat", "") == ("Crash on start", "")
+    c = _classifier(_answer("Crash on start", "(nothing)"))
+    assert await proofread_report(c, "Crash on strat", "") == ("Crash on start", "")

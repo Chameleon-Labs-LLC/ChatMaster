@@ -5251,7 +5251,20 @@ class BBSBot(commands.Bot):
                 "**Confirm** or **Confirm without images**" if _attachments else "**Confirm**"
             )
 
+            # Ops #65: where typing orig finds this preview; the entry goes
+            # when the preview is finished, so its view is not kept alive.
+            _preview_key = (message.channel.id, user.id)
+
+            def _proofread_done(view) -> None:
+                previews = getattr(_self, "_proofread_previews", None)
+                if previews is not None and previews.get(_preview_key) is view:
+                    previews.pop(_preview_key, None)
+
             class _ReportConfirmView(discord.ui.View):
+                def stop(self) -> None:
+                    _proofread_done(self)
+                    super().stop()
+
                 def __init__(self, author_id: int):
                     super().__init__(timeout=120)
                     self.author_id = author_id
@@ -5282,20 +5295,22 @@ class BBSBot(commands.Bot):
                         return False
                     _title, _details = original_title, original_details
                     self.remove_item(self.original_btn)
+                    _proofread_done(self)
+                    # The preview embed itself (a re-ask shows it again, #18).
+                    embed.set_field_at(0, name="Title", value=_title[:200], inline=False)
+                    preview = _details[:500] + ("..." if len(_details) > 500 else "")
+                    embed.set_field_at(3, name="Details", value=preview or "(no details)", inline=False)
+                    for i, field in enumerate(embed.fields):
+                        if field.name == "✏️ Proofread":
+                            embed.set_field_at(
+                                i, name="✏️ Proofread",
+                                value="Your original wording will be filed.", inline=False,
+                            )
                     if self.message:
-                        new_embed = self.message.embeds[0] if self.message.embeds else None
-                        if new_embed is not None:
-                            new_embed.set_field_at(0, name="Title", value=_title[:200], inline=False)
-                            preview = _details[:500] + ("..." if len(_details) > 500 else "")
-                            new_embed.set_field_at(3, name="Details", value=preview or "(no details)", inline=False)
-                            for i, field in enumerate(new_embed.fields):
-                                if field.name == "✏️ Proofread":
-                                    new_embed.set_field_at(
-                                        i, name="✏️ Proofread",
-                                        value="Your original wording will be filed.", inline=False,
-                                    )
+                        # Any re-ask notice on screen stays.
+                        shown = list(self.message.embeds[1:]) if self.message.embeds else []
                         try:
-                            await self.message.edit(embed=new_embed, view=self)
+                            await self.message.edit(embeds=[embed, *shown], view=self)
                         except Exception:
                             log.warning("Could not update the report preview", exc_info=True)
                     return True
@@ -5310,6 +5325,7 @@ class BBSBot(commands.Bot):
                     return True
 
                 async def on_timeout(self):
+                    _proofread_done(self)
                     # Delete the confirmation message on timeout
                     if self.message:
                         try:
@@ -5546,6 +5562,15 @@ class BBSBot(commands.Bot):
                                     repo_config=_repo_config,
                                     title=_title,
                                     details=_details,
+                                    # A proofread version is filed: the screen
+                                    # also reads the reporter's own words, so a
+                                    # name or address the model changed still
+                                    # keeps the report private (ops #65).
+                                    screen_also=(
+                                        screening_text(original_title, original_details)
+                                        if (_title, _details) != (original_title, original_details)
+                                        else None
+                                    ),
                                     category=_category,
                                     extra_labels=_extra_labels,
                                     has_attachment=bool(attachments),
@@ -5725,9 +5750,10 @@ class BBSBot(commands.Bot):
                 view.message = confirm_msg
                 if proofread is not None:
                     # Typing orig in this channel keeps the original wording.
-                    if not hasattr(self, "_proofread_previews"):
-                        self._proofread_previews = {}
-                    self._proofread_previews[(message.channel.id, user.id)] = view
+                    previews = getattr(self, "_proofread_previews", None)
+                    if previews is None:
+                        previews = self._proofread_previews = {}
+                    previews[_preview_key] = view
                 # Return immediately - view callbacks handle everything
                 return ""
             except Exception as e:
@@ -23378,9 +23404,14 @@ class BBSBot(commands.Bot):
         guild_id: int | None = None,
         user_id: int | None = None,
         from_thread: bool = False,
+        screen_also: str | None = None,
     ) -> tuple[FilingResult | None, str | None, bool]:
         """Decide where a saved report's issue goes, ask the reporter when it
         may be public, and file it (/report project and the AI chat tool).
+
+        ``screen_also``: more text the screening reads with the report (the
+        reporter's own wording when a proofread version is filed, ops #65),
+        so a rule either version trips keeps the report private.
 
         Without ``interaction`` nothing is filed publicly (``no_consent``);
         ``guild_id`` and ``user_id`` then say whose report it is (with one,
@@ -23406,7 +23437,10 @@ class BBSBot(commands.Bot):
         visibility, reason, probabilities = await self._decide_report(
             interaction,
             target=target,
-            text=screening_text(title, details),
+            text=(
+                f"{screening_text(title, details)}\n{screen_also}" if screen_also
+                else screening_text(title, details)
+            ),
             title=public_title,
             category=category,
             public_body=public_body,
@@ -23457,6 +23491,7 @@ class BBSBot(commands.Bot):
         confirmed_destination: str | None = None,
         interaction: discord.Interaction | None = None,
         from_thread: bool = False,
+        screen_also: str | None = None,
     ) -> tuple[FilingResult | None, bool, str | None, bool]:
         """File the GitHub issue for a report from the AI chat tool.
 
@@ -23515,6 +23550,7 @@ class BBSBot(commands.Bot):
             guild_id=guild.id,
             user_id=user.id,
             from_thread=from_thread,
+            screen_also=screen_also,
         )
         if filing is not None and filing.url:
             await self._record_issue_url(report_id, filing.url)

@@ -61,13 +61,15 @@ def _parse(raw: str) -> Optional[dict]:
 
 def _kept(original: str, corrected: Any) -> Optional[str]:
     """The corrected text when it is a small change of ``original``."""
+    if not original.strip():
+        # Nothing to proofread: an empty title or details stays as written,
+        # whatever the model returned, and does not stop the other field.
+        return original.strip()
     if not isinstance(corrected, str):
         return None
     corrected = corrected.strip()
     if not corrected:
         return None
-    if not original.strip():
-        return original if corrected == original.strip() else None
     if _similar(original, corrected) < MIN_SIMILARITY:
         return None
     if not 0.8 <= len(corrected) / max(1, len(original)) <= 1.25:
@@ -112,7 +114,20 @@ async def proofread_report(classifier: Any, title: str, details: str) -> Optiona
     return Proofread(new_title, new_details)
 
 
+# Words that may come with orig / original in a request to keep the wording
+# ("use original", "keep my original wording"). Any other word, such as a
+# question ("what was the original?"), means the message is not the request.
+_ORIGINAL_FILLER = ("use", "keep", "my", "the", "wording", "words", "please", "file")
+
+
 def asks_for_original(text: str) -> bool:
-    """True when a short message asks to keep the original wording."""
+    """True when a short message asks to keep the original wording: orig or
+    original, alone or with a few plain words such as "use" or "keep"."""
+    if "?" in (text or ""):
+        return False
     words = re.findall(r"[a-z]+", (text or "").lower())
-    return 0 < len(words) <= 4 and any(w in ORIGINAL_KEYWORDS for w in words)
+    return (
+        0 < len(words) <= 4
+        and any(w in ORIGINAL_KEYWORDS for w in words)
+        and all(w in ORIGINAL_KEYWORDS or w in _ORIGINAL_FILLER for w in words)
+    )

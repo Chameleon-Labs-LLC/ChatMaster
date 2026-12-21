@@ -521,6 +521,11 @@
 - `visibility:Private` skips the question. The **Security** label, attachments, DMs and anything that may contain personal or sensitive details are always filed privately.
 - `/reports list by:me` also lists your public redacted issues, which carry no user ID.
 
+```
+@ChatMaster error for ChatMaster. The serch button does nothign.
+```
+- A report drafted in chat is proofread first: the preview fixes small spelling and grammar mistakes and says so. **Use my wording**, or typing `orig` while the preview is open, files your exact words.
+
 ### 11.2 Quick Feedback & Suggestions
 **[Screen: General channel]**
 
@@ -532,7 +537,6 @@
 ```
 - Send feedback about ChatMaster or any ChameleonLabs product
 - AI routes it to the right team; preview and confirm before anything is sent
-- The preview fixes small spelling and grammar mistakes; **Use my wording** or typing `orig` keeps your exact words
 - Leave `text` empty to open a form instead
 
 ```

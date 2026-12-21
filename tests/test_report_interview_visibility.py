@@ -2409,11 +2409,59 @@ async def test_use_my_wording_files_the_original(env):
     view.message = SimpleNamespace(embeds=[message.reply.await_args.kwargs["embed"]], edit=AsyncMock())
     await _press_label(view, "Use my wording")
     assert "Use my wording" not in [getattr(i, "label", None) for i in view.children]
-    edited = view.message.edit.await_args.kwargs["embed"]
+    edited, = view.message.edit.await_args.kwargs["embeds"]
     assert edited.fields[0].value == TITLE
     await _press_label(view, "Confirm")
     (_, kwargs), = env.issue_calls
     assert kwargs["title"] == TITLE and kwargs["body"].endswith(DETAILS)
+    # The finished preview is no longer kept for "orig".
+    assert env.bot._proofread_previews == {}
+
+
+async def test_use_my_wording_updates_the_preview_a_reask_shows(env):
+    """PR 101 review: a destination re-ask (#18) shows the preview embed
+    again; after "Use my wording" it carries the original, and a notice
+    already on screen stays."""
+    await add_target(env.store, public=False)
+    message, embed, view = await _proofread_preview(env)
+    notice = SimpleNamespace(title="Report destination changed")
+    view.message = SimpleNamespace(embeds=[embed, notice], edit=AsyncMock())
+    assert await view.use_original()
+    shown = view.message.edit.await_args.kwargs["embeds"]
+    assert shown[0] is embed and shown[1] is notice
+    assert embed.fields[0].value == TITLE and embed.fields[3].value == DETAILS
+    assert all(f.value != "Spelling and grammar were corrected. Press **Use my wording** "
+               "(or type `orig`) to file it exactly as you wrote it." for f in embed.fields)
+
+
+async def test_a_proofread_that_drops_the_reporters_name_stays_private(env):
+    """PR 101 review: the screen reads the reporter's own words too, so a
+    proofread that changes their name cannot open a public filing."""
+    await add_target(env.store, public=True)
+    model = FakeModel()
+    env.bot.decision_model = model
+    env.bot.llm_classifier = _Proofreader(TITLE, "Someone reports that export fails on save.")
+    user = chat_user()
+    message = chat_message(user)
+    await env.bot._execute_report_creation(
+        ReportCreationRequest(
+            PROJECT, "error", TITLE, "Alice Full reports that export fails on save."),
+        GUILD_OBJ, user, message=message, shared_context=False,
+    )
+    view = message.reply.await_args.kwargs["view"]
+    interaction = await _press_label(view, "Confirm")
+    assert model.calls == []
+    assert consent_messages(interaction) == []
+    rows = await report_rows(env.store)
+    assert [r[2:] for r in rows] == [("private", "reporter_name")]
+
+
+async def test_a_timed_out_preview_is_not_kept(env):
+    await add_target(env.store, public=False)
+    _, _, view = await _proofread_preview(env)
+    assert list(env.bot._proofread_previews.values()) == [view]
+    await view.on_timeout()
+    assert env.bot._proofread_previews == {}
 
 
 async def test_no_proofread_no_button(env):
