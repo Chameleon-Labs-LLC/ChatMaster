@@ -1093,11 +1093,16 @@ async def test_reset_ends_the_row_of_a_session_still_being_stored():
     await asyncio.sleep(0)
     evict = asyncio.ensure_future(bot._end_evicted_session(_KEY, s))
     await asyncio.sleep(0)
+    await asyncio.sleep(0.01)
+    released_at = time.time()
     gate.set()
     await asyncio.gather(turn, evict)
     # The in-flight row is the one ended; no separate marker is written.
+    # Its end was taken before the insert finished, not after (#100).
     (sid,), kw = bot.storage.end_llm_session.await_args
-    assert sid == 61 and kw["ended_at"] is not None
+    assert sid == 61
+    assert kw["ended_at"] == _iso_utc(bot._route_ended_at[_KEY])
+    assert bot._route_ended_at[_KEY] < released_at
     bot.storage.end_llm_session.assert_awaited_once()
     assert bot.storage.create_llm_session.await_count == 1
 
@@ -1133,6 +1138,9 @@ async def test_an_insert_that_already_finished_gives_its_id_at_once():
     ("what i uploaded to steam-powered engines", True),
     # "and" ends a site phrase, so this topic stays blocked (a trade-off).
     ("what i uploaded on steam and coal power", False),
+    ("what i uploaded on youtube 2 days ago", False),
+    ("what i uploaded on youtube two weeks ago", False),
+    ("what i uploaded on 2 days of rain", True),
 ])
 def test_on_a_topic_is_not_an_outside_site(text, recalled):
     """#100: "on steam engines" is a topic; "on Steam" is a site."""
@@ -1172,3 +1180,42 @@ async def test_snapshot_waits_for_an_insert_in_flight():
     gate.set()
     await asyncio.gather(turn, save)
     assert json.loads(saved["blob"])["sessions"][0]["session_id"] == 91
+
+
+async def test_snapshot_settles_a_session_started_during_the_wait():
+    """PR 102 review: a session published while the snapshot waits is
+    settled too before it is serialized."""
+    gates = {"a": asyncio.Event(), "b": asyncio.Event()}
+
+    async def create(*a, conversation_id=None, **k):
+        await gates[conversation_id].wait()
+        return {"a": 1, "b": 2}[conversation_id]
+
+    bot = object.__new__(BBSBot)
+    bot._sessions = {}
+    bot._reaction_profiles = {}
+    saved = {}
+
+    async def set_kv(name, value):
+        saved["blob"] = value
+
+    bot.storage = SimpleNamespace(
+        create_llm_session=AsyncMock(side_effect=create),
+        set_runtime_kv=AsyncMock(side_effect=set_kv),
+    )
+    key_b = ConversationKey(guild_id=1, channel_id=2, thread_id=None, user_id=9)
+    sa, sb = _Session(channel_id=2), _Session(channel_id=2)
+    bot._sessions[_KEY] = sa
+    ta = asyncio.ensure_future(bot._ensure_llm_session_row(sa, 3, 1, 2, "a"))
+    await asyncio.sleep(0)
+    save = asyncio.ensure_future(BBSBot._save_runtime_state(bot))
+    await asyncio.sleep(0)
+    bot._sessions[key_b] = sb
+    tb = asyncio.ensure_future(bot._ensure_llm_session_row(sb, 9, 1, 2, "b"))
+    await asyncio.sleep(0)
+    gates["a"].set()
+    await asyncio.sleep(0.01)
+    gates["b"].set()
+    await asyncio.gather(ta, tb, save)
+    ids = sorted(x["session_id"] for x in json.loads(saved["blob"])["sessions"])
+    assert ids == [1, 2]

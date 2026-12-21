@@ -29157,11 +29157,19 @@ class BBSBot(commands.Bot):
             state_sessions: list[dict] = []
             # An insert still in flight would be saved with no row id, and
             # the restored session would insert a second row (#100).
-            # Errors are logged where the insert ran; one wait covers all.
-            await asyncio.gather(*(
-                BBSBot._settle_pending_row(sess)
-                for sess in list(self._sessions.values())
-            ))
+            # Errors are logged where the insert ran. A session can start
+            # during the wait, so settle until none has an insert in flight,
+            # then serialize with no await in between (PR 102 review).
+            while True:
+                waiting = [
+                    sess for sess in self._sessions.values()
+                    if sess.session_id is None and sess.row_pending is not None
+                ]
+                if not waiting:
+                    break
+                await asyncio.gather(*(
+                    BBSBot._settle_pending_row(sess) for sess in waiting
+                ))
             for key, sess in list(self._sessions.items()):
                 try:
                     hist = sess.history[-10:] if sess.history else []

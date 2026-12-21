@@ -33,7 +33,9 @@ _OUTSIDE_SITES = (
 _SITE_ENDS_PHRASE = (
     r"(?![\w-])(?=\s*(?:$|[.,!?;:)\]'\"\u2019]|(?:yesterday|today|tonight|earlier|"
     r"recently|last|this|and|but|so|or|for|before|again|about|with|from|"
-    r"in|at|when|then)\b))"
+    r"in|at|when|then)\b|(?:\d+|an?|one|two|three|four|five|six|seven|eight|"
+    r"nine|ten|a\s+few|few|several|some)\s+(?:minutes?|hours?|days?|weeks?|"
+    r"months?|years?)\s+ago\b))"
 )
 _NOT_ELSEWHERE = (
     r"(?!\s+(?:to|onto)\s+(?:the\s+)?(?:" + _OUTSIDE_SITES + r")(?![\w-]))"
