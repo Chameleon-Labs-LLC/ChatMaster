@@ -27,8 +27,16 @@ _OUTSIDE_SITES = (
     r"itch(?:\.io)?|steam|patreon|threads|bluesky|bsky|mastodon|tumblr|linkedin|"
     r"my\s+(?:website|site|blog|drive|cloud)"
 )
+# "on <site>" is a destination only when the site name ends the phrase
+# ("uploaded on YouTube", "on YouTube yesterday"); "on steam engines" or
+# "on x-ray" is a topic, so the file is still recalled (#100).
+_SITE_ENDS_PHRASE = (
+    r"(?![\w-])(?=\s*(?:$|[.,!?;:)\]'\"]|(?:yesterday|today|tonight|earlier|"
+    r"recently|last|this|and|but|so|or|for|before|again)\b))"
+)
 _NOT_ELSEWHERE = (
-    r"(?!\s+(?:to|on|onto)\s+(?:the\s+)?(?:" + _OUTSIDE_SITES + r")\b)"
+    r"(?!\s+(?:to|onto)\s+(?:the\s+)?(?:" + _OUTSIDE_SITES + r")(?![\w-]))"
+    r"(?!\s+on\s+(?:the\s+)?(?:" + _OUTSIDE_SITES + r")" + _SITE_ENDS_PHRASE + r")"
 )
 
 REFERENCE_PATTERNS = [

@@ -18,7 +18,7 @@ from app.attachment_memory import (
     get_referenced_attachments,
 )
 from app.conversation_router import ConversationKey
-from app.discord_client import BBSBot, _Session
+from app.discord_client import BBSBot, _Session, _iso_utc
 
 
 # ---------------------------------------------------------------------------
@@ -654,8 +654,10 @@ async def test_idle_eviction_end_is_stored():
     bot.storage = SimpleNamespace(end_llm_session=AsyncMock())
     s = _Session(channel_id=2, session_id=55)
     await bot._end_evicted_session(_KEY, s)
-    bot.storage.end_llm_session.assert_awaited_once_with(55, ended_at=None)
-    assert _KEY in bot._route_ended_at
+    # The stored end is the same instant as the in-memory one (#100).
+    (sid,), kw = bot.storage.end_llm_session.await_args
+    assert sid == 55
+    assert kw["ended_at"] == _iso_utc(bot._route_ended_at[_KEY])
 
 
 def _file_msg(author_id, filename, message_id, created_at=None):
@@ -782,8 +784,9 @@ async def test_rowless_idle_eviction_stores_an_end_marker():
     args, kwargs = bot.storage.create_llm_session.await_args
     assert args == (3, 1, 2)
     assert kwargs["conversation_id"].startswith(f"{_KEY.to_db_string()}#end-")
-    bot.storage.end_llm_session.assert_awaited_once_with(77, ended_at=None)
-    assert _KEY in bot._route_ended_at
+    # The marker is stored ended, in one write (#100).
+    assert kwargs["ended_at"] == _iso_utc(bot._route_ended_at[_KEY])
+    bot.storage.end_llm_session.assert_not_awaited()
 
 
 async def test_failed_end_writes_are_logged_with_detail(caplog):
@@ -833,7 +836,8 @@ async def test_restore_records_the_end_of_sessions_that_expired_while_down():
     calls = bot.storage.end_llm_session.await_args_list
     assert any(c.args == (31,) and c.kwargs == {"ended_at": ended_at} for c in calls)
     # The rowless one got a marker, ended at its last activity.
-    assert any(c.args == (77,) and c.kwargs == {"ended_at": ended_at} for c in calls)
+    marker = bot.storage.create_llm_session.await_args
+    assert marker.kwargs["ended_at"] == _iso_utc(now - 7200)
     key5 = ConversationKey(guild_id=1, channel_id=2, thread_id=None, user_id=5)
     assert bot._route_ended_at[key5] == pytest.approx(now - 7200)
 
@@ -1091,7 +1095,9 @@ async def test_reset_ends_the_row_of_a_session_still_being_stored():
     gate.set()
     await asyncio.gather(turn, evict)
     # The in-flight row is the one ended; no separate marker is written.
-    bot.storage.end_llm_session.assert_awaited_once_with(61, ended_at=None)
+    (sid,), kw = bot.storage.end_llm_session.await_args
+    assert sid == 61 and kw["ended_at"] is not None
+    bot.storage.end_llm_session.assert_awaited_once()
     assert bot.storage.create_llm_session.await_count == 1
 
 
@@ -1106,3 +1112,25 @@ async def test_an_insert_that_already_finished_gives_its_id_at_once():
     s.row_pending = done  # finished, its done callbacks not yet run
     await bot._ensure_llm_session_row(s, 3, 1, 2, "c")
     assert s.session_id == 73
+
+
+@pytest.mark.parametrize("text, recalled", [
+    ("summarize what i uploaded on steam engines", True),
+    ("the file i uploaded on steam engines", True),
+    ("what i uploaded on x-ray results", True),
+    ("what i uploaded on threads of silk", True),
+    ("describe what i uploaded on monday", True),
+    ("what i uploaded to this channel", True),
+    ("what i uploaded to youtube", False),
+    ("what i uploaded on youtube", False),
+    ("what i uploaded on youtube yesterday", False),
+    ("what i uploaded to steam", False),
+    ("summarize screenshot i uploaded on steam.", False),
+])
+def test_on_a_topic_is_not_an_outside_site(text, recalled):
+    """#100: "on steam engines" is a topic; "on Steam" is a site."""
+    import re
+
+    from app.attachment_memory import REFERENCE_PATTERNS
+
+    assert any(re.search(p, text) for p in REFERENCE_PATTERNS) is recalled
