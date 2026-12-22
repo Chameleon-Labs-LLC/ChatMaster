@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.35.3] - 2026-12-21
+
+- "Show what I uploaded everywhere" only looks in channels you can read yourself.
+- A restart no longer waits forever on new chat activity, and a session saved mid-write keeps its stored row.
+- "On YouTube please" and "on YouTube just now" count as the site, not a topic.
+
 ## [0.35.2] - 2026-12-21
 
 - Asking about a file you uploaded "on" a topic (for example "what I uploaded on steam engines") finds the file again. Naming a site ("on YouTube") still does not.
