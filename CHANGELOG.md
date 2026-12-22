@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.35.11] - 2026-12-22
+
+- A conversation you reset with `/llm reset` while the bot was shutting down now stays reset after the restart.
+- Shutdown now waits briefly for conversation-end records to be saved before closing the database.
+
 ## [0.35.10] - 2026-12-22
 
 - If you lose access to a file the bot recalled while it is still answering, it stops and tells you the file is no longer available, instead of continuing with it.
