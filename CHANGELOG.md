@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.35.8] - 2026-12-22
+
+### Fixed
+- fix(recall): note dropped files; keep failed recalls unnamed (PR 110 review)
+- fix(recall): last access check right before the model call (ops #180)
+
 ## [0.35.7] - 2026-12-22
 
 - Long replies keep their generated files, and the retro emoji is left off when it would push a reply over Discord's 2,000-character limit.
