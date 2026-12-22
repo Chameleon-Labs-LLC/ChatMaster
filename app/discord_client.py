@@ -933,6 +933,20 @@ def _record_synced_commands(bot, synced) -> None:
         log.exception("Could not record synced commands for access checks")
 
 
+# Model tools that do a slash command's job, and that command (#112). The
+# tool is held to the command's server settings. update_thread_status has no
+# matching command, so no server setting applies to it; it keeps its own
+# moderator-or-thread-owner check.
+_TOOL_COMMANDS = {"create_report": "report"}
+
+# What chat says when it may not file a report (#112). "limited" doesn't name
+# the command, which the member's server keeps from them.
+_REPORT_BLOCK_REPLIES = {
+    "limited": "⚠️ Filing reports isn't available to you in this server.",
+    "unknown": "⚠️ I can't file reports from chat right now. Please try again in a few minutes.",
+}
+
+
 # Background reads of a server's command settings started from a chat turn
 # (#112); held here so they aren't garbage-collected mid-run.
 _BACKGROUND_TASKS: set = set()
@@ -5302,6 +5316,16 @@ class BBSBot(commands.Bot):
 
         if not guild:
             return "❌ Cannot create report: Not in a server"
+
+        # #112: chat files a report only for a member the server's own
+        # settings let use the report command, here.
+        blocked = self._report_block_reason(
+            user, guild, getattr(message, "channel", None) if message else None
+        )
+        if blocked is not None:
+            log.info("Report from chat refused for user %s in server %s (%s)",
+                     getattr(user, "id", None), guild.id, blocked)
+            return _REPORT_BLOCK_REPLIES[blocked]
 
         guild_id = guild.id
 
@@ -21590,6 +21614,35 @@ class BBSBot(commands.Bot):
             log.exception("Could not check command settings for the bridge; refusing")
             return True
 
+    def _report_block_reason(self, member, guild, channel) -> str | None:
+        """Why chat may not file a report for this member here (#112), or None.
+
+        "limited": the server's settings keep the report command from the
+        member here. "unknown": the settings can't be confirmed (not read
+        yet, the last read failed, no registered commands known, or the
+        check raised); like the bridge, chat fails closed then."""
+        if guild is None:
+            return None
+        cache = getattr(self, "command_access", None)
+        if cache is None:
+            return None
+        try:
+            usable = self._command_access_check(member, channel)
+            if usable is None or not cache.is_current(guild.id):
+                return "unknown"
+            return None if usable("report") else "limited"
+        except Exception:
+            log.exception("Could not check report access for member %s", getattr(member, "id", None))
+            return "unknown"
+
+    def _blocked_chat_tools(self, member, guild, channel) -> frozenset:
+        """Model tools this member may not use here (#112): each tool that
+        does a slash command's job is held to that command's server settings."""
+        blocked = set()
+        if "create_report" in _TOOL_COMMANDS and self._report_block_reason(member, guild, channel):
+            blocked.add("create_report")
+        return frozenset(blocked)
+
     def _hidden_commands(self, member, channel) -> set[str]:
         """Top-level commands this server's settings keep from the member (#112)."""
         usable = self._command_access_check(member, channel)
@@ -27684,9 +27737,14 @@ class BBSBot(commands.Bot):
                     # Inject indexed repositories context (tells LLM what repos are available)
                     indexed_repos = []
                     # Issue #116: only advertise tools this turn will actually bind.
+                    # #112: tools that do a command the server keeps from
+                    # this member are neither bound nor advertised.
+                    chat_blocked_tools = self._blocked_chat_tools(
+                        message.author, message.guild, message.channel
+                    )
                     bound_tools = bound_tool_names(
                         personality_enable_tools, self._tool_registry, self.llm_client is not None
-                    )
+                    ) - chat_blocked_tools
                     # Ops #166: a report draft never sees indexed repository
                     # names, aliases or URLs (defence in depth; the screening
                     # rule is the control). The cost: a report turn still
@@ -28114,6 +28172,7 @@ class BBSBot(commands.Bot):
                             discord_channel=message.channel,
                             storage=self.storage,
                             attachment_cache=None,  # read_attachment_content reads the module cache (app.tools.get_cached_attachment)
+                            blocked_tools=chat_blocked_tools,
                         )
     
                         tool_settings = await self._get_tool_settings(

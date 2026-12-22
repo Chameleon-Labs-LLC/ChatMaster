@@ -1,0 +1,137 @@
+"""#112 follow-up: model tools that do a slash command's job are held to that
+command's server settings (create_report and /report)."""
+
+from types import SimpleNamespace
+
+import pytest
+
+from app.command_access import PERM_ROLE, CommandAccessCache
+from app.tool_pipeline import AgentLoop, ToolContext, ToolRegistry, ToolResult
+
+GUILD = 1000
+APP = 50
+MEMBER = 7
+CHAN = 900
+
+
+def _registry():
+    registry = ToolRegistry()
+    ran = []
+
+    for name in ("create_report", "web_search"):
+        @registry.register(name=name, description=name, parameters={"type": "object", "properties": {}})
+        async def _handler(*, ctx, _name=name):
+            ran.append(_name)
+            return ToolResult(content="ok", status="success")
+
+    return registry, ran
+
+
+def test_blocked_tool_is_left_out_of_the_schemas():
+    registry, _ = _registry()
+    names = [s["function"]["name"] for s in registry.get_openai_schemas(exclude=frozenset({"create_report"}))]
+    assert names == ["web_search"]
+    assert len(registry.get_openai_schemas()) == 2
+
+
+async def test_blocked_tool_is_refused_if_called_anyway():
+    registry, ran = _registry()
+    ctx = ToolContext(blocked_tools=frozenset({"create_report"}))
+    result = await registry.execute("create_report", {}, ctx)
+    assert result.status == "error"
+    assert ran == []
+    assert (await registry.execute("web_search", {}, ctx)).status == "success"
+
+
+async def test_agent_loop_sends_only_allowed_tools():
+    registry, _ = _registry()
+    calls = []
+
+    class Client:
+        async def acompletion(self, **kwargs):
+            calls.append(kwargs)
+            return {"choices": [{"message": {"content": "hi", "tool_calls": []}, "finish_reason": "stop"}]}
+
+    loop = AgentLoop(registry=registry, litellm_client=Client())
+    await loop.run(
+        messages=[{"role": "user", "content": "file a bug"}],
+        model="m",
+        tool_context=ToolContext(blocked_tools=frozenset({"create_report"})),
+    )
+    sent = [t["function"]["name"] for t in calls[0]["tools"]]
+    assert sent == ["web_search"]
+
+
+# --- the bot's decision -----------------------------------------------------
+
+def _member():
+    guild = SimpleNamespace(id=GUILD)
+    return SimpleNamespace(
+        id=MEMBER, guild=guild, roles=[SimpleNamespace(id=GUILD)],
+        guild_permissions=SimpleNamespace(value=0, administrator=False, manage_roles=False,
+                                          manage_channels=False, manage_messages=False),
+    )
+
+
+def _bot(*, loaded=True, report_denied=False):
+    from app.discord_client import BBSBot
+
+    bot = BBSBot.__new__(BBSBot)
+    cache = CommandAccessCache()
+    cache.app_id = APP
+    cache.set_commands([SimpleNamespace(name="report", id=71, default_member_permissions=None),
+                        SimpleNamespace(name="roll", id=72, default_member_permissions=None)])
+    if loaded:
+        perms = []
+        if report_denied:
+            perms = [{"id": 71, "permissions": [{"id": GUILD, "type": PERM_ROLE, "permission": False}]}]
+        cache.set_guild_permissions(GUILD, perms)
+    bot.command_access = cache
+    bot._command_access_loads = {GUILD}  # no background read in tests
+    return bot
+
+
+def test_report_allowed_when_the_server_allows_it():
+    bot = _bot()
+    m = _member()
+    assert bot._report_block_reason(m, m.guild, SimpleNamespace(id=CHAN)) is None
+    assert bot._blocked_chat_tools(m, m.guild, SimpleNamespace(id=CHAN)) == frozenset()
+
+
+def test_report_limited_by_the_server():
+    bot = _bot(report_denied=True)
+    m = _member()
+    assert bot._report_block_reason(m, m.guild, SimpleNamespace(id=CHAN)) == "limited"
+    assert bot._blocked_chat_tools(m, m.guild, SimpleNamespace(id=CHAN)) == {"create_report"}
+
+
+def test_report_refused_while_settings_are_unknown():
+    bot = _bot(loaded=False)
+    m = _member()
+    assert bot._report_block_reason(m, m.guild, None) == "unknown"
+    bot.command_access.set_guild_permissions(GUILD, [])
+    bot.command_access.mark_failed(GUILD)
+    assert bot._report_block_reason(m, m.guild, None) == "unknown"
+
+
+def test_direct_messages_and_no_cache_are_not_limited():
+    from app.discord_client import BBSBot
+
+    bot = _bot(report_denied=True)
+    assert bot._report_block_reason(_member(), None, None) is None
+    plain = BBSBot.__new__(BBSBot)
+    assert plain._report_block_reason(_member(), SimpleNamespace(id=GUILD), None) is None
+
+
+async def test_report_creation_refuses_a_limited_member():
+    bot = _bot(report_denied=True)
+    m = _member()
+
+    class Storage:
+        async def get_report_repo(self, *a, **k):
+            raise AssertionError("must not look up a repo")
+
+    bot.storage = Storage()
+    req = SimpleNamespace(project="p", category="error", title="t", details="d", extra_labels=None)
+    text = await bot._execute_report_creation(req, guild=m.guild, user=m, message=None)
+    assert "isn't available" in text and "/report" not in text
