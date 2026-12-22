@@ -970,6 +970,20 @@ from app.storage import ROW_END_JOB_PREFIX as _ROW_END_JOB_PREFIX  # noqa: E402
 # row-end job started before a delete must not write the member's id after
 # it, whether or not its runtime_kv record was stored (PR 117 council).
 _PRIVACY_DELETE_GEN: dict[int, int] = {}
+_PRIVACY_WRITE_LOCKS: dict[tuple[Any, int], asyncio.Lock] = {}
+
+
+def _privacy_write_lock(member: int) -> asyncio.Lock:
+    """One lock per member: /privacy delete holds it while it bumps the
+    generation and deletes, and a row-end job holds it from its withdrawal
+    check through its write. A job's write then lands wholly before the
+    delete (which removes it) or the job sees the delete and writes
+    nothing (PR 117 council re-review)."""
+    k = (asyncio.get_running_loop(), int(member))
+    lock = _PRIVACY_WRITE_LOCKS.get(k)
+    if lock is None:
+        lock = _PRIVACY_WRITE_LOCKS[k] = asyncio.Lock()
+    return lock
 # How long an end this process saw keeps capping a retired turn's late
 # writes for new sessions on the route (#100 item 5, PR 111 council).
 _ROUTE_END_CAP_SECONDS = 3600
@@ -16149,11 +16163,9 @@ class BBSBot(commands.Bot):
 
             try:
                 user_id = interaction.user.id
-                # Before the delete: a row-end job that checks after this
-                # point stops, and one already writing removes its marker
-                # (PR 117 council).
-                _PRIVACY_DELETE_GEN[int(user_id)] = _PRIVACY_DELETE_GEN.get(int(user_id), 0) + 1
-
+                # The member's lock covers the generation bump and the
+                # delete: a row-end job's write lands wholly before it, or
+                # the job sees the bump and writes nothing (PR 117 council).
                 # Delete user data from various tables
                 deleted_counts = {
                     'messages': 0,
@@ -16162,41 +16174,43 @@ class BBSBot(commands.Bot):
                     'profile': 0
                 }
 
-                async with self.storage.get_connection() as db:
-                    # Delete LLM messages
-                    cur = await db.execute("DELETE FROM llm_messages WHERE user_id = ?", (str(user_id),))
-                    deleted_counts['messages'] = cur.rowcount
+                async with _privacy_write_lock(int(user_id)):
+                    _PRIVACY_DELETE_GEN[int(user_id)] = _PRIVACY_DELETE_GEN.get(int(user_id), 0) + 1
+                    async with self.storage.get_connection() as db:
+                        # Delete LLM messages
+                        cur = await db.execute("DELETE FROM llm_messages WHERE user_id = ?", (str(user_id),))
+                        deleted_counts['messages'] = cur.rowcount
 
-                    # Delete LLM sessions. End markers on shared (thread)
-                    # routes are kept without the member's id: other
-                    # members' saved conversations rely on them (#100).
-                    from app.storage import (
-                        ROW_END_JOBS_DELETE_SQL,
-                        SHARED_ROUTE_MARKERS_ANONYMIZE_SQL,
-                        row_end_jobs_delete_args,
-                    )
-                    await db.execute(SHARED_ROUTE_MARKERS_ANONYMIZE_SQL, (str(user_id),))
-                    # Unfinished row-end jobs name the member; a running one
-                    # stops once its entry is gone (PR 117 review).
-                    await db.execute(ROW_END_JOBS_DELETE_SQL, row_end_jobs_delete_args(user_id))
-                    cur = await db.execute("DELETE FROM llm_sessions WHERE user_id = ?", (str(user_id),))
-                    deleted_counts['sessions'] = cur.rowcount
+                        # Delete LLM sessions. End markers on shared (thread)
+                        # routes are kept without the member's id: other
+                        # members' saved conversations rely on them (#100).
+                        from app.storage import (
+                            ROW_END_JOBS_DELETE_SQL,
+                            SHARED_ROUTE_MARKERS_ANONYMIZE_SQL,
+                            row_end_jobs_delete_args,
+                        )
+                        await db.execute(SHARED_ROUTE_MARKERS_ANONYMIZE_SQL, (str(user_id),))
+                        # Unfinished row-end jobs name the member; a running one
+                        # stops once its entry is gone (PR 117 review).
+                        await db.execute(ROW_END_JOBS_DELETE_SQL, row_end_jobs_delete_args(user_id))
+                        cur = await db.execute("DELETE FROM llm_sessions WHERE user_id = ?", (str(user_id),))
+                        deleted_counts['sessions'] = cur.rowcount
 
-                    # Delete bot interactions
-                    cur = await db.execute("DELETE FROM bot_interactions WHERE user_id = ?", (str(user_id),))
-                    deleted_counts['interactions'] = cur.rowcount
+                        # Delete bot interactions
+                        cur = await db.execute("DELETE FROM bot_interactions WHERE user_id = ?", (str(user_id),))
+                        deleted_counts['interactions'] = cur.rowcount
 
-                    # Delete profile
-                    cur = await db.execute("DELETE FROM profiles WHERE user_id = ?", (str(user_id),))
-                    deleted_counts['profile'] = cur.rowcount
+                        # Delete profile
+                        cur = await db.execute("DELETE FROM profiles WHERE user_id = ?", (str(user_id),))
+                        deleted_counts['profile'] = cur.rowcount
 
-                    # Delete user plans
-                    cur = await db.execute("DELETE FROM user_plans WHERE user_id = ?", (str(user_id),))
+                        # Delete user plans
+                        cur = await db.execute("DELETE FROM user_plans WHERE user_id = ?", (str(user_id),))
 
-                    # Delete away status
-                    cur = await db.execute("DELETE FROM user_away WHERE user_id = ?", (str(user_id),))
+                        # Delete away status
+                        cur = await db.execute("DELETE FROM user_away WHERE user_id = ?", (str(user_id),))
 
-                    await db.commit()
+                        await db.commit()
 
                 # Usage rows keep their totals but no longer point at the person,
                 # including a call still in flight now (forgotten first).
@@ -25356,9 +25370,27 @@ class BBSBot(commands.Bot):
             "session_id": session_id,
         })
 
+        member = int(key.user_id or 0)
+        gen = _PRIVACY_DELETE_GEN.get(member, 0)
+
+        def _guard():
+            # Shared thread jobs (user 0) name nobody and need no lock.
+            return _privacy_write_lock(member) if member else contextlib.nullcontext()
+
+        async def _withdrawn(stored: bool) -> bool:
+            # Called holding the member's lock. /privacy delete withdrew it:
+            # writing now would store the member's id again (PR 117 review
+            # and council).
+            if member and _PRIVACY_DELETE_GEN.get(member, 0) != gen:
+                return True
+            return stored and await self.storage.get_runtime_kv(job_key) is None
+
         async def _record() -> bool:
             try:
-                await self.storage.set_runtime_kv(job_key, job)
+                async with _guard():
+                    if await _withdrawn(False):
+                        return False
+                    await self.storage.set_runtime_kv(job_key, job)
                 return True
             except Exception:
                 log.warning("Could not record the end job for %s", conversation_id, exc_info=True)
@@ -25369,49 +25401,29 @@ class BBSBot(commands.Bot):
         if records is not None:
             records.append(recorded)
 
-        member = int(key.user_id or 0)
-        gen = _PRIVACY_DELETE_GEN.get(member, 0)
-
-        async def _withdrawn(stored: bool) -> bool:
-            # /privacy delete withdrew it: writing an end marker now would
-            # store the member's id again (PR 117 review and council).
-            if member and _PRIVACY_DELETE_GEN.get(member, 0) != gen:
-                return True
-            return stored and await self.storage.get_runtime_kv(job_key) is None
-
         async def _run() -> None:
             stored = await recorded
             delay = _SAVED_ROW_RETRY_DELAY
             attempt = 0
-            stray: int | None = None
             while True:
                 try:
-                    if stray is not None:
-                        # Retried until gone, like the end itself.
-                        await self.storage.delete_llm_session_row(stray)
-                        log.info("Conversation end job withdrawn; removed the end of %s", conversation_id)
-                        return
-                    if await _withdrawn(stored):
-                        log.info("Conversation end job withdrawn; not ending %s", conversation_id)
-                        return
-                    sid = session_id
-                    if sid is None:
-                        sid = await self.storage.find_llm_session_id(
-                            key.guild_id, conversation_id, key.user_id or None,
-                        )
-                    if sid is not None:
-                        await self.storage.end_llm_session(sid, ended_at=_iso_utc(ended_at))
-                    else:
-                        marker = await self._store_route_end_marker(
-                            key, key.user_id, key.guild_id,
-                            key.thread_id or key.channel_id, kind="end", ended_at=ended_at,
-                            reraise=True,
-                        )
-                        if marker is not None and member and _PRIVACY_DELETE_GEN.get(member, 0) != gen:
-                            # A delete ran while the marker was written: it
-                            # may have committed first, so take it out.
-                            stray = marker
-                            continue
+                    async with _guard():
+                        if await _withdrawn(stored):
+                            log.info("Conversation end job withdrawn; not ending %s", conversation_id)
+                            return
+                        sid = session_id
+                        if sid is None:
+                            sid = await self.storage.find_llm_session_id(
+                                key.guild_id, conversation_id, key.user_id or None,
+                            )
+                        if sid is not None:
+                            await self.storage.end_llm_session(sid, ended_at=_iso_utc(ended_at))
+                        else:
+                            await self._store_route_end_marker(
+                                key, key.user_id, key.guild_id,
+                                key.thread_id or key.channel_id, kind="end", ended_at=ended_at,
+                                reraise=True,
+                            )
                     try:
                         await self.storage.del_runtime_kv(job_key)
                     except Exception:
@@ -25449,7 +25461,12 @@ class BBSBot(commands.Bot):
             try:
                 sid = await asyncio.shield(pending)
             except asyncio.CancelledError:
-                if storage is not None and ended_at is not None:
+                if storage is not None and ended_at is not None and pending.done():
+                    # Done already: a callback added now would only run on
+                    # a later loop turn, after a drain could look. Schedule
+                    # the end now so the drain sees it (PR 117 council).
+                    _end_row_when_stored(storage, ended_at)(pending)
+                elif storage is not None and ended_at is not None:
                     pending.add_done_callback(
                         _end_row_when_stored(storage, ended_at)
                     )

@@ -2490,19 +2490,21 @@ async def _privacy_delete_rows(st, user_id):
     """The parts of /privacy delete that touch row-end jobs and sessions."""
     from app.storage import ROW_END_JOBS_DELETE_SQL, SHARED_ROUTE_MARKERS_ANONYMIZE_SQL, row_end_jobs_delete_args
 
-    dc._PRIVACY_DELETE_GEN[user_id] = dc._PRIVACY_DELETE_GEN.get(user_id, 0) + 1
-    async with st.get_connection() as db:
-        await db.execute(SHARED_ROUTE_MARKERS_ANONYMIZE_SQL, (str(user_id),))
-        await db.execute(ROW_END_JOBS_DELETE_SQL, row_end_jobs_delete_args(user_id))
-        await db.execute("DELETE FROM llm_sessions WHERE user_id = ?", (str(user_id),))
-        await db.commit()
+    async with dc._privacy_write_lock(user_id):
+        dc._PRIVACY_DELETE_GEN[user_id] = dc._PRIVACY_DELETE_GEN.get(user_id, 0) + 1
+        async with st.get_connection() as db:
+            await db.execute(SHARED_ROUTE_MARKERS_ANONYMIZE_SQL, (str(user_id),))
+            await db.execute(ROW_END_JOBS_DELETE_SQL, row_end_jobs_delete_args(user_id))
+            await db.execute("DELETE FROM llm_sessions WHERE user_id = ?", (str(user_id),))
+            await db.commit()
 
 
 def test_privacy_delete_bumps_the_generation_before_deleting():
     import inspect
     src = inspect.getsource(BBSBot)
     at = src.index("async def privacy_delete(")
-    assert src.index("_PRIVACY_DELETE_GEN[int(user_id)] =", at) < src.index(
+    lock = src.index("async with _privacy_write_lock(int(user_id)):", at)
+    assert lock < src.index("_PRIVACY_DELETE_GEN[int(user_id)] =", at) < src.index(
         '"DELETE FROM llm_messages WHERE user_id = ?"', at)
 
 
@@ -2525,18 +2527,20 @@ async def test_a_job_whose_record_failed_still_stops_after_privacy_delete(tmp_pa
             raise RuntimeError("disk full")
 
         st.set_runtime_kv = no_record
-        calls = []
+        calls, deletes = [], []
 
         async def find(*a, **k):
             calls.append(1)
             if len(calls) == 1:
-                await _privacy_delete_rows(st, 41)
+                # The delete queues on the member's lock the job holds.
+                deletes.append(asyncio.ensure_future(_privacy_delete_rows(st, 41)))
                 raise RuntimeError("database is locked")
             return None
 
         st.find_llm_session_id = find
         BBSBot._end_saved_row_in_background(fake, key, f"{key.to_db_string()}#abc", time.time() - 60)
         assert await dc._drain_pending_end_writes(timeout=5) == 0
+        await deletes[0]
         st.set_runtime_kv = real_set
         async with st.get_connection() as db:
             cur = await db.execute("SELECT COUNT(*) FROM llm_sessions WHERE user_id = '41'")
@@ -2546,9 +2550,10 @@ async def test_a_job_whose_record_failed_still_stops_after_privacy_delete(tmp_pa
         await st.close_all_connections(checkpoint=False)
 
 
-async def test_a_marker_written_after_privacy_delete_commits_is_removed(tmp_path, monkeypatch):
-    """PR 117 council: the delete commits between the job's check and its
-    marker write. The marker lands after the delete, so the job takes it out."""
+async def test_a_delete_during_the_marker_write_waits_and_removes_it(tmp_path, monkeypatch):
+    """PR 117 council re-review: /privacy delete starts while the job is
+    writing its marker. It waits for the member's lock, so the marker lands
+    first and the delete removes it; nothing is left to clean up later."""
     import functools
     from app.storage import Storage
 
@@ -2559,12 +2564,16 @@ async def test_a_marker_written_after_privacy_delete_commits_is_removed(tmp_path
         key = ConversationKey(guild_id=1, channel_id=2, thread_id=None, user_id=42)
         fake = SimpleNamespace(storage=st, _row_end_job_records=[])
         real_marker = functools.partial(BBSBot._store_route_end_marker, fake)
+        deletes = []
 
-        async def marker_after_delete(*a, **k):
-            await _privacy_delete_rows(st, 42)
+        async def marker_while_deleting(*a, **k):
+            deletes.append(asyncio.ensure_future(_privacy_delete_rows(st, 42)))
+            for _ in range(5):
+                await asyncio.sleep(0)
+            assert not deletes[0].done()  # waiting on the lock
             return await real_marker(*a, **k)
 
-        fake._store_route_end_marker = marker_after_delete
+        fake._store_route_end_marker = marker_while_deleting
 
         async def find(*a, **k):
             return None
@@ -2572,9 +2581,35 @@ async def test_a_marker_written_after_privacy_delete_commits_is_removed(tmp_path
         st.find_llm_session_id = find
         BBSBot._end_saved_row_in_background(fake, key, f"{key.to_db_string()}#abc", time.time() - 60)
         assert await dc._drain_pending_end_writes(timeout=5) == 0
+        await deletes[0]
         async with st.get_connection() as db:
             cur = await db.execute("SELECT COUNT(*) FROM llm_sessions WHERE user_id = '42'")
             assert (await cur.fetchone())[0] == 0
         assert await st.list_runtime_kv(dc._ROW_END_JOB_PREFIX) == []
+    finally:
+        await st.close_all_connections(checkpoint=False)
+
+
+async def test_a_job_recorded_after_privacy_delete_is_not_stored(tmp_path):
+    """PR 117 council re-review: the delete runs before the job's record
+    write. The record sees the delete and stores nothing."""
+    from app.storage import Storage
+
+    st = Storage(str(tmp_path / "t.db"))
+    await st.init()
+    try:
+        key = ConversationKey(guild_id=1, channel_id=2, thread_id=None, user_id=43)
+        fake = SimpleNamespace(storage=st, _row_end_job_records=[])
+        lock = dc._privacy_write_lock(43)
+        await lock.acquire()  # the delete holds the lock first
+        BBSBot._end_saved_row_in_background(fake, key, f"{key.to_db_string()}#abc", time.time() - 60)
+        dc._PRIVACY_DELETE_GEN[43] = dc._PRIVACY_DELETE_GEN.get(43, 0) + 1
+        lock.release()
+        assert await asyncio.gather(*fake._row_end_job_records) == [False]
+        assert await dc._drain_pending_end_writes(timeout=5) == 0
+        assert await st.list_runtime_kv(dc._ROW_END_JOB_PREFIX) == []
+        async with st.get_connection() as db:
+            cur = await db.execute("SELECT COUNT(*) FROM llm_sessions WHERE user_id = '43'")
+            assert (await cur.fetchone())[0] == 0
     finally:
         await st.close_all_connections(checkpoint=False)

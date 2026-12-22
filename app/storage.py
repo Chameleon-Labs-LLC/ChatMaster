@@ -4060,13 +4060,6 @@ class Storage:
             )
             return await cur.fetchone() is not None
 
-    async def delete_llm_session_row(self, session_id: int) -> None:
-        """Delete one llm_sessions row by id (a route-end marker written
-        after the member's /privacy delete, PR 117 council)."""
-        async with self.get_connection() as db:
-            await db.execute("DELETE FROM llm_sessions WHERE id = ?", (int(session_id),))
-            await db.commit()
-
     async def end_llm_session(self, session_id: int, ended_at: str | None = None):
         """Record a session's end. ``ended_at`` (ISO-8601, UTC) defaults to
         now; a restart passes the session's last activity instead (#93)."""
