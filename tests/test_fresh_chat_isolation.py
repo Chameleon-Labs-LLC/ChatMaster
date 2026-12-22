@@ -2027,3 +2027,15 @@ def test_an_estimated_end_after_the_start_falls_back_to_the_start():
     BBSBot._note_previous_conversation_end(bot, _KEY, s)
     assert s.prev_session_ended_at == pytest.approx(s.started_at)
     assert s.prev_end_cap is None
+
+
+def test_a_hush_placeholder_keeps_the_routes_end():
+    """PR 111 council review: a placeholder /hush creates takes the route's
+    end, so it still bounds recall after the route map drops it."""
+    bot = object.__new__(BBSBot)
+    bot._sessions = {}
+    thread = ConversationKey(guild_id=1, channel_id=2, thread_id=5, user_id=0)
+    est = time.time() - 30
+    BBSBot._mark_route_ended(bot, thread, est, observed=False)
+    BBSBot._hush_user_sessions(bot, 1, 42, thread)
+    assert bot._sessions[thread].prev_session_ended_at == pytest.approx(est)

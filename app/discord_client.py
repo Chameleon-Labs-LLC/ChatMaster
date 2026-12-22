@@ -24986,15 +24986,19 @@ class BBSBot(commands.Bot):
 
         if invocation_key is not None and invocation_key not in self._sessions:
             if invocation_key.user_id == 0:
-                self._sessions[invocation_key] = _Session(
+                placeholder = _Session(
                     channel_id=invocation_key.thread_id or invocation_key.channel_id,
                     hushed_users={user_id},
                 )
             else:
-                self._sessions[invocation_key] = _Session(
+                placeholder = _Session(
                     channel_id=invocation_key.channel_id,
                     hush=True,
                 )
+            # Keep the route's last end, as every new session does, so it
+            # still bounds recall after the route map drops it (PR 111 council).
+            self._note_previous_conversation_end(invocation_key, placeholder)
+            self._sessions[invocation_key] = placeholder
         return ended
 
     def _restart_hush_placeholder(self, key, s: "_Session", author_id: int) -> None:
