@@ -993,16 +993,44 @@ async def test_a_failing_check_is_not_read_as_a_safety_block(monkeypatch):
 
     def check():
         n["calls"] += 1
-        if n["calls"] == 2:
+        # Calls 1 and 2 run before the provider try block; the third is
+        # the one right before the call, inside it.
+        if n["calls"] == 3:
             raise RuntimeError("access policy blocked the file")
 
     async def compat(**kw):
         return _ok_resp()
 
     monkeypatch.setattr(client, "_acompletion_compat", compat)
-    with pytest.raises(RuntimeError):
+    with pytest.raises(RuntimeError) as err:
         await client.complete(1, [{"role": "user", "content": "hi"}],
                               enable_tools=False, before_send=check)
+    assert n["calls"] == 3
+    assert not isinstance(err.value, llm_mod.LLMBlockedError)
+
+
+async def test_a_failing_retry_check_is_not_read_as_a_safety_block(monkeypatch):
+    from app import llm_client as llm_mod
+    from tests.test_model_families import _make_settings
+
+    client = llm_mod.LLMClient(_make_settings("gpt-5"))
+    n = {"calls": 0}
+
+    def check():
+        n["calls"] += 1
+        if n["calls"] == 4:   # before the self-healing retry
+            raise RuntimeError("access policy blocked the file")
+
+    async def compat(**kw):
+        kw["_before_retry"]()
+        return _ok_resp()
+
+    monkeypatch.setattr(client, "_acompletion_compat", compat)
+    with pytest.raises(RuntimeError) as err:
+        await client.complete(1, [{"role": "user", "content": "hi"}],
+                              enable_tools=False, before_send=check)
+    assert n["calls"] == 4
+    assert not isinstance(err.value, llm_mod.LLMBlockedError)
 
 
 def test_the_bot_stops_the_turn_once_the_model_has_replied():

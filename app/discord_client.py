@@ -28141,6 +28141,9 @@ class BBSBot(commands.Bot):
                                             reply = f"{reply}\n\n{search_context}"
                                         else:
                                             reply = search_context
+                                    # Checked again once that reply is in (ops #180).
+                                    if recall_after_reply is not None:
+                                        recall_after_reply()
     
                             # Execute report creation requests if any
                             if report_requests:
