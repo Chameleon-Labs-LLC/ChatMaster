@@ -445,7 +445,8 @@ async def test_session_marks_survive_a_restart():
         storage=SimpleNamespace(get_runtime_kv=AsyncMock(return_value=saved["bot_state"]),
                                 del_runtime_kv=AsyncMock(),
                                 # No row stored yet: an unchecked one is not restored.
-                                find_llm_session_id=AsyncMock(return_value=None)),
+                                find_llm_session_id=AsyncMock(return_value=None),
+                                last_route_activity_before=AsyncMock(return_value=None)),
     )
     await BBSBot._restore_runtime_state(restored)
     assert restored._sessions[key].restricted_repos == {(5, GH_ID, "full")}
