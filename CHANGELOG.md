@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.35.13] - 2026-12-22
+
+- When the AI provider is briefly overloaded, ChatMaster now retries automatically. If it still can't answer, it says the provider is overloaded instead of showing a generic error.
+- An overload is reported to admins at most once an hour for each server.
+
 ## [0.35.12] - 2026-12-22
 
 - ChatMaster no longer suggests or lists commands that a server owner has limited in Server Settings > Integrations. This covers chat replies, `/help` and relayed bot commands.

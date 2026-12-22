@@ -30,6 +30,32 @@ log = logging.getLogger("llm")
 # How long a chat model call may stay silent before it is treated as a dead
 # connection. Not a response-time budget: no real answer takes this long.
 LLM_HANG_GUARD_SECONDS = 600
+
+# A provider that answers "overloaded" (HTTP 503/529, e.g. Gemini's "high
+# demand") usually recovers within seconds: retry after these waits before
+# the turn fails (auto-report #430).
+OVERLOAD_RETRY_DELAYS: tuple[float, ...] = (2.0, 5.0)
+_OVERLOAD_STATUS = (503, 529)
+_OVERLOAD_TEXT = ("overloaded", "high demand", "service unavailable", "unavailable")
+
+
+def is_provider_overload(exc: BaseException) -> bool:
+    """Whether an error is a model provider's temporary overload (HTTP 503 or
+    529, or litellm's ServiceUnavailableError), not a fault in the request.
+    Rate limits (429) are not counted: a retry seconds later rarely helps."""
+    status = getattr(exc, "status_code", None)
+    try:
+        status = int(status) if status is not None else None
+    except (TypeError, ValueError):
+        status = None
+    if status in _OVERLOAD_STATUS:
+        return True
+    if type(exc).__name__ == "ServiceUnavailableError":
+        return True
+    if status in (None, 500) and type(exc).__name__ in ("InternalServerError", "APIError"):
+        text = str(exc).lower()
+        return any(t in text for t in _OVERLOAD_TEXT)
+    return False
 log_interactions = logging.getLogger("llm.interactions")
 
 
@@ -167,8 +193,11 @@ class LLMClient:
             and kwargs.get("reasoning_effort") != "none"
         ):
             kwargs = {**kwargs, "reasoning_effort": "none"}
+        # One overload-retry budget for this call, the self-healing retry
+        # below included: at most OVERLOAD_RETRY_DELAYS of waiting in all.
+        overload_waits = list(OVERLOAD_RETRY_DELAYS)
         try:
-            return await self._litellm.acompletion(**kwargs)
+            return await self._acompletion_overload_retry(kwargs, before_retry, overload_waits)
         except Exception as e:
             msg = str(e)
             retry_kwargs = None
@@ -218,7 +247,30 @@ class LLMClient:
                 raise
             if before_retry is not None:
                 before_retry()
-            return await self._litellm.acompletion(**retry_kwargs)
+            return await self._acompletion_overload_retry(retry_kwargs, before_retry, overload_waits)
+
+    async def _acompletion_overload_retry(self, kwargs: dict, before_retry=None, waits=None):
+        """litellm.acompletion, retried after a short wait while the provider
+        reports a temporary overload. ``waits`` is the remaining budget of
+        waits, used up from the front and shared by the caller's calls.
+        ``before_retry`` (the caller's last access check, ops #180) runs
+        before each retry, after the wait."""
+        if waits is None:
+            waits = list(OVERLOAD_RETRY_DELAYS)
+        while True:
+            try:
+                return await self._litellm.acompletion(**kwargs)
+            except Exception as e:
+                if not waits or not is_provider_overload(e):
+                    raise
+                delay = waits.pop(0)
+                log.warning(
+                    "Model %s is overloaded (%s); retrying in %.0f s (%d more tries left after this)",
+                    kwargs.get("model"), type(e).__name__, delay, len(waits),
+                )
+                await asyncio.sleep(delay)
+                if before_retry is not None:
+                    before_retry()
 
     @property
     def litellm_compat(self):
@@ -409,10 +461,19 @@ class LLMClient:
             before_send()
 
         def _checked() -> None:
+            contents_before = [id(m.get("content")) for m in user_msgs]
             try:
                 before_send()
             except Exception as hook_exc:
                 raise _BeforeSendFailed(hook_exc) from hook_exc
+            # As before the first call: a file taken out of the request
+            # takes the web search results with it, since they may quote it.
+            # In place, so a retry of this call doesn't resend them
+            # (auto-report #430 review).
+            if search_msg and contents_before != [id(m.get("content")) for m in user_msgs]:
+                log.info("Dropped web search results: a file in the query is no longer available")
+                conversation_messages[:] = [m for m in conversation_messages if m is not search_msg[0]]
+                search_msg.clear()
 
         # Use override system prompt if provided, otherwise use configured default
         system_prompt = system_prompt_override if system_prompt_override else self._system_prompt
@@ -425,6 +486,8 @@ class LLMClient:
         # ensure our system messages are first
         user_msgs = [m for m in messages if m.get("role") != "system"]
         conversation_messages = sys_msgs + user_msgs
+        # The web search results' system message, once added (see _checked).
+        search_msg: List[Dict[str, str]] = []
 
         # Determine the active model (override or default), resolving aliases
         active_model = resolve_model_name(model_override) if model_override else self._model
@@ -555,7 +618,8 @@ class LLMClient:
 
         # Inject search context if we have it
         if search_context:
-            sys_msgs.append({"role": "system", "content": search_context})
+            search_msg.append({"role": "system", "content": search_context})
+            sys_msgs.append(search_msg[0])
             conversation_messages = sys_msgs + user_msgs
 
         try:
