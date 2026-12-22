@@ -29578,7 +29578,9 @@ class BBSBot(commands.Bot):
                         stale.session_id = await BBSBot._saved_session_row(
                             self.storage, key, item, stale)
                         if stale.adopt_saved_row:
-                            self._mark_route_ended(key, float(last_active_at))
+                            # The old row's own end and activity, read from
+                            # the database, bound the next conversation; an
+                            # end from the snapshot time would cap them.
                             self._end_saved_row_in_background(
                                 key, f"{key.to_db_string()}#{stale.instance_id}",
                                 float(last_active_at),
@@ -29592,45 +29594,43 @@ class BBSBot(commands.Bot):
                     s.auto_follow = bool(item.get("auto_follow", True))
                     s.session_id = await BBSBot._saved_session_row(self.storage, key, item, s)
                     saved_conv = f"{key.to_db_string()}#{item.get('instance_id') or s.instance_id}"
-                    if s.adopt_saved_row:
-                        # The row could not be looked up, so whether a reset
-                        # ended it is unknown. Fail closed, as a reset does:
-                        # the conversation is not restored, and its row is
-                        # ended once the database answers (#100 items 9 and
-                        # 10, PR 111 council review).
-                        self._mark_route_ended(key, float(last_active_at))
-                        self._end_saved_row_in_background(key, saved_conv, float(last_active_at))
+
+                    def _fail_closed(sid: int | None = None) -> None:
+                        # Whether a reset ended the row is unknown. Fail
+                        # closed, as a reset does: the conversation is not
+                        # restored, and its row is ended once the database
+                        # answers (#100 items 9 and 10, PR 111 council). No
+                        # end is recorded in memory: the row's own end and
+                        # activity, read from the database, bound the next
+                        # conversation. Who asked for silence stays hushed,
+                        # in a new session with nothing of the old one.
+                        self._end_saved_row_in_background(
+                            key, saved_conv, float(last_active_at), session_id=sid,
+                        )
                         if s.hush or s.hushed_users:
-                            # Keep who asked for silence, in a new session
-                            # with nothing of the old conversation (PR 111
-                            # council review).
                             quiet = _Session(channel_id=s.channel_id, hush=s.hush)
                             quiet.hushed_users = set(s.hushed_users)
                             quiet.auto_follow = s.auto_follow
                             quiet.last_active_at = float(last_active_at)
                             quiet.last_active = time.monotonic() - max(0.0, idle)
                             self._sessions[key] = quiet
+
+                    if s.adopt_saved_row:
+                        _fail_closed()
                         continue
-                    if (
-                        item.get("session_id") is None
-                        # /hush also ends the row, and a hushed session may
-                        # be resumed: keep it (PR 111 review).
-                        and not s.hush
-                        and s.session_id is not None
-                    ):
+                    if item.get("session_id") is None and s.session_id is not None:
+                        # A saved session with no id adopted the row its
+                        # insert left. /hush ends only a row the session
+                        # already held, so an ended adopted row means a reset
+                        # (or expiry) ended it, hushed or not (PR 111 council).
                         ended = await self._llm_session_has_ended(key.guild_id, s.session_id)
                         if ended is None:
-                            # The check failed: do not restore, and end the
-                            # adopted row so it is not left open.
-                            self._mark_route_ended(key, float(last_active_at))
-                            self._end_saved_row_in_background(
-                                key, saved_conv, float(last_active_at), session_id=s.session_id,
-                            )
+                            _fail_closed(s.session_id)
                             continue
                         if ended:
-                            # The adopted row was ended by a reset while the
-                            # bot shut down: the user reset this conversation,
-                            # so do not bring it back (#100, PR 105 review).
+                            # Ended by a reset while the bot shut down: the
+                            # user reset this conversation, so do not bring
+                            # it back (#100, PR 105 review).
                             continue
                     inst = item.get("instance_id")
                     if inst:
