@@ -3,7 +3,7 @@ import asyncio
 import json
 import logging
 from types import SimpleNamespace
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from app.config import LLMSettings
 
@@ -32,6 +32,15 @@ log = logging.getLogger("llm")
 LLM_HANG_GUARD_SECONDS = 600
 log_interactions = logging.getLogger("llm.interactions")
 
+
+
+class _BeforeSendFailed(Exception):
+    """Carries an exception from ``complete``'s ``before_send`` hook past its
+    safety-block classification, so it is re-raised unchanged."""
+
+    def __init__(self, error: BaseException):
+        super().__init__(str(error))
+        self.error = error
 
 class LLMBlockedError(Exception):
     """Raised when the provider returns a safety/content policy block."""
@@ -145,6 +154,9 @@ class LLMClient:
         tools+reasoning). Covers models the static config doesn't know about
         yet: strip/adjust the offending param on the API error and retry once.
         """
+        # Run right before the self-healing retry below, a second model call
+        # after an await: the caller checks access once more (ops #180).
+        before_retry = kwargs.pop("_before_retry", None)
         # GPT-5.6+ has a server-side default reasoning effort and rejects
         # function tools unless reasoning_effort is explicitly 'none' on
         # chat/completions — even when the request never included the param.
@@ -204,6 +216,8 @@ class LLMClient:
                 )
             if retry_kwargs is None:
                 raise
+            if before_retry is not None:
+                before_retry()
             return await self._litellm.acompletion(**retry_kwargs)
 
     @property
@@ -214,6 +228,18 @@ class LLMClient:
         self-healing retries as the main completion path.
         """
         return SimpleNamespace(acompletion=self._acompletion_compat)
+
+    def litellm_compat_checked(self, before_retry: Optional[Callable[[], Any]]):
+        """:attr:`litellm_compat` whose self-healing retry first runs
+        ``before_retry`` (a sync check, such as recalled-file access), so a
+        retried request never skips the caller's last check (ops #180)."""
+        if before_retry is None:
+            return self.litellm_compat
+
+        async def acompletion(**kwargs):
+            return await self._acompletion_compat(_before_retry=before_retry, **kwargs)
+
+        return SimpleNamespace(acompletion=acompletion)
 
     def build_system_messages(
         self,
@@ -337,6 +363,7 @@ class LLMClient:
         thinking_effort: Optional[str] = None,
         use_max_tokens: bool = False,
         model_override: Optional[str] = None,
+        before_send: Optional[Callable[[], Any]] = None,
     ) -> str:
         """Call litellm with OpenAI-style messages. Returns assistant content.
 
@@ -365,10 +392,27 @@ class LLMClient:
             thinking_effort: Explicit thinking effort level ('ultra', 'high', 'medium', 'low')
             use_max_tokens: If True, use model's maximum output tokens (for large file generation)
             model_override: Override the default model for this request
+            before_send: Optional sync callback run right before the model
+                call, after every other await here (a web search can run
+                first). The caller uses it to check access once more and
+                take out of ``messages`` what the requester can no longer
+                read (ops #180). If it raises, nothing is sent.
 
         Raises LLMBlockedError on safety/content filter blocks, and re-raises
-        other exceptions for the caller to handle/log.
+        other exceptions for the caller to handle/log. An exception from
+        ``before_send`` is re-raised as it is, never read as a safety block.
         """
+        # Check first too: the web search and the request log below read the
+        # turn's text, so an unreadable recalled file must be gone before
+        # them, not only before the model call (ops #180).
+        if before_send is not None:
+            before_send()
+
+        def _checked() -> None:
+            try:
+                before_send()
+            except Exception as hook_exc:
+                raise _BeforeSendFailed(hook_exc) from hook_exc
 
         # Use override system prompt if provided, otherwise use configured default
         system_prompt = system_prompt_override if system_prompt_override else self._system_prompt
@@ -499,6 +543,16 @@ class LLMClient:
                         log.warning("Web search failed for user %s: %s", user_id, e)
                         # Continue without search results rather than failing
 
+        # Check again after the search await, before the request log below.
+        # Results of a search that ran on a file now out of reach are
+        # dropped: the snippets may quote it (ops #180).
+        if before_send is not None:
+            contents_before = [id(m.get("content")) for m in user_msgs]
+            before_send()
+            if search_context and contents_before != [id(m.get("content")) for m in user_msgs]:
+                log.info("Dropped web search results: a file in the query is no longer available")
+                search_context = None
+
         # Inject search context if we have it
         if search_context:
             sys_msgs.append({"role": "system", "content": search_context})
@@ -615,7 +669,11 @@ class LLMClient:
             else:
                 log.info(f"Tools disabled (enable_tools={tools_enabled}) for user {user_id}")
 
-            # Make the LLM call
+            # Make the LLM call. The last access check runs here, after the
+            # web search await above (ops #180).
+            if before_send is not None:
+                _checked()
+                kwargs["_before_retry"] = _checked
             kwargs["messages"] = conversation_messages
             resp = await self._acompletion_compat(**kwargs)
 
@@ -721,6 +779,8 @@ class LLMClient:
 
         except LLMBlockedError:
             raise
+        except _BeforeSendFailed as hook_failed:
+            raise hook_failed.error from None
         except Exception as e:
             # Inspect exception text for common provider safety blocks
             text = str(e).lower()

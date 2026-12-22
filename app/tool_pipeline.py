@@ -11,6 +11,13 @@ from typing import Any, Callable, Coroutine, Dict, List, Literal, Optional
 logger = logging.getLogger(__name__)
 
 
+class TurnStopped(Exception):
+    """Raised by a ``before_call`` hook to end the turn with no further
+    model call, for example when the requester lost access to a recalled
+    file the model already read (ops #180). The loop never retries it or
+    turns it into a reply; the caller handles it."""
+
+
 # ---------------------------------------------------------------------------
 # Core data types
 # ---------------------------------------------------------------------------
@@ -252,6 +259,8 @@ class AgentLoop:
         model: str,
         tool_context: Optional[ToolContext] = None,
         fallback_llm_kwargs: Optional[Dict[str, Any]] = None,
+        before_call: Optional[Callable[[], Any]] = None,
+        after_reply: Optional[Callable[[], Any]] = None,
         **llm_kwargs,
     ) -> AgentLoopResult:
         """Run the agentic loop to completion.
@@ -269,6 +278,18 @@ class AgentLoop:
             Complete ``acompletion`` kwargs (including ``model``) to retry
             with, once, if a call raises: for example the main model when a
             report model times out. Later rounds keep using the fallback.
+        before_call:
+            Optional sync callback run right before every model call (each
+            round, the fallback retry and the final answer). The caller
+            uses it to check access once more and take out what the
+            requester can no longer read (ops #180). If it raises, the run
+            stops and the error reaches the caller: nothing is sent.
+        after_reply:
+            Optional sync callback run once the model has replied, before
+            its reply is acted on: right after each response, before each
+            tool call is shown or run, and before text or queued work is
+            returned. If it raises (for example :class:`TurnStopped`), the
+            run stops there (ops #180).
         **llm_kwargs:
             Extra keyword arguments forwarded to ``litellm.acompletion``.
 
@@ -298,12 +319,20 @@ class AgentLoop:
             llm_kwargs["tools"] = schemas
             llm_kwargs["tool_choice"] = "auto"
 
+        def _replied() -> None:
+            if after_reply is not None:
+                after_reply()
+
         async def _stopped(reason: str, canned: str) -> AgentLoopResult:
             text = ""
             # Queued work (a report, a file) is handled by the caller from
             # the text the model already gave; don't talk over it.
             if iteration > 0 and not deferred_actions:
-                text = await self._final_answer(messages, model, llm_kwargs)
+                text = await self._final_answer(
+                    messages, model, llm_kwargs, before_call=before_call
+                )
+            if iteration > 0:
+                _replied()
             return AgentLoopResult(
                 text=text or last_text or canned,
                 deferred_actions=deferred_actions,
@@ -322,10 +351,14 @@ class AgentLoop:
                 )
 
             # --- Call the LLM ---
+            if before_call is not None:
+                before_call()
             try:
                 resp = await self.litellm.acompletion(
                     model=model, messages=messages, **llm_kwargs
                 )
+            except TurnStopped:
+                raise
             except Exception as exc:
                 # A safety/policy block is not a model failure: never retry it
                 # on another model.
@@ -353,6 +386,7 @@ class AgentLoop:
                         "returning %d queued action(s)",
                         model, type(exc).__name__, str(exc)[:200], len(deferred_actions),
                     )
+                    _replied()
                     return AgentLoopResult(
                         text=last_text,
                         deferred_actions=deferred_actions,
@@ -363,6 +397,9 @@ class AgentLoop:
                         follow_up_failed=True,
                     )
                 raise
+            # The reply may draw on everything the model was sent: check
+            # before acting on it (ops #180).
+            _replied()
             choice = resp["choices"][0]
             message = choice.get("message", {})
             content = message.get("content") or ""
@@ -446,6 +483,10 @@ class AgentLoop:
                         function["arguments"] = "{}"
                     except TypeError:
                         pass
+
+                # Check again after the awaits of earlier tools, before this
+                # call's arguments are shown or run (ops #180).
+                _replied()
 
                 # Callback: tool starting
                 if self._on_tool_start:
@@ -543,7 +584,11 @@ class AgentLoop:
                 )
 
     async def _final_answer(
-        self, messages: List[Dict[str, Any]], model: str, llm_kwargs: Dict[str, Any]
+        self,
+        messages: List[Dict[str, Any]],
+        model: str,
+        llm_kwargs: Dict[str, Any],
+        before_call: Optional[Callable[[], Any]] = None,
     ) -> str:
         """One last model call, with tools switched off, so the work the tools
         already did reaches the user. Returns "" when the call fails or says
@@ -557,6 +602,8 @@ class AgentLoop:
             "role": "user",
             "content": _FINAL_ANSWER_NOTE,
         }
+        if before_call is not None:
+            before_call()
         try:
             resp = await self.litellm.acompletion(
                 model=model, messages=messages + [note], **kwargs
@@ -565,6 +612,8 @@ class AgentLoop:
             if message.get("tool_calls"):
                 return ""
             return (message.get("content") or "").strip()
+        except TurnStopped:
+            raise
         except Exception as exc:
             if is_policy_block(exc):
                 raise

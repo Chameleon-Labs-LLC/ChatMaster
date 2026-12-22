@@ -643,20 +643,133 @@ def test_await_scan_skips_nested_function_bodies():
     assert _top_level_awaits(code) == ["y = await other()"]
 
 
-def test_the_last_recall_check_runs_after_every_await_before_the_model_call():
+def test_the_last_recall_check_runs_right_before_every_model_call():
     import inspect
     from app.discord_client import BBSBot
     src = inspect.getsource(BBSBot)
-    settings = src.index("tool_settings = await self._get_tool_settings(")
-    strip = src.index("strip_revoked_recalled(", settings)
-    call = src.index("loop_result = await loop.run(", strip)
-    assert _top_level_awaits(src[strip:call]) == []
-    legacy = src.index("# --- Legacy path: tools disabled or registry unavailable ---")
-    lstrip = src.index("strip_revoked_recalled(", legacy)
-    lcall = src.index("await _legacy_complete(", lstrip)
-    assert _top_level_awaits(src[lstrip:lcall]) == []
-    # The remember / show-more history fetch comes before both checks.
-    assert src.index("history_rows = await self.storage.get_llm_messages_for_channel(") < settings
+    # One check, handed to both paths as the hook run right before each
+    # model call (after every await, fallback retries included).
+    assert src.count("strip_revoked_recalled(") == 1
+    hook = src.index("def _last_recall_check():")
+    assert "recall_check = _last_recall_check if recalled_prompt is not None else None" in src
+    run = src.index("loop_result = await loop.run(", hook)
+    assert "before_call=recall_check," in src[run:run + 600]
+    legacy = src.index("async def _legacy_complete(model_override):", hook)
+    assert "before_send=recall_check," in src[legacy:legacy + 1500]
+    # The remember / show-more history fetch comes before the check.
+    assert src.index("history_rows = await self.storage.get_llm_messages_for_channel(") < hook
+
+
+def _ok_resp(content="ok"):
+    return {"choices": [{"message": {"role": "assistant", "content": content},
+                         "finish_reason": "stop"}]}
+
+
+async def test_access_lost_while_the_loop_falls_back_never_reaches_the_fallback(monkeypatch):
+    from unittest.mock import AsyncMock
+    from app.tool_pipeline import AgentLoop, ToolRegistry
+
+    far = {"filename": "far-secret.txt", "from_memory": True, "source_channel_id": 2}
+    data = [far]
+    turn, rp = _turn_with(data, text="what's in it?")
+    readable = {2}
+    monkeypatch.setattr(am, "still_readable", lambda *a, **k: set(readable))
+    sent = []
+
+    async def acompletion(**kw):
+        sent.append(str(kw["messages"]))
+        if len(sent) == 1:
+            readable.clear()   # access goes while the first call fails
+            raise TimeoutError("slow")
+        return _ok_resp()
+
+    llm = MagicMock()
+    llm.acompletion = AsyncMock(side_effect=acompletion)
+    loop = AgentLoop(registry=ToolRegistry(), litellm_client=llm)
+    result = await loop.run(
+        messages=[{"role": "system", "content": "sys"}, turn], model="report-model",
+        fallback_llm_kwargs={"model": "main-model"},
+        before_call=lambda: am.strip_revoked_recalled(_msg(), data, rp),
+    )
+    assert result.text == "ok"
+    assert "far-secret" in sent[0]
+    assert "far-secret" not in sent[1] and "<<far-secret.txt body>>" not in sent[1]
+    assert am.RECALL_DROPPED_NOTE in sent[1]
+
+
+async def test_access_lost_during_the_web_search_never_reaches_the_model(monkeypatch):
+    from app import llm_client as llm_mod
+    from tests.test_model_families import _make_settings
+
+    far = {"filename": "far-secret.txt", "from_memory": True, "source_channel_id": 2}
+    data = [far]
+    turn, rp = _turn_with(data, text="what is the latest news in it?")
+    readable = {2}
+    monkeypatch.setattr(am, "still_readable", lambda *a, **k: set(readable))
+
+    async def search(*a, **k):
+        readable.clear()   # access goes during the search
+        return []
+
+    monkeypatch.setattr(llm_mod, "web_search", search)
+    client = llm_mod.LLMClient(_make_settings("gpt-5"))
+    sent = []
+
+    async def compat(**kw):
+        sent.append(str(kw["messages"]))
+        return _ok_resp()
+
+    monkeypatch.setattr(client, "_acompletion_compat", compat)
+    reply = await client.complete(
+        1, [turn], enable_search=True, search_method="auto", enable_tools=False,
+        before_send=lambda: am.strip_revoked_recalled(_msg(), data, rp),
+    )
+    assert reply == "ok"
+    assert len(sent) == 1
+    assert "far-secret" not in sent[0]
+    assert am.RECALL_DROPPED_NOTE in sent[0]
+
+
+def test_a_recalled_file_that_fails_processing_is_not_named_in_the_note():
+    ok = {"filename": "ok.txt", "from_memory": True}
+    # bad.txt failed to process, so it has no part in the prompt.
+    content = [{"type": "text", "text": "[Group: hi]"}]
+    at = len(content)
+    content.append({"type": "text", "text": "what's in these?"})
+    part = {"type": "text", "text": "<<ok.txt body>>"}
+    content.append(part)
+    note = am.insert_recalled_note(content, at, [(ok, part)])
+    assert content[at] is note
+    assert "ok.txt" in note["text"] and "bad.txt" not in str(content)
+    assert "1 file(s)" in note["text"]
+    assert am.insert_recalled_note(content, at, []) is None
+
+
+def test_the_turn_builds_the_note_after_the_files_are_processed():
+    import inspect
+    from app.discord_client import BBSBot
+    src = inspect.getsource(BBSBot)
+    loop = src.index("for attachment in attachment_data:", src.index("memory_note_at = len(multimodal_content)"))
+    assert src.index("insert_recalled_note(", loop) > loop
+    assert "recalled_files_note(" not in src
+
+
+def test_a_partial_loss_renames_the_note_and_says_so_once(monkeypatch):
+    near = {"filename": "near.txt", "from_memory": True, "source_channel_id": 1}
+    far = {"filename": "far-secret.txt", "from_memory": True, "source_channel_id": 2}
+    data = [near, far]
+    turn, rp = _turn_with(data)
+    monkeypatch.setattr(am, "still_readable", lambda *a, **k: {1})
+    am.strip_revoked_recalled(_msg(), data, rp)
+    assert rp.note is not None and rp.note in turn["content"]
+    assert "near.txt" in rp.note["text"] and "far-secret" not in rp.note["text"]
+    assert str(turn["content"]).count(am.RECALL_DROPPED_NOTE) == 1
+    # The last file goes before a later call: the note goes, said once.
+    monkeypatch.setattr(am, "still_readable", lambda *a, **k: set())
+    am.strip_revoked_recalled(_msg(), data, rp)
+    text = str(turn["content"])
+    assert "near.txt" not in text and rp.note is None
+    assert text.count(am.RECALL_DROPPED_NOTE) == 1
 
 
 def test_text_that_stays_after_every_file_goes_gets_a_note(monkeypatch):
@@ -689,3 +802,365 @@ def test_a_bare_mention_whose_file_is_dropped_at_the_lock_gets_a_reply():
     block = src[j:j + 700]
     assert "message.reply(_sanitize(RECALL_GONE_REPLY)" in block
     assert block.index("message.reply(") < block.index("return")
+
+
+# --- PR 113 council review ---------------------------------------------------
+
+def _read_tool_registry(body="<<far-secret.txt full body>>"):
+    from app.tool_pipeline import ToolRegistry, ToolResult
+
+    reg = ToolRegistry()
+
+    @reg.register(name="read_attachment_content", description="read", parameters={
+        "type": "object", "properties": {}})
+    async def read_attachment_content(*, ctx):
+        return ToolResult(content=body, status="success")
+
+    return reg
+
+
+def _tool_call_resp():
+    return {"choices": [{"message": {"role": "assistant", "content": None, "tool_calls": [
+        {"id": "c1", "type": "function",
+         "function": {"name": "read_attachment_content", "arguments": "{}"}}]},
+        "finish_reason": "tool_calls"}]}
+
+
+def _stopping_check(data, rp, state):
+    """The bot's last recall check (BBSBot._last_recall_check): strip lost
+    files, and stop the turn once the model has replied."""
+    from app.tool_pipeline import TurnStopped
+
+    def check():
+        before = {id(a) for a in data if a.get("from_memory")}
+        am.strip_revoked_recalled(_msg(), data, rp)
+        after = {id(a) for a in data if a.get("from_memory")}
+        if state["model_replied"] and before - after:
+            raise TurnStopped("a recalled file is no longer available")
+    return check
+
+
+def _after(check, state):
+    """The bot's _recall_after_reply."""
+    def after():
+        state["model_replied"] = True
+        check()
+    return after
+
+
+@pytest.mark.parametrize("final_answer", [False, True])
+async def test_access_lost_after_a_file_read_stops_the_turn(monkeypatch, final_answer):
+    """Access lost after the model read a recalled file through a tool: no
+    further model call, at the next round or at the final answer."""
+    from unittest.mock import AsyncMock
+    from app.tool_pipeline import AgentLoop, TurnStopped
+
+    far = {"filename": "far-secret.txt", "from_memory": True, "source_channel_id": 2}
+    data = [far]
+    turn, rp = _turn_with(data, text="what's in it?")
+    readable = {2}
+    monkeypatch.setattr(am, "still_readable", lambda *a, **k: set(readable))
+    state = {"model_replied": False}
+    sent = []
+
+    async def acompletion(**kw):
+        sent.append(str(kw["messages"]))
+        return _tool_call_resp()
+
+    async def on_tool_end(name, args, result):
+        readable.clear()   # access goes during the progress update
+
+    llm = MagicMock()
+    llm.acompletion = AsyncMock(side_effect=acompletion)
+    loop = AgentLoop(registry=_read_tool_registry(), litellm_client=llm,
+                     max_iterations=1 if final_answer else 5,
+                     on_tool_end=on_tool_end)
+    check = _stopping_check(data, rp, state)
+    with pytest.raises(TurnStopped):
+        await loop.run(messages=[{"role": "system", "content": "sys"}, turn],
+                       model="m", before_call=check, after_reply=_after(check, state))
+    assert len(sent) == 1
+
+
+async def test_access_lost_before_any_reply_still_only_strips(monkeypatch):
+    from unittest.mock import AsyncMock
+    from app.tool_pipeline import AgentLoop, ToolRegistry
+
+    far = {"filename": "far-secret.txt", "from_memory": True, "source_channel_id": 2}
+    data = [far]
+    turn, rp = _turn_with(data, text="what's in it?")
+    monkeypatch.setattr(am, "still_readable", lambda *a, **k: set())
+    sent = []
+
+    async def acompletion(**kw):
+        sent.append(str(kw["messages"]))
+        return _ok_resp()
+
+    llm = MagicMock()
+    llm.acompletion = AsyncMock(side_effect=acompletion)
+    loop = AgentLoop(registry=ToolRegistry(), litellm_client=llm)
+    result = await loop.run(messages=[{"role": "system", "content": "sys"}, turn], model="m",
+                            before_call=_stopping_check(data, rp, {"model_replied": False}))
+    assert result.text == "ok"
+    assert len(sent) == 1 and "far-secret" not in sent[0]
+
+
+async def test_the_self_healing_retry_runs_the_recall_check(monkeypatch):
+    """A rejected parameter makes the wrapper send the request again after an
+    await: the check runs first, so the retry carries no lost file."""
+    from app import llm_client as llm_mod
+    from tests.test_model_families import _make_settings
+
+    far = {"filename": "far-secret.txt", "from_memory": True, "source_channel_id": 2}
+    data = [far]
+    turn, rp = _turn_with(data, text="what's in it?")
+    readable = {2}
+    monkeypatch.setattr(am, "still_readable", lambda *a, **k: set(readable))
+    client = llm_mod.LLMClient(_make_settings("gpt-5"))
+    sent = []
+
+    async def acompletion(**kw):
+        sent.append(str(kw["messages"]))
+        if len(sent) == 1:
+            readable.clear()
+            raise Exception("`temperature` is deprecated for this model")
+        return _ok_resp()
+
+    client._litellm = SimpleNamespace(acompletion=acompletion,
+                                      exceptions=client._litellm.exceptions)
+    compat = client.litellm_compat_checked(lambda: am.strip_revoked_recalled(_msg(), data, rp))
+    resp = await compat.acompletion(model="m", messages=[turn], temperature=0.5)
+    assert resp["choices"][0]["message"]["content"] == "ok"
+    assert len(sent) == 2
+    assert "far-secret" in sent[0] and "far-secret" not in sent[1]
+
+
+async def test_a_stop_from_the_retry_check_skips_the_fallback(monkeypatch):
+    from app.tool_pipeline import AgentLoop, ToolRegistry, TurnStopped
+
+    calls = []
+
+    async def acompletion(**kw):
+        calls.append(kw["model"])
+        raise TurnStopped("lost")
+
+    loop = AgentLoop(registry=ToolRegistry(), litellm_client=SimpleNamespace(acompletion=acompletion))
+    with pytest.raises(TurnStopped):
+        await loop.run(messages=[{"role": "user", "content": "hi"}], model="m",
+                       fallback_llm_kwargs={"model": "other"})
+    assert calls == ["m"]
+
+
+async def test_complete_checks_before_the_web_search(monkeypatch):
+    """Access lost before complete() starts: the search query and the model
+    call both go without the file."""
+    from app import llm_client as llm_mod
+    from tests.test_model_families import _make_settings
+
+    far = {"filename": "far-secret.txt", "from_memory": True, "source_channel_id": 2}
+    data = [far]
+    turn, rp = _turn_with(data, text="what is the latest news in it?")
+    monkeypatch.setattr(am, "still_readable", lambda *a, **k: set())
+    queries = []
+
+    async def search(query, *a, **k):
+        queries.append(query)
+        return []
+
+    monkeypatch.setattr(llm_mod, "web_search", search)
+    client = llm_mod.LLMClient(_make_settings("gpt-5"))
+    sent = []
+
+    async def compat(**kw):
+        sent.append(str(kw["messages"]))
+        return _ok_resp()
+
+    monkeypatch.setattr(client, "_acompletion_compat", compat)
+    await client.complete(
+        1, [turn], enable_search=True, search_method="auto", enable_tools=False,
+        before_send=lambda: am.strip_revoked_recalled(_msg(), data, rp),
+    )
+    assert queries and all("far-secret" not in q for q in queries)
+    assert "far-secret" not in sent[0]
+
+
+async def test_a_failing_check_is_not_read_as_a_safety_block(monkeypatch):
+    from app import llm_client as llm_mod
+    from tests.test_model_families import _make_settings
+
+    client = llm_mod.LLMClient(_make_settings("gpt-5"))
+    n = {"calls": 0}
+
+    def check():
+        n["calls"] += 1
+        # Calls 1 and 2 run before the provider try block; the third is
+        # the one right before the call, inside it.
+        if n["calls"] == 3:
+            raise RuntimeError("access policy blocked the file")
+
+    async def compat(**kw):
+        return _ok_resp()
+
+    monkeypatch.setattr(client, "_acompletion_compat", compat)
+    with pytest.raises(RuntimeError) as err:
+        await client.complete(1, [{"role": "user", "content": "hi"}],
+                              enable_tools=False, before_send=check)
+    assert n["calls"] == 3
+    assert not isinstance(err.value, llm_mod.LLMBlockedError)
+
+
+async def test_a_failing_retry_check_is_not_read_as_a_safety_block(monkeypatch):
+    from app import llm_client as llm_mod
+    from tests.test_model_families import _make_settings
+
+    client = llm_mod.LLMClient(_make_settings("gpt-5"))
+    n = {"calls": 0}
+
+    def check():
+        n["calls"] += 1
+        if n["calls"] == 4:   # before the self-healing retry
+            raise RuntimeError("access policy blocked the file")
+
+    async def compat(**kw):
+        kw["_before_retry"]()
+        return _ok_resp()
+
+    monkeypatch.setattr(client, "_acompletion_compat", compat)
+    with pytest.raises(RuntimeError) as err:
+        await client.complete(1, [{"role": "user", "content": "hi"}],
+                              enable_tools=False, before_send=check)
+    assert n["calls"] == 4
+    assert not isinstance(err.value, llm_mod.LLMBlockedError)
+
+
+def test_the_bot_stops_the_turn_once_the_model_has_replied():
+    import inspect
+    from app.discord_client import BBSBot
+    src = inspect.getsource(BBSBot)
+    hook = src[src.index("def _last_recall_check():"):]
+    hook = hook[:hook.index("recall_check = _last_recall_check")]
+    assert 'if recall_state["model_replied"] and before - after:' in hook
+    assert "raise TurnStopped(" in hook
+    after = src[src.index("def _recall_after_reply():"):]
+    assert 'recall_state["model_replied"] = True' in after[:400]
+    run = src.index("loop_result = await loop.run(")
+    assert "after_reply=recall_after_reply," in src[run:run + 900]
+    legacy = src.index("llm_response = await _legacy_complete(personality_model_override)")
+    assert "recall_after_reply()" in src[legacy:legacy + 600]
+    assert "before_send=recall_after_reply," in src
+    assert "if isinstance(e, TurnStopped) or is_policy_block(e):" in src
+    assert "litellm_client=self.llm_client.litellm_compat_checked(recall_check)," in src
+    assert "await message.channel.send(RECALL_STOPPED_REPLY)" in src
+
+
+async def test_access_lost_during_the_model_call_runs_no_tool(monkeypatch):
+    """The reply came back after access went: its tool call (which may
+    quote the file) is neither shown nor run."""
+    from unittest.mock import AsyncMock
+    from app.tool_pipeline import AgentLoop, TurnStopped
+
+    far = {"filename": "far-secret.txt", "from_memory": True, "source_channel_id": 2}
+    data = [far]
+    turn, rp = _turn_with(data, text="what's in it?")
+    readable = {2}
+    monkeypatch.setattr(am, "still_readable", lambda *a, **k: set(readable))
+    state = {"model_replied": False}
+    started, ran = [], []
+
+    async def acompletion(**kw):
+        readable.clear()   # access goes while the model answers
+        return _tool_call_resp()
+
+    async def on_tool_start(name, args=None):
+        started.append(name)
+
+    reg = _read_tool_registry()
+    handler = reg.tools["read_attachment_content"].handler
+
+    async def counting(**kw):
+        ran.append(1)
+        return await handler(**kw)
+
+    reg.tools["read_attachment_content"].handler = counting
+    llm = MagicMock()
+    llm.acompletion = AsyncMock(side_effect=acompletion)
+    loop = AgentLoop(registry=reg, litellm_client=llm, on_tool_start=on_tool_start)
+    check = _stopping_check(data, rp, state)
+    with pytest.raises(TurnStopped):
+        await loop.run(messages=[{"role": "system", "content": "sys"}, turn],
+                       model="m", before_call=check, after_reply=_after(check, state))
+    assert started == [] and ran == []
+
+
+async def test_queued_work_is_not_returned_after_access_goes(monkeypatch):
+    """The loop limit returns queued work without a final-answer call: the
+    check still runs first."""
+    from unittest.mock import AsyncMock
+    from app.tool_pipeline import AgentLoop, ToolRegistry, ToolResult, TurnStopped
+
+    far = {"filename": "far-secret.txt", "from_memory": True, "source_channel_id": 2}
+    data = [far]
+    turn, rp = _turn_with(data, text="file a report about it")
+    readable = {2}
+    monkeypatch.setattr(am, "still_readable", lambda *a, **k: set(readable))
+    state = {"model_replied": False}
+    reg = ToolRegistry()
+
+    @reg.register(name="create_report", description="r", parameters={
+        "type": "object", "properties": {}}, execution_mode="deferred")
+    async def create_report(*, ctx):
+        return ToolResult(content="queued", status="success", deferred_action={"r": 1})
+
+    async def acompletion(**kw):
+        return {"choices": [{"message": {"role": "assistant", "content": None, "tool_calls": [
+            {"id": "c1", "type": "function",
+             "function": {"name": "create_report", "arguments": "{}"}}]},
+            "finish_reason": "tool_calls"}]}
+
+    async def on_tool_end(name, args, result):
+        readable.clear()
+
+    llm = MagicMock()
+    llm.acompletion = AsyncMock(side_effect=acompletion)
+    loop = AgentLoop(registry=reg, litellm_client=llm, max_iterations=1, on_tool_end=on_tool_end)
+    check = _stopping_check(data, rp, state)
+    with pytest.raises(TurnStopped):
+        await loop.run(messages=[{"role": "system", "content": "sys"}, turn],
+                       model="m", before_call=check, after_reply=_after(check, state))
+
+
+async def test_search_results_from_a_lost_file_are_dropped(monkeypatch, caplog):
+    """Access goes during the legacy web search: its results (which may
+    quote the file) are dropped, and the request log never names it."""
+    import logging
+    from app import llm_client as llm_mod
+    from tests.test_model_families import _make_settings
+
+    far = {"filename": "far-secret.txt", "from_memory": True, "source_channel_id": 2}
+    data = [far]
+    turn, rp = _turn_with(data, text="what is the latest news in it?")
+    readable = {2}
+    monkeypatch.setattr(am, "still_readable", lambda *a, **k: set(readable))
+
+    async def search(query, *a, **k):
+        readable.clear()
+        return ["snippet quoting far-secret.txt"]
+
+    monkeypatch.setattr(llm_mod, "web_search", search)
+    client = llm_mod.LLMClient(_make_settings("gpt-5"))
+    sent = []
+
+    async def compat(**kw):
+        sent.append(str(kw["messages"]))
+        return _ok_resp()
+
+    monkeypatch.setattr(client, "_acompletion_compat", compat)
+    with caplog.at_level(logging.DEBUG):
+        await client.complete(
+            1, [turn], enable_search=True, search_method="auto", enable_tools=False,
+            before_send=lambda: am.strip_revoked_recalled(_msg(), data, rp),
+        )
+    assert "far-secret" not in sent[0]
+    interactions = [r.getMessage() for r in caplog.records if r.name.endswith("interactions")]
+    assert all("far-secret" not in m for m in interactions)
+
