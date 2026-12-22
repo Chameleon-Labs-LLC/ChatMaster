@@ -771,10 +771,13 @@ async def get_referenced_attachments(
         # The channel the user posted in: under thread_on_address that is
         # the parent, not the new thread (PR 106 review).
         here = _source_channel(message) or message.channel
+        # Inside a thread, its parent is the current channel: a thread of a
+        # private channel keeps that channel (PR 106 council review).
+        here_id = here.parent_id if isinstance(here, discord.Thread) else here.id
         attachments = [] if private_ids is None else await find_attachments_cross_channel(
             message.guild,
             message.author.id,
-            here.id,
+            here_id,
             limit_per_channel=search_limit // 3,
             max_attachments=max_attachments,
             requester=message.author,

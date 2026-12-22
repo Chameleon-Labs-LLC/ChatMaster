@@ -244,4 +244,49 @@ def test_a_new_upload_is_not_hidden_by_an_older_recalled_copy(monkeypatch):
     tools.cache_attachment(1, "report.pdf", b"new upload", "application/pdf",
                            owner_id=7)
     assert tools.get_cached_attachment(1, "report.pdf", reader_id=7)[0] == b"new upload"
-    assert tools.get_cached_attachment(1, "report.pdf", reader_id=8)[0] == b"new upload"
+    # Owner-bound: another member asks through recall on their own turn.
+    assert tools.get_cached_attachment(1, "report.pdf", reader_id=8) is None
+
+
+def test_a_file_cached_on_ones_turn_is_not_shared_in_a_post_only_channel():
+    # PR 106 council: a member without Read Message History in this channel
+    # must not read or see the name of a file cached on someone else's turn,
+    # even one posted in this very channel.
+    tools.cache_attachment(1, "grades.pdf", b"x" * 20000, "application/pdf", owner_id=7)
+    assert tools.get_cached_attachment(1, "grades.pdf", reader_id=7) is not None
+    assert tools.get_cached_attachment(1, "grades.pdf", reader_id=8) is None
+    assert tools.list_cached_attachments(1, reader_id=8) == []
+
+
+def test_a_recalled_file_without_an_owner_is_not_cached():
+    tools.cache_attachment(1, "x.pdf", b"x", "application/pdf", source_channel_id=2)
+    assert tools.list_cached_attachments(1) == []
+    assert tools.get_cached_attachment(1, "x.pdf") is None
+
+
+async def test_cross_channel_inside_a_thread_keeps_its_private_parent(monkeypatch):
+    """A follow-up turn inside a thread of a private channel: the parent is
+    the current channel, so it is still searched (PR 106 council review)."""
+    seen = {}
+
+    async def fake_cross(guild, user_id, current_channel_id, **kw):
+        seen["current"] = current_channel_id
+        return []
+
+    monkeypatch.setattr(am, "find_attachments_cross_channel", fake_cross)
+
+    async def no_reply(_m):
+        return []
+
+    monkeypatch.setattr(am, "find_reply_target_attachments", no_reply)
+    thread = MagicMock(spec=discord.Thread)
+    thread.id, thread.parent_id = 99, 1
+    thread.permissions_for = lambda who: _perms(True)
+    msg = _guild_message(_member(), thread, "find that pdf in all channels")
+
+    async def privates():
+        return {1}
+
+    await am.get_referenced_attachments(
+        msg, storage=SimpleNamespace(get_all_private_channel_ids=privates))
+    assert seen["current"] == 1

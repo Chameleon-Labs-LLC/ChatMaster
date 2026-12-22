@@ -110,11 +110,11 @@ _cache_manager: Optional[RepoCacheManager] = None
 
 # Attachment content cache for lazy loading
 # Key: (channel_id, filename, owner) -> (file_data, mime_type, timestamp,
-# source_channel_id, owner_id). A file posted in this channel is readable by
-# anyone here (ops #136) and keyed with owner None. A file recalled from
-# another channel is readable only by the member who recalled it (ops #179)
-# and keyed with that member, so it never replaces another member's file of
-# the same name.
+# source_channel_id, owner_id). A cached file is readable only by the member
+# whose turn cached it (ops #179): the channel may be post-only, and anyone
+# else who asks about the file goes through recall and its permission checks
+# on their own turn. Only an entry with no owner, posted in this channel, is
+# shared (callers that predate owners).
 _attachment_cache: Dict[Tuple[int, str, Optional[int]], Tuple[bytes, str, float, int, Optional[int]]] = {}
 ATTACHMENT_CACHE_TTL = 300  # 5 minutes
 # Most characters one read_attachment_content call returns (about 15k tokens).
@@ -147,18 +147,22 @@ def cache_attachment(
         del _attachment_cache[k]
 
     source = channel_id if source_channel_id is None else source_channel_id
-    key_owner = None if source == channel_id else owner_id
-    _attachment_cache[(channel_id, filename, key_owner)] = (file_data, mime_type, now, source, owner_id)
+    if source != channel_id and owner_id is None:
+        # A file from another channel with no owner could only be shared or
+        # unreadable: keep it out of the cache (PR 106 council review).
+        log.warning(f"Not caching {filename}: recalled from another channel without an owner")
+        return
+    _attachment_cache[(channel_id, filename, owner_id)] = (file_data, mime_type, now, source, owner_id)
     log.debug(f"Cached attachment {filename} for channel {channel_id} ({len(file_data)} bytes)")
 
 
 def _cache_entry_visible(entry: tuple, channel_id: int, reader_id: Optional[int]) -> bool:
-    """A file posted in this channel: anyone here. One recalled from another
-    channel: only the member who recalled it (ops #179)."""
+    """Only the member whose turn cached the file (ops #179, PR 106 council
+    review); an entry with no owner only if it was posted in this channel."""
     _, _, _, source, owner = entry
-    if source == channel_id:
-        return True
-    return reader_id is not None and owner is not None and reader_id == owner
+    if owner is not None:
+        return reader_id is not None and reader_id == owner
+    return source == channel_id
 
 
 def get_cached_attachment(
