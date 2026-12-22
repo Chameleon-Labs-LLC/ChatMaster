@@ -964,6 +964,8 @@ def _overload_report_release(guild_id: int, error_type: str) -> None:
 
 # First wait before retrying the end of a saved conversation (#100 item 10).
 _SAVED_ROW_RETRY_DELAY = 2.0
+# runtime_kv keys of saved-row end jobs not yet done (#100, PR 114 review).
+_ROW_END_JOB_PREFIX = "row_end_job:"
 # How long an end this process saw keeps capping a retired turn's late
 # writes for new sessions on the route (#100 item 5, PR 111 council).
 _ROUTE_END_CAP_SECONDS = 3600
@@ -16157,7 +16159,11 @@ class BBSBot(commands.Bot):
                     cur = await db.execute("DELETE FROM llm_messages WHERE user_id = ?", (str(user_id),))
                     deleted_counts['messages'] = cur.rowcount
 
-                    # Delete LLM sessions
+                    # Delete LLM sessions. End markers on shared (thread)
+                    # routes are kept without the member's id: other
+                    # members' saved conversations rely on them (#100).
+                    from app.storage import SHARED_ROUTE_MARKERS_ANONYMIZE_SQL
+                    await db.execute(SHARED_ROUTE_MARKERS_ANONYMIZE_SQL, (str(user_id),))
                     cur = await db.execute("DELETE FROM llm_sessions WHERE user_id = ?", (str(user_id),))
                     deleted_counts['sessions'] = cur.rowcount
 
@@ -19183,6 +19189,17 @@ class BBSBot(commands.Bot):
                 # row, not a separate marker (#93).
                 await self._settle_pending_row(old, self.storage, ended_at)
             if old is not None and old.session_id is not None:
+                # A /hush ends the row too. The marker says this end was a
+                # reset, so a restart that saved this session before the
+                # reset does not bring it back (#100, PR 111 final review).
+                # It goes first: with the marker stored and the end not, a
+                # restart skips the session and ends its row; the other way
+                # round it would read the ended row as a /hush and restore
+                # the conversation (#100, PR 114 review).
+                await self._store_route_end_marker(
+                    key, interaction.user.id, guild_id, channel.id, kind="reset",
+                    ended_at=ended_at,
+                )
                 try:
                     await self.storage.end_llm_session(
                         old.session_id, ended_at=_iso_utc(ended_at),
@@ -19192,13 +19209,6 @@ class BBSBot(commands.Bot):
                         "Could not record the end of session %s on reset",
                         old.session_id, exc_info=True,
                     )
-                # A /hush ends the row too. The marker says this end was a
-                # reset, so a restart that saved this session before the
-                # reset does not bring it back (#100, PR 111 final review).
-                await self._store_route_end_marker(
-                    key, interaction.user.id, guild_id, channel.id, kind="reset",
-                    ended_at=ended_at,
-                )
             else:
                 # No stored session to close: store the reset itself as an
                 # ended row, so attachment recall's boundary survives a
@@ -25308,7 +25318,7 @@ class BBSBot(commands.Bot):
 
     def _end_saved_row_in_background(
         self, key, conversation_id: str, ended_at: float,
-        session_id: int | None = None,
+        session_id: int | None = None, job_id: str | None = None,
     ) -> None:
         """End the row of a saved session that is not restored because its
         row could not be looked up or checked at startup (#100 item 10).
@@ -25316,8 +25326,34 @@ class BBSBot(commands.Bot):
         open with no owner. The end only moves later, so an end a reset
         already stored is kept. With no row found, an end marker keeps the
         conversation's boundary for attachment recall (ops #172). Retries
-        until it succeeds, backing off to five minutes (PR 111 council)."""
+        until it succeeds, backing off to five minutes (PR 111 council).
+
+        The job is also recorded in runtime_kv before startup drops the
+        snapshot, and removed once done, so a restart before the end is
+        stored picks it up again (#100, PR 114 review)."""
+        import json
+
+        job_key = f"{_ROW_END_JOB_PREFIX}{job_id or uuid.uuid4().hex}"
+        job = json.dumps({
+            "guild_id": key.guild_id, "channel_id": key.channel_id,
+            "thread_id": key.thread_id, "user_id": key.user_id,
+            "conversation_id": conversation_id, "ended_at": ended_at,
+            "session_id": session_id,
+        })
+
+        async def _record() -> None:
+            try:
+                await self.storage.set_runtime_kv(job_key, job)
+            except Exception:
+                log.warning("Could not record the end job for %s", conversation_id, exc_info=True)
+
+        recorded = asyncio.ensure_future(_record())
+        records = getattr(self, "_row_end_job_records", None)
+        if records is not None:
+            records.append(recorded)
+
         async def _run() -> None:
+            await recorded
             delay = _SAVED_ROW_RETRY_DELAY
             attempt = 0
             while True:
@@ -25335,6 +25371,12 @@ class BBSBot(commands.Bot):
                             key.thread_id or key.channel_id, kind="end", ended_at=ended_at,
                             reraise=True,
                         )
+                    try:
+                        await self.storage.del_runtime_kv(job_key)
+                    except Exception:
+                        # Run again at the next start; the end only moves
+                        # later, so a repeat is harmless.
+                        log.warning("Could not clear the end job for %s", conversation_id, exc_info=True)
                     return
                 except Exception:
                     attempt += 1
@@ -25370,6 +25412,12 @@ class BBSBot(commands.Bot):
                     pending.add_done_callback(
                         _end_row_when_stored(storage, ended_at)
                     )
+                    # Shutdown waits for the insert too, so the end it
+                    # schedules runs before storage closes (#100, PR 114
+                    # review). Registered after the callback above, which
+                    # adds that end write before the drain looks again.
+                    _PENDING_END_WRITES.add(pending)
+                    pending.add_done_callback(_PENDING_END_WRITES.discard)
                 raise
             except Exception:
                 return  # logged by _ensure_llm_session_row
@@ -29933,14 +29981,51 @@ class BBSBot(commands.Bot):
             log.warning("Could not check whether session %s ended", session_id, exc_info=True)
             return None
 
+    async def _resume_row_end_jobs(self) -> None:
+        """Start again the saved-row end jobs a previous run left unfinished
+        (#100, PR 114 review)."""
+        import json
+        from app.conversation_router import ConversationKey
+
+        try:
+            jobs = await self.storage.list_runtime_kv(_ROW_END_JOB_PREFIX)
+        except Exception:
+            log.warning("Could not read unfinished conversation end jobs", exc_info=True)
+            return
+        for job_key, value in jobs:
+            try:
+                job = json.loads(value)
+                key = ConversationKey(
+                    guild_id=int(job["guild_id"]),
+                    channel_id=int(job["channel_id"]),
+                    thread_id=int(job["thread_id"]) if job.get("thread_id") else None,
+                    user_id=int(job["user_id"]),
+                )
+                sid = job.get("session_id")
+                self._end_saved_row_in_background(
+                    key, str(job["conversation_id"]), float(job["ended_at"]),
+                    session_id=int(sid) if sid is not None else None,
+                    job_id=job_key[len(_ROW_END_JOB_PREFIX):],
+                )
+            except Exception:
+                log.warning("Dropping an unreadable conversation end job %s", job_key, exc_info=True)
+                try:
+                    await self.storage.del_runtime_kv(job_key)
+                except Exception:
+                    pass
+
     async def _restore_runtime_state(self):
         import json
+        self._row_end_job_records = []
+        await BBSBot._resume_row_end_jobs(self)
         txt = await self.storage.get_runtime_kv("bot_state")
         if not txt:
+            self._row_end_job_records = None
             return
         try:
             data = json.loads(txt)
         except Exception:
+            self._row_end_job_records = None
             await self.storage.del_runtime_kv("bot_state")
             return
         # Restore sessions, rejecting any that are stale per the configured timeout
@@ -30126,6 +30211,12 @@ class BBSBot(commands.Bot):
             self._reaction_profiles = prof
         except Exception:
             pass
+        # The end jobs of sessions not restored are recorded before the
+        # snapshot that names them goes (#100, PR 114 review).
+        records = getattr(self, "_row_end_job_records", None) or []
+        if records:
+            await asyncio.gather(*records, return_exceptions=True)
+        self._row_end_job_records = None
         # Clear stored blob
         try:
             await self.storage.del_runtime_kv("bot_state")

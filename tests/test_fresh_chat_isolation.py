@@ -2244,9 +2244,12 @@ def test_a_reset_that_ends_a_row_also_stores_its_reset_marker():
     command is a nested slash-command callback, so this reads its source."""
     import inspect
     src = inspect.getsource(BBSBot)
-    i = src.index('"Could not record the end of session %s on reset"')
-    j = src.index("else:", i)
-    assert 'kind="reset"' in src[i:j]
+    i = src.index("if old is not None and old.session_id is not None:")
+    j = src.index('"Could not record the end of session %s on reset"', i)
+    block = src[i:j]
+    # The marker is stored before the row is ended (PR 114 review): with
+    # only the end stored, a restart would read it as a /hush.
+    assert block.index('kind="reset"') < block.index("self.storage.end_llm_session(")
 
 
 def test_admin_restart_and_shutdown_drain_end_writes_before_storage_closes():
@@ -2260,3 +2263,148 @@ def test_admin_restart_and_shutdown_drain_end_writes_before_storage_closes():
         assert src.index("await _drain_pending_end_writes()", at) < src.index(
             "await self.storage.close_all_connections()", at)
 
+
+
+# --- #100, PR 114 review follow-ups -----------------------------------------
+
+async def test_shutdown_drain_waits_for_an_insert_whose_caller_was_cancelled():
+    """The end a cancelled reset leaves to the pending insert runs before
+    storage closes: the insert itself is waited for (PR 114 review)."""
+    gate = asyncio.Event()
+
+    async def insert():
+        await gate.wait()
+        return 77
+
+    s = _Session(channel_id=2)
+    s.row_pending = asyncio.ensure_future(insert())
+    storage = SimpleNamespace(end_llm_session=AsyncMock())
+    ended = time.time() - 5
+    waiter = asyncio.ensure_future(BBSBot._settle_pending_row(s, storage, ended))
+    await asyncio.sleep(0)
+    waiter.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiter
+    assert s.row_pending in dc._PENDING_END_WRITES
+    asyncio.get_running_loop().call_later(0.05, gate.set)
+    assert await dc._drain_pending_end_writes(timeout=5) == 0
+    storage.end_llm_session.assert_awaited_once_with(77, ended_at=_iso_utc(ended))
+    await asyncio.sleep(0)
+    assert not dc._PENDING_END_WRITES
+
+
+async def test_privacy_delete_keeps_shared_route_markers_without_the_member(tmp_path):
+    from app.storage import SHARED_ROUTE_MARKERS_ANONYMIZE_SQL, Storage
+
+    st = Storage(str(tmp_path / "t.db"))
+    await st.init()
+    try:
+        at = "2026-12-01T12:00:00.000000Z"
+        thread_route = "1:2:9:0"
+        own_route = "1:2:0:5"
+        await st.create_llm_session(5, 1, 9, conversation_id=f"{thread_route}#reset-a1", ended_at=at)
+        await st.create_llm_session(5, 1, 9, conversation_id=f"{thread_route}#end-b2", ended_at=at)
+        await st.create_llm_session(5, 1, 9, conversation_id=f"{thread_route}#inst1")
+        await st.create_llm_session(5, 1, 2, conversation_id=f"{own_route}#reset-c3", ended_at=at)
+        await st.create_llm_session(6, 1, 9, conversation_id=f"{thread_route}#reset-d4", ended_at=at)
+        async with st.get_connection() as db:
+            await db.execute(SHARED_ROUTE_MARKERS_ANONYMIZE_SQL, ("5",))
+            await db.execute("DELETE FROM llm_sessions WHERE user_id = ?", ("5",))
+            await db.commit()
+            cur = await db.execute("SELECT user_id, conversation_id FROM llm_sessions ORDER BY conversation_id")
+            rows = [tuple(map(str, r)) for r in await cur.fetchall()]
+        assert rows == [
+            ("0", f"{thread_route}#end-b2"),
+            ("0", f"{thread_route}#reset-a1"),
+            ("6", f"{thread_route}#reset-d4"),
+        ]
+        assert await st.route_reset_after(1, thread_route, "2026-12-01T11:00:00.000000Z")
+        assert not await st.route_reset_after(1, own_route, "2026-12-01T11:00:00.000000Z")
+    finally:
+        await st.close_all_connections(checkpoint=False)
+
+
+def test_privacy_delete_runs_the_marker_rule_before_deleting_sessions():
+    import inspect
+    src = inspect.getsource(BBSBot)
+    at = src.index("async def privacy_delete(")
+    assert src.index("SHARED_ROUTE_MARKERS_ANONYMIZE_SQL, (str(user_id),)", at) < src.index(
+        '"DELETE FROM llm_sessions WHERE user_id = ?"', at)
+
+
+async def test_a_saved_row_end_job_is_recorded_and_cleared(tmp_path):
+    from app.storage import Storage
+
+    st = Storage(str(tmp_path / "t.db"))
+    await st.init()
+    try:
+        key = ConversationKey(guild_id=1, channel_id=2, thread_id=None, user_id=3)
+        sid = await st.create_llm_session(3, 1, 2, conversation_id=f"{key.to_db_string()}#abc")
+        fake = SimpleNamespace(storage=st, _row_end_job_records=[])
+        ended = time.time() - 60
+        BBSBot._end_saved_row_in_background(fake, key, f"{key.to_db_string()}#abc", ended, session_id=sid)
+        await asyncio.gather(*fake._row_end_job_records)
+        jobs = await st.list_runtime_kv(dc._ROW_END_JOB_PREFIX)
+        assert len(jobs) == 1 and json.loads(jobs[0][1])["session_id"] == sid
+        assert await dc._drain_pending_end_writes(timeout=5) == 0
+        assert await st.list_runtime_kv(dc._ROW_END_JOB_PREFIX) == []
+        assert await st.llm_session_has_ended(1, sid)
+    finally:
+        await st.close_all_connections(checkpoint=False)
+
+
+async def test_an_unfinished_row_end_job_is_resumed_at_startup(tmp_path):
+    from app.storage import Storage
+
+    st = Storage(str(tmp_path / "t.db"))
+    await st.init()
+    try:
+        job = {"guild_id": 1, "channel_id": 2, "thread_id": 9, "user_id": 0,
+               "conversation_id": "1:2:9:0#abc", "ended_at": 1000.5, "session_id": 44}
+        await st.set_runtime_kv(f"{dc._ROW_END_JOB_PREFIX}j1", json.dumps(job))
+        await st.set_runtime_kv(f"{dc._ROW_END_JOB_PREFIX}bad", "not json")
+        await st.set_runtime_kv("other", "x")
+        fake = _restore_fake("")
+        fake.storage.list_runtime_kv = st.list_runtime_kv
+        fake.storage.del_runtime_kv = st.del_runtime_kv
+        await BBSBot._restore_runtime_state(fake)
+        assert len(fake.background_ends) == 1
+        args, kwargs = fake.background_ends[0]
+        assert args[0] == ConversationKey(guild_id=1, channel_id=2, thread_id=9, user_id=0)
+        assert args[1:] == ("1:2:9:0#abc", 1000.5)
+        assert kwargs == {"session_id": 44, "job_id": "j1"}
+        # The unreadable job is dropped; other keys are untouched.
+        assert [k for k, _ in await st.list_runtime_kv(dc._ROW_END_JOB_PREFIX)] == [
+            f"{dc._ROW_END_JOB_PREFIX}j1"]
+        assert await st.get_runtime_kv("other") == "x"
+        assert fake._row_end_job_records is None
+    finally:
+        await st.close_all_connections(checkpoint=False)
+
+
+async def test_end_jobs_are_recorded_before_the_snapshot_is_dropped():
+    """A session not restored has its end job stored before the snapshot
+    that names it goes (PR 114 review)."""
+    order = []
+    now = time.time()
+    fake = _restore_fake(json.dumps({"saved_at": now, "sessions": [_saved_item(now, 12)],
+                                     "reactions": {}}))
+    fake.storage.route_reset_after = AsyncMock(side_effect=RuntimeError("db"))
+    fake.storage.list_runtime_kv = AsyncMock(return_value=[])
+
+    async def set_kv(k, v):
+        await asyncio.sleep(0.01)
+        order.append(("set", k.split(":")[0]))
+
+    async def del_kv(k):
+        order.append(("del", k))
+
+    fake.storage.set_runtime_kv = set_kv
+    fake.storage.del_runtime_kv = del_kv
+    fake.storage.end_llm_session = AsyncMock()
+    fake._store_route_end_marker = AsyncMock()
+    fake._end_saved_row_in_background = (
+        lambda *a, **k: BBSBot._end_saved_row_in_background(fake, *a, **k))
+    await BBSBot._restore_runtime_state(fake)
+    assert order.index(("set", "row_end_job")) < order.index(("del", "bot_state"))
+    assert await dc._drain_pending_end_writes(timeout=5) == 0
