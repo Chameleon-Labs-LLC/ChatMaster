@@ -17,8 +17,13 @@ private channels, and multi-provider LLM chat. It runs headless on a server.
   `Storage.report_repo_protected_anywhere` and
   `Storage.report_repo_named_elsewhere`, which keep full reports out of a
   repository another server protects and return no server, name or setting
-  (`Docs/Instructions/db-schema.md`), and the startup and cleanup passes over
-  `suspicious_offenses` (re-adding alert buttons, deleting old rows). Also:
+  (`Docs/Instructions/db-schema.md`), the startup and cleanup passes over
+  `suspicious_offenses` (re-adding alert buttons, deleting old rows), and
+  the `row_end_job:` keys in `runtime_kv`: startup resumes them for every
+  server, and `/privacy delete` removes a member's jobs and anonymizes their
+  shared-thread end markers in every server (`ROW_END_JOBS_DELETE_SQL`,
+  `SHARED_ROUTE_MARKERS_ANONYMIZE_SQL`). A guild filter there would leave
+  the member's id behind. Also:
   `/llm cost` and `/llm cost_export` read `llm_usage` for every server and
   for direct messages (`scope_id=None`, which includes the scope `0` rows of
   DM turns) only for a bot administrator in a direct message; `/privacy info`

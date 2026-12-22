@@ -20,6 +20,34 @@ _NOT_ROUTE_END_MARKER = (
     + "))"
 )
 
+# /privacy delete keeps a member's end markers on routes they share with
+# others (thread routes, stored with route user 0), with the member's id
+# removed: the marker holds no content, and other members' saved
+# conversations need it so a reset or end still holds after a restart
+# (#100, PR 114 review).
+SHARED_ROUTE_MARKERS_ANONYMIZE_SQL = (
+    "UPDATE llm_sessions SET user_id = '0' WHERE user_id = ? AND ("
+    + " OR ".join(f"conversation_id LIKE '%:0{m}%'" for m in ROUTE_END_MARKERS)
+    + ")"
+)
+
+# runtime_kv keys of saved-row end jobs not yet done (#100, PR 114 review).
+ROW_END_JOB_PREFIX = "row_end_job:"
+
+# /privacy delete removes a member's unfinished row-end jobs: each names the
+# member (user id, conversation id). A job on a shared thread route (user 0)
+# names no member and is kept (PR 117 review).
+ROW_END_JOBS_DELETE_SQL = (
+    "DELETE FROM runtime_kv WHERE key >= ? AND key < ? AND "
+    "CASE WHEN json_valid(value) THEN CAST(json_extract(value, '$.user_id') AS TEXT) END = ?"
+)
+
+
+def row_end_jobs_delete_args(user_id: int) -> tuple[str, str, str]:
+    hi = ROW_END_JOB_PREFIX[:-1] + chr(ord(ROW_END_JOB_PREFIX[-1]) + 1)
+    return (ROW_END_JOB_PREFIX, hi, str(int(user_id)))
+
+
 _last_draft_stamp = ""
 
 
@@ -2337,6 +2365,18 @@ class Storage:
         async with self.get_connection() as db:
             await db.execute("DELETE FROM runtime_kv WHERE key = ?", (key,))
             await db.commit()
+
+    async def list_runtime_kv(self, prefix: str) -> list[tuple[str, str]]:
+        """(key, value) for every runtime_kv key that starts with ``prefix``."""
+        hi = prefix[:-1] + chr(ord(prefix[-1]) + 1) if prefix else None
+        async with self.get_connection() as db:
+            if hi is None:
+                sql, args = "SELECT key, value FROM runtime_kv ORDER BY key", ()
+            else:
+                sql, args = ("SELECT key, value FROM runtime_kv WHERE key >= ? AND key < ? "
+                             "ORDER BY key", (prefix, hi))
+            async with db.execute(sql, args) as cur:
+                return [(str(k), str(v)) for k, v in await cur.fetchall()]
 
     # -------------------- Reports / Suggestions --------------------
     async def create_report(
