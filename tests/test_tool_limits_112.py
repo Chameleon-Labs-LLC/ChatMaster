@@ -135,3 +135,29 @@ async def test_report_creation_refuses_a_limited_member():
     req = SimpleNamespace(project="p", category="error", title="t", details="d", extra_labels=None)
     text = await bot._execute_report_creation(req, guild=m.guild, user=m, message=None)
     assert "isn't available" in text and "/report" not in text
+
+
+def test_a_refused_report_leaves_report_mode_but_keeps_images():
+    from app.discord_client import BBSBot
+
+    kept = []
+    s = SimpleNamespace(
+        in_report=True,
+        report_start_turn={"content": "bug for IAI"},
+        keep_report_images_for_retry=kept.append,
+    )
+    BBSBot._leave_report_mode_after_llm_failure(s, MEMBER, why="a refused report")
+    assert s.in_report is False
+    assert s.report_start_turn is None
+    assert kept == [MEMBER]
+
+
+def test_every_chat_report_path_leaves_report_mode_on_a_refusal():
+    import inspect
+
+    import app.discord_client as dc
+
+    src = inspect.getsource(dc.BBSBot)
+    calls = src.count("report_result = await self._execute_report_creation(")
+    assert calls == 3
+    assert src.count("elif report_result in _REPORT_BLOCK_REPLIES.values():") == calls

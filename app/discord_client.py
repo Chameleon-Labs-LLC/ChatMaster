@@ -4811,11 +4811,13 @@ class BBSBot(commands.Bot):
         return f"💻 {text}"
 
     @staticmethod
-    def _leave_report_mode_after_llm_failure(s, user_id: int) -> None:
+    def _leave_report_mode_after_llm_failure(s, user_id: int, why: str = "an LLM failure") -> None:
         """End report mode when a report turn's model call failed for good.
 
         Otherwise every later message stays in report mode and goes to the
         same failing report model (#115). Staged images are kept for a retry.
+        Also used when chat refuses to file a report (#112): ordinary
+        messages after the refusal must not stay in report context.
         """
         if s is not None and getattr(s, "in_report", False):
             keep = getattr(s, "keep_report_images_for_retry", None)
@@ -4826,7 +4828,7 @@ class BBSBot(commands.Bot):
             # not later clear the ordinary chat that follows (its confirm and
             # cancel only tidy the session while the marker matches).
             s.report_start_turn = None
-            log.info("Left report mode after an LLM failure (user %s)", user_id)
+            log.info("Left report mode after %s (user %s)", why, user_id)
 
     def _build_progress_message(
         self,
@@ -28385,6 +28387,10 @@ class BBSBot(commands.Bot):
                                         if report_result.startswith("✅"):
                                             s.end_report(message.author.id)
                                             s.history.clear()
+                                        elif report_result in _REPORT_BLOCK_REPLIES.values():
+                                            # Refused (#112): leave report mode, keep staged images.
+                                            self._leave_report_mode_after_llm_failure(
+                                                s, message.author.id, why="a refused report")
                                         # Otherwise it is an error (e.g. unknown project): stay in
                                         # report mode and keep staged images for the retry.
                                         if reply:
@@ -28627,6 +28633,10 @@ class BBSBot(commands.Bot):
                                             if report_result.startswith("✅"):
                                                 s.end_report(message.author.id)
                                                 s.history.clear()
+                                            elif report_result in _REPORT_BLOCK_REPLIES.values():
+                                                # Refused (#112): leave report mode, keep staged images.
+                                                self._leave_report_mode_after_llm_failure(
+                                                    s, message.author.id, why="a refused report")
                                             # Otherwise it is an error (e.g. unknown project): stay in
                                             # report mode and keep staged images for the retry.
                                             if reply:
@@ -28813,6 +28823,10 @@ class BBSBot(commands.Bot):
                                             if report_result.startswith("✅"):
                                                 s.end_report(message.author.id)
                                                 s.history.clear()
+                                            elif report_result in _REPORT_BLOCK_REPLIES.values():
+                                                # Refused (#112): leave report mode, keep staged images.
+                                                self._leave_report_mode_after_llm_failure(
+                                                    s, message.author.id, why="a refused report")
                                             # Show the result in the reply, as the other paths do
                                             # (the channel's note: link only for a public repo).
                                             reply = f"{reply}\n\n{report_result}" if reply else report_result
