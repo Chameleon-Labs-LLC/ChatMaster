@@ -13,7 +13,7 @@ import logging
 import os
 import re
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from app.repo_cache import RepoCacheManager
 from app.repo_security import RepoSecurityFilter
@@ -109,8 +109,13 @@ ALLOWED_BOT_IDS: set[int] = {
 _cache_manager: Optional[RepoCacheManager] = None
 
 # Attachment content cache for lazy loading
-# Key: (channel_id, filename) -> (file_data, mime_type, timestamp)
-_attachment_cache: Dict[Tuple[int, str], Tuple[bytes, str, float]] = {}
+# Key: (channel_id, filename, owner) -> (file_data, mime_type, timestamp,
+# source_channel_id, owner_id). A cached file is readable only by the member
+# whose turn cached it (ops #179): the channel may be post-only, and anyone
+# else who asks about the file goes through recall and its permission checks
+# on their own turn. Only an entry with no owner, posted in this channel, is
+# shared (callers that predate owners).
+_attachment_cache: Dict[Tuple[int, str, Optional[int]], Tuple[bytes, str, float, int, Optional[int]]] = {}
 ATTACHMENT_CACHE_TTL = 300  # 5 minutes
 # Most characters one read_attachment_content call returns (about 15k tokens).
 ATTACHMENT_READ_MAX_CHARS = 60_000
@@ -127,8 +132,13 @@ def get_cache_manager() -> RepoCacheManager:
     return _cache_manager
 
 
-def cache_attachment(channel_id: int, filename: str, file_data: bytes, mime_type: str) -> None:
-    """Cache attachment data for later retrieval by LLM tool."""
+def cache_attachment(
+    channel_id: int, filename: str, file_data: bytes, mime_type: str,
+    source_channel_id: Optional[int] = None, owner_id: Optional[int] = None,
+) -> None:
+    """Cache attachment data for later retrieval by LLM tool.
+    ``source_channel_id`` is where the file was posted (default: this
+    channel); ``owner_id`` is who brought it here."""
     global _attachment_cache
     # Clean up expired entries (lazy cleanup)
     now = time.time()
@@ -136,30 +146,102 @@ def cache_attachment(channel_id: int, filename: str, file_data: bytes, mime_type
     for k in expired:
         del _attachment_cache[k]
 
-    # Add new entry
-    _attachment_cache[(channel_id, filename)] = (file_data, mime_type, now)
+    source = channel_id if source_channel_id is None else source_channel_id
+    if source != channel_id and owner_id is None:
+        # A file from another channel with no owner could only be shared or
+        # unreadable: keep it out of the cache (PR 106 council review).
+        log.warning(f"Not caching {filename}: recalled from another channel without an owner")
+        return
+    _attachment_cache[(channel_id, filename, owner_id)] = (file_data, mime_type, now, source, owner_id)
     log.debug(f"Cached attachment {filename} for channel {channel_id} ({len(file_data)} bytes)")
 
 
-def get_cached_attachment(channel_id: int, filename: str) -> Optional[Tuple[bytes, str]]:
-    """Retrieve cached attachment data."""
-    key = (channel_id, filename)
-    if key in _attachment_cache:
-        data, mime_type, ts = _attachment_cache[key]
-        if time.time() - ts <= ATTACHMENT_CACHE_TTL:
-            return data, mime_type
-        else:
-            del _attachment_cache[key]
-    return None
+def _cache_entry_visible(
+    entry: tuple, channel_id: int, reader_id: Optional[int],
+    can_read_here: Optional[Callable[[int], bool]] = None,
+) -> bool:
+    """Who may read a cached file (ops #179, PR 106 security review):
+    - the member whose turn cached it;
+    - for a file posted in this channel, anyone who can read this channel's
+      history now (``can_read_here``), so a shared thread keeps working but
+      a post-only channel does not hand files to members without history;
+    - an entry with no owner, posted here (callers that predate owners).
+    A file recalled from another channel: its owner only."""
+    _, _, _, source, owner = entry
+    if owner is not None and reader_id is not None and reader_id == owner:
+        return True
+    if source != channel_id:
+        return False
+    if owner is None:
+        return True
+    return reader_id is not None and can_read_here is not None and bool(can_read_here(reader_id))
 
 
-def list_cached_attachments(channel_id: int) -> List[str]:
-    """List filenames of cached attachments for a channel."""
+def _visible_entries(channel_id, reader_id, can_read_here, filename=None):
     now = time.time()
-    return [
-        filename for (cid, filename), (_, _, ts) in _attachment_cache.items()
-        if cid == channel_id and now - ts <= ATTACHMENT_CACHE_TTL
-    ]
+    for key, entry in list(_attachment_cache.items()):
+        cid, fn, _ = key
+        if cid != channel_id or (filename is not None and fn != filename):
+            continue
+        if now - entry[2] > ATTACHMENT_CACHE_TTL:
+            del _attachment_cache[key]
+        elif _cache_entry_visible(entry, channel_id, reader_id, can_read_here):
+            yield fn, entry
+
+
+def get_cached_attachment(
+    channel_id: int, filename: str, reader_id: Optional[int] = None,
+    can_read_here: Optional[Callable[[int], bool]] = None,
+) -> Optional[Tuple[bytes, str]]:
+    """Retrieve cached attachment data the reader may see: the newest copy
+    of that name they may read, so an old recalled copy never hides a file
+    uploaded since (PR 106 council review)."""
+    best = None
+    for _, entry in _visible_entries(channel_id, reader_id, can_read_here, filename):
+        if best is None or entry[2] > best[2] or (
+            entry[2] == best[2] and entry[4] == reader_id
+        ):
+            best = entry
+    return (best[0], best[1]) if best else None
+
+
+def list_cached_attachments(
+    channel_id: int, reader_id: Optional[int] = None,
+    can_read_here: Optional[Callable[[int], bool]] = None,
+) -> List[str]:
+    """List filenames of cached attachments for a channel that the reader
+    may see."""
+    return sorted({fn for fn, _ in _visible_entries(channel_id, reader_id, can_read_here)})
+
+
+def channel_history_reader(channel: Any) -> Optional[Callable[[int], bool]]:
+    """A check that a user can read this channel's history now: a guild
+    member with View Channel and Read Message History. A channel outside a
+    server (a DM) holds only its participants. None if there is no channel."""
+    if channel is None:
+        return None
+    guild = getattr(channel, "guild", None)
+    if guild is None:
+        if getattr(channel, "guild_id", None) is not None:
+            return None  # a server channel whose server is not cached
+        return lambda uid: True
+    if not callable(getattr(channel, "permissions_for", None)):
+        # A PartialMessageable (uncached thread) cannot be checked: only the
+        # owner reads (PR 106 security review).
+        return None
+
+    def can_read(uid: int) -> bool:
+        try:
+            member = guild.get_member(uid)
+            if member is None:
+                return False
+            perms = channel.permissions_for(member)
+            return bool(perms.view_channel and perms.read_message_history)
+        except Exception:
+            log.warning("Could not check channel history access", exc_info=True)
+            return False
+
+    return can_read
 
 
 def _attachment_text(
@@ -304,6 +386,8 @@ async def read_cached_attachment_text(
     start_line: Optional[int] = None,
     end_line: Optional[int] = None,
     start_char: Optional[int] = None,
+    reader_id: Optional[int] = None,
+    can_read_here: Optional[Callable[[int], bool]] = None,
 ) -> str:
     """Full text of an attachment cached for this channel, optionally a line
     range. ``start_char`` skips that many characters of the first line, so a
@@ -323,9 +407,9 @@ async def read_cached_attachment_text(
     if skip < 0:
         raise ToolExecutionError("start_char must be 0 or more.")
 
-    cached = get_cached_attachment(channel_id, filename)
+    cached = get_cached_attachment(channel_id, filename, reader_id, can_read_here)
     if not cached:
-        available = list_cached_attachments(channel_id)
+        available = list_cached_attachments(channel_id, reader_id, can_read_here)
         if available:
             raise ToolExecutionError(
                 f"File '{filename}' not found in cache. Available files: {', '.join(available)}"
@@ -2507,7 +2591,9 @@ def get_pipeline_registry() -> ToolRegistry:
                 )
             try:
                 text = await read_cached_attachment_text(
-                    ctx.channel_id, filename, start_line, end_line, start_char
+                    ctx.channel_id, filename, start_line, end_line, start_char,
+                    reader_id=ctx.user_id,
+                    can_read_here=channel_history_reader(ctx.discord_channel),
                 )
             except ToolExecutionError as e:
                 return ToolResult(content=str(e), status="error")
@@ -3155,7 +3241,8 @@ async def execute_tool(
             raise ToolExecutionError("Channel context not available for attachment retrieval")
 
         return await read_cached_attachment_text(
-            channel_id, filename, start_line, end_line, tool_args.get("start_char")
+            channel_id, filename, start_line, end_line, tool_args.get("start_char"),
+            reader_id=user_id,
         )
 
     elif tool_name == "create_report":

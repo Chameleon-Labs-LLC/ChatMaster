@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.35.4] - 2026-12-21
+
+- Files the bot recalls stay with the people allowed to read them. A file brought in from another channel is readable only by the member who recalled it. A large file posted in a channel is readable by members who can read that channel's history.
+- "Show what I uploaded everywhere" leaves out other private channels, and stops returning a file once you lose access to its channel or leave the server.
+- A newly uploaded file is no longer hidden by an older recalled copy of the same name.
+
 ## [0.35.3] - 2026-12-21
 
 - "Show what I uploaded everywhere" only looks in channels you can read yourself.

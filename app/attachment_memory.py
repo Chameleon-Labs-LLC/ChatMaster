@@ -358,8 +358,30 @@ async def find_recent_attachments(
 
 
 def _can_read_history(ch, who) -> bool:
-    perms = ch.permissions_for(who)
-    return bool(perms.view_channel and perms.read_message_history)
+    """View Channel and Read Message History for ``who`` now. False for a
+    channel that cannot be checked (a PartialMessageable) or on any error
+    (PR 106 security review)."""
+    check = getattr(ch, "permissions_for", None)
+    if who is None or not callable(check):
+        return False
+    try:
+        perms = check(who)
+        return bool(perms.view_channel and perms.read_message_history)
+    except Exception:
+        log.warning("Could not check channel history access", exc_info=True)
+        return False
+
+
+async def _private_channel_ids(storage: Any) -> Optional[set]:
+    """ChatMaster private channels. A failed read returns None so the
+    search fails closed (ops #179)."""
+    if storage is None or not hasattr(storage, "get_all_private_channel_ids"):
+        return set()
+    try:
+        return set(await storage.get_all_private_channel_ids())
+    except Exception:
+        log.warning("Could not read private channels; cross-channel recall skipped", exc_info=True)
+        return None
 
 
 async def find_attachments_cross_channel(
@@ -372,6 +394,7 @@ async def find_attachments_cross_channel(
     since: Optional[datetime] = None,
     *,
     requester: discord.Member,
+    private_channel_ids: Optional[set] = None,
 ) -> List[AttachmentRef]:
     """
     Search across multiple channels in a guild for user's attachments.
@@ -392,6 +415,9 @@ async def find_attachments_cross_channel(
         requester: The member asking (required). Only channels both the bot
             and they can read now are searched (#100). Anything that is not
             a guild member gets no results.
+        private_channel_ids: ChatMaster private channels. They are left out
+            unless they are the current channel, as channel search does, so
+            a file from one is not answered into another channel (ops #179).
 
     Returns:
         List of AttachmentRef, most recent first, deduplicated
@@ -410,9 +436,11 @@ async def find_attachments_cross_channel(
         or guild.me is None
     ):
         return []
+    private_ids = private_channel_ids or set()
     text_channels = [
         ch for ch in guild.text_channels
         if _can_read_history(ch, guild.me) and _can_read_history(ch, requester)
+        and (ch.id == current_channel_id or ch.id not in private_ids)
     ]
 
     # Prioritize current channel
@@ -426,6 +454,11 @@ async def find_attachments_cross_channel(
             continue
         searched_channels.add(channel.id)
 
+        # Access can be taken away while an earlier channel's history read
+        # waits on Discord: check again right before reading this one and
+        # before keeping what it found (ops #179).
+        if not _requester_can_read(guild, channel, requester):
+            continue
         try:
             channel_attachments = await find_recent_attachments(
                 channel,
@@ -434,6 +467,8 @@ async def find_attachments_cross_channel(
                 max_attachments=max_attachments - len(all_attachments),
                 since=since,
             )
+            if not _requester_can_read(guild, channel, requester):
+                continue
             all_attachments.extend(channel_attachments)
 
             if len(all_attachments) >= max_attachments:
@@ -442,10 +477,37 @@ async def find_attachments_cross_channel(
             log.debug(f"Could not search channel {channel.name}: {e}")
             continue
 
+    # Access to a channel searched earlier can be taken away while a later
+    # one is read: keep only files from channels the requester can still
+    # read now (PR 106 council review).
+    by_id = {ch.id: ch for ch in text_channels}
+    all_attachments = [
+        a for a in all_attachments
+        if a.channel_id in by_id and _requester_can_read(guild, by_id[a.channel_id], requester)
+    ]
+
     # Sort by timestamp, most recent first
     all_attachments.sort(key=lambda a: a.timestamp, reverse=True)
 
     return all_attachments[:max_attachments]
+
+
+def _live_requester(guild: Any, requester: Any) -> Any:
+    """The requester as the member cache holds them now, so a role change
+    after the message is seen counts. None if they are no longer a member
+    (left, kicked or banned while recall ran): recall then keeps nothing
+    (PR 106 security review). The bot runs with the members intent, so the
+    cache holds every member."""
+    getter = getattr(guild, "get_member", None)
+    if not callable(getter):
+        return requester
+    live = getter(requester.id)
+    return live if isinstance(live, discord.Member) else None
+
+
+def _requester_can_read(guild: Any, channel: Any, requester: Any) -> bool:
+    live = _live_requester(guild, requester)
+    return live is not None and _can_read_history(channel, live)
 
 
 def _source_channel(message: Any) -> Any:
@@ -652,6 +714,28 @@ async def get_referenced_attachments(
     if message.attachments:
         return [], False
 
+    # In a server the bot reads history with its own permissions, so the
+    # requester must be able to read it too: in a drop box channel (post but
+    # no history) a member gets nothing back (ops #179).
+    # A server channel whose server is not cached arrives with no guild but
+    # a guild_id: it cannot be checked, so nothing is recalled (PR 106
+    # security review).
+    if getattr(message, "guild", None) is None and getattr(
+        getattr(message, "channel", None), "guild_id", None
+    ) is not None:
+        log.info("Server not cached for this message; recalling nothing")
+        return [], False
+    if getattr(message, "guild", None) is not None:
+        author = getattr(message, "author", None)
+        source = _source_channel(message)
+        if (
+            not isinstance(author, discord.Member)
+            or source is None
+            or not _requester_can_read(message.guild, source, author)
+        ):
+            log.info(f"Requester {getattr(author, 'id', '?')} cannot read history here; recalling nothing")
+            return [], False
+
     # A reply to the requester's own message with a file: that file, however
     # old, whatever the wording (ops #172).
     try:
@@ -710,13 +794,21 @@ async def get_referenced_attachments(
         # Explicit "search everywhere" request — user-scoped and permission
         # checked in find_attachments_cross_channel, not session-bounded.
         log.info(f"Performing cross-channel attachment search for user {message.author.id}")
-        attachments = await find_attachments_cross_channel(
+        private_ids = await _private_channel_ids(storage)
+        # The channel the user posted in: under thread_on_address that is
+        # the parent, not the new thread (PR 106 review).
+        here = _source_channel(message) or message.channel
+        # Inside a thread, its parent is the current channel: a thread of a
+        # private channel keeps that channel (PR 106 council review).
+        here_id = here.parent_id if isinstance(here, discord.Thread) else here.id
+        attachments = [] if private_ids is None else await find_attachments_cross_channel(
             message.guild,
             message.author.id,
-            message.channel.id,
+            here_id,
             limit_per_channel=search_limit // 3,
             max_attachments=max_attachments,
             requester=message.author,
+            private_channel_ids=private_ids,
         )
     else:
         # Continuation or explicit reference: only the requester's own
