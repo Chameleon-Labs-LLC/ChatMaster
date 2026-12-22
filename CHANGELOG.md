@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.35.10] - 2026-12-22
+
+- If you lose access to a file the bot recalled while it is still answering, it stops and tells you the file is no longer available, instead of continuing with it.
+- Web searches and request logs no longer include a recalled file you can no longer read.
+
 ## [0.35.9] - 2026-12-22
 
 - After a restart, a conversation you reset while the bot was shutting down stays reset, and file recall no longer reaches into it.
