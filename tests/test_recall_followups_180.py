@@ -297,6 +297,9 @@ def test_thread_share_needs_private_thread_membership():
     check = tools.channel_history_reader(thread, poster_id=8)
     assert check(7)
     assert check(8)          # posted here this turn
+    # The production handler always passes the turn's author as poster_id,
+    # and only a member (or Manage Threads) can post in a private thread, so
+    # this refusal guards callers that read without a message here.
     assert not tools.channel_history_reader(thread)(8)
     tools.cache_attachment(40, "a.txt", b"x", "text/plain", source_channel_id=1, owner_id=9)
     assert tools.get_cached_attachment(

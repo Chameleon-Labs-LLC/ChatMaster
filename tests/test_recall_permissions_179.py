@@ -223,7 +223,7 @@ async def test_cross_channel_checks_the_member_as_cached_now(monkeypatch):
         id=1, name="c1",
         permissions_for=lambda who: _perms(who is me or who is captured))
     guild = SimpleNamespace(id=50, me=me, text_channels=[chan],
-                            get_channel=lambda cid: None,
+                            get_channel={chan.id: chan}.get,
                             get_member=lambda uid: live)
 
     async def fake_recent(channel, user_id, **kw):
@@ -300,7 +300,7 @@ async def test_cross_channel_keeps_nothing_once_the_requester_left(monkeypatch):
     members = {7: requester}
     chan = SimpleNamespace(id=1, name="c1", permissions_for=lambda who: _perms(True))
     guild = SimpleNamespace(id=50, me=me, text_channels=[chan],
-                            get_channel=lambda cid: None,
+                            get_channel={chan.id: chan}.get,
                             get_member=lambda uid: members.get(uid))
 
     async def fake_recent(channel, user_id, **kw):
