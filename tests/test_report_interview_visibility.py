@@ -2588,8 +2588,6 @@ async def test_a_press_from_before_the_switch_hears_about_it_while_redrawing(env
 async def test_a_press_during_the_redraw_is_refused_once_it_ends(env):
     """PR 109 review: a Confirm pressed while the preview was being redrawn,
     but handled after, saw the corrected text and is asked again."""
-    import datetime
-
     await add_target(env.store, public=False)
     env.bot.decision_model = FakeModel()
     message, embed, view = await _proofread_preview(env)
