@@ -1,5 +1,5 @@
 {
-  "last_updated": "2026-12-22T13:25:49.111566",
+  "last_updated": "2026-12-11T08:58:10.136986",
   "providers": {
     "openai": {
       "id": "openai",
@@ -52,16 +52,12 @@
         "gpt-5.6-terra",
         "gpt-6-astra",
         "gpt-6-astra-healthcare",
-        "gpt-6-luna-healthcare",
         "gpt-6-sol",
         "gpt-6.1-sol",
         "gpt-6.1-sol-healthcare",
-        "gpt-6.1-terra-healthcare",
         "gpt-6.2-astra",
         "gpt-6.2-astra-healthcare",
         "gpt-6.2-sol-healthcare",
-        "gpt-6.3-astra",
-        "gpt-6.3-astra-healthcare",
         "o1",
         "o1-pro",
         "o3",
@@ -80,8 +76,8 @@
       "id": "anthropic",
       "display_name": "Anthropic",
       "models": [
-        "claude-opus-5-6",
-        "claude-sonnet-5-6",
+        "claude-opus-5-5",
+        "claude-sonnet-5-5",
         "claude-haiku-5-5",
         "claude-fable-5",
         "claude-fable-5-1",
@@ -92,10 +88,8 @@
         "claude-opus-4-7",
         "claude-opus-4-8",
         "claude-opus-5",
-        "claude-opus-5-5",
         "claude-sonnet-4-6",
-        "claude-sonnet-5",
-        "claude-sonnet-5-5"
+        "claude-sonnet-5"
       ],
       "enabled": true,
       "api_key_env": "ANTHROPIC_API_KEY",
@@ -124,7 +118,6 @@
         "gemini-4-neon",
         "gemini-flash-latest",
         "gemini-flash-lite-latest",
-        "gemini-helium",
         "gemini-omni-1.1-flash",
         "gemini-omni-1.2-flash",
         "gemini-omni-flash-preview",
@@ -2487,153 +2480,6 @@
         "web_search": false
       },
       "description": "Added from model registry 2026-12-11",
-      "released": "",
-      "deprecated": false,
-      "notes": ""
-    },
-    "claude-opus-5-6": {
-      "id": "claude-opus-5-6",
-      "display_name": "Claude Opus 5.6",
-      "provider": "anthropic",
-      "max_output_tokens": 128000,
-      "context_window": 1000000,
-      "capabilities": {
-        "thinking": true,
-        "vision": true,
-        "multimodal": true,
-        "function_calling": true,
-        "json_mode": true,
-        "streaming": true,
-        "code_execution": false,
-        "web_search": false
-      },
-      "description": "Added from model registry 2026-12-22",
-      "released": "",
-      "deprecated": false,
-      "notes": ""
-    },
-    "claude-sonnet-5-6": {
-      "id": "claude-sonnet-5-6",
-      "display_name": "Claude Sonnet 5.6",
-      "provider": "anthropic",
-      "max_output_tokens": 128000,
-      "context_window": 1000000,
-      "capabilities": {
-        "thinking": true,
-        "vision": true,
-        "multimodal": true,
-        "function_calling": true,
-        "json_mode": true,
-        "streaming": true,
-        "code_execution": false,
-        "web_search": false
-      },
-      "description": "Added from model registry 2026-12-22",
-      "released": "",
-      "deprecated": false,
-      "notes": ""
-    },
-    "gemini-helium": {
-      "id": "gemini-helium",
-      "display_name": "Gemini Helium",
-      "provider": "google",
-      "max_output_tokens": 1048576,
-      "context_window": 1048576,
-      "capabilities": {
-        "thinking": true,
-        "vision": true,
-        "multimodal": true,
-        "function_calling": true,
-        "json_mode": true,
-        "streaming": true,
-        "code_execution": false,
-        "web_search": false
-      },
-      "description": "Added from model registry 2026-12-22",
-      "released": "",
-      "deprecated": false,
-      "notes": ""
-    },
-    "gpt-6-luna-healthcare": {
-      "id": "gpt-6-luna-healthcare",
-      "display_name": "GPT-6 Luna Healthcare",
-      "provider": "openai",
-      "max_output_tokens": 128000,
-      "context_window": 922000,
-      "capabilities": {
-        "thinking": true,
-        "vision": true,
-        "multimodal": true,
-        "function_calling": true,
-        "json_mode": true,
-        "streaming": true,
-        "code_execution": false,
-        "web_search": false
-      },
-      "description": "Added from model registry 2026-12-22",
-      "released": "",
-      "deprecated": false,
-      "notes": ""
-    },
-    "gpt-6.1-terra-healthcare": {
-      "id": "gpt-6.1-terra-healthcare",
-      "display_name": "GPT-6.1 Terra Healthcare",
-      "provider": "openai",
-      "max_output_tokens": 128000,
-      "context_window": 922000,
-      "capabilities": {
-        "thinking": true,
-        "vision": true,
-        "multimodal": true,
-        "function_calling": true,
-        "json_mode": true,
-        "streaming": true,
-        "code_execution": false,
-        "web_search": false
-      },
-      "description": "Added from model registry 2026-12-22",
-      "released": "",
-      "deprecated": false,
-      "notes": ""
-    },
-    "gpt-6.3-astra": {
-      "id": "gpt-6.3-astra",
-      "display_name": "GPT-6.3 Astra",
-      "provider": "openai",
-      "max_output_tokens": 128000,
-      "context_window": 922000,
-      "capabilities": {
-        "thinking": true,
-        "vision": true,
-        "multimodal": true,
-        "function_calling": true,
-        "json_mode": true,
-        "streaming": true,
-        "code_execution": false,
-        "web_search": false
-      },
-      "description": "Added from model registry 2026-12-22",
-      "released": "",
-      "deprecated": false,
-      "notes": ""
-    },
-    "gpt-6.3-astra-healthcare": {
-      "id": "gpt-6.3-astra-healthcare",
-      "display_name": "GPT-6.3 Astra Healthcare",
-      "provider": "openai",
-      "max_output_tokens": 128000,
-      "context_window": 922000,
-      "capabilities": {
-        "thinking": true,
-        "vision": true,
-        "multimodal": true,
-        "function_calling": true,
-        "json_mode": true,
-        "streaming": true,
-        "code_execution": false,
-        "web_search": false
-      },
-      "description": "Added from model registry 2026-12-22",
       "released": "",
       "deprecated": false,
       "notes": ""
