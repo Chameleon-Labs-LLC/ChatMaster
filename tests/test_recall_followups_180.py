@@ -284,3 +284,24 @@ async def test_read_attachment_handler_applies_owner_and_source_checks():
     allowed["source"] = False
     lost = await read(7)
     assert lost.status == "error" and "secret text" not in lost.content
+
+
+def test_thread_share_needs_private_thread_membership():
+    # A file recalled from the parent is shared in the thread only with
+    # members who can read the thread now, including private-thread
+    # membership (PR 108 CodeRabbit review).
+    member, outsider = _member(7), _member(8)
+    thread = _private_thread(members={7})
+    thread.parent_id = 1
+    thread.guild = SimpleNamespace(get_member={7: member, 8: outsider}.get)
+    check = tools.channel_history_reader(thread, poster_id=8)
+    assert check(7)
+    assert check(8)          # posted here this turn
+    assert not tools.channel_history_reader(thread)(8)
+    tools.cache_attachment(40, "a.txt", b"x", "text/plain", source_channel_id=1, owner_id=9)
+    assert tools.get_cached_attachment(
+        40, "a.txt", 8, can_read_here=tools.channel_history_reader(thread),
+        home_ids=tools.channel_home_ids(thread)) is None
+    assert tools.get_cached_attachment(
+        40, "a.txt", 7, can_read_here=tools.channel_history_reader(thread),
+        home_ids=tools.channel_home_ids(thread)) is not None

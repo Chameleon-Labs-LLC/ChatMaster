@@ -276,10 +276,14 @@ def channel_source_reader(channel: Any) -> Optional[Callable[[int, int], bool]]:
     return can_read
 
 
-def channel_history_reader(channel: Any) -> Optional[Callable[[int], bool]]:
+def channel_history_reader(
+    channel: Any, poster_id: Optional[int] = None,
+) -> Optional[Callable[[int], bool]]:
     """A check that a user can read this channel's history now: a guild
-    member with View Channel and Read Message History. A channel outside a
-    server (a DM) holds only its participants. None if there is no channel."""
+    member with View Channel and Read Message History, and in a private
+    thread a member of it (ops #180). ``poster_id`` posted this turn's
+    message here, which proves their membership. A channel outside a server
+    (a DM) holds only its participants. None if there is no channel."""
     if channel is None:
         return None
     guild = getattr(channel, "guild", None)
@@ -292,13 +296,15 @@ def channel_history_reader(channel: Any) -> Optional[Callable[[int], bool]]:
         # owner reads (PR 106 security review).
         return None
 
+    from app.attachment_memory import _can_read_history
+
     def can_read(uid: int) -> bool:
         try:
             member = guild.get_member(uid)
             if member is None:
                 return False
-            perms = channel.permissions_for(member)
-            return bool(perms.view_channel and perms.read_message_history)
+            member_of = {channel.id} if poster_id is not None and uid == poster_id else ()
+            return _can_read_history(channel, member, member_of)
         except Exception:
             log.warning("Could not check channel history access", exc_info=True)
             return False
@@ -2661,7 +2667,7 @@ def get_pipeline_registry() -> ToolRegistry:
                 text = await read_cached_attachment_text(
                     ctx.channel_id, filename, start_line, end_line, start_char,
                     reader_id=ctx.user_id,
-                    can_read_here=channel_history_reader(ctx.discord_channel),
+                    can_read_here=channel_history_reader(ctx.discord_channel, ctx.user_id),
                     home_ids=channel_home_ids(ctx.discord_channel),
                     can_read_source=channel_source_reader(ctx.discord_channel),
                 )
