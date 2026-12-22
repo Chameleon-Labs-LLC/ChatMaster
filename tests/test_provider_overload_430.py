@@ -177,3 +177,42 @@ async def test_a_retry_after_a_file_is_taken_out_drops_the_search_results(monkey
                           enable_tools=False, before_send=check)
     assert "SNIPPET-FROM-THE-FILE" in sent[0]
     assert "SNIPPET-FROM-THE-FILE" not in sent[1]
+
+
+async def test_search_results_from_a_lost_file_leave_before_an_overload_retry(monkeypatch):
+    """PR 116 council review: access goes during an overload wait. The retry
+    must not send search results built from the file (ops #180)."""
+    from app import attachment_memory as am
+    from tests.test_model_families import _make_settings
+    from tests.test_recall_followups_180 import _msg, _ok_resp, _turn_with
+
+    far = {"filename": "far-secret.txt", "from_memory": True, "source_channel_id": 2}
+    data = [far]
+    turn, rp = _turn_with(data, text="what is the latest news in it?")
+    readable = {2}
+    monkeypatch.setattr(am, "still_readable", lambda *a, **k: set(readable))
+
+    async def search(query, *a, **k):
+        return ["snippet quoting far-secret.txt"]
+
+    monkeypatch.setattr(lc, "web_search", search)
+    client = lc.LLMClient(_make_settings("gpt-5"))
+    sent = []
+    results = [_overload(), _ok_resp()]
+
+    async def acompletion(**kw):
+        sent.append(str(kw["messages"]))
+        r = results.pop(0)
+        if isinstance(r, BaseException):
+            readable.clear()  # access goes while the provider is overloaded
+            raise r
+        return r
+
+    client._litellm = SimpleNamespace(acompletion=acompletion, exceptions=litellm.exceptions)
+    await client.complete(
+        1, [turn], enable_search=True, search_method="auto", enable_tools=False,
+        before_send=lambda: am.strip_revoked_recalled(_msg(), data, rp),
+    )
+    assert len(sent) == 2
+    assert "snippet quoting" in sent[0]
+    assert "far-secret" not in sent[1] and "snippet quoting" not in sent[1]
