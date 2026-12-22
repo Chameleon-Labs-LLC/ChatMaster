@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.35.2] - 2026-12-21
+
+- Asking about a file you uploaded "on" a topic (for example "what I uploaded on steam engines") finds the file again. Naming a site ("on YouTube") still does not.
+- A chat reset or idle timeout records one end time, so a file posted right after a reset is no longer hidden from recall.
+- Sessions saved during a restart keep their history instead of starting a duplicate.
+
 ## [0.35.1] - 2026-12-21
 
 - Attachment recall keeps to the current conversation in more cases: after a restart, an idle timeout, a hush or a reset.
