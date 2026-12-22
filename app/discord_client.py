@@ -923,6 +923,9 @@ def _is_reportable_image(att) -> bool:
 _PENDING_END_WRITES: set = set()
 # First wait before retrying the end of a saved conversation (#100 item 10).
 _SAVED_ROW_RETRY_DELAY = 2.0
+# How long an end this process saw keeps capping a retired turn's late
+# writes for new sessions on the route (#100 item 5, PR 111 council).
+_ROUTE_END_CAP_SECONDS = 3600
 
 
 def _end_row_when_stored(storage: Any, ended_at: float):
@@ -25203,11 +25206,15 @@ class BBSBot(commands.Bot):
             self._route_estimated_end_at = {}
         now = time.time()
         at = now if ended_at is None else ended_at
-        for ends in (self._route_ended_at, self._route_estimated_end_at):
-            # An end older than the grace window can no longer bound
-            # anything: drop it so the map stays small.
-            stale = [k for k, t in ends.items()
-                     if now - t > ATTACHMENT_RECALL_GRACE_SECONDS]
+        # An end older than the grace window can no longer bound recall:
+        # drop it so the maps stay small. An observed end is kept longer, as
+        # the cap on a retired turn's late writes for sessions that start
+        # after the grace window (PR 111 council review).
+        for ends, keep_for in (
+            (self._route_ended_at, max(ATTACHMENT_RECALL_GRACE_SECONDS, _ROUTE_END_CAP_SECONDS)),
+            (self._route_estimated_end_at, ATTACHMENT_RECALL_GRACE_SECONDS),
+        ):
+            stale = [k for k, t in ends.items() if now - t > keep_for]
             for k in stale:
                 del ends[k]
         ends = self._route_ended_at if observed else self._route_estimated_end_at
@@ -25224,6 +25231,11 @@ class BBSBot(commands.Bot):
         stored there wins."""
         seen = getattr(self, "_route_ended_at", {}).get(key)
         estimated = getattr(self, "_route_estimated_end_at", {}).get(key)
+        if estimated is not None and estimated > session.started_at:
+            # A snapshot time after this session's start (the clock stepped
+            # back across a restart): no grace window before the start, so
+            # the old conversation stays out of reach (PR 111 council).
+            estimated = session.started_at
         for ended in (seen, estimated):
             if ended is not None and ended <= session.started_at:
                 prev = session.prev_session_ended_at

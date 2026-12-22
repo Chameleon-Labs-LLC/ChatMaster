@@ -2001,3 +2001,29 @@ async def test_a_failed_route_check_fails_closed_and_persists_the_end():
     key = ConversationKey(guild_id=1, channel_id=2, thread_id=None, user_id=3)
     assert key not in fake._sessions
     assert len(fake.background_ends) == 1
+
+
+def test_an_observed_end_outlives_the_grace_window_as_a_cap():
+    """PR 111 council review: a session that starts after the recall grace
+    window still gets the reset's end as the cap on a retired turn's late
+    writes; another route's end does not sweep it."""
+    bot = object.__new__(BBSBot)
+    other = ConversationKey(guild_id=1, channel_id=9, thread_id=None, user_id=3)
+    reset_at = time.time() - 700
+    BBSBot._mark_route_ended(bot, _KEY, reset_at)
+    BBSBot._mark_route_ended(bot, other)  # sweeps ends past the grace window
+    s = _Session(channel_id=2)
+    BBSBot._note_previous_conversation_end(bot, _KEY, s)
+    assert s.prev_end_cap == pytest.approx(reset_at)
+
+
+def test_an_estimated_end_after_the_start_falls_back_to_the_start():
+    """PR 111 council review: with the clock stepped back across a restart,
+    a snapshot time later than the session's start still bounds recall,
+    at the start."""
+    bot = object.__new__(BBSBot)
+    s = _Session(channel_id=2)
+    BBSBot._mark_route_ended(bot, _KEY, s.started_at + 60, observed=False)
+    BBSBot._note_previous_conversation_end(bot, _KEY, s)
+    assert s.prev_session_ended_at == pytest.approx(s.started_at)
+    assert s.prev_end_cap is None
