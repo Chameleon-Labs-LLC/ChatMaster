@@ -18,7 +18,8 @@ import pytest
 from app import mention_guard
 from app.mention_guard import SAFE_AT, neutralize_mass_mentions
 
-mention_guard.install()
+# The guard is installed for the whole run by a session fixture in
+# tests/conftest.py, not at import time here (ops #175).
 
 
 def _parse(params):
@@ -49,6 +50,14 @@ def test_neutralize_breaks_mass_mentions(raw):
     "mail me at team@everyone.example",
     "see https://x.com/@here",
     "@heretic", "@everyoneelse",
+    # Left alone on purpose: not a mention to Discord either, and the text
+    # rewrite is cosmetic (allowed_mentions is the control) (ops #175).
+    "@everyone_x", "@here_",
+    # "@" inside a link after a separator the lookbehind does not list.
+    "https://example.com/search?q=@here",
+    "https://example.com/page#@everyone",
+    "https://example.com/a-@here",
+    "http://example.com/?x=1&y=@everyone",
 ])
 def test_links_emails_and_longer_words_untouched(text):
     assert neutralize_mass_mentions(text) == text
@@ -329,3 +338,77 @@ async def test_webhook_send_end_to_end():
     payload = captured["payload"]
     assert "@here" not in payload["content"]
     assert payload["allowed_mentions"]["parse"] == ["users"]
+
+
+# --- ops #175 follow-ups ---------------------------------------------------
+
+def test_text_after_a_link_is_still_neutralized():
+    out = neutralize_mass_mentions("https://example.com/?q=@here then @everyone")
+    assert out == f"https://example.com/?q=@here then {SAFE_AT}everyone"
+
+
+def test_install_fixture_ran():
+    # Installed by the session fixture in conftest.py, whatever runs first.
+    assert mention_guard.is_installed()
+
+
+def test_role_pings_by_parse_are_stripped():
+    with discord.http.handle_message_parameters(
+        content="<@&5> hello",
+        allowed_mentions=discord.AllowedMentions(everyone=False, roles=True, users=True),
+    ) as params:
+        payload = _parse(params)
+    assert payload["allowed_mentions"]["parse"] == ["users"]
+
+
+def test_explicit_role_id_list_still_allowed():
+    with discord.http.handle_message_parameters(
+        content="<@&5> hello",
+        allowed_mentions=discord.AllowedMentions(everyone=False, roles=[discord.Object(5)]),
+    ) as params:
+        payload = _parse(params)
+    am = payload["allowed_mentions"]
+    assert am["roles"] == [5]
+    assert "roles" not in am.get("parse", [])
+
+
+def test_role_pings_logged_as_blocked(caplog):
+    with caplog.at_level("WARNING", logger="app.mention_guard"):
+        with discord.http.handle_message_parameters(
+            content="hi", allowed_mentions=discord.AllowedMentions(everyone=False, roles=True),
+        ):
+            pass
+    assert any("blocked a message that allowed" in r.getMessage() for r in caplog.records)
+
+
+def test_interaction_without_a_client_default_gets_users_only():
+    # No previous_allowed_mentions (no client default) and no per-call
+    # setting: the guard still adds a safe allowed_mentions.
+    params = discord.interactions.interaction_message_response_params(
+        type=4, content="@here hi", previous_allowed_mentions=None,
+    )
+    data = _parse(params)["data"]
+    assert data["allowed_mentions"]["parse"] == ["users"]
+    assert "@here" not in data["content"]
+
+
+@pytest.mark.parametrize("key", ["url", "avatar_url"])
+def test_skip_keys_matter(key, monkeypatch):
+    # A value the text rule would change if the key were not skipped.
+    value = "@everyone"
+    payload = {"content": "x", key: value}
+    mention_guard.harden_payload(payload)
+    assert payload[key] == value
+    monkeypatch.setattr(mention_guard, "_SKIP_KEYS", mention_guard._SKIP_KEYS - {key})
+    payload = {"content": "x", key: value}
+    mention_guard.harden_payload(payload)
+    assert payload[key] != value
+
+
+def test_flags_only_edit_gets_no_allowed_mentions():
+    with discord.http.handle_message_parameters(
+        flags=discord.MessageFlags(suppress_embeds=True),
+    ) as params:
+        payload = _parse(params)
+    assert "allowed_mentions" not in payload
+    assert payload["flags"] == 4

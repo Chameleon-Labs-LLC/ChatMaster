@@ -11,16 +11,22 @@ Two layers, both installed once at startup by :func:`install`:
    ``interaction_message_response_params``. The guard rewrites the payload
    they return so that:
 
-   * ``allowed_mentions.parse`` never contains ``"everyone"``, even when a call
-     passes ``AllowedMentions(everyone=True)``; a payload with no
-     ``allowed_mentions`` (which Discord reads as "ping everything") gets one
-     that allows user mentions only;
+   * ``allowed_mentions.parse`` never contains ``"everyone"`` or ``"roles"``,
+     even when a call passes ``AllowedMentions(everyone=True, roles=True)``,
+     so a large mentionable role cannot be mass-pinged either; an explicit
+     list of role ids (``AllowedMentions(roles=[...])``) still works. A
+     payload with no ``allowed_mentions`` (which Discord reads as "ping
+     everything") gets one that allows user mentions only, unless it only
+     changes message flags;
    * ``@everyone`` and ``@here`` in the text (message content, embed text,
      component text, poll text, thread names) get their ``@`` swapped for
      ``＠`` (U+FF20, fullwidth commercial at). That keeps the length the same,
      so a message filled to Discord's 2000-character limit still sends, and
-     the text no longer looks like a mention. ``@`` inside a link or an email
-     address (after a letter, digit, ``/``, ``.`` or ``:``) is left alone.
+     the text no longer looks like a mention. ``@`` inside a link
+     (``http://`` or ``https://`` up to the next space) or after a letter,
+     digit, ``/``, ``.`` or ``:`` (an email address) is left alone, so links
+     keep working. The text rewrite is cosmetic; ``allowed_mentions`` is the
+     control.
 
 The client default and the payload guard are independent: either one alone
 stops the ping. Inside the guard, the ``allowed_mentions`` rewrite is what
@@ -48,6 +54,16 @@ SAFE_AT = "\uff20"  # ＠, same length as "@", never parsed as a mention
 # "@everyone" / "@here" as a mention, not inside a link or an email address.
 # Case-insensitive so odd capitalisations look harmless too.
 _MASS_MENTION_RE = re.compile(r"(?<![\w/.:])@(?=(?:everyone|here)\b)", re.IGNORECASE)
+# A link, up to the next whitespace: rewriting an "@" in it would break it.
+_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+
+# Mention types a call may never switch on by "parse" (ops #174, #175).
+_BLOCKED_PARSE = ("everyone", "roles")
+
+# A message part that only carries these keys changes flags (for example
+# suppressing embeds) and sends no text: it gets no allowed_mentions, which
+# Discord may refuse on another author's message (ops #175).
+_FLAGS_ONLY_KEYS = frozenset({"flags", "tts"})
 
 SAFE_ALLOWED_MENTIONS = discord.AllowedMentions(
     everyone=False, roles=False, users=True, replied_user=True
@@ -75,7 +91,14 @@ def neutralize_mass_mentions(text: Any) -> Any:
     """
     if not isinstance(text, str) or "@" not in text:
         return text
-    return _MASS_MENTION_RE.sub(SAFE_AT, text)
+    out = []
+    pos = 0
+    for url in _URL_RE.finditer(text):
+        out.append(_MASS_MENTION_RE.sub(SAFE_AT, text[pos:url.start()]))
+        out.append(url.group(0))
+        pos = url.end()
+    out.append(_MASS_MENTION_RE.sub(SAFE_AT, text[pos:]))
+    return "".join(out)
 
 
 def _neutralize_tree(node: Any, counter: list[int]) -> Any:
@@ -103,15 +126,18 @@ def _neutralize_tree(node: Any, counter: list[int]) -> Any:
 
 
 def _harden_allowed_mentions(message: dict) -> bool:
-    """Take "everyone" out of allowed_mentions; True if a call had asked for it."""
+    """Take "everyone" and "roles" out of allowed_mentions.parse; True if a
+    call had asked for either."""
     am = message.get("allowed_mentions")
     if not isinstance(am, dict):
+        if message and set(message) <= _FLAGS_ONLY_KEYS:
+            return False
         # Discord treats a missing allowed_mentions as "parse every mention".
         message["allowed_mentions"] = {"parse": ["users"], "replied_user": True}
         return False
     parse = am.get("parse")
-    if isinstance(parse, list) and "everyone" in parse:
-        am["parse"] = [p for p in parse if p != "everyone"]
+    if isinstance(parse, list) and any(p in parse for p in _BLOCKED_PARSE):
+        am["parse"] = [p for p in parse if p not in _BLOCKED_PARSE]
         return True
     return False
 
@@ -184,7 +210,7 @@ def _harden_params(params: Any) -> Any:
                 part["value"] = json.dumps(data, separators=(",", ":"), ensure_ascii=True)
     if stripped:
         log.warning(
-            "Mention guard: blocked a message that allowed @everyone/@here pings (%s)",
+            "Mention guard: blocked a message that allowed @everyone/@here or role pings (%s)",
             _scope_text(),
         )
     if changed:

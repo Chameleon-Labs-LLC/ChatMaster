@@ -12083,7 +12083,7 @@ class BBSBot(commands.Bot):
             # Send message in channel to notify the user
             await interaction.response.send_message(
                 f"📟 {user.mention} — **Page from {interaction.user.display_name}**:\n> {clean_msg}\n\n*Use `/reply` to respond*",
-                allowed_mentions=discord.AllowedMentions(users=[user])
+                allowed_mentions=discord.AllowedMentions(users=[user], roles=False, everyone=False)
             )
         _add_help(
             name="page",
@@ -12122,7 +12122,7 @@ class BBSBot(commands.Bot):
             # Send message in channel to notify the user
             await interaction.response.send_message(
                 f"📟 {target.mention} — **Reply from {interaction.user.display_name}**:\n> {clean_msg}",
-                allowed_mentions=discord.AllowedMentions(users=[target])
+                allowed_mentions=discord.AllowedMentions(users=[target], roles=False, everyone=False)
             )
         _add_help(
             name="reply",
@@ -12147,7 +12147,7 @@ class BBSBot(commands.Bot):
             # Send message in channel to notify the user
             await interaction.response.send_message(
                 f"💬 {user.mention} — **Private message from {interaction.user.display_name}**:\n{clean_msg}",
-                allowed_mentions=discord.AllowedMentions(users=[user])
+                allowed_mentions=discord.AllowedMentions(users=[user], roles=False, everyone=False)
             )
         _add_help(
             name="tell",
