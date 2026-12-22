@@ -5782,6 +5782,35 @@ class BBSBot(commands.Bot):
                             log.warning("Could not re-enable the report preview buttons", exc_info=True)
                         self.busy = False
                         return
+                    # Ops #181: access to /report is checked again at Confirm;
+                    # it may have been removed while the preview was open.
+                    blocked = _self._report_block_reason(
+                        interaction.user, interaction.guild or _guild, interaction.channel
+                    )
+                    if blocked is not None:
+                        try:
+                            await interaction.followup.send(
+                                _REPORT_BLOCK_REPLIES[blocked], ephemeral=True)
+                        except Exception:
+                            log.warning("Could not send the report refusal", exc_info=True)
+                        if blocked == "unknown":
+                            # Settings not readable yet: Confirm may be
+                            # pressed again once they are.
+                            for item in self.children:
+                                item.disabled = False  # type: ignore
+                            try:
+                                await interaction.edit_original_response(view=self)
+                            except Exception:
+                                log.warning("Could not re-enable the report preview buttons", exc_info=True)
+                            self.busy = False
+                        else:
+                            self.stop()
+                            session = _self._sessions.get(_session_key)
+                            if (session is not None and session is _origin_session
+                                    and session.report_start_turn is _origin_report_start):
+                                _self._leave_report_mode_after_llm_failure(
+                                    session, _user.id, why="a report refused at Confirm")
+                        return
                     confirmed_destination = self.destination
                     # Committed: stop the view's 120 s timer. The consent
                     # prompt for a public target can wait up to 5 minutes,
@@ -10237,6 +10266,12 @@ class BBSBot(commands.Bot):
                 )
 
                 async def _on_bug(bitx: discord.Interaction):
+                    # Ops #181: a report draft only for a member the server
+                    # lets use /report here.
+                    blocked = _self._report_block_reason(bitx.user, bitx.guild, bitx.channel)
+                    if blocked is not None:
+                        await bitx.response.send_message(_REPORT_BLOCK_REPLIES[blocked], ephemeral=True)
+                        return
                     # Same precheck as _do_report_start: never silently shadow an active draft
                     existing = await _self.storage.get_active_draft_for_user(guild_id, user_id)
                     if existing:
@@ -24519,6 +24554,16 @@ class BBSBot(commands.Bot):
 
             @discord.ui.button(label="Submit", style=discord.ButtonStyle.green, emoji="✅")
             async def submit_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+                # Ops #181: checked again at Submit; access may have changed
+                # since the interview started.
+                blocked = _self._report_block_reason(
+                    interaction.user, interaction.guild, interaction.channel
+                )
+                if blocked is not None:
+                    await interaction.response.send_message(
+                        _REPORT_BLOCK_REPLIES[blocked], ephemeral=True
+                    )
+                    return
                 await interaction.response.defer()
                 result = await _self._submit_interview_with_consent(interaction, _draft)
                 await interaction.followup.send(result.message, ephemeral=True)
@@ -25193,6 +25238,15 @@ class BBSBot(commands.Bot):
 
             @discord.ui.button(label="Start Interview", style=discord.ButtonStyle.primary, emoji="📋")
             async def start_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+                # Ops #181: whoever presses it must be allowed /report here.
+                blocked = _self._report_block_reason(
+                    interaction.user, interaction.guild, interaction.channel
+                )
+                if blocked is not None:
+                    await interaction.response.send_message(
+                        _REPORT_BLOCK_REPLIES[blocked], ephemeral=True
+                    )
+                    return
                 guild_id = interaction.guild.id if interaction.guild else 0
                 draft_id = await _self.storage.create_report_draft(
                     guild_id=guild_id,
@@ -26842,6 +26896,16 @@ class BBSBot(commands.Bot):
                             else None
                         ),
                     ):
+                        # Ops #181: the interview files a report, so it is
+                        # held to the server's /report settings here.
+                        blocked = self._report_block_reason(
+                            message.author, message.guild, message.channel
+                        )
+                        if blocked is not None:
+                            await message.reply(
+                                _sanitize(_REPORT_BLOCK_REPLIES[blocked]), mention_author=False,
+                            )
+                            return
                         await self._adopt_interview_thread(message, active_draft)
                         cost_audit.set_usage_feature("report")
                         await self._handle_interview_message(message, active_draft)
@@ -26860,7 +26924,15 @@ class BBSBot(commands.Bot):
                 existing_draft = await self.storage.get_active_draft_for_user(
                     message.guild.id, message.author.id
                 )
-                if not existing_draft and detect_interview_offer_opportunity(content_text):
+                if (
+                    not existing_draft
+                    and detect_interview_offer_opportunity(content_text)
+                    # Ops #181: no interview offer for a member the server
+                    # keeps from /report here.
+                    and self._report_block_reason(
+                        message.author, message.guild, message.channel
+                    ) is None
+                ):
                     await self._offer_interview_mode(message)
                     return
             except Exception:
