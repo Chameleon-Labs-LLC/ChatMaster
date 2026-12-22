@@ -224,6 +224,13 @@ def get_cached_attachment(
     """Retrieve cached attachment data the reader may see: the newest copy
     of that name they may read, so an old recalled copy never hides a file
     uploaded since (PR 106 council review)."""
+    best = _newest_visible_entry(
+        channel_id, filename, reader_id, can_read_here, home_ids, can_read_source
+    )
+    return (best[0], best[1]) if best else None
+
+
+def _newest_visible_entry(channel_id, filename, reader_id, can_read_here, home_ids, can_read_source):
     best = None
     for _, entry in _visible_entries(
         channel_id, reader_id, can_read_here, filename, home_ids, can_read_source
@@ -232,7 +239,17 @@ def get_cached_attachment(
             entry[2] == best[2] and entry[4] == reader_id
         ):
             best = entry
-    return (best[0], best[1]) if best else None
+    return best
+
+
+def _entry_still_visible(entry, channel_id, reader_id, can_read_here, home_ids, can_read_source) -> bool:
+    """The very entry that was read is still cached, unexpired and visible
+    to the reader (PR 108 review)."""
+    if not any(e is entry for e in _attachment_cache.values()):
+        return False
+    if time.time() - entry[2] > ATTACHMENT_CACHE_TTL:
+        return False
+    return _cache_entry_visible(entry, channel_id, reader_id, can_read_here, home_ids, can_read_source)
 
 
 def list_cached_attachments(
@@ -261,7 +278,9 @@ def channel_home_ids(channel: Any) -> Set[int]:
     return set()
 
 
-def channel_source_reader(channel: Any) -> Optional[Callable[[int, int], bool]]:
+def channel_source_reader(
+    channel: Any, poster_id: Optional[int] = None,
+) -> Optional[Callable[[int, int], bool]]:
     """A check that a user can still read a recalled file's source channel
     now (ops #180): a current member of this channel's server with View
     Channel and Read Message History there. A source the server no longer
@@ -282,7 +301,14 @@ def channel_source_reader(channel: Any) -> Optional[Callable[[int, int], bool]]:
     def can_read(source_id: int, uid: int) -> bool:
         try:
             getter = getattr(guild, "get_channel_or_thread", None) or guild.get_channel
-            return _can_read_history(getter(source_id), guild.get_member(uid))
+            # This turn's poster belongs to the channel they posted in, a
+            # private thread included, whatever the partial member cache
+            # says (PR 108 review).
+            member_of = (
+                {channel.id} if poster_id is not None and uid == poster_id
+                and source_id == getattr(channel, "id", None) else ()
+            )
+            return _can_read_history(getter(source_id), guild.get_member(uid), member_of)
         except Exception:
             log.warning("Could not check a recalled file's source channel", exc_info=True)
             return False
@@ -491,10 +517,10 @@ async def read_cached_attachment_text(
     if skip < 0:
         raise ToolExecutionError("start_char must be 0 or more.")
 
-    cached = get_cached_attachment(
+    entry = _newest_visible_entry(
         channel_id, filename, reader_id, can_read_here, home_ids, can_read_source
     )
-    if not cached:
+    if not entry:
         available = list_cached_attachments(
             channel_id, reader_id, can_read_here, home_ids, can_read_source
         )
@@ -507,22 +533,28 @@ async def read_cached_attachment_text(
             f"(they are kept for {ATTACHMENT_CACHE_TTL // 60} minutes after upload)."
         )
 
-    file_data, mime_type = cached
+    file_data, mime_type = entry[0], entry[1]
     need_line = first or 1
+
+    def _still_readable() -> bool:
+        return _entry_still_visible(
+            entry, channel_id, reader_id, can_read_here, home_ids, can_read_source
+        )
+
+    # Access can be taken away while the text is extracted: check the same
+    # entry again before anything read from the file, an error included,
+    # goes back (PR 108 review). Cancellation passes through untouched.
     try:
         content, partial_note = await asyncio.to_thread(
             _attachment_text, filename, file_data, mime_type,
             need_line, skip + ATTACHMENT_READ_MAX_CHARS, last,
         )
-    finally:
-        # Access can be taken away while the text is extracted: check again
-        # before anything read from the file, an error included, goes back
-        # (PR 108 review).
-        still = get_cached_attachment(
-            channel_id, filename, reader_id, can_read_here, home_ids, can_read_source
-        )
-        if still is None or still[0] is not file_data:
-            raise ToolExecutionError(f"File '{filename}' is no longer available.")
+    except Exception:
+        if not _still_readable():
+            raise ToolExecutionError(f"File '{filename}' is no longer available.") from None
+        raise
+    if not _still_readable():
+        raise ToolExecutionError(f"File '{filename}' is no longer available.")
 
     lines = content.split('\n')
     total_lines = len(lines)
@@ -2693,7 +2725,7 @@ def get_pipeline_registry() -> ToolRegistry:
                     reader_id=ctx.user_id,
                     can_read_here=channel_history_reader(ctx.discord_channel, ctx.user_id),
                     home_ids=channel_home_ids(ctx.discord_channel),
-                    can_read_source=channel_source_reader(ctx.discord_channel),
+                    can_read_source=channel_source_reader(ctx.discord_channel, ctx.user_id),
                 )
             except ToolExecutionError as e:
                 return ToolResult(content=str(e), status="error")

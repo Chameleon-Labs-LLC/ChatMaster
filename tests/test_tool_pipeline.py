@@ -1180,13 +1180,13 @@ class TestReadAttachmentFromModuleCache:
         import app.tools as tools
         loop_thread = threading.get_ident()
         seen = []
-        real = tools.get_cached_attachment
+        real = tools._cache_entry_visible
 
         def spy(*a, **k):
             seen.append(threading.get_ident())
             return real(*a, **k)
 
-        monkeypatch.setattr(tools, "get_cached_attachment", spy)
+        monkeypatch.setattr(tools, "_cache_entry_visible", spy)
         tools.cache_attachment(111, "notes.txt", b"x", "text/plain")
         result = await self._read({"filename": "notes.txt"})
         assert result.status == "success"

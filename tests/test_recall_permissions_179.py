@@ -247,7 +247,10 @@ def test_a_new_upload_is_not_hidden_by_an_older_recalled_copy(monkeypatch):
     clock[0] += 10
     tools.cache_attachment(1, "report.pdf", b"new upload", "application/pdf",
                            owner_id=7)
-    assert tools.get_cached_attachment(1, "report.pdf", reader_id=7)[0] == b"new upload"
+    # The old copy stays visible to its owner, so newest-wins is what picks
+    # the new upload (PR 108 review).
+    ok = lambda s, u: True  # noqa: E731
+    assert tools.get_cached_attachment(1, "report.pdf", reader_id=7, can_read_source=ok)[0] == b"new upload"
     # Owner-bound: another member asks through recall on their own turn.
     assert tools.get_cached_attachment(1, "report.pdf", reader_id=8) is None
 
@@ -342,7 +345,8 @@ def test_an_older_owned_copy_loses_to_a_newer_file_posted_here(monkeypatch):
                            source_channel_id=2, owner_id=7)
     clock[0] += 5
     tools.cache_attachment(1, "r.pdf", b"new", "application/pdf")
-    assert tools.get_cached_attachment(1, "r.pdf", reader_id=7)[0] == b"new"
+    ok = lambda s, u: True  # noqa: E731
+    assert tools.get_cached_attachment(1, "r.pdf", reader_id=7, can_read_source=ok)[0] == b"new"
 
 
 def test_channel_history_reader_checks_the_live_member():

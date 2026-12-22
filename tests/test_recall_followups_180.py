@@ -390,3 +390,56 @@ def test_shared_error_message_names_no_recalled_file():
     names = am.shared_file_names([{"filename": "secret-plan.pdf", "from_memory": True},
                                   {"filename": "mine.png"}])
     assert names == ["a recalled file", "mine.png"]
+
+
+# --- PR 108 review, round 2 ------------------------------------------------
+
+def test_source_check_counts_the_posters_private_thread():
+    # A member missing from the partial thread member cache recalled a file
+    # from the private thread they are posting in: they keep reading it.
+    thread = _private_thread()
+    member = _member()
+    guild = SimpleNamespace(get_channel_or_thread={40: thread}.get,
+                            get_member=lambda uid: member if uid == 7 else None)
+    thread.guild = guild
+    check = tools.channel_source_reader(thread, poster_id=7)
+    assert check(40, 7)
+    assert not tools.channel_source_reader(thread)(40, 7)   # no proof, no access
+    assert not check(41, 7)                                  # proof covers only this thread
+
+
+async def test_a_newer_copy_cached_during_extraction_does_not_fail_the_read(monkeypatch):
+    tools.cache_attachment(1, "message.txt", b"mine", "text/plain", owner_id=7)
+
+    def extract(*a, **k):
+        tools.cache_attachment(1, "message.txt", b"theirs", "text/plain", owner_id=8)
+        return "mine", ""
+
+    monkeypatch.setattr(tools, "_attachment_text", extract)
+    text = await tools.read_cached_attachment_text(
+        1, "message.txt", reader_id=7, can_read_here=lambda uid: True)
+    assert "mine" in text
+
+
+async def test_cancellation_during_extraction_is_not_swallowed(monkeypatch):
+    import asyncio
+    tools.cache_attachment(1, "far.txt", b"x", "text/plain", source_channel_id=2, owner_id=7)
+    state = {"ok": True}
+
+    async def cancelled(*a, **k):
+        state["ok"] = False
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(tools.asyncio, "to_thread", cancelled)
+    with pytest.raises(asyncio.CancelledError):
+        await tools.read_cached_attachment_text(
+            1, "far.txt", reader_id=7, can_read_source=lambda s, u: state["ok"])
+
+
+def test_a_bare_reply_that_loses_its_file_sends_no_empty_turn():
+    import inspect
+    from app.discord_client import BBSBot
+    src = inspect.getsource(BBSBot)
+    i = src.index("recalled_dropped = len(attachment_data) < before_recheck")
+    j = src.index("if recalled_dropped and not (content or \"\").strip():", i)
+    assert "no longer" in src[j:j + 400]

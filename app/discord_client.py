@@ -27229,10 +27229,13 @@ class BBSBot(commands.Bot):
                     # Seconds of preparation ran since the check at lock
                     # entry: check recalled files again right before they go
                     # into the prompt (PR 108 review).
+                    recalled_dropped = False
                     if any(a.get('from_memory') for a in attachment_data):
                         from app.attachment_memory import recheck_recalled
 
+                        before_recheck = len(attachment_data)
                         attachment_memory_used = recheck_recalled(message, attachment_data)
+                        recalled_dropped = len(attachment_data) < before_recheck
 
                     # Now create and append current message with optional multimodal content
                     if attachment_data:
@@ -27346,6 +27349,14 @@ class BBSBot(commands.Bot):
                     else:
                         # Just text message
                         user_turn = content
+                        if recalled_dropped and not (content or "").strip():
+                            # A bare reply whose only file is no longer
+                            # readable: never send an empty turn (PR 108 review).
+                            user_turn = (
+                                "[System: The file the user referred to is no longer "
+                                "available to them, so it was not included. Tell them "
+                                "briefly that you can't open it.]"
+                            )
                         if group_ctx_block:
                             from app.group_context import prepend_to_user_content
                             user_turn = prepend_to_user_content(content, group_ctx_block)
