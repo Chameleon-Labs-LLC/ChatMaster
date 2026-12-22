@@ -956,6 +956,12 @@ def _overload_report_due(guild_id: int, error_type: str, now: float | None = Non
     return True
 
 
+def _overload_report_release(guild_id: int, error_type: str) -> None:
+    """Forget a reservation from _overload_report_due whose report wasn't
+    saved, so the next overload files one."""
+    _OVERLOAD_REPORTED_AT.pop((int(guild_id or 0), error_type), None)
+
+
 # First wait before retrying the end of a saved conversation (#100 item 10).
 _SAVED_ROW_RETRY_DELAY = 2.0
 # How long an end this process saw keeps capping a retired turn's late
@@ -28818,12 +28824,13 @@ class BBSBot(commands.Bot):
                 # Auto-report the error. A provider overload is reported
                 # once an hour per server, so an outage doesn't flood
                 # /reports (auto-report #430).
-                if overloaded and not _overload_report_due(
-                        message.guild.id if message.guild else 0, type(e).__name__):
+                overload_key = (message.guild.id if message.guild else 0, type(e).__name__)
+                if overloaded and not _overload_report_due(*overload_key):
                     log.info("Provider overload already reported this hour; not filing another")
                     return
+                report_id = None
                 try:
-                    await self._auto_report_error(
+                    report_id = await self._auto_report_error(
                         error=e,
                         context="LLM chat completion failed",
                         user_id=message.author.id,
@@ -28832,6 +28839,9 @@ class BBSBot(commands.Bot):
                     )
                 except Exception:
                     pass
+                if overloaded and report_id is None:
+                    # Not saved: the next overload may file it.
+                    _overload_report_release(*overload_key)
                 return
     
             # Response actions: the LLM may ask to react or stay silent instead
@@ -29353,15 +29363,19 @@ class BBSBot(commands.Bot):
 
             log.info("Auto-created error report #%s: %s", report_id, title)
 
-            # Notify admins via DM
-            await self._notify_admins_auto_error(
-                report_id=report_id,
-                title=title,
-                context=context,
-                error_type=error_type,
-                error_msg=error_msg,
-                guild_id=guild_id,
-            )
+            # Notify admins via DM. The report is saved either way, so a
+            # failed notice still returns its id (auto-report #430 review).
+            try:
+                await self._notify_admins_auto_error(
+                    report_id=report_id,
+                    title=title,
+                    context=context,
+                    error_type=error_type,
+                    error_msg=error_msg,
+                    guild_id=guild_id,
+                )
+            except Exception as notify_error:
+                log.error("Failed to notify admins of auto-report #%s: %s", report_id, notify_error)
 
             return report_id
 

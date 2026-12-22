@@ -110,3 +110,70 @@ def test_chat_error_says_the_provider_is_overloaded():
     block = src[src.rindex("overloaded = is_provider_overload(e)", 0, at):at]
     assert "provider is overloaded right now" in block
     assert "_overload_report_due(" in block
+
+
+async def test_one_overload_budget_across_the_self_healing_retry():
+    rejected = litellm.exceptions.BadRequestError(
+        message="`temperature` is deprecated for this model", llm_provider="anthropic", model="m")
+    c, calls = _client([_overload(), _overload(), rejected, _overload(), "ok"])
+    with pytest.raises(litellm.exceptions.ServiceUnavailableError):
+        await c._acompletion_compat(model="m", messages=[], temperature=0.5)
+    assert len(calls) == 4
+
+
+def test_an_unsaved_overload_report_is_released():
+    import app.discord_client as dc
+
+    dc._OVERLOAD_REPORTED_AT.clear()
+    assert dc._overload_report_due(1, "ServiceUnavailableError", now=100.0)
+    dc._overload_report_release(1, "ServiceUnavailableError")
+    assert dc._overload_report_due(1, "ServiceUnavailableError", now=200.0)
+    dc._OVERLOAD_REPORTED_AT.clear()
+
+
+async def test_a_failed_admin_notice_still_returns_the_report_id():
+    from app.discord_client import BBSBot
+
+    bot = BBSBot.__new__(BBSBot)
+
+    class Storage:
+        async def create_report(self, **kw):
+            return 42
+
+    async def notify(**kw):
+        raise RuntimeError("DMs closed")
+
+    bot.storage = Storage()
+    bot._notify_admins_auto_error = notify
+    assert await bot._auto_report_error(error=_overload(), context="LLM chat completion failed") == 42
+
+
+async def test_a_retry_after_a_file_is_taken_out_drops_the_search_results(monkeypatch):
+    from tests.test_model_families import _make_settings
+
+    async def search(query, *a, **k):
+        return ["SNIPPET-FROM-THE-FILE"]
+
+    monkeypatch.setattr(lc, "web_search", search)
+    client = LLMClient(_make_settings("gpt-5"))
+    turn = {"role": "user", "content": "what is the latest news in secret.txt?"}
+    n = {"calls": 0}
+
+    def check():
+        n["calls"] += 1
+        if n["calls"] == 4:  # the check before the retry: access was lost
+            turn["content"] = "what is the latest news?"
+
+    sent = []
+
+    async def compat(**kw):
+        sent.append(str(kw["messages"]))
+        kw["_before_retry"]()
+        sent.append(str(kw["messages"]))
+        return {"choices": [{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}]}
+
+    monkeypatch.setattr(client, "_acompletion_compat", compat)
+    await client.complete(1, [turn], enable_search=True, search_method="auto",
+                          enable_tools=False, before_send=check)
+    assert "SNIPPET-FROM-THE-FILE" in sent[0]
+    assert "SNIPPET-FROM-THE-FILE" not in sent[1]
