@@ -1232,6 +1232,10 @@ async def test_an_insert_that_already_finished_gives_its_id_at_once():
     ("what i uploaded on yt rn", False),
     ("what i uploaded on youtube 5 min ago", False),
     ("what i uploaded on youtube tho", False),
+    # Discord threads, not the Threads site (PR 111 review).
+    ("what i uploaded on threads you made", True),
+    ("summarize what i uploaded on steam that drives turbines", True),
+    ("what i uploaded on steam is it accurate", True),
 ])
 def test_on_a_topic_is_not_an_outside_site(text, recalled):
     """#100: "on steam engines" is a topic; "on Steam" is a site."""
@@ -1451,6 +1455,12 @@ async def test_restore_adopts_the_row_of_a_session_saved_mid_insert(tmp_path):
         fake._sessions.clear()
         await BBSBot._restore_runtime_state(fake)
         assert key not in fake._sessions
+        # A hushed session's row is ended by /hush, but it can be resumed.
+        fake._sessions.clear()
+        fake.storage.get_runtime_kv = AsyncMock(return_value=json.dumps(
+            {"saved_at": now, "sessions": [dict(item, hush=True)], "reactions": {}}))
+        await BBSBot._restore_runtime_state(fake)
+        assert fake._sessions[key].hush is True
         # Another server's row of the same id never counts as ended.
         assert await st.llm_session_has_ended(2, sid) is False
         assert await st.llm_session_has_ended(1, sid) is True
@@ -1472,12 +1482,14 @@ async def test_a_failed_startup_lookup_is_retried_before_a_new_row():
     conv = f"{key.to_db_string()}#abc123"
     bot = SimpleNamespace(storage=SimpleNamespace(
         find_llm_session_id=AsyncMock(return_value=42),
+        llm_session_has_ended=AsyncMock(return_value=False),
         create_llm_session=AsyncMock(return_value=99),
     ))
     bot._adopt_saved_row = lambda *a: BBSBot._adopt_saved_row(bot, *a)
     await BBSBot._ensure_llm_session_row(bot, s, 3, 1, 2, conv)
     assert s.session_id == 42 and s.adopt_saved_row is False
-    bot.storage.find_llm_session_id.assert_awaited_once_with(1, conv, None)
+    # Same user filter as the startup lookup (PR 111 review).
+    bot.storage.find_llm_session_id.assert_awaited_once_with(1, conv, 3)
     bot.storage.create_llm_session.assert_not_awaited()
 
     # Ending a session whose lookup failed at startup ends the found row.
@@ -1486,6 +1498,7 @@ async def test_a_failed_startup_lookup_is_retried_before_a_new_row():
     s2.adopt_saved_row = True
     ender = SimpleNamespace(
         storage=SimpleNamespace(find_llm_session_id=AsyncMock(return_value=42),
+                                llm_session_has_ended=AsyncMock(return_value=False),
                                 end_llm_session=AsyncMock()),
         _mark_route_ended=lambda *a: None,
         _settle_pending_row=BBSBot._settle_pending_row,
@@ -1496,6 +1509,53 @@ async def test_a_failed_startup_lookup_is_retried_before_a_new_row():
     ender.storage.end_llm_session.assert_awaited_once()
     assert ender.storage.end_llm_session.await_args.args[0] == 42
     ender._store_route_end_marker.assert_not_awaited()
+
+    # A row a reset already ended is not adopted: a new row is stored.
+    s3 = _Session(channel_id=2)
+    s3.instance_id = "abc123"
+    s3.adopt_saved_row = True
+    bot3 = SimpleNamespace(storage=SimpleNamespace(
+        find_llm_session_id=AsyncMock(return_value=42),
+        llm_session_has_ended=AsyncMock(return_value=True),
+        create_llm_session=AsyncMock(return_value=99),
+    ))
+    bot3._adopt_saved_row = lambda *a: BBSBot._adopt_saved_row(bot3, *a)
+    s3.history = [{"role": "user", "content": "before the reset"}]
+    await BBSBot._ensure_llm_session_row(bot3, s3, 3, 1, 2, conv)
+    assert s3.session_id == 99 and s3.adopt_saved_row is False
+    assert s3.history == []
+
+    # A shared thread's route (user 0) matches any member, as at startup.
+    shared_conv = "1:2:5:0#sh1"
+    s4 = _Session(channel_id=2)
+    s4.adopt_saved_row = True
+    bot4 = SimpleNamespace(storage=SimpleNamespace(
+        find_llm_session_id=AsyncMock(return_value=7),
+        llm_session_has_ended=AsyncMock(return_value=False),
+        create_llm_session=AsyncMock(),
+    ))
+    bot4._adopt_saved_row = lambda *a: BBSBot._adopt_saved_row(bot4, *a)
+    await BBSBot._ensure_llm_session_row(bot4, s4, 9, 1, 2, shared_conv)
+    bot4.storage.find_llm_session_id.assert_awaited_once_with(1, shared_conv, None)
+    assert s4.session_id == 7
+
+
+async def test_restore_fails_closed_when_the_end_check_fails():
+    """PR 111 review: a failed check does not bring back a conversation
+    the user may have reset."""
+    bot = SimpleNamespace(storage=SimpleNamespace(
+        llm_session_has_ended=AsyncMock(side_effect=RuntimeError("locked"))))
+    assert await BBSBot._llm_session_has_ended(bot, 1, 5) is True
+
+
+def test_reset_retries_a_failed_startup_lookup_before_writing_a_marker():
+    import inspect
+
+    src = inspect.getsource(BBSBot.llm_reset_cmd) if hasattr(BBSBot, "llm_reset_cmd") else inspect.getsource(BBSBot)
+    i = src.index("await self._settle_pending_row(old, self.storage, ended_at)")
+    j = src.index("await self._adopt_saved_row(", i)
+    k = src.index("await self._store_route_end_marker(", i)
+    assert j < k
 
 
 async def test_a_cancelled_end_lets_the_insert_end_its_own_row():
@@ -1545,3 +1605,34 @@ def test_reset_and_eviction_pass_their_end_to_the_insert_wait():
     src = inspect.getsource(BBSBot)
     assert "await self._settle_pending_row(old, self.storage, ended_at)" in src
     assert "await self._settle_pending_row(session, self.storage, ended_at)" in src
+
+
+async def test_two_turns_share_the_retried_lookup_and_store_one_row():
+    """PR 111 review: while one turn retries the saved-row lookup, a second
+    turn waits on it instead of inserting a row of its own."""
+    gate = asyncio.Event()
+    calls = {"find": 0}
+
+    async def find(*a):
+        calls["find"] += 1
+        await gate.wait()
+        return 42
+
+    s = _Session(channel_id=2)
+    s.adopt_saved_row = True
+    bot = SimpleNamespace(storage=SimpleNamespace(
+        find_llm_session_id=find,
+        llm_session_has_ended=AsyncMock(return_value=False),
+        create_llm_session=AsyncMock(return_value=99),
+    ))
+    bot._adopt_saved_row = lambda *a: BBSBot._adopt_saved_row(bot, *a)
+    conv = "1:2:0:3#abc123"
+    first = asyncio.ensure_future(BBSBot._ensure_llm_session_row(bot, s, 3, 1, 2, conv))
+    await asyncio.sleep(0)
+    second = asyncio.ensure_future(BBSBot._ensure_llm_session_row(bot, s, 3, 1, 2, conv))
+    await asyncio.sleep(0)
+    gate.set()
+    await asyncio.gather(first, second)
+    assert s.session_id == 42
+    assert calls["find"] == 1
+    bot.storage.create_llm_session.assert_not_awaited()

@@ -19047,6 +19047,13 @@ class BBSBot(commands.Bot):
                 # A session published before its row was stored: end that
                 # row, not a separate marker (#93).
                 await self._settle_pending_row(old, self.storage, ended_at)
+                if old.session_id is None and old.adopt_saved_row:
+                    # Its row could not be looked up at startup: end that
+                    # row, not a marker beside it (#100 item 10).
+                    await self._adopt_saved_row(
+                        old, key.guild_id, f"{key.to_db_string()}#{old.instance_id}",
+                        key.user_id or None,
+                    )
             if old is not None and old.session_id is not None:
                 try:
                     await self.storage.end_llm_session(
@@ -25017,9 +25024,10 @@ class BBSBot(commands.Bot):
             ended_at = time.time()
         self._mark_route_ended(key, ended_at)
         await self._settle_pending_row(session, self.storage, ended_at)
-        if session.session_id is None and session.adopt_saved_row and session.instance_id:
+        if session.session_id is None and session.adopt_saved_row:
             await self._adopt_saved_row(
                 session, key.guild_id, f"{key.to_db_string()}#{session.instance_id}",
+                key.user_id or None,
             )
         if session.session_id is not None:
             try:
@@ -25039,17 +25047,25 @@ class BBSBot(commands.Bot):
 
     async def _adopt_saved_row(
         self, session: "_Session", scope_id: int, conversation_id: str,
+        user_id: int | None,
     ) -> bool:
-        """Retry the startup lookup of a restored session's row. True when
-        the row was found and adopted. The flag is cleared once a lookup
-        answers, found or not (#100, PR 105 review)."""
+        """Retry the startup lookup of a restored session's row, with the
+        same user filter (None for a shared thread's route). True when the
+        row was found and adopted. A row a reset already ended is not
+        adopted: the session must not write into it. The flag is cleared
+        once a lookup answers (#100, PR 105 and PR 111 reviews)."""
         try:
-            sid = await self.storage.find_llm_session_id(scope_id, conversation_id, None)
+            sid = await self.storage.find_llm_session_id(scope_id, conversation_id, user_id)
+            ended = sid is not None and await self.storage.llm_session_has_ended(scope_id, sid)
         except Exception:
             log.warning("Could not look up the saved session row again", exc_info=True)
             return False
         session.adopt_saved_row = False
-        if sid is None:
+        if ended and not session.hush:
+            # A reset ended it while the bot shut down: drop the context
+            # restored with it, as the reset did (PR 111 review).
+            session.history.clear()
+        if sid is None or ended:
             return False
         if session.session_id is None:
             session.session_id = sid
@@ -25064,7 +25080,9 @@ class BBSBot(commands.Bot):
 
         With ``storage`` and ``ended_at``, a caller cancelled during the
         wait (a reset or eviction cut short) still gets the row ended: the
-        insert ends its own row when it finishes (#100 item 6)."""
+        insert ends its own row when it finishes (#100 item 6). If that
+        insert fails, only the in-memory end remains: no marker is written,
+        so the boundary does not survive a restart (rare; accepted)."""
         pending = session.row_pending
         if session.session_id is None and pending is not None:
             try:
@@ -25110,15 +25128,27 @@ class BBSBot(commands.Bot):
         row (#93)."""
         if s.session_id is not None:
             return
-        if s.adopt_saved_row and s.row_pending is None:
-            if await self._adopt_saved_row(s, scope_id, conversation_id):
-                return
         pending = s.row_pending
         if pending is None:
-            try:
-                pending = asyncio.ensure_future(self.storage.create_llm_session(
+            async def _store_row() -> int | None:
+                # A restored session whose row lookup failed at startup
+                # looks again first. Inside the shared task, so a second
+                # turn waits on this lookup instead of inserting a row of
+                # its own (#100 item 10, PR 111 review).
+                if s.adopt_saved_row:
+                    # The route's user, as at startup; None for a shared
+                    # thread, whose route id ends in user 0.
+                    route_user = (
+                        None if conversation_id.split("#", 1)[0].endswith(":0") else user_id
+                    )
+                    if await self._adopt_saved_row(s, scope_id, conversation_id, route_user):
+                        return s.session_id
+                return await self.storage.create_llm_session(
                     user_id, scope_id, channel_id, conversation_id=conversation_id,
-                ))
+                )
+
+            try:
+                pending = asyncio.ensure_future(_store_row())
             except Exception:
                 log.warning("Could not store the session for %s", conversation_id, exc_info=True)
                 return
@@ -29502,11 +29532,13 @@ class BBSBot(commands.Bot):
             return None
 
     async def _llm_session_has_ended(self, scope_id: int, session_id: int) -> bool:
+        """Fails closed: if the check fails, the saved conversation is not
+        restored, since it may be one the user reset (PR 111 review)."""
         try:
             return await self.storage.llm_session_has_ended(scope_id, session_id)
         except Exception:
             log.warning("Could not check whether session %s ended", session_id, exc_info=True)
-            return False
+            return True
 
     async def _restore_runtime_state(self):
         import json
@@ -29556,6 +29588,9 @@ class BBSBot(commands.Bot):
                     s.session_id = await BBSBot._saved_session_row(self.storage, key, item, s)
                     if (
                         item.get("session_id") is None
+                        # /hush also ends the row, and a hushed session may
+                        # be resumed: keep it (PR 111 review).
+                        and not s.hush
                         and s.session_id is not None
                         and await self._llm_session_has_ended(key.guild_id, s.session_id)
                     ):

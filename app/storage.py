@@ -4036,7 +4036,10 @@ class Storage:
         for the route) ignores later activity of ``route_id#instance`` rows:
         a turn still running when a reset retired its session stores its
         messages under the old instance, and they must not move the next
-        session's boundary (#100 item 5). Bare-route rows still count.
+        session's boundary (#100 item 5). Bare-route rows still count. The
+        cap also applies to the open-row start below, which the PR 102
+        council added so an insert landing after a reset moves the boundary:
+        with the reset time known, that start counts only up to the reset.
         """
         lo, hi = f"{route_id}#", f"{route_id}$"  # '$' sorts right after '#'
 
