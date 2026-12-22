@@ -2617,13 +2617,18 @@ async def test_a_press_handled_during_the_redraw_is_asked_again(env):
     cancel = next(i for i in view.children if getattr(i, "label", None) == "Cancel")
     pressed, cancelled = make_interaction(), make_interaction()
 
+    original = next(i for i in view.children if getattr(i, "label", None) == "Use my wording")
+    again = make_interaction()
+
     async def edit_while_pressed(**kwargs):
         pressed.created_at = dc.discord.utils.utcnow()
         await confirm.callback(pressed)
         await cancel.callback(cancelled)
+        await original.callback(again)
 
     view.message = SimpleNamespace(embeds=[embed], edit=edit_while_pressed)
     assert await view.use_original()
+    assert "already switching" in again.response.send_message.await_args.args[0]
     assert env.issue_calls == []
     assert "own wording" in pressed.response.send_message.await_args.args[0]
     assert "being filed" not in pressed.response.send_message.await_args.args[0]

@@ -5809,6 +5809,13 @@ class BBSBot(commands.Bot):
                             "✏️ Your original wording will be filed.", ephemeral=True
                         )
 
+                    if self.switching:
+                        # A second press while the first one redraws.
+                        await interaction.response.send_message(
+                            "ℹ️ The preview is already switching to your own wording.",
+                            ephemeral=True,
+                        )
+                        return
                     if not await self.use_original(acknowledge):
                         await interaction.response.send_message(
                             "ℹ️ This report is already being filed or was closed.", ephemeral=True
