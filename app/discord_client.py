@@ -26503,7 +26503,8 @@ class BBSBot(commands.Bot):
                                 'filename': ref.filename,
                                 'is_image': is_image,
                                 'from_memory': True,  # Flag that this came from memory
-                                'original_message_id': ref.message_id
+                                'original_message_id': ref.message_id,
+                                'source_channel_id': ref.channel_id,
                             })
                             log.info(f"Attachment memory: successfully retrieved {file_type}: {ref.filename} ({len(file_bytes)} bytes)")
                         else:
@@ -27271,11 +27272,16 @@ class BBSBot(commands.Bot):
     
                                     # Cache large files for later retrieval via tool
                                     if use_metadata_only:
+                                        # A recalled file keeps where it
+                                        # came from and who recalled it, so
+                                        # others here cannot read it (ops #179).
                                         cache_attachment(
                                             message.channel.id,
                                             attachment['filename'],
                                             attachment['data'],
-                                            attachment['mime_type']
+                                            attachment['mime_type'],
+                                            source_channel_id=attachment.get('source_channel_id'),
+                                            owner_id=message.author.id,
                                         )
                                         cached_count += 1
                                         log.info(f"Large file {attachment['filename']} ({file_size} bytes) cached for lazy loading")

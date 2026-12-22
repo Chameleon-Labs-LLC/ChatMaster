@@ -1,0 +1,147 @@
+"""Ops #179: recalled files stay with the people who may read them."""
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import discord
+import pytest
+
+from app import attachment_memory as am
+from app import tools
+
+
+def _perms(ok):
+    return SimpleNamespace(view_channel=ok, read_message_history=ok)
+
+
+def _member(uid=7, guild_id=50):
+    m = MagicMock(spec=discord.Member)
+    m.id = uid
+    m.guild = SimpleNamespace(id=guild_id)
+    return m
+
+
+@pytest.fixture(autouse=True)
+def _clean_cache():
+    tools._attachment_cache.clear()
+    yield
+    tools._attachment_cache.clear()
+
+
+def test_cache_recalled_file_is_only_for_who_recalled_it():
+    tools.cache_attachment(1, "own.txt", b"here", "text/plain")
+    tools.cache_attachment(1, "secret.txt", b"x", "text/plain",
+                           source_channel_id=2, owner_id=7)
+    # A file posted here: anyone in the channel (ops #136).
+    assert tools.get_cached_attachment(1, "own.txt", reader_id=8) is not None
+    assert tools.get_cached_attachment(1, "own.txt") is not None
+    # Recalled from another channel: only the member who recalled it.
+    assert tools.get_cached_attachment(1, "secret.txt", reader_id=7) is not None
+    assert tools.get_cached_attachment(1, "secret.txt", reader_id=8) is None
+    assert tools.get_cached_attachment(1, "secret.txt") is None
+    # Its name is not listed to anyone else either.
+    assert tools.list_cached_attachments(1, reader_id=8) == ["own.txt"]
+    assert sorted(tools.list_cached_attachments(1, reader_id=7)) == ["own.txt", "secret.txt"]
+
+
+async def test_cache_read_error_does_not_name_another_members_file():
+    tools.cache_attachment(1, "secret.txt", b"x", "text/plain",
+                           source_channel_id=2, owner_id=7)
+    with pytest.raises(tools.ToolExecutionError) as e:
+        await tools.read_cached_attachment_text(1, "secret.txt", reader_id=8)
+    assert "secret.txt" not in str(e.value).split("not found")[-1]
+    assert "Available files" not in str(e.value)
+
+
+def _guild(channels, me):
+    return SimpleNamespace(id=50, me=me, text_channels=channels,
+                           get_channel=lambda cid: None)
+
+
+async def test_cross_channel_skips_other_private_channels(monkeypatch):
+    me, requester = object(), _member()
+
+    def chan(cid):
+        return SimpleNamespace(id=cid, name=f"c{cid}", permissions_for=lambda who: _perms(True))
+
+    current, private, other_private, public = chan(1), chan(2), chan(3), chan(4)
+    searched = []
+
+    async def fake_recent(channel, user_id, **kw):
+        searched.append(channel.id)
+        return []
+
+    monkeypatch.setattr(am, "find_recent_attachments", fake_recent)
+    # The current channel is private too: it stays, the other one goes.
+    await am.find_attachments_cross_channel(
+        _guild([current, private, other_private, public], me), 7, 1,
+        requester=requester, private_channel_ids={1, 3},
+    )
+    assert sorted(searched) == [1, 2, 4]
+
+
+async def test_cross_channel_rechecks_access_around_each_read(monkeypatch):
+    me, requester = object(), _member()
+    allowed = {1: True, 2: True}
+
+    def chan(cid):
+        return SimpleNamespace(
+            id=cid, name=f"c{cid}",
+            permissions_for=lambda who, cid=cid: _perms(who is me or allowed[cid]),
+        )
+
+    c1, c2 = chan(1), chan(2)
+    ref = lambda cid: am.AttachmentRef(  # noqa: E731
+        url="u", filename=f"f{cid}.txt", content_type=None, size=1,
+        message_id=cid, channel_id=cid, author_id=7, timestamp=None)
+    searched = []
+
+    async def fake_recent(channel, user_id, **kw):
+        searched.append(channel.id)
+        if channel.id == 1:
+            # A moderator removes access to both channels mid-search.
+            allowed[1] = allowed[2] = False
+        return [ref(channel.id)]
+
+    monkeypatch.setattr(am, "find_recent_attachments", fake_recent)
+    got = await am.find_attachments_cross_channel(
+        _guild([c1, c2], me), 7, 1, requester=requester)
+    # Channel 1's results are dropped, channel 2 is never read.
+    assert got == []
+    assert searched == [1]
+
+
+async def test_private_channel_lookup_failure_fails_closed(monkeypatch):
+    async def boom():
+        raise RuntimeError("db down")
+
+    assert await am._private_channel_ids(SimpleNamespace(get_all_private_channel_ids=boom)) is None
+    assert await am._private_channel_ids(None) == set()
+
+
+def _guild_message(author, channel, content="what did i upload everywhere"):
+    return SimpleNamespace(
+        content=content, attachments=[], author=author, channel=channel,
+        guild=SimpleNamespace(id=50), reference=None,
+    )
+
+
+async def test_requester_without_history_recalls_nothing(monkeypatch):
+    """A drop box channel: members post but cannot read history."""
+    called = []
+
+    async def spy(*a, **k):
+        called.append(1)
+        return []
+
+    monkeypatch.setattr(am, "find_reply_target_attachments", spy)
+    monkeypatch.setattr(am, "find_recent_attachments", spy)
+    monkeypatch.setattr(am, "find_attachments_cross_channel", spy)
+    channel = SimpleNamespace(id=1, permissions_for=lambda who: _perms(False))
+    got = await am.get_referenced_attachments(
+        _guild_message(_member(), channel, "summarize that file"))
+    assert got == ([], False)
+    # Not a guild member (a webhook or plain User): nothing either.
+    got = await am.get_referenced_attachments(
+        _guild_message(MagicMock(spec=discord.User), channel, "summarize that file"))
+    assert got == ([], False)
+    assert called == []

@@ -362,6 +362,18 @@ def _can_read_history(ch, who) -> bool:
     return bool(perms.view_channel and perms.read_message_history)
 
 
+async def _private_channel_ids(storage: Any) -> Optional[set]:
+    """ChatMaster private channels. A failed read returns None so the
+    search fails closed (ops #179)."""
+    if storage is None or not hasattr(storage, "get_all_private_channel_ids"):
+        return set()
+    try:
+        return set(await storage.get_all_private_channel_ids())
+    except Exception:
+        log.warning("Could not read private channels; cross-channel recall skipped", exc_info=True)
+        return None
+
+
 async def find_attachments_cross_channel(
     guild: discord.Guild,
     user_id: int,
@@ -372,6 +384,7 @@ async def find_attachments_cross_channel(
     since: Optional[datetime] = None,
     *,
     requester: discord.Member,
+    private_channel_ids: Optional[set] = None,
 ) -> List[AttachmentRef]:
     """
     Search across multiple channels in a guild for user's attachments.
@@ -392,6 +405,9 @@ async def find_attachments_cross_channel(
         requester: The member asking (required). Only channels both the bot
             and they can read now are searched (#100). Anything that is not
             a guild member gets no results.
+        private_channel_ids: ChatMaster private channels. They are left out
+            unless they are the current channel, as channel search does, so
+            a file from one is not answered into another channel (ops #179).
 
     Returns:
         List of AttachmentRef, most recent first, deduplicated
@@ -410,9 +426,11 @@ async def find_attachments_cross_channel(
         or guild.me is None
     ):
         return []
+    private_ids = private_channel_ids or set()
     text_channels = [
         ch for ch in guild.text_channels
         if _can_read_history(ch, guild.me) and _can_read_history(ch, requester)
+        and (ch.id == current_channel_id or ch.id not in private_ids)
     ]
 
     # Prioritize current channel
@@ -426,6 +444,11 @@ async def find_attachments_cross_channel(
             continue
         searched_channels.add(channel.id)
 
+        # Access can be taken away while an earlier channel's history read
+        # waits on Discord: check again right before reading this one and
+        # before keeping what it found (ops #179).
+        if not _can_read_history(channel, requester):
+            continue
         try:
             channel_attachments = await find_recent_attachments(
                 channel,
@@ -434,6 +457,8 @@ async def find_attachments_cross_channel(
                 max_attachments=max_attachments - len(all_attachments),
                 since=since,
             )
+            if not _can_read_history(channel, requester):
+                continue
             all_attachments.extend(channel_attachments)
 
             if len(all_attachments) >= max_attachments:
@@ -652,6 +677,20 @@ async def get_referenced_attachments(
     if message.attachments:
         return [], False
 
+    # In a server the bot reads history with its own permissions, so the
+    # requester must be able to read it too: in a drop box channel (post but
+    # no history) a member gets nothing back (ops #179).
+    if getattr(message, "guild", None) is not None:
+        author = getattr(message, "author", None)
+        source = _source_channel(message)
+        if (
+            not isinstance(author, discord.Member)
+            or source is None
+            or not _can_read_history(source, author)
+        ):
+            log.info(f"Requester {getattr(author, 'id', '?')} cannot read history here; recalling nothing")
+            return [], False
+
     # A reply to the requester's own message with a file: that file, however
     # old, whatever the wording (ops #172).
     try:
@@ -710,13 +749,15 @@ async def get_referenced_attachments(
         # Explicit "search everywhere" request — user-scoped and permission
         # checked in find_attachments_cross_channel, not session-bounded.
         log.info(f"Performing cross-channel attachment search for user {message.author.id}")
-        attachments = await find_attachments_cross_channel(
+        private_ids = await _private_channel_ids(storage)
+        attachments = [] if private_ids is None else await find_attachments_cross_channel(
             message.guild,
             message.author.id,
             message.channel.id,
             limit_per_channel=search_limit // 3,
             max_attachments=max_attachments,
             requester=message.author,
+            private_channel_ids=private_ids,
         )
     else:
         # Continuation or explicit reference: only the requester's own

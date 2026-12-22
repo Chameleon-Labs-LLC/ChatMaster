@@ -109,8 +109,11 @@ ALLOWED_BOT_IDS: set[int] = {
 _cache_manager: Optional[RepoCacheManager] = None
 
 # Attachment content cache for lazy loading
-# Key: (channel_id, filename) -> (file_data, mime_type, timestamp)
-_attachment_cache: Dict[Tuple[int, str], Tuple[bytes, str, float]] = {}
+# Key: (channel_id, filename) -> (file_data, mime_type, timestamp,
+# source_channel_id, owner_id). A file posted in this channel is readable by
+# anyone here (ops #136). A file recalled from another channel is readable
+# only by the member who recalled it (ops #179).
+_attachment_cache: Dict[Tuple[int, str], Tuple[bytes, str, float, int, Optional[int]]] = {}
 ATTACHMENT_CACHE_TTL = 300  # 5 minutes
 # Most characters one read_attachment_content call returns (about 15k tokens).
 ATTACHMENT_READ_MAX_CHARS = 60_000
@@ -127,8 +130,13 @@ def get_cache_manager() -> RepoCacheManager:
     return _cache_manager
 
 
-def cache_attachment(channel_id: int, filename: str, file_data: bytes, mime_type: str) -> None:
-    """Cache attachment data for later retrieval by LLM tool."""
+def cache_attachment(
+    channel_id: int, filename: str, file_data: bytes, mime_type: str,
+    source_channel_id: Optional[int] = None, owner_id: Optional[int] = None,
+) -> None:
+    """Cache attachment data for later retrieval by LLM tool.
+    ``source_channel_id`` is where the file was posted (default: this
+    channel); ``owner_id`` is who brought it here."""
     global _attachment_cache
     # Clean up expired entries (lazy cleanup)
     now = time.time()
@@ -136,29 +144,43 @@ def cache_attachment(channel_id: int, filename: str, file_data: bytes, mime_type
     for k in expired:
         del _attachment_cache[k]
 
-    # Add new entry
-    _attachment_cache[(channel_id, filename)] = (file_data, mime_type, now)
+    source = channel_id if source_channel_id is None else source_channel_id
+    _attachment_cache[(channel_id, filename)] = (file_data, mime_type, now, source, owner_id)
     log.debug(f"Cached attachment {filename} for channel {channel_id} ({len(file_data)} bytes)")
 
 
-def get_cached_attachment(channel_id: int, filename: str) -> Optional[Tuple[bytes, str]]:
-    """Retrieve cached attachment data."""
+def _cache_entry_visible(entry: tuple, channel_id: int, reader_id: Optional[int]) -> bool:
+    """A file posted in this channel: anyone here. One recalled from another
+    channel: only the member who recalled it (ops #179)."""
+    _, _, _, source, owner = entry
+    if source == channel_id:
+        return True
+    return reader_id is not None and owner is not None and reader_id == owner
+
+
+def get_cached_attachment(
+    channel_id: int, filename: str, reader_id: Optional[int] = None,
+) -> Optional[Tuple[bytes, str]]:
+    """Retrieve cached attachment data the reader may see."""
     key = (channel_id, filename)
     if key in _attachment_cache:
-        data, mime_type, ts = _attachment_cache[key]
-        if time.time() - ts <= ATTACHMENT_CACHE_TTL:
-            return data, mime_type
-        else:
+        entry = _attachment_cache[key]
+        data, mime_type, ts = entry[0], entry[1], entry[2]
+        if time.time() - ts > ATTACHMENT_CACHE_TTL:
             del _attachment_cache[key]
+        elif _cache_entry_visible(entry, channel_id, reader_id):
+            return data, mime_type
     return None
 
 
-def list_cached_attachments(channel_id: int) -> List[str]:
-    """List filenames of cached attachments for a channel."""
+def list_cached_attachments(channel_id: int, reader_id: Optional[int] = None) -> List[str]:
+    """List filenames of cached attachments for a channel that the reader
+    may see."""
     now = time.time()
     return [
-        filename for (cid, filename), (_, _, ts) in _attachment_cache.items()
-        if cid == channel_id and now - ts <= ATTACHMENT_CACHE_TTL
+        filename for (cid, filename), entry in _attachment_cache.items()
+        if cid == channel_id and now - entry[2] <= ATTACHMENT_CACHE_TTL
+        and _cache_entry_visible(entry, channel_id, reader_id)
     ]
 
 
@@ -304,6 +326,7 @@ async def read_cached_attachment_text(
     start_line: Optional[int] = None,
     end_line: Optional[int] = None,
     start_char: Optional[int] = None,
+    reader_id: Optional[int] = None,
 ) -> str:
     """Full text of an attachment cached for this channel, optionally a line
     range. ``start_char`` skips that many characters of the first line, so a
@@ -323,9 +346,9 @@ async def read_cached_attachment_text(
     if skip < 0:
         raise ToolExecutionError("start_char must be 0 or more.")
 
-    cached = get_cached_attachment(channel_id, filename)
+    cached = get_cached_attachment(channel_id, filename, reader_id)
     if not cached:
-        available = list_cached_attachments(channel_id)
+        available = list_cached_attachments(channel_id, reader_id)
         if available:
             raise ToolExecutionError(
                 f"File '{filename}' not found in cache. Available files: {', '.join(available)}"
@@ -2507,7 +2530,8 @@ def get_pipeline_registry() -> ToolRegistry:
                 )
             try:
                 text = await read_cached_attachment_text(
-                    ctx.channel_id, filename, start_line, end_line, start_char
+                    ctx.channel_id, filename, start_line, end_line, start_char,
+                    reader_id=ctx.user_id,
                 )
             except ToolExecutionError as e:
                 return ToolResult(content=str(e), status="error")
@@ -3155,7 +3179,8 @@ async def execute_tool(
             raise ToolExecutionError("Channel context not available for attachment retrieval")
 
         return await read_cached_attachment_text(
-            channel_id, filename, start_line, end_line, tool_args.get("start_char")
+            channel_id, filename, start_line, end_line, tool_args.get("start_char"),
+            reader_id=user_id,
         )
 
     elif tool_name == "create_report":
