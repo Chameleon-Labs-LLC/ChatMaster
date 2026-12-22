@@ -13,6 +13,7 @@ To disable a phrase: Comment it out or remove it.
 """
 
 import random
+import unicodedata
 from typing import Optional
 
 # General thinking phrases for LLM responses
@@ -176,8 +177,10 @@ def retro_flair(reply: str, probability: float, rng=random) -> str:
     if not tail or tail.endswith("```") or tail.endswith(">"):
         return reply
     last = tail[-1]
-    # U+20E3 ends a keycap emoji such as 1️⃣.
-    if last == "\u20e3" or (ord(last) >= 0x2190 and not last.isalnum()):
+    # U+20E3 ends a keycap emoji such as 1️⃣; U+FE0F ends an emoji such as ❤️.
+    # Symbols (So, Sk, Sm) count as an emoji ending, such as ™ or ✓;
+    # punctuation (P*) such as 。 does not (ops #178).
+    if last in ("\u20e3", "\ufe0f") or unicodedata.category(last) in ("So", "Sk", "Sm"):
         return reply  # already ends in a symbol or emoji
     return f"{tail} {rng.choice(RETRO_REPLY_EMOJIS)}"
 

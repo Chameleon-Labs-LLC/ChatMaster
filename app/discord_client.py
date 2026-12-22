@@ -587,6 +587,17 @@ def _retro_flair_allowed(*, report: bool, petscii: bool, crisis: Any) -> bool:
     return not report and not petscii and crisis is None
 
 
+def _flair_within_limit(body: str, compose: Any, probability: float,
+                        limit: int = 2000, rng: Any = random) -> str:
+    """``body`` with a retro emoji now and then, left off when ``compose``
+    (the personality line and timing footer around it) would then pass
+    Discord's ``limit``: the single send would fail (ops #178)."""
+    flaired = retro_flair(body, probability, rng=rng)
+    if flaired != body and len(compose(flaired)) <= limit:
+        return flaired
+    return body
+
+
 def _sanitize(s: str) -> str:
     """Remove any surrogate code points that make JSON invalid.
     Discord API rejects JSON with unpaired surrogates. This strips all surrogates
@@ -5169,7 +5180,9 @@ class BBSBot(commands.Bot):
             # typing orig) files the reporter's exact words instead.
             original_title, original_details = title, details
             proofread = await proofread_report(
-                getattr(self, "llm_classifier", None), title, details
+                getattr(self, "llm_classifier", None), title, details,
+                # The model that drafted the report, when one is set (ops #178).
+                model=getattr(getattr(self.cfg, "llm", None), "report_model", None) or None,
             )
             if proofread is not None:
                 title, details = proofread.title, proofread.details
@@ -5312,6 +5325,10 @@ class BBSBot(commands.Bot):
                     # When the requester was last asked again (#18): a press
                     # made before that never saw the change and is refused.
                     self.reasked_at = None
+                    # When the preview switched to the reporter's own words
+                    # (ops #65): a Confirm pressed before that saw the
+                    # corrected text and is refused (ops #178).
+                    self.switched_at = None
                     # The "destination changed" notice on screen, if any.
                     self.notice = None
                     self.cancelled = False
@@ -5329,6 +5346,7 @@ class BBSBot(commands.Bot):
                     if self.busy or self.is_finished():
                         return False
                     _title, _details = original_title, original_details
+                    self.switched_at = discord.utils.utcnow()
                     self.remove_item(self.original_btn)
                     _proofread_done(self)
                     # The preview embed itself (a re-ask shows it again, #18).
@@ -5367,7 +5385,12 @@ class BBSBot(commands.Bot):
                     self.busy = True
                     try:
                         if acknowledge is not None:
-                            await acknowledge()
+                            try:
+                                await acknowledge()
+                            except Exception:
+                                # The switch is made: the preview must
+                                # still show what will be filed (ops #178).
+                                log.warning("Could not answer the Use my wording press", exc_info=True)
                         await self._redraw_original()
                     finally:
                         self.busy = False
@@ -5412,13 +5435,20 @@ class BBSBot(commands.Bot):
 
                 async def _confirm(self, interaction: discord.Interaction, attachments: list):
                     pressed_at = getattr(interaction, "created_at", None)
-                    if self.busy or (
+                    before_switch = (
+                        self.switched_at is not None and pressed_at is not None
+                        and pressed_at <= self.switched_at
+                    )
+                    if self.busy or before_switch or (
                         self.reasked_at is not None and pressed_at is not None
                         and pressed_at <= self.reasked_at
                     ):
                         await interaction.response.send_message(
                             "ℹ️ This report was cancelled." if self.cancelled else
                             "ℹ️ This report is already being filed." if self.busy else
+                            "ℹ️ The preview switched to your own wording after you pressed "
+                            f"Confirm. Check it, then press {_confirm_names} again."
+                            if before_switch else
                             "ℹ️ Where this report goes changed after you pressed Confirm. "
                             f"Read the notice on the preview, then press {_confirm_names} again.",
                             ephemeral=True,
@@ -28342,6 +28372,9 @@ class BBSBot(commands.Bot):
                         )
                         ctx.last_active = time.monotonic()
     
+                # Generated files not yet sent; the chunk fallback sends what
+                # is left (ops #178).
+                pending_files = list(file_requests or [])
                 try:
                     # Finalize the editable progress message, then send a separate final answer message
                     if thinking_msg:
@@ -28362,29 +28395,35 @@ class BBSBot(commands.Bot):
                     if reply:
                         # Format markdown for Discord rendering
                         formatted_reply = _format_discord_markdown(reply)
+
+                        def _compose(body: str) -> str:
+                            # Personality line and memory timing footer
+                            # around the reply body.
+                            text = body
+                            if personality_name:
+                                text = f"🎭 _({personality_name})_\n{body}"
+                            if attachment_memory_used and attachment_search_time > 0:
+                                timing_info = f"\n\n-# ⏱️ _Memory: search {attachment_search_time:.2f}s"
+                                if attachment_download_time > 0:
+                                    timing_info += f", download {attachment_download_time:.2f}s"
+                                timing_info += f", LLM {llm_time:.2f}s_"
+                                text += timing_info
+                            return text
+
+                        response_text = _compose(formatted_reply)
                         # Now and then a retro emoji at the end (ops #89);
-                        # never in a report, and not in the history.
+                        # never in a report, and not in the history. Left
+                        # off when it would push the message past Discord's
+                        # 2,000 characters (ops #178).
                         if _retro_flair_allowed(
                             report=is_report_context, petscii=bool(petscii_screens),
                             crisis=crisis_detection,
                         ):
-                            formatted_reply = retro_flair(
-                                formatted_reply,
+                            formatted_reply = _flair_within_limit(
+                                formatted_reply, _compose,
                                 getattr(self.cfg.llm, "retro_flair_probability", 0.0),
                             )
-
-                        # Add personality indicator if available
-                        response_text = formatted_reply
-                        if personality_name:
-                            response_text = f"🎭 _({personality_name})_\n{formatted_reply}"
-
-                        # Append timing info if attachment memory was used
-                        if attachment_memory_used and attachment_search_time > 0:
-                            timing_info = f"\n\n-# ⏱️ _Memory: search {attachment_search_time:.2f}s"
-                            if attachment_download_time > 0:
-                                timing_info += f", download {attachment_download_time:.2f}s"
-                            timing_info += f", LLM {llm_time:.2f}s_"
-                            response_text += timing_info
+                            response_text = _compose(formatted_reply)
 
                         # A tile reply over Discord's limit is sent in parts,
                         # split only at line ends, here on the normal path so
@@ -28424,8 +28463,11 @@ class BBSBot(commands.Bot):
                             self._consume_allowlisted_bot_conversation_turn(s)
     
                     # Send file attachments if LLM generated any (native tool calling)
-                    if file_requests:
-                        await self._send_generated_files(message, file_requests)
+                    if pending_files:
+                        # Emptied first: the chunk fallback below sends any
+                        # files still listed, and never a second time.
+                        _files, pending_files = pending_files, []
+                        await self._send_generated_files(message, _files)
                     if petscii_screens:
                         # Emptied first: the chunk fallback below sends any
                         # screens still listed, and never a second time.
@@ -28504,6 +28546,12 @@ class BBSBot(commands.Bot):
                                         self._consume_allowlisted_bot_conversation_turn(s)
                                 else:
                                     last_msg = await message.channel.send(chunk)
+
+                            # The single send failed before the files went
+                            # out: they follow the text here (ops #178).
+                            if pending_files:
+                                _files, pending_files = pending_files, []
+                                await self._send_generated_files(message, _files)
 
                             # The single send failed before the pictures went
                             # out: they follow the text here (ops 165).

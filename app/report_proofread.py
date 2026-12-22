@@ -97,22 +97,28 @@ def _kept(original: str, corrected: Any, max_len: int) -> Optional[str]:
     return corrected
 
 
-async def proofread_report(classifier: Any, title: str, details: str) -> Optional[Proofread]:
+async def proofread_report(
+    classifier: Any, title: str, details: str, model: Optional[str] = None,
+) -> Optional[Proofread]:
     """The corrected title and details, or None when nothing changed, the
     result was not a small correction, or the model could not be reached.
 
     ``classifier`` is an ``LLMClassifier`` (its ``query``); None skips the
-    pass. A failure is logged and never stops the report.
+    pass. ``model``, when set, is the model that drafted the report
+    (``llm.report_model``); otherwise the classifier's own model is used
+    (ops #178). A failure is logged and never stops the report.
     """
     if (classifier is None or len(details or "") > MAX_PROOFREAD_CHARS
             or len(title or "") > MAX_PROOFREAD_TITLE_CHARS):
         return None
     prompt = json.dumps({"title": title or "", "details": details or ""}, ensure_ascii=False)
     try:
+        extra = {"model": model} if model else {}
         raw = await classifier.query(
             prompt,
             max_tokens=max(256, (len(title or "") + len(details or "")) // 2 + 200),
             system_prompt=PROOFREAD_PROMPT,
+            **extra,
         )
     except Exception:
         log.warning("Report proofreading failed; filing the reporter's own words", exc_info=True)
