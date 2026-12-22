@@ -921,6 +921,21 @@ def _is_reportable_image(att) -> bool:
 # Background end writes started from a done callback, kept referenced
 # until they finish (#100 item 6).
 _PENDING_END_WRITES: set = set()
+def _record_synced_commands(bot, synced) -> None:
+    """Keep the ids and default permissions of the commands Discord just
+    synced, for the per-server command access checks (#112)."""
+    cache = getattr(bot, "command_access", None)
+    if cache is None:
+        return
+    try:
+        cache.set_commands(synced)
+    except Exception:
+        log.exception("Could not record synced commands for access checks")
+
+
+# Background reads of a server's command settings started from a chat turn
+# (#112); held here so they aren't garbage-collected mid-run.
+_BACKGROUND_TASKS: set = set()
 # First wait before retrying the end of a saved conversation (#100 item 10).
 _SAVED_ROW_RETRY_DELAY = 2.0
 # How long an end this process saw keeps capping a retired turn's late
@@ -1654,6 +1669,12 @@ class BBSBot(commands.Bot):
         # Issue 163: the bot's own PETSCII tiles (application emoji), by name.
         self._petscii_app_tiles: dict[str, object] = {}
         self._petscii_sync_task: asyncio.Task | None = None
+        # #112: each server's own slash command settings, so commands a
+        # member can't use stay out of the model's context.
+        from app.command_access import CommandAccessCache
+        self.command_access = CommandAccessCache()
+        self._command_access_loads: set[int] = set()
+        self._command_access_task: asyncio.Task | None = None
         # Set by close() before the heal is stopped: a /repo index wake that
         # arrives during shutdown starts no new heal (#132 review).
         self._repo_visibility_heal_closed = False
@@ -1907,9 +1928,19 @@ class BBSBot(commands.Bot):
         user: discord.abc.User | discord.Member | None,
         guild: discord.Guild | None,
         interaction: discord.Interaction | None = None,
+        channel=None,
     ) -> bool:
         if entry.get("requires_guild", True) and guild is None:
             return False
+
+        # #112: a command this server's own settings keep from the member is
+        # not listed, so /help and the chat agree.
+        if guild is not None and getattr(user, "guild", None) is not None:
+            if channel is None and interaction is not None:
+                channel = getattr(interaction, "channel", None)
+            usable = self._command_access_check(user, channel)
+            if usable is not None and not usable(str(entry.get("name") or "")):
+                return False
 
         if interaction is not None and user is not None:
             effective_is_admin, effective_is_mod = self.get_effective_permissions(user.id, interaction)
@@ -3550,10 +3581,13 @@ class BBSBot(commands.Bot):
         command: str | None = None,
         category: str | None = None,
         interaction: discord.Interaction | None = None,
+        channel=None,
     ) -> str:
         visible = [
             e for e in self.help_entries.values()
-            if self._entry_visible_for_user(e, user=user, guild=guild, interaction=interaction)
+            if self._entry_visible_for_user(
+                e, user=user, guild=guild, interaction=interaction, channel=channel
+            )
         ]
         if command:
             key = self._normalize_command_name(command)
@@ -3587,10 +3621,13 @@ class BBSBot(commands.Bot):
         user: discord.abc.User | discord.Member | None,
         guild: discord.Guild | None,
         interaction: discord.Interaction | None = None,
+        channel=None,
     ) -> str:
         visible = [
             e for e in self.help_entries.values()
-            if self._entry_visible_for_user(e, user=user, guild=guild, interaction=interaction)
+            if self._entry_visible_for_user(
+                e, user=user, guild=guild, interaction=interaction, channel=channel
+            )
         ]
         by_category: dict[str, list[str]] = {}
         for entry in visible:
@@ -3802,7 +3839,15 @@ class BBSBot(commands.Bot):
                 mention_author=False,
             )
             return True
-        if not self._entry_visible_for_user(entry, user=requester, guild=message.guild, interaction=None):
+        if self._bridge_settings_unknown(requester, getattr(message, "guild", None)):
+            await message.reply(
+                f"🤖 Access denied for `/{command_name}`: this server's command settings "
+                "aren't available right now. Try again in a few minutes.",
+                mention_author=False,
+            )
+            return True
+        if not self._entry_visible_for_user(entry, user=requester, guild=message.guild, interaction=None,
+                                            channel=message.channel):
             await message.reply(f"🤖 Access denied for `/{command_name}`.", mention_author=False)
             return True
 
@@ -3868,6 +3913,7 @@ class BBSBot(commands.Bot):
             command=args.get("command"),
             category=args.get("category"),
             interaction=None,
+            channel=getattr(message, "channel", None),
         )
 
     async def _bridge_command_help_inline(
@@ -3878,7 +3924,12 @@ class BBSBot(commands.Bot):
         requester: discord.abc.User | discord.Member | None = None,
     ) -> str:
         effective_requester = requester or message.author
-        return self._render_help_inline_bridge_text(user=effective_requester, guild=message.guild, interaction=None)
+        return self._render_help_inline_bridge_text(
+            user=effective_requester,
+            guild=message.guild,
+            interaction=None,
+            channel=getattr(message, "channel", None),
+        )
 
     async def _bridge_command_llm_stats(
         self,
@@ -21360,6 +21411,7 @@ class BBSBot(commands.Bot):
             # Sync to guild first
             log.info("Syncing to guild %s", self.cfg.discord.guild_id)
             synced = await self.tree.sync(guild=guild_obj)
+            _record_synced_commands(self, synced)
             log.info("Guild sync complete - %d commands synced", len(synced))
             for cmd in synced:
                 log.info("  - Synced: /%s", cmd.name)
@@ -21372,6 +21424,7 @@ class BBSBot(commands.Bot):
         else:
             log.info("Syncing globally")
             synced = await self.tree.sync()
+            _record_synced_commands(self, synced)
             log.info("Global sync complete - %d commands synced", len(synced))
             for cmd in synced:
                 log.info("  - Synced: /%s", cmd.name)
@@ -21389,6 +21442,114 @@ class BBSBot(commands.Bot):
             log.exception("Failed to generate help documentation: %s", e)
 
         await self._register_pending_spam_views()
+
+    async def _load_command_access(self, guild_ids: list[int], spacing: float = 1.0,
+                                   force: bool = False) -> None:
+        """Read the command settings of each server, one at a time (#112).
+        ``force`` reads even while an older read is in flight (a rejoin);
+        the cache drops that older read's result."""
+        from app.command_access import load_guild_permissions
+
+        if self.command_access.app_id is None:
+            self.command_access.app_id = self.application_id
+        app_id = self.command_access.app_id
+        if app_id is None:
+            log.warning("Command permissions not read: application id unknown")
+            return
+        for i, guild_id in enumerate(guild_ids):
+            if guild_id in self._command_access_loads and not force:
+                continue
+            self._command_access_loads.add(guild_id)
+            try:
+                await load_guild_permissions(self.command_access, self.http, app_id, guild_id)
+            except Exception:
+                log.exception("Could not read command permissions for guild %s", guild_id)
+                self.command_access.mark_failed(guild_id)
+            finally:
+                self._command_access_loads.discard(guild_id)
+            if spacing and i + 1 < len(guild_ids):
+                await asyncio.sleep(spacing)
+
+    def _command_access_check(self, member, channel):
+        """``usable(command name) -> bool`` for this member here, or None (#112).
+
+        Never waits on Discord: a server whose settings aren't read yet is
+        read in the background, and until then only each command's default
+        member permissions apply."""
+        guild = getattr(member, "guild", None)
+        if guild is None or getattr(self, "command_access", None) is None:
+            return None
+        try:
+            if self.command_access.needs_load(guild.id) and guild.id not in self._command_access_loads:
+                task = asyncio.create_task(
+                    self._load_command_access([guild.id], spacing=0),
+                    name=f"command-access-load-{guild.id}",
+                )
+                _BACKGROUND_TASKS.add(task)
+                task.add_done_callback(_BACKGROUND_TASKS.discard)
+            return self.command_access.usable_for(member, channel)
+        except Exception:
+            log.exception("Could not check command access for member %s", getattr(member, "id", None))
+            return None
+
+    def _bridge_settings_unknown(self, requester, guild) -> bool:
+        """True when the bridge can't apply this server's command settings (#112).
+
+        The bridge runs a command's handler itself, so Discord never enforces
+        the owner's limits there. It fails closed: in a server, a command is
+        refused while the settings are unread or their read failed, when no
+        registered commands are known, when the requester isn't a member of
+        the server, or when the check raises."""
+        if guild is None:
+            return False  # direct message: no server settings apply
+        cache = getattr(self, "command_access", None)
+        if cache is None:
+            return False  # no cache at all (the bot always creates one)
+        try:
+            if getattr(requester, "guild", None) is None:
+                log.warning("Bridge requester %s is not a member of server %s; refusing",
+                            getattr(requester, "id", None), getattr(guild, "id", None))
+                return True
+            # Starts a background read when one is due.
+            self._command_access_check(requester, None)
+            if not cache.is_current(guild.id):
+                log.warning("Command settings for server %s are not read yet; bridge refuses",
+                            getattr(guild, "id", None))
+                return True
+            if cache.usable_for(requester, None) is None:
+                log.warning("No registered commands known for server %s; bridge refuses",
+                            getattr(guild, "id", None))
+                return True
+            return False
+        except Exception:
+            log.exception("Could not check command settings for the bridge; refusing")
+            return True
+
+    def _hidden_commands(self, member, channel) -> set[str]:
+        """Top-level commands this server's settings keep from the member (#112)."""
+        usable = self._command_access_check(member, channel)
+        if usable is None:
+            return set()
+        try:
+            return self.command_access.hidden_roots(usable)
+        except Exception:
+            log.exception("Could not list hidden commands for member %s", getattr(member, "id", None))
+            return set()
+
+    async def on_guild_join(self, guild: discord.Guild) -> None:
+        await self._load_command_access([guild.id], spacing=0, force=True)
+
+    async def on_guild_remove(self, guild: discord.Guild) -> None:
+        self.command_access.forget_guild(guild.id)
+
+    async def on_raw_app_command_permissions_update(self, payload) -> None:
+        """A server owner changed command settings: apply them now (#112)."""
+        try:
+            if self.command_access.app_id is not None and payload.application_id != self.command_access.app_id:
+                return
+            self.command_access.update_target(payload.guild.id, payload.target_id, payload.permissions)
+        except Exception:
+            log.exception("Could not apply a command permission update")
 
     async def _sync_petscii_tiles(self) -> None:
         self._petscii_app_tiles = await petscii.sync_app_emoji(self)
@@ -21432,6 +21593,14 @@ class BBSBot(commands.Bot):
         if self._petscii_sync_task is None:
             self._petscii_sync_task = asyncio.create_task(
                 self._sync_petscii_tiles(), name="petscii-sync"
+            )
+        # #112: read each server's slash command settings in the background.
+        # A new session after a reconnect may have missed permission-update
+        # events, so each on_ready reads them again (PR 115 review).
+        if self._command_access_task is None or self._command_access_task.done():
+            self._command_access_task = asyncio.create_task(
+                self._load_command_access([g.id for g in self.guilds]),
+                name="command-access-load",
             )
         # The config fallback's private repository is checked once, in the
         # background (never blocks startup); the result is only logged.
@@ -23001,10 +23170,12 @@ class BBSBot(commands.Bot):
                 # Commands still global (startup never copied them).
                 self.tree.copy_global_to(guild=guild_obj)
             synced = await self.tree.sync(guild=guild_obj)
+            _record_synced_commands(self, synced)
             self.tree.clear_commands(guild=None)
             await self.tree.sync()
         else:
             synced = await self.tree.sync()
+            _record_synced_commands(self, synced)
             if self.cfg.discord.guild_id:
                 guild_obj = discord.Object(id=self.cfg.discord.guild_id)
                 self.tree.clear_commands(guild=guild_obj)
@@ -27123,9 +27294,13 @@ class BBSBot(commands.Bot):
                     # Add command awareness to prevent hallucinations (filtered by user permissions)
                     is_admin = False
                     is_mod = False
+                    hidden_commands: set[str] = set()
                     if message.guild:
                         member = message.guild.get_member(message.author.id)
                         if member:
+                            # #112: commands this server's own settings keep
+                            # from the member stay out of the context.
+                            hidden_commands = self._hidden_commands(member, message.channel)
                             if has_admin_override:
                                 # ADMIN_OVERRIDE: Show real permissions in LLM response
                                 is_admin = member.guild_permissions.administrator
@@ -27146,12 +27321,13 @@ class BBSBot(commands.Bot):
 
                     # Base command awareness (always included)
                     extras.append(get_command_awareness_prompt(
-                        is_admin=is_admin, is_moderator=is_mod, can_view_costs=can_costs))
+                        is_admin=is_admin, is_moderator=is_mod, can_view_costs=can_costs,
+                        hidden=hidden_commands))
     
                     # Contextual command help (only when user mentions specific commands)
                     command_context = build_command_context(
                         content, self.help_entries, is_admin=is_admin, is_moderator=is_mod,
-                        can_view_costs=can_costs)
+                        can_view_costs=can_costs, hidden=hidden_commands)
                     if command_context:
                         extras.append(command_context)
     
@@ -28477,7 +28653,14 @@ class BBSBot(commands.Bot):
                     if not has_admin_override:
                         reply = filter_unauthorized_commands(
                             reply, is_admin=effective_is_admin, is_moderator=effective_is_mod,
-                            can_view_costs=self._cost_guidance_allowed(message))
+                            can_view_costs=self._cost_guidance_allowed(message),
+                            hidden=hidden_commands)
+                    elif hidden_commands:
+                        # ADMIN_OVERRIDE lifts the bot's fixed lists only; a
+                        # server's own command limits still apply (#112).
+                        reply = filter_unauthorized_commands(
+                            reply, is_admin=True, is_moderator=True,
+                            can_view_costs=True, hidden=hidden_commands)
                     # else: ADMIN_OVERRIDE present - don't filter bot response, but execution will still use emulated perms
             except TurnStopped:
                 # A recalled file the model already read went out of reach

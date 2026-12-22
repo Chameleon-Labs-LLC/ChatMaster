@@ -207,8 +207,29 @@ def filter_hallucinated_commands(content: str) -> str:
 COST_COMMANDS = ("llm cost", "llm cost_export")
 
 
+def _hidden_roots(hidden) -> set:
+    """Top-level command names a server's own settings keep from this member
+    (#112); see ``app/command_access.py``."""
+    return {str(h).strip().lstrip("/").split(" ", 1)[0].lower() for h in (hidden or ()) if str(h).strip()}
+
+
+def _in_hidden(name: str, roots: set) -> bool:
+    return bool(roots) and name.split(" ", 1)[0].lower() in roots
+
+
+def _mentions_hidden(line_lower: str, roots: set) -> bool:
+    """A line that names a hidden command as a command: ``/name`` or
+    backticked ``name``. Bare words are left alone, since names such as
+    "report" or "poll" are everyday words."""
+    for root in roots:
+        if re.search(rf"(?<![\w/])/{re.escape(root)}(?![\w-])", line_lower) or \
+                re.search(rf"`/?{re.escape(root)}(?![\w-])", line_lower):
+            return True
+    return False
+
+
 def filter_unauthorized_commands(content: str, is_admin: bool = False, is_moderator: bool = False,
-                                 can_view_costs: bool = False) -> str:
+                                 can_view_costs: bool = False, hidden=None) -> str:
     """Filter out admin/moderator commands from bot responses based on user permissions.
 
     Args:
@@ -217,11 +238,14 @@ def filter_unauthorized_commands(content: str, is_admin: bool = False, is_modera
         is_moderator: Whether user has moderator permissions
         can_view_costs: Whether user may run /llm cost (a server administrator
             or configured cost viewer who is not a bot admin)
+        hidden: Top-level commands this server's command settings keep from
+            the member (#112); lines naming one are removed too
 
     Returns:
         Content with unauthorized commands and sentences mentioning them removed
     """
     forbidden = []
+    hidden_roots = _hidden_roots(hidden)
 
     # Only forbid admin commands if user is not an admin
     if not is_admin:
@@ -247,7 +271,7 @@ def filter_unauthorized_commands(content: str, is_admin: bool = False, is_modera
             "channel require_key", "channel remove_key", "channel group_context", "repo index",
         ])
 
-    if not forbidden:
+    if not forbidden and not hidden_roots:
         return content
 
     # Split content into lines
@@ -264,6 +288,8 @@ def filter_unauthorized_commands(content: str, is_admin: bool = False, is_modera
             if f"/{cmd}" in line_lower or f" {cmd}" in line_lower or f"`{cmd}" in line_lower:
                 contains_forbidden = True
                 break
+        if not contains_forbidden and _mentions_hidden(line_lower, hidden_roots):
+            contains_forbidden = True
 
         # Only keep lines that don't mention forbidden commands
         if not contains_forbidden:
@@ -306,16 +332,19 @@ def get_command_list_for_prompt(is_admin: bool = False, is_moderator: bool = Fal
 
 
 def get_command_awareness_prompt(is_admin: bool = False, is_moderator: bool = False,
-                                 can_view_costs: bool = False) -> str:
+                                 can_view_costs: bool = False, hidden=None) -> str:
     """Generate command awareness prompt filtered by user permissions.
 
     Args:
         is_admin: Whether user has admin permissions
         is_moderator: Whether user has moderator permissions
+        hidden: Top-level commands this server's command settings keep from
+            the member (#112): left out of the list and named as forbidden
 
     Returns:
         Command awareness prompt with only commands the user can access
     """
+    hidden_roots = _hidden_roots(hidden)
     # Get command list based on permissions
     if is_admin:
         # Admins can see all commands
@@ -328,6 +357,8 @@ def get_command_awareness_prompt(is_admin: bool = False, is_moderator: bool = Fa
         commands = USER_COMMANDS
     if can_view_costs and not is_admin:
         commands = set(commands) | set(COST_COMMANDS)
+    if hidden_roots:
+        commands = {c for c in commands if not _in_hidden(c, hidden_roots)}
 
     command_list = ", ".join(f"/{cmd}" for cmd in sorted(commands))
 
@@ -357,6 +388,13 @@ def get_command_awareness_prompt(is_admin: bool = False, is_moderator: bool = Fa
             "/wall", "/channel check", "/channel exclude", "/channel include",
             "/channel require_key", "/channel remove_key", "/channel group_context", "/repo index",
         ])
+    if hidden_roots:
+        # A limited command is left out of the list, never named (#112).
+        forbidden_commands = [c for c in forbidden_commands if not _in_hidden(c[1:], hidden_roots)]
+
+    unavailable_reply = ("That command isn't available here."
+                         if _in_hidden("help", hidden_roots)
+                         else "That command doesn't exist. Use /help to see available commands")
 
     forbidden_text = ""
     if forbidden_commands:
@@ -366,14 +404,14 @@ def get_command_awareness_prompt(is_admin: bool = False, is_moderator: bool = Fa
     return f"""When discussing Discord commands:
 - ONLY mention commands from this exact list: {command_list}
 - Never suggest or invent commands not in this list
-- If asked about unavailable functionality, say "That command doesn't exist. Use /help to see available commands"
+- If asked about unavailable functionality, say "{unavailable_reply}"
 - Never use placeholder syntax like [command] or <command> unless explicitly showing an example pattern{forbidden_text}
 - When suggesting solutions, ONLY use commands from the allowed list above
 - Do not work around restrictions by describing what admin commands do without naming them"""
 
 
 def build_command_context(content: str, help_entries: dict, is_admin: bool = False, is_moderator: bool = False,
-                          can_view_costs: bool = False) -> str:
+                          can_view_costs: bool = False, hidden=None) -> str:
     """Build contextual command help based on user intent and permissions.
 
     Detects when users mention specific commands and provides appropriate context:
@@ -393,8 +431,18 @@ def build_command_context(content: str, help_entries: dict, is_admin: bool = Fal
     content_lower = content.lower()
 
     # Determine which commands this user can access
+    hidden_roots = _hidden_roots(hidden)
     allowed_commands = {}
     for name, entry in help_entries.items():
+        # A command this server's settings keep from the member (#112), or
+        # help text that names one (PR 115 review)
+        if _in_hidden(name, hidden_roots):
+            continue
+        if hidden_roots and _mentions_hidden(
+                " ".join([str(entry.get("description", "")), str(entry.get("long", "")),
+                          " ".join(map(str, entry.get("usages") or []))]).lower(),
+                hidden_roots):
+            continue
         # Admin can access all commands
         if is_admin:
             allowed_commands[name] = entry
