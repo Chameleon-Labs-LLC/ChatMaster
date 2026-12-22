@@ -25059,6 +25059,11 @@ class BBSBot(commands.Bot):
             ended = sid is not None and await self.storage.llm_session_has_ended(scope_id, sid)
         except Exception:
             log.warning("Could not look up the saved session row again", exc_info=True)
+            # Fail closed: the row may have been reset, so its restored
+            # context is not used. The flag stays set, so the next turn or
+            # end looks again (PR 111 council review).
+            if not session.hush:
+                session.history.clear()
             return False
         session.adopt_saved_row = False
         if ended and not session.hush:
@@ -25143,6 +25148,11 @@ class BBSBot(commands.Bot):
                     )
                     if await self._adopt_saved_row(s, scope_id, conversation_id, route_user):
                         return s.session_id
+                    if s.adopt_saved_row:
+                        # The lookup failed again: store no row, or the
+                        # saved one would be left open with no owner. The
+                        # next turn retries (PR 111 council review).
+                        raise RuntimeError("the saved session row could not be looked up")
                 return await self.storage.create_llm_session(
                     user_id, scope_id, channel_id, conversation_id=conversation_id,
                 )
@@ -25235,7 +25245,9 @@ class BBSBot(commands.Bot):
             # An end this process saw caps the retired instances' activity:
             # a turn that outlived a reset must not move the boundary past
             # it (#100 item 5).
-            seen_end = getattr(self, "_route_ended_at", {}).get(key)
+            # Read from the session, which keeps it after the route map's
+            # sweep or a later reset (PR 111 council review).
+            seen_end = session.prev_session_ended_at
             if seen_end is not None and seen_end > session.started_at:
                 seen_end = None
             try:

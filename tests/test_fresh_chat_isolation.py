@@ -1636,3 +1636,44 @@ async def test_two_turns_share_the_retried_lookup_and_store_one_row():
     assert s.session_id == 42
     assert calls["find"] == 1
     bot.storage.create_llm_session.assert_not_awaited()
+
+
+async def test_a_failed_retry_stores_no_row_and_drops_the_restored_context():
+    """PR 111 council review: when the retried lookup fails too, no second
+    row is stored (the saved one would be left open), the restored context
+    is not used, and the next turn looks again."""
+    s = _Session(channel_id=2)
+    s.adopt_saved_row = True
+    s.history = [{"role": "user", "content": "maybe reset"}]
+    bot = SimpleNamespace(storage=SimpleNamespace(
+        find_llm_session_id=AsyncMock(side_effect=RuntimeError("locked")),
+        llm_session_has_ended=AsyncMock(return_value=False),
+        create_llm_session=AsyncMock(return_value=99),
+    ))
+    bot._adopt_saved_row = lambda *a: BBSBot._adopt_saved_row(bot, *a)
+    conv = "1:2:0:3#abc123"
+    await BBSBot._ensure_llm_session_row(bot, s, 3, 1, 2, conv)
+    bot.storage.create_llm_session.assert_not_awaited()
+    assert s.session_id is None and s.row_pending is None
+    assert s.adopt_saved_row is True and s.history == []
+
+    # The lookup works on the next turn: the saved row is adopted.
+    bot.storage.find_llm_session_id = AsyncMock(return_value=42)
+    await BBSBot._ensure_llm_session_row(bot, s, 3, 1, 2, conv)
+    assert s.session_id == 42 and s.adopt_saved_row is False
+    bot.storage.create_llm_session.assert_not_awaited()
+
+
+async def test_the_late_write_cap_survives_the_route_map_sweep():
+    """PR 111 council review: the cap on a retired instance's late writes
+    comes from the session, so it holds after _route_ended_at drops it."""
+    key = ConversationKey(guild_id=1, channel_id=2, thread_id=None, user_id=3)
+    s = _Session(channel_id=2)
+    s.started_at = time.time()
+    s.prev_session_ended_at = s.started_at - 5
+    last = AsyncMock(return_value=None)
+    bot = SimpleNamespace(storage=SimpleNamespace(last_route_activity_before=last),
+                          _route_ended_at={})
+    bot._note_previous_conversation_end = lambda k, sess: BBSBot._note_previous_conversation_end(bot, k, sess)
+    await BBSBot._previous_conversation_end(bot, key, s, 1, f"{key.to_db_string()}#{s.instance_id}")
+    assert last.await_args.kwargs["instance_not_after"] is not None
