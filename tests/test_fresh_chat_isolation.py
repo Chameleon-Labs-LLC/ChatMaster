@@ -2484,3 +2484,97 @@ async def test_a_running_row_end_job_writes_nothing_after_privacy_delete(tmp_pat
         assert len(calls) == 1
     finally:
         await st.close_all_connections(checkpoint=False)
+
+
+async def _privacy_delete_rows(st, user_id):
+    """The parts of /privacy delete that touch row-end jobs and sessions."""
+    from app.storage import ROW_END_JOBS_DELETE_SQL, SHARED_ROUTE_MARKERS_ANONYMIZE_SQL, row_end_jobs_delete_args
+
+    dc._PRIVACY_DELETE_GEN[user_id] = dc._PRIVACY_DELETE_GEN.get(user_id, 0) + 1
+    async with st.get_connection() as db:
+        await db.execute(SHARED_ROUTE_MARKERS_ANONYMIZE_SQL, (str(user_id),))
+        await db.execute(ROW_END_JOBS_DELETE_SQL, row_end_jobs_delete_args(user_id))
+        await db.execute("DELETE FROM llm_sessions WHERE user_id = ?", (str(user_id),))
+        await db.commit()
+
+
+def test_privacy_delete_bumps_the_generation_before_deleting():
+    import inspect
+    src = inspect.getsource(BBSBot)
+    at = src.index("async def privacy_delete(")
+    assert src.index("_PRIVACY_DELETE_GEN[int(user_id)] =", at) < src.index(
+        '"DELETE FROM llm_messages WHERE user_id = ?"', at)
+
+
+async def test_a_job_whose_record_failed_still_stops_after_privacy_delete(tmp_path, monkeypatch):
+    """PR 117 council: with no runtime_kv record, the delete cannot remove
+    the job, so the in-process generation must stop it."""
+    import functools
+    from app.storage import Storage
+
+    monkeypatch.setattr(dc, "_SAVED_ROW_RETRY_DELAY", 0.01)
+    st = Storage(str(tmp_path / "t.db"))
+    await st.init()
+    try:
+        key = ConversationKey(guild_id=1, channel_id=2, thread_id=None, user_id=41)
+        fake = SimpleNamespace(storage=st, _row_end_job_records=[])
+        fake._store_route_end_marker = functools.partial(BBSBot._store_route_end_marker, fake)
+        real_set = st.set_runtime_kv
+
+        async def no_record(k, v):
+            raise RuntimeError("disk full")
+
+        st.set_runtime_kv = no_record
+        calls = []
+
+        async def find(*a, **k):
+            calls.append(1)
+            if len(calls) == 1:
+                await _privacy_delete_rows(st, 41)
+                raise RuntimeError("database is locked")
+            return None
+
+        st.find_llm_session_id = find
+        BBSBot._end_saved_row_in_background(fake, key, f"{key.to_db_string()}#abc", time.time() - 60)
+        assert await dc._drain_pending_end_writes(timeout=5) == 0
+        st.set_runtime_kv = real_set
+        async with st.get_connection() as db:
+            cur = await db.execute("SELECT COUNT(*) FROM llm_sessions WHERE user_id = '41'")
+            assert (await cur.fetchone())[0] == 0
+        assert len(calls) == 1
+    finally:
+        await st.close_all_connections(checkpoint=False)
+
+
+async def test_a_marker_written_after_privacy_delete_commits_is_removed(tmp_path, monkeypatch):
+    """PR 117 council: the delete commits between the job's check and its
+    marker write. The marker lands after the delete, so the job takes it out."""
+    import functools
+    from app.storage import Storage
+
+    monkeypatch.setattr(dc, "_SAVED_ROW_RETRY_DELAY", 0.01)
+    st = Storage(str(tmp_path / "t.db"))
+    await st.init()
+    try:
+        key = ConversationKey(guild_id=1, channel_id=2, thread_id=None, user_id=42)
+        fake = SimpleNamespace(storage=st, _row_end_job_records=[])
+        real_marker = functools.partial(BBSBot._store_route_end_marker, fake)
+
+        async def marker_after_delete(*a, **k):
+            await _privacy_delete_rows(st, 42)
+            return await real_marker(*a, **k)
+
+        fake._store_route_end_marker = marker_after_delete
+
+        async def find(*a, **k):
+            return None
+
+        st.find_llm_session_id = find
+        BBSBot._end_saved_row_in_background(fake, key, f"{key.to_db_string()}#abc", time.time() - 60)
+        assert await dc._drain_pending_end_writes(timeout=5) == 0
+        async with st.get_connection() as db:
+            cur = await db.execute("SELECT COUNT(*) FROM llm_sessions WHERE user_id = '42'")
+            assert (await cur.fetchone())[0] == 0
+        assert await st.list_runtime_kv(dc._ROW_END_JOB_PREFIX) == []
+    finally:
+        await st.close_all_connections(checkpoint=False)

@@ -966,6 +966,10 @@ def _overload_report_release(guild_id: int, error_type: str) -> None:
 _SAVED_ROW_RETRY_DELAY = 2.0
 # runtime_kv keys of saved-row end jobs not yet done (#100, PR 114 review).
 from app.storage import ROW_END_JOB_PREFIX as _ROW_END_JOB_PREFIX  # noqa: E402
+# How many times each member has run /privacy delete in this process. A
+# row-end job started before a delete must not write the member's id after
+# it, whether or not its runtime_kv record was stored (PR 117 council).
+_PRIVACY_DELETE_GEN: dict[int, int] = {}
 # How long an end this process saw keeps capping a retired turn's late
 # writes for new sessions on the route (#100 item 5, PR 111 council).
 _ROUTE_END_CAP_SECONDS = 3600
@@ -16145,6 +16149,10 @@ class BBSBot(commands.Bot):
 
             try:
                 user_id = interaction.user.id
+                # Before the delete: a row-end job that checks after this
+                # point stops, and one already writing removes its marker
+                # (PR 117 council).
+                _PRIVACY_DELETE_GEN[int(user_id)] = _PRIVACY_DELETE_GEN.get(int(user_id), 0) + 1
 
                 # Delete user data from various tables
                 deleted_counts = {
@@ -25361,15 +25369,29 @@ class BBSBot(commands.Bot):
         if records is not None:
             records.append(recorded)
 
+        member = int(key.user_id or 0)
+        gen = _PRIVACY_DELETE_GEN.get(member, 0)
+
+        async def _withdrawn(stored: bool) -> bool:
+            # /privacy delete withdrew it: writing an end marker now would
+            # store the member's id again (PR 117 review and council).
+            if member and _PRIVACY_DELETE_GEN.get(member, 0) != gen:
+                return True
+            return stored and await self.storage.get_runtime_kv(job_key) is None
+
         async def _run() -> None:
             stored = await recorded
             delay = _SAVED_ROW_RETRY_DELAY
             attempt = 0
+            stray: int | None = None
             while True:
                 try:
-                    if stored and await self.storage.get_runtime_kv(job_key) is None:
-                        # /privacy delete withdrew it: writing an end marker
-                        # now would store the member's id again (PR 117 review).
+                    if stray is not None:
+                        # Retried until gone, like the end itself.
+                        await self.storage.delete_llm_session_row(stray)
+                        log.info("Conversation end job withdrawn; removed the end of %s", conversation_id)
+                        return
+                    if await _withdrawn(stored):
                         log.info("Conversation end job withdrawn; not ending %s", conversation_id)
                         return
                     sid = session_id
@@ -25380,11 +25402,16 @@ class BBSBot(commands.Bot):
                     if sid is not None:
                         await self.storage.end_llm_session(sid, ended_at=_iso_utc(ended_at))
                     else:
-                        await self._store_route_end_marker(
+                        marker = await self._store_route_end_marker(
                             key, key.user_id, key.guild_id,
                             key.thread_id or key.channel_id, kind="end", ended_at=ended_at,
                             reraise=True,
                         )
+                        if marker is not None and member and _PRIVACY_DELETE_GEN.get(member, 0) != gen:
+                            # A delete ran while the marker was written: it
+                            # may have committed first, so take it out.
+                            stray = marker
+                            continue
                     try:
                         await self.storage.del_runtime_kv(job_key)
                     except Exception:
@@ -25441,14 +25468,14 @@ class BBSBot(commands.Bot):
     async def _store_route_end_marker(
         self, key, user_id: int, scope_id: int, channel_id: int,
         kind: str = "end", ended_at: float | None = None, reraise: bool = False,
-    ) -> None:
+    ) -> int | None:
         """Store an ended llm_sessions row that only marks where the route's
         conversation ended (ops #172, #93). Listings and counts of sessions
         leave these rows out (``storage.ROUTE_END_MARKERS``)."""
         iso = _iso_utc(time.time() if ended_at is None else ended_at)
         try:
             # One write: a marker never exists without its end (#100).
-            await self.storage.create_llm_session(
+            return await self.storage.create_llm_session(
                 user_id, scope_id, channel_id,
                 conversation_id=f"{key.to_db_string()}#{kind}-{uuid.uuid4().hex[:8]}",
                 ended_at=iso,
