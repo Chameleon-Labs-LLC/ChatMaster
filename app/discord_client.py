@@ -26661,6 +26661,9 @@ class BBSBot(commands.Bot):
         # ════════════════════════════════════════════════════════════════════
         # Set when every repository read in this turn failed (ops #153).
         repo_read_notice = False
+        # Set when a recalled file is dropped at lock entry, so the prompt
+        # can say it is unavailable (PR 110 review).
+        recalled_lost_at_lock = False
         async with self._conversation_turn(conversation_lock, key, s):
             # Recalled files were found and downloaded before this turn
             # waited for the lock; access to their channels can be taken
@@ -26668,7 +26671,9 @@ class BBSBot(commands.Bot):
             if any(a.get('from_memory') for a in attachment_data):
                 from app.attachment_memory import recheck_recalled
 
+                before_lock_check = len(attachment_data)
                 attachment_memory_used = recheck_recalled(message, attachment_data)
+                recalled_lost_at_lock = len(attachment_data) < before_lock_check
                 if not content and not attachment_data:
                     # The recalled file was all this turn had (a bare
                     # mention replying to it): say so rather than stay
@@ -27292,7 +27297,7 @@ class BBSBot(commands.Bot):
                     # Seconds of preparation ran since the check at lock
                     # entry: check recalled files again right before they go
                     # into the prompt (PR 108 review).
-                    recalled_dropped = False
+                    recalled_dropped = recalled_lost_at_lock
                     # Where recalled files sit in the prompt, for the last
                     # check right before the model call (ops #180).
                     recalled_prompt = None
@@ -27301,7 +27306,7 @@ class BBSBot(commands.Bot):
 
                         before_recheck = len(attachment_data)
                         attachment_memory_used = recheck_recalled(message, attachment_data)
-                        recalled_dropped = len(attachment_data) < before_recheck
+                        recalled_dropped = recalled_dropped or len(attachment_data) < before_recheck
 
                     # Now create and append current message with optional multimodal content
                     if attachment_data:
@@ -27405,7 +27410,13 @@ class BBSBot(commands.Bot):
                             except Exception as e:
                                 filename = attachment.get('filename', 'unknown')
                                 log.error(f"Failed to process file {filename}: {e}", exc_info=True)
-                                failed_files.append((filename, str(e)))
+                                if attachment.get('from_memory'):
+                                    # Its name and error stay out of the
+                                    # prompt: access to it may go before
+                                    # the model call (PR 110 review).
+                                    failed_files.append(("a recalled file", "could not be read"))
+                                else:
+                                    failed_files.append((filename, str(e)))
     
                         # If some files failed, add a note to the content
                         if failed_files:
@@ -27413,6 +27424,10 @@ class BBSBot(commands.Bot):
                             for fname, err in failed_files:
                                 fail_note += f"- {fname}: {err}\n"
                             multimodal_content.append({"type": "text", "text": fail_note})
+                        if recalled_dropped:
+                            from app.attachment_memory import RECALL_DROPPED_NOTE
+
+                            multimodal_content.append({"type": "text", "text": RECALL_DROPPED_NOTE})
     
                         if group_ctx_block:
                             from app.group_context import prepend_to_user_content
@@ -27439,6 +27454,12 @@ class BBSBot(commands.Bot):
                             from app.attachment_memory import RECALL_GONE_NOTE
 
                             user_turn = RECALL_GONE_NOTE
+                        elif recalled_dropped:
+                            # The user's text stays, but tell the model the
+                            # file is gone so it does not guess (PR 110 review).
+                            from app.attachment_memory import RECALL_DROPPED_NOTE
+
+                            user_turn = f"{content}\n\n{RECALL_DROPPED_NOTE}"
                         if group_ctx_block:
                             from app.group_context import prepend_to_user_content
                             user_turn = prepend_to_user_content(user_turn, group_ctx_block)

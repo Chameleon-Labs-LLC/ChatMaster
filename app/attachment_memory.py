@@ -600,6 +600,12 @@ RECALL_GONE_NOTE = (
     "so it was not included. Tell them briefly that you can't open it.]"
 )
 
+# Added when the user's own text stays but a file they referred to is gone.
+RECALL_DROPPED_NOTE = (
+    "[System: A file the user referred to is no longer available to them, "
+    "so it was not included.]"
+)
+
 # Sent instead of a model reply when a bare reply's only file was dropped
 # before the turn started: the turn has nothing else to answer.
 RECALL_GONE_REPLY = "I can't open that file for you anymore."
@@ -658,8 +664,9 @@ def strip_revoked_recalled(
             else:
                 continue
         rebuilt.append(part)
-    if not still and not recalled.has_other:
-        rebuilt.append({"type": "text", "text": RECALL_GONE_NOTE})
+    if not still:
+        note_text = RECALL_DROPPED_NOTE if recalled.has_other else RECALL_GONE_NOTE
+        rebuilt.append({"type": "text", "text": note_text})
     recalled.turn["content"] = rebuilt
     recalled.parts = still
     log.info("Took %d recalled file(s) out of the prompt: access changed before the model call", len(gone))

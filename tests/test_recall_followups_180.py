@@ -1,4 +1,5 @@
 """Ops #180: follow-ups from the PR 106 security reviews of recall."""
+import re
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -447,12 +448,12 @@ def test_a_bare_reply_that_loses_its_file_sends_no_empty_turn():
     import inspect
     from app.discord_client import BBSBot
     src = inspect.getsource(BBSBot)
-    i = src.index("recalled_dropped = len(attachment_data) < before_recheck")
+    i = src.index("recalled_dropped = recalled_dropped or len(attachment_data) < before_recheck")
     j = src.index("if recalled_dropped and not (content or \"\").strip():", i)
     assert "user_turn = RECALL_GONE_NOTE" in src[j:j + 400]
     assert "no longer available" in am.RECALL_GONE_NOTE
     # Group context is added to the note, not to the empty content.
-    assert "prepend_to_user_content(user_turn, group_ctx_block)" in src[j:j + 900]
+    assert "prepend_to_user_content(user_turn, group_ctx_block)" in src[j:j + 1400]
 
 
 def test_group_context_keeps_the_unavailable_file_note():
@@ -612,23 +613,71 @@ def test_nothing_changes_while_access_holds(monkeypatch):
     assert turn["content"] == before
 
 
+def _top_level_awaits(code: str) -> list:
+    """Lines of ``code`` that await, skipping the bodies of functions
+    defined in it (they are not run there)."""
+    out, skip_indent = [], None
+    for line in code.splitlines():
+        if not line.strip():
+            continue
+        indent = len(line) - len(line.lstrip())
+        if skip_indent is not None:
+            if indent > skip_indent:
+                continue
+            skip_indent = None
+        if re.match(r"\s*(async\s+)?def\s", line):
+            skip_indent = indent
+            continue
+        if re.search(r"\bawait\b", line):
+            out.append(line.strip())
+    return out
+
+
+def test_await_scan_skips_nested_function_bodies():
+    code = """
+        x = 1
+        async def cb():
+            await progress()
+        y = await other()
+"""
+    assert _top_level_awaits(code) == ["y = await other()"]
+
+
 def test_the_last_recall_check_runs_after_every_await_before_the_model_call():
     import inspect
-    import re
     from app.discord_client import BBSBot
     src = inspect.getsource(BBSBot)
     settings = src.index("tool_settings = await self._get_tool_settings(")
     strip = src.index("strip_revoked_recalled(", settings)
     call = src.index("loop_result = await loop.run(", strip)
-    between = src[strip:call]
-    # Only progress callbacks are defined in between; none is awaited here.
-    awaited = [ln for ln in between.splitlines()
-               if re.search(r"\bawait\b", ln) and "_update_progress_message" not in ln]
-    assert awaited == []
+    assert _top_level_awaits(src[strip:call]) == []
     legacy = src.index("# --- Legacy path: tools disabled or registry unavailable ---")
-    assert src.index("strip_revoked_recalled(", legacy) < src.index("async def _legacy_complete(", legacy)
+    lstrip = src.index("strip_revoked_recalled(", legacy)
+    lcall = src.index("await _legacy_complete(", lstrip)
+    assert _top_level_awaits(src[lstrip:lcall]) == []
     # The remember / show-more history fetch comes before both checks.
     assert src.index("history_rows = await self.storage.get_llm_messages_for_channel(") < settings
+
+
+def test_text_that_stays_after_every_file_goes_gets_a_note(monkeypatch):
+    far = {"filename": "far-secret.txt", "from_memory": True, "source_channel_id": 2}
+    data = [far]
+    turn, rp = _turn_with(data, text="what's in it?")
+    monkeypatch.setattr(am, "still_readable", lambda *a, **k: set())
+    am.strip_revoked_recalled(_msg(), data, rp)
+    text = str(turn["content"])
+    assert "far-secret" not in text
+    assert am.RECALL_DROPPED_NOTE in text and am.RECALL_GONE_NOTE not in text
+
+
+def test_files_dropped_earlier_are_noted_and_failed_recalls_are_not_named():
+    import inspect
+    from app.discord_client import BBSBot
+    src = inspect.getsource(BBSBot)
+    assert "recalled_lost_at_lock = len(attachment_data) < before_lock_check" in src
+    assert "recalled_dropped = recalled_lost_at_lock" in src
+    assert 'user_turn = f"{content}\\n\\n{RECALL_DROPPED_NOTE}"' in src
+    assert 'failed_files.append(("a recalled file", "could not be read"))' in src
 
 
 def test_a_bare_mention_whose_file_is_dropped_at_the_lock_gets_a_reply():
