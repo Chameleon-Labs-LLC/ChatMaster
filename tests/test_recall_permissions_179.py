@@ -350,3 +350,18 @@ def test_channel_history_reader_checks_the_live_member():
     assert check(8) is False
     assert tools.channel_history_reader(None) is None
     assert tools.channel_history_reader(SimpleNamespace(guild=None))(5) is True
+
+
+def test_channel_history_reader_fails_closed_on_an_uncheckable_channel():
+    # PR 106 security review: a PartialMessageable has a guild but no
+    # permissions_for; an uncached server channel has guild_id but no guild.
+    partial = SimpleNamespace(guild=SimpleNamespace(get_member=lambda uid: None), guild_id=50)
+    assert tools.channel_history_reader(partial) is None
+    assert tools.channel_history_reader(SimpleNamespace(guild=None, guild_id=50)) is None
+
+    def boom(m):
+        raise RuntimeError("no perms")
+
+    member = MagicMock(spec=discord.Member)
+    ch = SimpleNamespace(guild=SimpleNamespace(get_member=lambda uid: member), permissions_for=boom)
+    assert tools.channel_history_reader(ch)(7) is False

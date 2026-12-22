@@ -222,14 +222,24 @@ def channel_history_reader(channel: Any) -> Optional[Callable[[int], bool]]:
         return None
     guild = getattr(channel, "guild", None)
     if guild is None:
+        if getattr(channel, "guild_id", None) is not None:
+            return None  # a server channel whose server is not cached
         return lambda uid: True
+    if not callable(getattr(channel, "permissions_for", None)):
+        # A PartialMessageable (uncached thread) cannot be checked: only the
+        # owner reads (PR 106 security review).
+        return None
 
     def can_read(uid: int) -> bool:
-        member = guild.get_member(uid)
-        if member is None:
+        try:
+            member = guild.get_member(uid)
+            if member is None:
+                return False
+            perms = channel.permissions_for(member)
+            return bool(perms.view_channel and perms.read_message_history)
+        except Exception:
+            log.warning("Could not check channel history access", exc_info=True)
             return False
-        perms = channel.permissions_for(member)
-        return bool(perms.view_channel and perms.read_message_history)
 
     return can_read
 
