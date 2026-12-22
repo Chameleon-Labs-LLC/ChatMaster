@@ -11,6 +11,13 @@ from typing import Any, Callable, Coroutine, Dict, List, Literal, Optional
 logger = logging.getLogger(__name__)
 
 
+class TurnStopped(Exception):
+    """Raised by a ``before_call`` hook to end the turn with no further
+    model call, for example when the requester lost access to a recalled
+    file the model already read (ops #180). The loop never retries it or
+    turns it into a reply; the caller handles it."""
+
+
 # ---------------------------------------------------------------------------
 # Core data types
 # ---------------------------------------------------------------------------
@@ -337,6 +344,8 @@ class AgentLoop:
                 resp = await self.litellm.acompletion(
                     model=model, messages=messages, **llm_kwargs
                 )
+            except TurnStopped:
+                raise
             except Exception as exc:
                 # A safety/policy block is not a model failure: never retry it
                 # on another model.
@@ -582,6 +591,8 @@ class AgentLoop:
             if message.get("tool_calls"):
                 return ""
             return (message.get("content") or "").strip()
+        except TurnStopped:
+            raise
         except Exception as exc:
             if is_policy_block(exc):
                 raise

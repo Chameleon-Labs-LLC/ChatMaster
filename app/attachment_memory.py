@@ -608,6 +608,12 @@ RECALL_GONE_NOTE = (
 )
 
 # Added when the user's own text stays but a file they referred to is gone.
+# Reply when a recalled file the model already read goes out of the
+# requester's reach mid-turn, so the turn stops (ops #180).
+RECALL_STOPPED_REPLY = (
+    "That file is no longer available to you, so I stopped before answering."
+)
+
 RECALL_DROPPED_NOTE = (
     "[System: A file the user referred to is no longer available to them, "
     "so it was not included.]"

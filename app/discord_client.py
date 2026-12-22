@@ -123,7 +123,7 @@ from app.report_interview import (
     format_draft_preview,
     format_draft_for_github,
 )
-from app.tool_pipeline import AgentLoop, ToolContext, AgentLoopResult, is_policy_block
+from app.tool_pipeline import AgentLoop, ToolContext, AgentLoopResult, TurnStopped, is_policy_block
 from app.prompt_tools import (
     bound_tool_names,
     has_personality,
@@ -27703,17 +27703,29 @@ class BBSBot(commands.Bot):
                         personality_name, len(bound_tools), message.author.id,
                     )
 
+                    # Set once the model has replied with a tool call: its
+                    # input held the recalled files, and its replies and the
+                    # tool results it asked for (a file read) may now repeat
+                    # their text (ops #180).
+                    recall_state = {"model_replied": False}
+
                     def _last_recall_check():
                         """Check recalled files once more and take any the
                         requester can no longer read out of the prompt. Run
                         right before each model call, after the last await
-                        (ops #180)."""
+                        (ops #180). Once the model has replied, its text and
+                        the tool results can't be cleaned, so a lost file
+                        ends the turn instead (TurnStopped)."""
                         nonlocal attachment_memory_used
                         from app.attachment_memory import strip_revoked_recalled
 
+                        before = {id(a) for a in attachment_data if a.get("from_memory")}
                         attachment_memory_used = strip_revoked_recalled(
                             message, attachment_data, recalled_prompt
                         )
+                        after = {id(a) for a in attachment_data if a.get("from_memory")}
+                        if recall_state["model_replied"] and before - after:
+                            raise TurnStopped("a recalled file is no longer available")
 
                     recall_check = _last_recall_check if recalled_prompt is not None else None
 
@@ -27742,6 +27754,7 @@ class BBSBot(commands.Bot):
 
                         async def _on_tool_start(tool_name: str, tool_args: dict | None = None):
                             nonlocal tool_summary_index, tool_call_count
+                            recall_state["model_replied"] = True
                             if thinking_msg and not show_tool_progress:
                                 tool_call_count += 1
                                 tool_summary_index = record_tool_lookup(
@@ -27793,7 +27806,8 @@ class BBSBot(commands.Bot):
     
                         loop = AgentLoop(
                             registry=self._tool_registry,
-                            litellm_client=self.llm_client.litellm_compat,
+                            # The self-healing retry runs the recall check too.
+                            litellm_client=self.llm_client.litellm_compat_checked(recall_check),
                             max_iterations=tool_settings["max_iterations"],
                             on_tool_start=_on_tool_start,
                             on_tool_end=_on_tool_end,
@@ -28386,6 +28400,29 @@ class BBSBot(commands.Bot):
                             reply, is_admin=effective_is_admin, is_moderator=effective_is_mod,
                             can_view_costs=self._cost_guidance_allowed(message))
                     # else: ADMIN_OVERRIDE present - don't filter bot response, but execution will still use emulated perms
+            except TurnStopped:
+                # A recalled file the model already read went out of reach
+                # mid-turn: no further model call, a short reply (ops #180).
+                from app.attachment_memory import RECALL_STOPPED_REPLY
+
+                log.warning(
+                    "Stopped the turn for user %s: a recalled file it read is no longer available",
+                    message.author.id,
+                )
+                if thinking_msg:
+                    progress_entries.append("🔒 A file is no longer available")
+                    await self._update_progress_message(
+                        thinking_msg,
+                        phrase=thinking_phrase,
+                        entries=progress_entries,
+                        done=True,
+                    )
+                self._leave_report_mode_after_llm_failure(s, message.author.id)
+                try:
+                    await message.channel.send(RECALL_STOPPED_REPLY)
+                except Exception:
+                    log.warning("Could not send the stopped-turn reply", exc_info=True)
+                return
             except LLMBlockedError:
                 if thinking_msg:
                     progress_entries.append("⛔ Request blocked by safety policy")

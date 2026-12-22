@@ -33,6 +33,15 @@ LLM_HANG_GUARD_SECONDS = 600
 log_interactions = logging.getLogger("llm.interactions")
 
 
+
+class _BeforeSendFailed(Exception):
+    """Carries an exception from ``complete``'s ``before_send`` hook past its
+    safety-block classification, so it is re-raised unchanged."""
+
+    def __init__(self, error: BaseException):
+        super().__init__(str(error))
+        self.error = error
+
 class LLMBlockedError(Exception):
     """Raised when the provider returns a safety/content policy block."""
 
@@ -145,6 +154,9 @@ class LLMClient:
         tools+reasoning). Covers models the static config doesn't know about
         yet: strip/adjust the offending param on the API error and retry once.
         """
+        # Run right before the self-healing retry below, a second model call
+        # after an await: the caller checks access once more (ops #180).
+        before_retry = kwargs.pop("_before_retry", None)
         # GPT-5.6+ has a server-side default reasoning effort and rejects
         # function tools unless reasoning_effort is explicitly 'none' on
         # chat/completions — even when the request never included the param.
@@ -204,6 +216,8 @@ class LLMClient:
                 )
             if retry_kwargs is None:
                 raise
+            if before_retry is not None:
+                before_retry()
             return await self._litellm.acompletion(**retry_kwargs)
 
     @property
@@ -214,6 +228,18 @@ class LLMClient:
         self-healing retries as the main completion path.
         """
         return SimpleNamespace(acompletion=self._acompletion_compat)
+
+    def litellm_compat_checked(self, before_retry: Optional[Callable[[], Any]]):
+        """:attr:`litellm_compat` whose self-healing retry first runs
+        ``before_retry`` (a sync check, such as recalled-file access), so a
+        retried request never skips the caller's last check (ops #180)."""
+        if before_retry is None:
+            return self.litellm_compat
+
+        async def acompletion(**kwargs):
+            return await self._acompletion_compat(_before_retry=before_retry, **kwargs)
+
+        return SimpleNamespace(acompletion=acompletion)
 
     def build_system_messages(
         self,
@@ -373,8 +399,20 @@ class LLMClient:
                 read (ops #180). If it raises, nothing is sent.
 
         Raises LLMBlockedError on safety/content filter blocks, and re-raises
-        other exceptions for the caller to handle/log.
+        other exceptions for the caller to handle/log. An exception from
+        ``before_send`` is re-raised as it is, never read as a safety block.
         """
+        # Check first too: the web search and the request log below read the
+        # turn's text, so an unreadable recalled file must be gone before
+        # them, not only before the model call (ops #180).
+        if before_send is not None:
+            before_send()
+
+        def _checked() -> None:
+            try:
+                before_send()
+            except Exception as hook_exc:
+                raise _BeforeSendFailed(hook_exc) from hook_exc
 
         # Use override system prompt if provided, otherwise use configured default
         system_prompt = system_prompt_override if system_prompt_override else self._system_prompt
@@ -624,7 +662,8 @@ class LLMClient:
             # Make the LLM call. The last access check runs here, after the
             # web search await above (ops #180).
             if before_send is not None:
-                before_send()
+                _checked()
+                kwargs["_before_retry"] = _checked
             kwargs["messages"] = conversation_messages
             resp = await self._acompletion_compat(**kwargs)
 
@@ -730,6 +769,8 @@ class LLMClient:
 
         except LLMBlockedError:
             raise
+        except _BeforeSendFailed as hook_failed:
+            raise hook_failed.error from None
         except Exception as e:
             # Inspect exception text for common provider safety blocks
             text = str(e).lower()
