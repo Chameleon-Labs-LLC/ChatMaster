@@ -898,7 +898,10 @@ async def test_restore_records_the_end_of_sessions_that_expired_while_down():
     marker = bot.storage.create_llm_session.await_args
     assert marker.kwargs["ended_at"] == _iso_utc(now - 7200)
     key5 = ConversationKey(guild_id=1, channel_id=2, thread_id=None, user_id=5)
-    assert bot._route_ended_at[key5] == pytest.approx(now - 7200)
+    # A snapshot's last activity is an estimate: it bounds recall but does
+    # not cap later stored activity (PR 111 council review).
+    assert bot._route_estimated_end_at[key5] == pytest.approx(now - 7200)
+    assert key5 not in getattr(bot, "_route_ended_at", {})
 
 
 async def test_snapshot_round_trips_the_previous_end():
@@ -1525,7 +1528,7 @@ async def test_the_late_write_cap_survives_the_route_map_sweep():
     key = ConversationKey(guild_id=1, channel_id=2, thread_id=None, user_id=3)
     s = _Session(channel_id=2)
     s.started_at = time.time()
-    s.prev_session_ended_at = s.started_at - 5
+    s.prev_end_cap = s.prev_session_ended_at = s.started_at - 5
     last = AsyncMock(return_value=None)
     bot = SimpleNamespace(storage=SimpleNamespace(last_route_activity_before=last),
                           _route_ended_at={})
@@ -1548,7 +1551,9 @@ def _restore_bot(st, find=None):
         _session_timeout_seconds=lambda: 1800,
     )
     bot._llm_session_has_ended = lambda scope, sid: BBSBot._llm_session_has_ended(bot, scope, sid)
-    bot._mark_route_ended = lambda k, t=None: BBSBot._mark_route_ended(bot, k, t)
+    bot._mark_route_ended = lambda *a, **k: BBSBot._mark_route_ended(bot, *a, **k)
+    bot._note_previous_conversation_end = (
+        lambda k, sess: BBSBot._note_previous_conversation_end(bot, k, sess))
     bot._end_saved_row_in_background = (
         lambda *a, **k: BBSBot._end_saved_row_in_background(bot, *a, **k))
     bot._store_route_end_marker = (
@@ -1611,9 +1616,10 @@ async def test_an_unchecked_saved_session_is_not_restored_and_its_row_is_ended(
         bot.storage.get_runtime_kv = AsyncMock(return_value=blob)
         await BBSBot._restore_runtime_state(bot)
         assert key not in bot._sessions
-        # No end from the snapshot time is kept in memory: it would cap the
-        # old row's own end and activity in the database.
+        # The snapshot time bounds recall as an estimate, not as a cap on
+        # the old row's own end and activity in the database.
         assert key not in bot._route_ended_at
+        assert bot._route_estimated_end_at[key] == pytest.approx(now - 10)
         await _drain_end_writes()
         assert await st.llm_session_has_ended(1, sid) is True
 
@@ -1744,7 +1750,8 @@ async def test_a_hushed_session_stays_hushed_when_its_row_lookup_fails():
     fake = _restore_fake(json.dumps({"saved_at": now, "sessions": [item], "reactions": {}}))
     fake.storage.find_llm_session_id = AsyncMock(side_effect=RuntimeError("locked"))
     fake._route_ended_at = {}
-    fake._mark_route_ended = lambda k, t=None: None
+    fake._mark_route_ended = lambda *a, **k: None
+    fake._note_previous_conversation_end = lambda *a: None
     fake._end_saved_row_in_background = lambda *a, **k: None
     await BBSBot._restore_runtime_state(fake)
     key = ConversationKey(guild_id=1, channel_id=2, thread_id=None, user_id=3)
@@ -1803,3 +1810,16 @@ async def test_the_cap_ignores_a_retired_instances_late_open_row(tmp_path):
         assert uncapped is not None and uncapped > _iso_utc(cap)
     finally:
         await st.close_all_connections(checkpoint=False)
+
+
+async def test_an_estimated_end_bounds_recall_without_capping_activity():
+    """PR 111 council review: a snapshot-time end (restart) bounds recall
+    while the database has nothing, but never caps later stored activity."""
+    lookup = AsyncMock(return_value=None)
+    bot = _end_bot(lookup)
+    s = _Session(channel_id=2)
+    est = s.started_at - 30
+    BBSBot._mark_route_ended(bot, _KEY, est, observed=False)
+    got = await bot._previous_conversation_end(_KEY, s, 1, "1:2:0:3#new")
+    assert lookup.await_args.kwargs["instance_not_after"] is None
+    assert got is not None and got.timestamp() == pytest.approx(est)

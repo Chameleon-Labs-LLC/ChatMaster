@@ -1019,6 +1019,11 @@ class _Session:
     # None with prev_session_end_known False means not looked up yet.
     prev_session_ended_at: float | None = None
     prev_session_end_known: bool = False
+    # An end this process saw on the route (a reset or live expiry), which
+    # caps a retired instance's late activity (#100 item 5). Unlike the
+    # boundary above, never an estimate such as a snapshot's last activity
+    # (PR 111 council review). Not persisted.
+    prev_end_cap: float | None = field(default=None, repr=False, compare=False)
     # The llm_sessions insert in flight, so two turns that race on a new
     # session share one row (#93). Not persisted.
     row_pending: Any = field(default=None, repr=False, compare=False)
@@ -1580,6 +1585,9 @@ class BBSBot(commands.Bot):
         # the next session on the route starts. Bounds attachment recall
         # (ops #172); after a restart the database answers instead.
         self._route_ended_at: Dict[ConversationKey, float] = {}
+        # Ends estimated from a snapshot at a restart: they bound recall but
+        # never cap stored activity (PR 111 council review).
+        self._route_estimated_end_at: Dict[ConversationKey, float] = {}
         # Per-channel rolling buffer of recent messages for group conversation awareness
         self._channel_contexts: Dict[int, _ChannelContext] = {}
         # Search result cache: {cache_key: (timestamp, formatted_result)}
@@ -25004,7 +25012,8 @@ class BBSBot(commands.Bot):
             self._note_previous_conversation_end(key, s)
 
     async def _end_evicted_session(
-        self, key, session: "_Session", ended_at: float | None = None
+        self, key, session: "_Session", ended_at: float | None = None,
+        observed: bool = True,
     ) -> None:
         """Record a session's end in memory and in llm_sessions, so the
         boundary for attachment recall survives a restart (ops #172).
@@ -25017,7 +25026,7 @@ class BBSBot(commands.Bot):
             # Fixed before the wait below, so the stored end is not the
             # later write time (#100).
             ended_at = time.time()
-        self._mark_route_ended(key, ended_at)
+        self._mark_route_ended(key, ended_at, observed=observed)
         await self._settle_pending_row(session, self.storage, ended_at)
         if session.session_id is not None:
             try:
@@ -25177,23 +25186,33 @@ class BBSBot(commands.Bot):
         if s.session_id is None:
             s.session_id = sid
 
-    def _mark_route_ended(self, key, ended_at: float | None = None) -> None:
+    def _mark_route_ended(
+        self, key, ended_at: float | None = None, observed: bool = True,
+    ) -> None:
         """Record that the conversation on this route ended, now or at
-        ``ended_at`` (time.time()). Ops #172."""
+        ``ended_at`` (time.time()). Ops #172.
+
+        ``observed`` False marks an estimate, such as a snapshot's last
+        activity at a restart: it bounds recall but does not cap stored
+        activity, which may be later (PR 111 council review)."""
         from app.attachment_memory import ATTACHMENT_RECALL_GRACE_SECONDS
 
         if not hasattr(self, "_route_ended_at"):
             self._route_ended_at = {}
+        if not hasattr(self, "_route_estimated_end_at"):
+            self._route_estimated_end_at = {}
         now = time.time()
-        # An end older than the grace window can no longer bound anything:
-        # drop it so the map stays small.
-        stale = [k for k, t in self._route_ended_at.items()
-                 if now - t > ATTACHMENT_RECALL_GRACE_SECONDS]
-        for k in stale:
-            del self._route_ended_at[k]
         at = now if ended_at is None else ended_at
-        prev = self._route_ended_at.get(key)
-        self._route_ended_at[key] = at if prev is None else max(prev, at)
+        for ends in (self._route_ended_at, self._route_estimated_end_at):
+            # An end older than the grace window can no longer bound
+            # anything: drop it so the map stays small.
+            stale = [k for k, t in ends.items()
+                     if now - t > ATTACHMENT_RECALL_GRACE_SECONDS]
+            for k in stale:
+                del ends[k]
+        ends = self._route_ended_at if observed else self._route_estimated_end_at
+        prev = ends.get(key)
+        ends[key] = at if prev is None else max(prev, at)
 
     def _note_previous_conversation_end(self, key, session: "_Session") -> None:
         """Hand a session the time the route's last conversation ended, when
@@ -25203,10 +25222,15 @@ class BBSBot(commands.Bot):
         get the boundary (#93). _mark_route_ended's sweep drops old entries,
         and the database lookup still runs once per session, so a newer end
         stored there wins."""
-        ended = getattr(self, "_route_ended_at", {}).get(key)
-        if ended is not None and ended <= session.started_at:
-            prev = session.prev_session_ended_at
-            session.prev_session_ended_at = ended if prev is None else max(prev, ended)
+        seen = getattr(self, "_route_ended_at", {}).get(key)
+        estimated = getattr(self, "_route_estimated_end_at", {}).get(key)
+        for ended in (seen, estimated):
+            if ended is not None and ended <= session.started_at:
+                prev = session.prev_session_ended_at
+                session.prev_session_ended_at = ended if prev is None else max(prev, ended)
+        if seen is not None and seen <= session.started_at:
+            cap = session.prev_end_cap
+            session.prev_end_cap = seen if cap is None else max(cap, seen)
 
     async def _previous_conversation_end(
         self, key, session: "_Session", scope_id: int, conversation_id: str
@@ -25230,8 +25254,8 @@ class BBSBot(commands.Bot):
             # a turn that outlived a reset must not move the boundary past
             # it (#100 item 5).
             # Read from the session, which keeps it after the route map's
-            # sweep or a later reset (PR 111 council review).
-            seen_end = session.prev_session_ended_at
+            # sweep or a later reset; never an estimated end (PR 111 council).
+            seen_end = session.prev_end_cap
             if seen_end is not None and seen_end > session.started_at:
                 seen_end = None
             try:
@@ -29578,15 +29602,18 @@ class BBSBot(commands.Bot):
                         stale.session_id = await BBSBot._saved_session_row(
                             self.storage, key, item, stale)
                         if stale.adopt_saved_row:
-                            # The old row's own end and activity, read from
-                            # the database, bound the next conversation; an
-                            # end from the snapshot time would cap them.
+                            # The snapshot time bounds recall until the row's
+                            # own end is stored, without capping it.
+                            self._mark_route_ended(key, float(last_active_at), observed=False)
                             self._end_saved_row_in_background(
                                 key, f"{key.to_db_string()}#{stale.instance_id}",
                                 float(last_active_at),
                             )
                         else:
-                            await self._end_evicted_session(key, stale, ended_at=float(last_active_at))
+                            # An estimate: later stored activity still counts.
+                            await self._end_evicted_session(
+                                key, stale, ended_at=float(last_active_at), observed=False,
+                            )
                         continue
                     s = _Session(channel_id=int(item.get("session_channel_id", item.get("channel_id", 0))))
                     s.hush = bool(item.get("hush", False))
@@ -29599,11 +29626,12 @@ class BBSBot(commands.Bot):
                         # Whether a reset ended the row is unknown. Fail
                         # closed, as a reset does: the conversation is not
                         # restored, and its row is ended once the database
-                        # answers (#100 items 9 and 10, PR 111 council). No
-                        # end is recorded in memory: the row's own end and
-                        # activity, read from the database, bound the next
-                        # conversation. Who asked for silence stays hushed,
-                        # in a new session with nothing of the old one.
+                        # answers (#100 items 9 and 10, PR 111 council). The
+                        # snapshot time bounds recall meanwhile, as an
+                        # estimate that does not cap the row's stored end or
+                        # activity. Who asked for silence stays hushed, in a
+                        # new session with nothing of the old one.
+                        self._mark_route_ended(key, float(last_active_at), observed=False)
                         self._end_saved_row_in_background(
                             key, saved_conv, float(last_active_at), session_id=sid,
                         )
@@ -29613,6 +29641,7 @@ class BBSBot(commands.Bot):
                             quiet.auto_follow = s.auto_follow
                             quiet.last_active_at = float(last_active_at)
                             quiet.last_active = time.monotonic() - max(0.0, idle)
+                            self._note_previous_conversation_end(key, quiet)
                             self._sessions[key] = quiet
 
                     if s.adopt_saved_row:
