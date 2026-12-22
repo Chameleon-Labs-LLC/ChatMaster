@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.35.14] - 2026-12-22
+
+- A `/llm reset` is remembered more reliably across restarts and shutdowns.
+- `/privacy delete` now also removes pending conversation-end records that name you, and keeps other members' shared-thread history intact without your id.
+
 ## [0.35.13] - 2026-12-22
 
 - When the AI provider is briefly overloaded, ChatMaster now retries automatically. If it still can't answer, it says the provider is overloaded instead of showing a generic error.
