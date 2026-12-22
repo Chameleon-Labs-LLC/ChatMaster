@@ -543,6 +543,16 @@ class LLMClient:
                         log.warning("Web search failed for user %s: %s", user_id, e)
                         # Continue without search results rather than failing
 
+        # Check again after the search await, before the request log below.
+        # Results of a search that ran on a file now out of reach are
+        # dropped: the snippets may quote it (ops #180).
+        if before_send is not None:
+            contents_before = [id(m.get("content")) for m in user_msgs]
+            before_send()
+            if search_context and contents_before != [id(m.get("content")) for m in user_msgs]:
+                log.info("Dropped web search results: a file in the query is no longer available")
+                search_context = None
+
         # Inject search context if we have it
         if search_context:
             sys_msgs.append({"role": "system", "content": search_context})

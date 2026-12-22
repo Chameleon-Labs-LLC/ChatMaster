@@ -260,6 +260,7 @@ class AgentLoop:
         tool_context: Optional[ToolContext] = None,
         fallback_llm_kwargs: Optional[Dict[str, Any]] = None,
         before_call: Optional[Callable[[], Any]] = None,
+        after_reply: Optional[Callable[[], Any]] = None,
         **llm_kwargs,
     ) -> AgentLoopResult:
         """Run the agentic loop to completion.
@@ -283,6 +284,12 @@ class AgentLoop:
             uses it to check access once more and take out what the
             requester can no longer read (ops #180). If it raises, the run
             stops and the error reaches the caller: nothing is sent.
+        after_reply:
+            Optional sync callback run once the model has replied, before
+            its reply is acted on: right after each response, before each
+            tool call is shown or run, and before text or queued work is
+            returned. If it raises (for example :class:`TurnStopped`), the
+            run stops there (ops #180).
         **llm_kwargs:
             Extra keyword arguments forwarded to ``litellm.acompletion``.
 
@@ -312,6 +319,10 @@ class AgentLoop:
             llm_kwargs["tools"] = schemas
             llm_kwargs["tool_choice"] = "auto"
 
+        def _replied() -> None:
+            if after_reply is not None:
+                after_reply()
+
         async def _stopped(reason: str, canned: str) -> AgentLoopResult:
             text = ""
             # Queued work (a report, a file) is handled by the caller from
@@ -320,6 +331,8 @@ class AgentLoop:
                 text = await self._final_answer(
                     messages, model, llm_kwargs, before_call=before_call
                 )
+            if iteration > 0:
+                _replied()
             return AgentLoopResult(
                 text=text or last_text or canned,
                 deferred_actions=deferred_actions,
@@ -373,6 +386,7 @@ class AgentLoop:
                         "returning %d queued action(s)",
                         model, type(exc).__name__, str(exc)[:200], len(deferred_actions),
                     )
+                    _replied()
                     return AgentLoopResult(
                         text=last_text,
                         deferred_actions=deferred_actions,
@@ -383,6 +397,9 @@ class AgentLoop:
                         follow_up_failed=True,
                     )
                 raise
+            # The reply may draw on everything the model was sent: check
+            # before acting on it (ops #180).
+            _replied()
             choice = resp["choices"][0]
             message = choice.get("message", {})
             content = message.get("content") or ""
@@ -466,6 +483,10 @@ class AgentLoop:
                         function["arguments"] = "{}"
                     except TypeError:
                         pass
+
+                # Check again after the awaits of earlier tools, before this
+                # call's arguments are shown or run (ops #180).
+                _replied()
 
                 # Callback: tool starting
                 if self._on_tool_start:

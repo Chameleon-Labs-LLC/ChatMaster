@@ -27729,6 +27729,14 @@ class BBSBot(commands.Bot):
 
                     recall_check = _last_recall_check if recalled_prompt is not None else None
 
+                    def _recall_after_reply():
+                        """The model has replied: from now on a lost file
+                        ends the turn (ops #180)."""
+                        recall_state["model_replied"] = True
+                        _last_recall_check()
+
+                    recall_after_reply = _recall_after_reply if recalled_prompt is not None else None
+
                     if personality_enable_tools and self._tool_registry and self.llm_client:
                         used_pipeline = True
     
@@ -27754,7 +27762,6 @@ class BBSBot(commands.Bot):
 
                         async def _on_tool_start(tool_name: str, tool_args: dict | None = None):
                             nonlocal tool_summary_index, tool_call_count
-                            recall_state["model_replied"] = True
                             if thinking_msg and not show_tool_progress:
                                 tool_call_count += 1
                                 tool_summary_index = record_tool_lookup(
@@ -27833,6 +27840,9 @@ class BBSBot(commands.Bot):
                             # Recalled files are checked again right before
                             # every model call, the fallback included (ops #180).
                             before_call=recall_check,
+                            # ... and once the model has replied, before its
+                            # reply is acted on: a lost file ends the turn.
+                            after_reply=recall_after_reply,
                             **llm_kwargs,
                         )
     
@@ -28031,6 +28041,10 @@ class BBSBot(commands.Bot):
                             llm_response = await _legacy_complete(personality_model_override)
                             # Follow-up calls (search synthesis) use the model that worked.
                             chat_model_override = personality_model_override
+                        # The reply and the requests in it may draw on the
+                        # recalled files: check before acting on them (ops #180).
+                        if recall_after_reply is not None:
+                            recall_after_reply()
                         llm_time = time_module.perf_counter() - llm_start_time
     
                         if isinstance(llm_response, tuple):
@@ -28105,6 +28119,9 @@ class BBSBot(commands.Bot):
                                             enable_tools=False,
                                             system_extras=[f"Channel search results:\n{search_context}"],
                                             model_override=chat_model_override,
+                                            # The searches came from a reply that read
+                                            # the recalled files (ops #180).
+                                            before_send=recall_after_reply,
                                         )
                                         if isinstance(follow_up_response, str):
                                             reply = follow_up_response
@@ -28112,8 +28129,9 @@ class BBSBot(commands.Bot):
                                             reply = follow_up_response[0] if follow_up_response[0] else reply
                                     except Exception as e:
                                         # A policy block ends the turn, whatever
-                                        # its message says (class-based check).
-                                        if is_policy_block(e):
+                                        # its message says (class-based check),
+                                        # and so does a lost recalled file.
+                                        if isinstance(e, TurnStopped) or is_policy_block(e):
                                             raise
                                         log.error(f"Follow-up LLM call failed: {e}", exc_info=True)
                                         # Same as a failed call: leave report mode
