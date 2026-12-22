@@ -587,6 +587,17 @@ def _retro_flair_allowed(*, report: bool, petscii: bool, crisis: Any) -> bool:
     return not report and not petscii and crisis is None
 
 
+def _flair_within_limit(body: str, compose: Any, probability: float,
+                        limit: int = 2000, rng: Any = random) -> str:
+    """``body`` with a retro emoji now and then, left off when ``compose``
+    (the personality line and timing footer around it) would then pass
+    Discord's ``limit``: the single send would fail (ops #178)."""
+    flaired = retro_flair(body, probability, rng=rng)
+    if flaired != body and len(compose(flaired)) <= limit:
+        return flaired
+    return body
+
+
 def _sanitize(s: str) -> str:
     """Remove any surrogate code points that make JSON invalid.
     Discord API rejects JSON with unpaired surrogates. This strips all surrogates
@@ -4380,7 +4391,11 @@ class BBSBot(commands.Bot):
                 pass  # Message may already be deleted or we lack permissions
 
     # Tool arguments left out of the shared progress message (ops #180).
-    _PRIVATE_TOOL_ARGS = frozenset({("read_attachment_content", "filename")})
+    _PRIVATE_TOOL_ARGS = frozenset({
+        ("read_attachment_content", "filename"),
+        # The copy id fingerprints the file content (PR 109 review).
+        ("read_attachment_content", "copy"),
+    })
 
     def _format_tool_call_preview(self, tool_name: str, tool_args: dict | None = None) -> str:
         """Render a short human-readable preview of a tool call."""
@@ -5309,9 +5324,16 @@ class BBSBot(commands.Bot):
                     # A press is being handled: another one (a double click,
                     # or one queued meanwhile) is refused.
                     self.busy = False
+                    # The preview is being redrawn in the reporter's own
+                    # words: busy, but nothing is being filed (PR 109 review).
+                    self.switching = False
                     # When the requester was last asked again (#18): a press
                     # made before that never saw the change and is refused.
                     self.reasked_at = None
+                    # When the preview switched to the reporter's own words
+                    # (ops #65): a Confirm pressed before that saw the
+                    # corrected text and is refused (ops #178).
+                    self.switched_at = None
                     # The "destination changed" notice on screen, if any.
                     self.notice = None
                     self.cancelled = False
@@ -5329,6 +5351,7 @@ class BBSBot(commands.Bot):
                     if self.busy or self.is_finished():
                         return False
                     _title, _details = original_title, original_details
+                    self.switched_at = discord.utils.utcnow()
                     self.remove_item(self.original_btn)
                     _proofread_done(self)
                     # The preview embed itself (a re-ask shows it again, #18).
@@ -5365,11 +5388,22 @@ class BBSBot(commands.Bot):
                     # switch_to_original succeeds only when not busy, so
                     # this claim is ours to release.
                     self.busy = True
+                    self.switching = True
                     try:
                         if acknowledge is not None:
-                            await acknowledge()
+                            try:
+                                await acknowledge()
+                            except Exception:
+                                # The switch is made: the preview must
+                                # still show what will be filed (ops #178).
+                                log.warning("Could not answer the Use my wording press", exc_info=True)
                         await self._redraw_original()
                     finally:
+                        # The cut-off moves to when the new preview is on
+                        # screen: a Confirm pressed during the redraw still
+                        # saw the corrected text (PR 109 review).
+                        self.switched_at = discord.utils.utcnow()
+                        self.switching = False
                         self.busy = False
                     return True
 
@@ -5412,12 +5446,24 @@ class BBSBot(commands.Bot):
 
                 async def _confirm(self, interaction: discord.Interaction, attachments: list):
                     pressed_at = getattr(interaction, "created_at", None)
-                    if self.busy or (
+                    # pressed_at is Discord's time and switched_at /
+                    # reasked_at the bot's clock: host clock skew moves the
+                    # cut-off by that much either way (PR 109 review).
+                    before_switch = (
+                        self.switched_at is not None and pressed_at is not None
+                        and pressed_at <= self.switched_at
+                    )
+                    if self.busy or before_switch or (
                         self.reasked_at is not None and pressed_at is not None
                         and pressed_at <= self.reasked_at
                     ):
+                        # A press from before the switch hears about the
+                        # switch even while the redraw holds busy (PR 109).
                         await interaction.response.send_message(
                             "ℹ️ This report was cancelled." if self.cancelled else
+                            "ℹ️ The preview switched to your own wording after you pressed "
+                            f"Confirm. Check it, then press {_confirm_names} again."
+                            if before_switch or self.switching else
                             "ℹ️ This report is already being filed." if self.busy else
                             "ℹ️ Where this report goes changed after you pressed Confirm. "
                             f"Read the notice on the preview, then press {_confirm_names} again.",
@@ -5763,6 +5809,13 @@ class BBSBot(commands.Bot):
                             "✏️ Your original wording will be filed.", ephemeral=True
                         )
 
+                    if self.switching:
+                        # A second press while the first one redraws.
+                        await interaction.response.send_message(
+                            "ℹ️ The preview is already switching to your own wording.",
+                            ephemeral=True,
+                        )
+                        return
                     if not await self.use_original(acknowledge):
                         await interaction.response.send_message(
                             "ℹ️ This report is already being filed or was closed.", ephemeral=True
@@ -5775,6 +5828,9 @@ class BBSBot(commands.Bot):
                         # the outcome.
                         await interaction.response.send_message(
                             "ℹ️ This report was cancelled." if self.cancelled else
+                            "ℹ️ The preview is switching to your own wording. "
+                            "Press Cancel again once it updates."
+                            if self.switching else
                             "ℹ️ This report is already being filed.", ephemeral=True,
                         )
                         return
@@ -28342,6 +28398,9 @@ class BBSBot(commands.Bot):
                         )
                         ctx.last_active = time.monotonic()
     
+                # Generated files not yet sent; the chunk fallback sends what
+                # is left (ops #178).
+                pending_files = list(file_requests or [])
                 try:
                     # Finalize the editable progress message, then send a separate final answer message
                     if thinking_msg:
@@ -28362,29 +28421,35 @@ class BBSBot(commands.Bot):
                     if reply:
                         # Format markdown for Discord rendering
                         formatted_reply = _format_discord_markdown(reply)
+
+                        def _compose(body: str) -> str:
+                            # Personality line and memory timing footer
+                            # around the reply body.
+                            text = body
+                            if personality_name:
+                                text = f"🎭 _({personality_name})_\n{body}"
+                            if attachment_memory_used and attachment_search_time > 0:
+                                timing_info = f"\n\n-# ⏱️ _Memory: search {attachment_search_time:.2f}s"
+                                if attachment_download_time > 0:
+                                    timing_info += f", download {attachment_download_time:.2f}s"
+                                timing_info += f", LLM {llm_time:.2f}s_"
+                                text += timing_info
+                            return text
+
+                        response_text = _compose(formatted_reply)
                         # Now and then a retro emoji at the end (ops #89);
-                        # never in a report, and not in the history.
+                        # never in a report, and not in the history. Left
+                        # off when it would push the message past Discord's
+                        # 2,000 characters (ops #178).
                         if _retro_flair_allowed(
                             report=is_report_context, petscii=bool(petscii_screens),
                             crisis=crisis_detection,
                         ):
-                            formatted_reply = retro_flair(
-                                formatted_reply,
+                            formatted_reply = _flair_within_limit(
+                                formatted_reply, _compose,
                                 getattr(self.cfg.llm, "retro_flair_probability", 0.0),
                             )
-
-                        # Add personality indicator if available
-                        response_text = formatted_reply
-                        if personality_name:
-                            response_text = f"🎭 _({personality_name})_\n{formatted_reply}"
-
-                        # Append timing info if attachment memory was used
-                        if attachment_memory_used and attachment_search_time > 0:
-                            timing_info = f"\n\n-# ⏱️ _Memory: search {attachment_search_time:.2f}s"
-                            if attachment_download_time > 0:
-                                timing_info += f", download {attachment_download_time:.2f}s"
-                            timing_info += f", LLM {llm_time:.2f}s_"
-                            response_text += timing_info
+                            response_text = _compose(formatted_reply)
 
                         # A tile reply over Discord's limit is sent in parts,
                         # split only at line ends, here on the normal path so
@@ -28424,8 +28489,11 @@ class BBSBot(commands.Bot):
                             self._consume_allowlisted_bot_conversation_turn(s)
     
                     # Send file attachments if LLM generated any (native tool calling)
-                    if file_requests:
-                        await self._send_generated_files(message, file_requests)
+                    if pending_files:
+                        # Emptied first: the chunk fallback below sends any
+                        # files still listed, and never a second time.
+                        _files, pending_files = pending_files, []
+                        await self._send_generated_files(message, _files)
                     if petscii_screens:
                         # Emptied first: the chunk fallback below sends any
                         # screens still listed, and never a second time.
@@ -28504,6 +28572,12 @@ class BBSBot(commands.Bot):
                                         self._consume_allowlisted_bot_conversation_turn(s)
                                 else:
                                     last_msg = await message.channel.send(chunk)
+
+                            # The single send failed before the files went
+                            # out: they follow the text here (ops #178).
+                            if pending_files:
+                                _files, pending_files = pending_files, []
+                                await self._send_generated_files(message, _files)
 
                             # The single send failed before the pictures went
                             # out: they follow the text here (ops 165).

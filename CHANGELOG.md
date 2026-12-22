@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.35.7] - 2026-12-22
+
+- Long replies keep their generated files, and the retro emoji is left off when it would push a reply over Discord's 2,000-character limit.
+- The report preview's "Use my wording" switch is more reliable. A Confirm, Cancel or second press during the switch is asked again and never told the report is being filed.
+- Reading a long file in parts stays on the same file even if another file of the same name arrives meanwhile.
+
 ## [0.35.6] - 2026-12-22
 
 - Files the bot recalls from earlier messages are checked again each time they are used, so losing access to a channel also stops the bot from reading its files for you.

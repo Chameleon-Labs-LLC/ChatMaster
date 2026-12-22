@@ -2523,3 +2523,114 @@ async def test_confirm_during_the_wording_acknowledgement_is_refused(env):
 
     assert await view.use_original(acknowledge)
     assert states == [True] and view.busy is False
+
+
+async def test_a_failed_acknowledgement_still_redraws_the_preview(env):
+    """Ops #178: the switch to the reporter's words is made, so the preview
+    is redrawn even when answering the press fails, and the view is free."""
+    await add_target(env.store, public=False)
+    message, embed, view = await _proofread_preview(env)
+    view.message = SimpleNamespace(embeds=[embed], edit=AsyncMock())
+
+    async def acknowledge():
+        raise RuntimeError("interaction expired")
+
+    assert await view.use_original(acknowledge)
+    edited, = view.message.edit.await_args.kwargs["embeds"]
+    assert edited.fields[0].value == TITLE
+    assert not view.busy
+
+
+async def test_a_confirm_pressed_before_the_switch_files_nothing(env):
+    """Ops #178: a Confirm pressed on the corrected preview but handled after
+    "Use my wording" is refused; the next press files the original."""
+    import datetime
+
+    await add_target(env.store, public=False)
+    env.bot.decision_model = FakeModel()
+    message, embed, view = await _proofread_preview(env)
+    view.message = SimpleNamespace(embeds=[embed], edit=AsyncMock())
+    pressed = dc.discord.utils.utcnow() - datetime.timedelta(seconds=1)
+    assert await view.use_original()
+    confirm = next(i for i in view.children if getattr(i, "label", None) == "Confirm")
+    early = make_interaction()
+    early.created_at = pressed
+    await confirm.callback(early)
+    assert env.issue_calls == []
+    assert "own wording" in early.response.send_message.await_args.args[0]
+    later = make_interaction()
+    later.created_at = dc.discord.utils.utcnow() + datetime.timedelta(seconds=1)
+    later.response.edit_message = AsyncMock()
+    await confirm.callback(later)
+    (_, kwargs), = env.issue_calls
+    assert kwargs["title"] == TITLE and kwargs["body"].endswith(DETAILS)
+
+
+async def test_a_press_from_before_the_switch_hears_about_it_while_redrawing(env):
+    """PR 109 review: while the switch's redraw holds busy, a Confirm from
+    before the switch is told about the switch, not that it is being filed."""
+    import datetime
+
+    await add_target(env.store, public=False)
+    message, embed, view = await _proofread_preview(env)
+    view.message = SimpleNamespace(embeds=[embed], edit=AsyncMock())
+    pressed = dc.discord.utils.utcnow() - datetime.timedelta(seconds=1)
+    assert view.switch_to_original()
+    view.busy = True   # the redraw is still running
+    confirm = next(i for i in view.children if getattr(i, "label", None) == "Confirm")
+    early = make_interaction()
+    early.created_at = pressed
+    await confirm.callback(early)
+    assert env.issue_calls == []
+    assert "own wording" in early.response.send_message.await_args.args[0]
+
+
+async def test_a_press_during_the_redraw_is_refused_once_it_ends(env):
+    """PR 109 review: a Confirm pressed while the preview was being redrawn,
+    but handled after, saw the corrected text and is asked again."""
+    await add_target(env.store, public=False)
+    env.bot.decision_model = FakeModel()
+    message, embed, view = await _proofread_preview(env)
+    during = []
+
+    async def slow_edit(**kwargs):
+        during.append(dc.discord.utils.utcnow())
+
+    view.message = SimpleNamespace(embeds=[embed], edit=slow_edit)
+    assert await view.use_original()
+    confirm = next(i for i in view.children if getattr(i, "label", None) == "Confirm")
+    pressed = make_interaction()
+    pressed.created_at = during[0]
+    await confirm.callback(pressed)
+    assert env.issue_calls == []
+    assert "own wording" in pressed.response.send_message.await_args.args[0]
+
+
+async def test_a_press_handled_during_the_redraw_is_asked_again(env):
+    """PR 109 review: a Confirm or Cancel handled while "Use my wording" is
+    still redrawing is told the preview is switching, never that the
+    report is being filed, and nothing is filed or cancelled."""
+    await add_target(env.store, public=False)
+    env.bot.decision_model = FakeModel()
+    message, embed, view = await _proofread_preview(env)
+    confirm = next(i for i in view.children if getattr(i, "label", None) == "Confirm")
+    cancel = next(i for i in view.children if getattr(i, "label", None) == "Cancel")
+    pressed, cancelled = make_interaction(), make_interaction()
+
+    original = next(i for i in view.children if getattr(i, "label", None) == "Use my wording")
+    again = make_interaction()
+
+    async def edit_while_pressed(**kwargs):
+        pressed.created_at = dc.discord.utils.utcnow()
+        await confirm.callback(pressed)
+        await cancel.callback(cancelled)
+        await original.callback(again)
+
+    view.message = SimpleNamespace(embeds=[embed], edit=edit_while_pressed)
+    assert await view.use_original()
+    assert "already switching" in again.response.send_message.await_args.args[0]
+    assert env.issue_calls == []
+    assert "own wording" in pressed.response.send_message.await_args.args[0]
+    assert "being filed" not in pressed.response.send_message.await_args.args[0]
+    assert "switching" in cancelled.response.send_message.await_args.args[0]
+    assert not view.cancelled and not view.busy and not view.switching

@@ -36,8 +36,9 @@ def test_progress_preview_does_not_name_the_attachment():
 
     fake = SimpleNamespace(_PRIVATE_TOOL_ARGS=BBSBot._PRIVATE_TOOL_ARGS)
     text = BBSBot._format_tool_call_preview(
-        fake, "read_attachment_content", {"filename": "secret-plan.pdf", "start_line": 3})
-    assert "secret-plan" not in text
+        fake, "read_attachment_content",
+        {"filename": "secret-plan.pdf", "copy": "abc123def456", "start_line": 3})
+    assert "secret-plan" not in text and "abc123def456" not in text
     assert "start_line=3" in text
     other = BBSBot._format_tool_call_preview(fake, "web_search", {"query": "weather"})
     assert "query=weather" in other
@@ -457,3 +458,95 @@ def test_group_context_keeps_the_unavailable_file_note():
     from app.group_context import prepend_to_user_content
     note = "[System: The file the user referred to is no longer available]"
     assert note in prepend_to_user_content(note, "[Group: Bob said hi]")
+
+async def test_a_cut_read_continues_on_the_same_copy(monkeypatch):
+    """#100 (PR 108 CodeRabbit): a read cut in parts names its copy, and the
+    next part comes from that copy or not at all, never from another file of
+    the same name at the old offset."""
+    import re
+
+    monkeypatch.setattr(tools, "ATTACHMENT_READ_MAX_CHARS", 10)
+    clock = [1000.0]
+    monkeypatch.setattr(tools.time, "time", lambda: clock[0])
+    tools.cache_attachment(1, "log.txt", b"AAAAAAAAAABBBBBBBBBB", "text/plain", owner_id=7)
+    allow = lambda source, uid: True  # noqa: E731
+    first = await tools.read_cached_attachment_text(1, "log.txt", reader_id=7,
+                                                    can_read_source=allow)
+    copy = re.search(r"copy=([0-9a-f]+)", first).group(1)
+    assert copy == tools.attachment_copy_id(b"AAAAAAAAAABBBBBBBBBB")
+    # A newer file of the same name is recalled from another channel; the
+    # continuation stays on the first copy.
+    clock[0] += 1
+    tools.cache_attachment(1, "log.txt", b"ZZZZZZZZZZYYYYYYYYYY", "text/plain",
+                           source_channel_id=2, owner_id=7)
+    assert tools.get_cached_attachment(1, "log.txt", 7, can_read_source=allow)[0].startswith(b"Z")
+    second = await tools.read_cached_attachment_text(
+        1, "log.txt", start_line=1, start_char=10, reader_id=7, copy=copy,
+        can_read_source=allow)
+    assert "BBBBBBBBBB" in second and "Y" not in second
+    # Once that copy is gone, the continuation is refused, not switched.
+    clock[0] += tools.ATTACHMENT_CACHE_TTL
+    tools.cache_attachment(1, "log.txt", b"ZZZZZZZZZZYYYYYYYYYY", "text/plain",
+                           source_channel_id=2, owner_id=7)
+    with pytest.raises(tools.ToolExecutionError, match="no longer available"):
+        await tools.read_cached_attachment_text(
+            1, "log.txt", start_line=1, start_char=10, reader_id=7, copy=copy,
+        can_read_source=allow)
+
+
+async def test_a_copy_id_with_trailing_punctuation_still_matches(monkeypatch):
+    """PR 109 review: the id a model copies from the cut note may carry the
+    note's period."""
+    allow = lambda source, uid: True  # noqa: E731
+    tools.cache_attachment(1, "a.txt", b"0123456789abcdef", "text/plain", owner_id=7)
+    cid = tools.attachment_copy_id(b"0123456789abcdef")
+    out = await tools.read_cached_attachment_text(
+        1, "a.txt", reader_id=7, can_read_source=allow, copy=f" {cid.upper()}.]")
+    assert "0123456789abcdef" in out
+    with pytest.raises(tools.ToolExecutionError, match="no longer available"):
+        await tools.read_cached_attachment_text(
+            1, "a.txt", reader_id=7, can_read_source=allow, copy="deadbeef0000")
+
+
+async def test_a_continued_read_keeps_the_access_checks(monkeypatch):
+    """PR 109 review: a copy id never widens access. Through the production
+    handler, the owner's copy of a recalled file is refused once the source
+    is gone, and another member cannot read it by its copy id."""
+    import re
+
+    monkeypatch.setattr(tools, "ATTACHMENT_READ_MAX_CHARS", 10)
+    tools.cache_attachment(1, "far.txt", b"AAAAAAAAAABBBBBBBBBB", "text/plain",
+                           source_channel_id=2, owner_id=7)
+    state = {"ok": True}
+    monkeypatch.setattr(tools, "channel_source_reader",
+                        lambda ch, poster_id=None: (lambda s, u: state["ok"]))
+    reg = tools.get_pipeline_registry()
+
+    def ctx(uid):
+        return ToolContext(channel_id=1, guild_id=50, user_id=uid,
+                           discord_channel=SimpleNamespace(id=1))
+
+    first = await reg.execute("read_attachment_content", {"filename": "far.txt"}, ctx(7))
+    assert first.status == "success"
+    copy = re.search(r"copy=([0-9a-f]+)", first.content).group(1)
+    args = {"filename": "far.txt", "start_line": 1, "start_char": 10, "copy": copy}
+    second = await reg.execute("read_attachment_content", args, ctx(7))
+    assert second.status == "success" and "BBBBBBBBBB" in second.content
+    other = await reg.execute("read_attachment_content", args, ctx(8))
+    assert other.status != "success" and "BBBB" not in str(other.content)
+    state["ok"] = False
+    revoked = await reg.execute("read_attachment_content", args, ctx(7))
+    assert revoked.status != "success" and "BBBB" not in str(revoked.content)
+
+
+async def test_execute_tool_forwards_the_copy_id(monkeypatch):
+    seen = {}
+
+    async def fake(*a, **k):
+        seen.update(k)
+        return "ok"
+
+    monkeypatch.setattr(tools, "read_cached_attachment_text", fake)
+    await tools.execute_tool("read_attachment_content",
+                             {"filename": "x.txt", "copy": "abc123"}, channel_id=1, user_id=7)
+    assert seen.get("copy") == "abc123"
