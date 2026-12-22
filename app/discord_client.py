@@ -5395,6 +5395,10 @@ class BBSBot(commands.Bot):
                                 log.warning("Could not answer the Use my wording press", exc_info=True)
                         await self._redraw_original()
                     finally:
+                        # The cut-off moves to when the new preview is on
+                        # screen: a Confirm pressed during the redraw still
+                        # saw the corrected text (PR 109 review).
+                        self.switched_at = discord.utils.utcnow()
                         self.busy = False
                     return True
 

@@ -2583,3 +2583,26 @@ async def test_a_press_from_before_the_switch_hears_about_it_while_redrawing(env
     await confirm.callback(early)
     assert env.issue_calls == []
     assert "own wording" in early.response.send_message.await_args.args[0]
+
+
+async def test_a_press_during_the_redraw_is_refused_once_it_ends(env):
+    """PR 109 review: a Confirm pressed while the preview was being redrawn,
+    but handled after, saw the corrected text and is asked again."""
+    import datetime
+
+    await add_target(env.store, public=False)
+    env.bot.decision_model = FakeModel()
+    message, embed, view = await _proofread_preview(env)
+    during = []
+
+    async def slow_edit(**kwargs):
+        during.append(dc.discord.utils.utcnow())
+
+    view.message = SimpleNamespace(embeds=[embed], edit=slow_edit)
+    assert await view.use_original()
+    confirm = next(i for i in view.children if getattr(i, "label", None) == "Confirm")
+    pressed = make_interaction()
+    pressed.created_at = during[0]
+    await confirm.callback(pressed)
+    assert env.issue_calls == []
+    assert "own wording" in pressed.response.send_message.await_args.args[0]
