@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.35.9] - 2026-12-22
+
+- After a restart, a conversation you reset while the bot was shutting down stays reset, and file recall no longer reaches into it.
+- "What I uploaded on YouTube, can you summarize it" (and similar requests with trailing words) is read as the site, not as a request to recall your own upload.
+
 ## [0.35.8] - 2026-12-22
 
 ### Fixed

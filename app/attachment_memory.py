@@ -33,9 +33,16 @@ _OUTSIDE_SITES = (
 _SITE_ENDS_PHRASE = (
     r"(?![\w-])(?=\s*(?:$|[.,!?;:)\]'\"\u2019]|(?:yesterday|today|tonight|earlier|"
     r"recently|last|this|and|but|so|or|for|before|again|about|with|from|"
-    r"in|at|when|then|please|pls|just|now)\b|(?:\d+|an?|one|two|three|four|five|six|seven|eight|"
-    r"nine|ten|a\s+few|few|several|some)\s+(?:minutes?|hours?|days?|weeks?|"
-    r"months?|years?)\s+ago\b))"
+    r"in|at|when|then|please|pls|plz|just|now|rn|already|yet|ever|too|also|"
+    # A request or remark after the site: "on YouTube can you summarize
+    # it", "on YouTube lol", "on YT thx" (#100). Not pronouns or "that" /
+    # "which": "on threads you made" means Discord threads, and "on steam that drives
+    # turbines" or "on steam is ..." is a topic (PR 111 reviews).
+    r"can|could|would|will|"
+    r"lol|lmao|haha|thx|thanks|ty|tho|though|btw|ok|okay)\b|"
+    r"(?:\d+|an?|one|two|three|four|five|six|seven|eight|"
+    r"nine|ten|a\s+few|few|several|some)\s+(?:minutes?|mins?|seconds?|secs?|"
+    r"hours?|hrs?|days?|weeks?|wks?|months?|years?|yrs?)\s+ago\b))"
 )
 _NOT_ELSEWHERE = (
     r"(?!\s+(?:to|onto)\s+(?:the\s+)?(?:" + _OUTSIDE_SITES + r")(?![\w-]))"

@@ -118,7 +118,16 @@ def _restore_fake(blob: str):
         get_runtime_kv=AsyncMock(return_value=blob),
         del_runtime_kv=AsyncMock(),
         find_llm_session_id=AsyncMock(return_value=None),
+        llm_session_has_ended=AsyncMock(return_value=False),
+        last_route_activity_before=AsyncMock(return_value=None),
     )
+    fake._llm_session_has_ended = lambda scope, sid: BBSBot._llm_session_has_ended(fake, scope, sid)
+    fake._route_ended_at = {}
+    fake._mark_route_ended = lambda *a, **k: BBSBot._mark_route_ended(fake, *a, **k)
+    fake._note_previous_conversation_end = (
+        lambda k, sess: BBSBot._note_previous_conversation_end(fake, k, sess))
+    fake.background_ends = []
+    fake._end_saved_row_in_background = lambda *a, **k: fake.background_ends.append((a, k))
     return fake
 
 
@@ -485,6 +494,61 @@ async def test_last_route_activity_before_scopes_to_route_and_server(tmp_path):
         await st.close_all_connections(checkpoint=False)
 
 
+async def test_a_retired_instances_late_write_does_not_move_the_boundary(tmp_path):
+    """#100 item 5: a turn that outlived a reset stores under the old
+    instance; with the reset time known, that later write is ignored, but
+    bare-route activity (multi-personality turns) still counts."""
+    from app.storage import Storage
+
+    st = Storage(str(tmp_path / "t.db"))
+    await st.init()
+    route = "1:2:0:3"
+    reset = "2026-12-01T11:00:00.000000Z"
+    async with st.get_connection() as db:
+        for conv, at in (
+            (f"{route}#old", "2026-12-01T10:00:00.000000Z"),
+            (f"{route}#old", "2026-12-01T11:00:05.000000Z"),  # late write
+        ):
+            await db.execute(
+                "INSERT INTO llm_messages(scope_id, channel_id, user_id, conversation_id, role, content, created_at) "
+                "VALUES ('1', '2', '3', ?, 'user', 'hi', ?)",
+                (conv, at),
+            )
+        await db.commit()
+    try:
+        cur = f"{route}#cur"
+        # Unknown end (after a restart): every write counts, as before.
+        assert await st.last_route_activity_before(1, route, cur) == "2026-12-01T11:00:05.000000Z"
+        got = await st.last_route_activity_before(1, route, cur, instance_not_after=reset)
+        assert got == "2026-12-01T10:00:00.000000Z"
+        async with st.get_connection() as db:
+            await db.execute(
+                "INSERT INTO llm_messages(scope_id, channel_id, user_id, conversation_id, role, content, created_at) "
+                "VALUES ('1', '2', '3', ?, 'user', 'hi', '2026-12-01T11:00:09.000000Z')",
+                (route,),
+            )
+            await db.commit()
+        got = await st.last_route_activity_before(1, route, cur, instance_not_after=reset)
+        assert got == "2026-12-01T11:00:09.000000Z"
+    finally:
+        await st.close_all_connections(checkpoint=False)
+
+
+async def test_the_lookup_passes_the_end_this_process_saw():
+    lookup = AsyncMock(return_value=None)
+    bot = _end_bot(lookup)
+    s = _Session(channel_id=2)
+    ended = s.started_at - 30
+    bot._route_ended_at = {_KEY: ended}
+    await bot._previous_conversation_end(_KEY, s, 1, "1:2:0:3#new")
+    assert lookup.await_args.kwargs["instance_not_after"] == _iso_utc(ended)
+    # With no end seen, nothing is capped.
+    s2 = _Session(channel_id=2)
+    bot._route_ended_at = {}
+    await bot._previous_conversation_end(_KEY, s2, 1, "1:2:0:3#new2")
+    assert lookup.await_args.kwargs["instance_not_after"] is None
+
+
 def test_reset_and_new_session_carry_the_previous_end():
     bot = object.__new__(BBSBot)
     key = ConversationKey(guild_id=1, channel_id=2, thread_id=None, user_id=3)
@@ -841,7 +905,10 @@ async def test_restore_records_the_end_of_sessions_that_expired_while_down():
     marker = bot.storage.create_llm_session.await_args
     assert marker.kwargs["ended_at"] == _iso_utc(now - 7200)
     key5 = ConversationKey(guild_id=1, channel_id=2, thread_id=None, user_id=5)
-    assert bot._route_ended_at[key5] == pytest.approx(now - 7200)
+    # A snapshot's last activity is an estimate: it bounds recall but does
+    # not cap later stored activity (PR 111 council review).
+    assert bot._route_estimated_end_at[key5] == pytest.approx(now - 7200)
+    assert key5 not in getattr(bot, "_route_ended_at", {})
 
 
 async def test_snapshot_round_trips_the_previous_end():
@@ -1167,6 +1234,18 @@ async def test_an_insert_that_already_finished_gives_its_id_at_once():
     ("what i uploaded on 2 days of rain", True),
     ("show what i uploaded on youtube please", False),
     ("what i uploaded on youtube just now", False),
+    # Trailing requests and remarks after the site (#100, PR 102 council).
+    ("what i uploaded on youtube can you summarize it", False),
+    ("what i uploaded on youtube lol", False),
+    ("what i uploaded on yt thx", False),
+    ("what i uploaded on youtube btw", False),
+    ("what i uploaded on yt rn", False),
+    ("what i uploaded on youtube 5 min ago", False),
+    ("what i uploaded on youtube tho", False),
+    # Discord threads, not the Threads site (PR 111 review).
+    ("what i uploaded on threads you made", True),
+    ("summarize what i uploaded on steam that drives turbines", True),
+    ("what i uploaded on steam is it accurate", True),
 ])
 def test_on_a_topic_is_not_an_outside_site(text, recalled):
     """#100: "on steam engines" is a topic; "on Steam" is a site."""
@@ -1376,8 +1455,587 @@ async def test_restore_adopts_the_row_of_a_session_saved_mid_insert(tmp_path):
                 {"saved_at": now, "sessions": [item], "reactions": {}})),
             del_runtime_kv=AsyncMock(),
             find_llm_session_id=st.find_llm_session_id,
+            llm_session_has_ended=st.llm_session_has_ended,
+            last_route_activity_before=st.last_route_activity_before,
         )
         await BBSBot._restore_runtime_state(fake)
         assert fake._sessions[key].session_id == sid
+        # A reset ended that row during shutdown: the conversation the
+        # user reset is not brought back (#100 item 9).
+        await st.end_llm_session(sid)
+        fake._sessions.clear()
+        await BBSBot._restore_runtime_state(fake)
+        assert key not in fake._sessions
+        # A hushed session whose adopted row ended (a reset, or a /hush
+        # after the snapshot) does not get its conversation back, but stays
+        # hushed in an empty session (PR 111 council review).
+        fake._sessions.clear()
+        fake.storage.get_runtime_kv = AsyncMock(return_value=json.dumps(
+            {"saved_at": now, "sessions": [dict(item, hush=True)], "reactions": {}}))
+        await BBSBot._restore_runtime_state(fake)
+        quiet = fake._sessions[key]
+        assert quiet.hush is True and quiet.history == [] and quiet.instance_id != "abc123"
+        # Another server's row of the same id never counts as ended.
+        assert await st.llm_session_has_ended(2, sid) is False
+        assert await st.llm_session_has_ended(1, sid) is True
     finally:
         await st.close_all_connections(checkpoint=False)
+
+
+async def test_a_cancelled_end_lets_the_insert_end_its_own_row():
+    """#100 item 6: a reset or eviction cancelled while waiting on the
+    session insert still gets the stored row ended, at its end time."""
+    from app import discord_client as dc
+
+    gate = asyncio.Event()
+
+    async def insert():
+        await gate.wait()
+        return 55
+
+    s = _Session(channel_id=2)
+    s.row_pending = asyncio.ensure_future(insert())
+    storage = SimpleNamespace(end_llm_session=AsyncMock())
+    ended = time.time() - 5
+    waiter = asyncio.ensure_future(BBSBot._settle_pending_row(s, storage, ended))
+    await asyncio.sleep(0)
+    waiter.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiter
+    storage.end_llm_session.assert_not_awaited()
+    gate.set()
+    await s.row_pending
+    for _ in range(5):
+        await asyncio.sleep(0)
+    storage.end_llm_session.assert_awaited_once_with(55, ended_at=_iso_utc(ended))
+    assert not dc._PENDING_END_WRITES
+
+    # A failed insert has nothing to end; without an end time nothing is added.
+    async def boom():
+        raise RuntimeError("db")
+
+    s2 = _Session(channel_id=2)
+    s2.row_pending = asyncio.ensure_future(boom())
+    cb = dc._end_row_when_stored(storage, ended)
+    with pytest.raises(RuntimeError):
+        await s2.row_pending
+    cb(s2.row_pending)
+    assert storage.end_llm_session.await_count == 1
+
+
+def test_reset_and_eviction_pass_their_end_to_the_insert_wait():
+    import inspect
+
+    src = inspect.getsource(BBSBot)
+    assert "await self._settle_pending_row(old, self.storage, ended_at)" in src
+    assert "await self._settle_pending_row(session, self.storage, ended_at)" in src
+
+
+async def test_the_late_write_cap_survives_the_route_map_sweep():
+    """PR 111 council review: the cap on a retired instance's late writes
+    comes from the session, so it holds after _route_ended_at drops it."""
+    key = ConversationKey(guild_id=1, channel_id=2, thread_id=None, user_id=3)
+    s = _Session(channel_id=2)
+    s.started_at = time.time()
+    s.prev_end_cap = s.prev_session_ended_at = s.started_at - 5
+    last = AsyncMock(return_value=None)
+    bot = SimpleNamespace(storage=SimpleNamespace(last_route_activity_before=last),
+                          _route_ended_at={})
+    bot._note_previous_conversation_end = lambda k, sess: BBSBot._note_previous_conversation_end(bot, k, sess)
+    await BBSBot._previous_conversation_end(bot, key, s, 1, f"{key.to_db_string()}#{s.instance_id}")
+    assert last.await_args.kwargs["instance_not_after"] is not None
+
+
+def _restore_bot(st, find=None):
+    """A bot stand-in for _restore_runtime_state over a real Storage."""
+    bot = SimpleNamespace(
+        storage=SimpleNamespace(
+            get_runtime_kv=None, del_runtime_kv=AsyncMock(),
+            find_llm_session_id=find or st.find_llm_session_id,
+            llm_session_has_ended=st.llm_session_has_ended,
+            end_llm_session=st.end_llm_session,
+            create_llm_session=st.create_llm_session,
+            last_route_activity_before=st.last_route_activity_before,
+        ),
+        _sessions={}, _reaction_profiles={}, _route_ended_at={},
+        _session_timeout_seconds=lambda: 1800,
+    )
+    bot._llm_session_has_ended = lambda scope, sid: BBSBot._llm_session_has_ended(bot, scope, sid)
+    bot._mark_route_ended = lambda *a, **k: BBSBot._mark_route_ended(bot, *a, **k)
+    bot._note_previous_conversation_end = (
+        lambda k, sess: BBSBot._note_previous_conversation_end(bot, k, sess))
+    bot._end_saved_row_in_background = (
+        lambda *a, **k: BBSBot._end_saved_row_in_background(bot, *a, **k))
+    bot._store_route_end_marker = (
+        lambda *a, **k: BBSBot._store_route_end_marker(bot, *a, **k))
+    bot._end_evicted_session = AsyncMock()
+    return bot
+
+
+async def _drain_end_writes():
+    import app.discord_client as dc
+    for _ in range(200):
+        if not dc._PENDING_END_WRITES:
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("background end writes did not finish")
+
+
+@pytest.mark.parametrize("reset_during_shutdown", [True, False])
+async def test_an_unchecked_saved_session_is_not_restored_and_its_row_is_ended(
+        tmp_path, monkeypatch, reset_during_shutdown):
+    """PR 111 council review, #100 items 9 and 10: restart saves a session
+    mid-insert and the startup lookup of its row fails. Whether a reset
+    ended that row is unknown, so the conversation is not restored, as a
+    reset would have it. Once the database answers, the row is ended (a
+    reset's end is kept), and the next conversation on the route gets a new
+    id, so neither its stored chat nor its recall window comes back."""
+    import app.discord_client as dc
+    from app.storage import Storage
+
+    monkeypatch.setattr(dc, "_SAVED_ROW_RETRY_DELAY", 0.01)
+    st = Storage(str(tmp_path / "t.db"))
+    await st.init()
+    try:
+        key = ConversationKey(guild_id=1, channel_id=2, thread_id=None, user_id=3)
+        route = key.to_db_string()
+        old_conv = f"{route}#abc123"
+        sid = await st.create_llm_session(3, 1, 2, conversation_id=old_conv)
+        await st.log_llm_message(sid, 3, 1, 2, "user", "the secret plan",
+                                 conversation_id=old_conv)
+        reset_at = time.time()
+        if reset_during_shutdown:
+            await st.end_llm_session(sid, ended_at=_iso_utc(reset_at))
+        await asyncio.sleep(0.02)
+        now = time.time()
+        item = {
+            "guild_id": 1, "channel_id": 2, "thread_id": None, "user_id": 3,
+            "session_channel_id": 2, "instance_id": "abc123", "session_id": None,
+            "started_at": now - 600, "last_active_at": now - 10,
+            "history": [{"role": "user", "content": "the secret plan"}],
+        }
+        blob = json.dumps({"saved_at": now, "sessions": [item], "reactions": {}})
+        calls = {"n": 0}
+
+        async def flaky_find(*a):
+            # Fails at startup and on the first background try.
+            calls["n"] += 1
+            if calls["n"] <= 2:
+                raise RuntimeError("locked")
+            return await st.find_llm_session_id(*a)
+
+        bot = _restore_bot(st, flaky_find)
+        bot.storage.get_runtime_kv = AsyncMock(return_value=blob)
+        await BBSBot._restore_runtime_state(bot)
+        assert key not in bot._sessions
+        # The snapshot time bounds recall as an estimate, not as a cap on
+        # the old row's own end and activity in the database.
+        assert key not in bot._route_ended_at
+        assert bot._route_estimated_end_at[key] == pytest.approx(now - 10)
+        await _drain_end_writes()
+        assert await st.llm_session_has_ended(1, sid) is True
+
+        # The next conversation on the route is a new one.
+        s = _Session(channel_id=2)
+        BBSBot._note_previous_conversation_end(bot, key, s)
+        new_conv = s.conversation_instance_id(route)
+        assert new_conv != old_conv
+        assert await st.get_llm_messages_for_channel(1, 2, conversation_id=new_conv) == []
+        bot._note_previous_conversation_end = (
+            lambda k, sess: BBSBot._note_previous_conversation_end(bot, k, sess))
+        boundary = await BBSBot._previous_conversation_end(bot, key, s, 1, new_conv)
+        # The stored end bounds recall: the reset's own time when a reset
+        # ran during shutdown (kept over the later background end), else
+        # the snapshot's last activity. Read from the database, not the
+        # lookup's error fallback (the new session's start).
+        assert boundary is not None and boundary.timestamp() < s.started_at
+        if reset_during_shutdown:
+            assert boundary.timestamp() == pytest.approx(reset_at, abs=0.01)
+        else:
+            # The old conversation's stored message, logged just before.
+            assert boundary.timestamp() == pytest.approx(reset_at, abs=0.5)
+            assert boundary.timestamp() <= reset_at
+    finally:
+        await st.close_all_connections(checkpoint=False)
+
+
+async def test_a_failed_end_check_ends_the_adopted_row(tmp_path, monkeypatch):
+    """PR 111 council review: when the lookup finds the row but the check
+    of its end fails, the conversation is not restored and the row is
+    ended rather than left open with no owner."""
+    import app.discord_client as dc
+    from app.storage import Storage
+
+    monkeypatch.setattr(dc, "_SAVED_ROW_RETRY_DELAY", 0.01)
+    st = Storage(str(tmp_path / "t.db"))
+    await st.init()
+    try:
+        key = ConversationKey(guild_id=1, channel_id=2, thread_id=None, user_id=3)
+        sid = await st.create_llm_session(3, 1, 2, conversation_id=f"{key.to_db_string()}#abc123")
+        now = time.time()
+        item = {
+            "guild_id": 1, "channel_id": 2, "thread_id": None, "user_id": 3,
+            "session_channel_id": 2, "instance_id": "abc123", "session_id": None,
+            "started_at": now - 600, "last_active_at": now - 10, "history": [],
+        }
+        bot = _restore_bot(st)
+        bot.storage.get_runtime_kv = AsyncMock(return_value=json.dumps(
+            {"saved_at": now, "sessions": [item], "reactions": {}}))
+        bot.storage.llm_session_has_ended = AsyncMock(side_effect=RuntimeError("locked"))
+        await BBSBot._restore_runtime_state(bot)
+        assert key not in bot._sessions
+        await _drain_end_writes()
+        assert await st.llm_session_has_ended(1, sid) is True
+    finally:
+        await st.close_all_connections(checkpoint=False)
+
+
+async def test_an_unfound_saved_row_leaves_an_end_marker(tmp_path, monkeypatch):
+    """When the insert never committed there is no row to end: an end
+    marker keeps the conversation's boundary for recall (ops #172)."""
+    import app.discord_client as dc
+    from app.storage import Storage
+
+    monkeypatch.setattr(dc, "_SAVED_ROW_RETRY_DELAY", 0.01)
+    st = Storage(str(tmp_path / "t.db"))
+    await st.init()
+    try:
+        key = ConversationKey(guild_id=1, channel_id=2, thread_id=None, user_id=3)
+        ended = time.time() - 30
+        bot = _restore_bot(st)
+        BBSBot._end_saved_row_in_background(bot, key, f"{key.to_db_string()}#gone", ended)
+        await _drain_end_writes()
+        raw = await st.last_route_activity_before(1, key.to_db_string(), f"{key.to_db_string()}#new")
+        assert raw is not None
+    finally:
+        await st.close_all_connections(checkpoint=False)
+
+
+def test_the_end_check_reports_a_failure_as_unknown():
+    """The restore fails closed on None (PR 111 review)."""
+    bot = SimpleNamespace(storage=SimpleNamespace(
+        llm_session_has_ended=AsyncMock(side_effect=RuntimeError("locked"))))
+    assert asyncio.run(BBSBot._llm_session_has_ended(bot, 1, 5)) is None
+
+
+async def test_a_shutdown_reset_later_than_the_snapshot_still_bounds_recall(tmp_path):
+    """PR 111 council review: the late-write cap (this process's end) does
+    not hide a stored end that is later, such as a reset made while the bot
+    shut down after the snapshot was taken."""
+    from app.storage import Storage
+    from app.discord_client import _iso_utc
+
+    st = Storage(str(tmp_path / "t.db"))
+    await st.init()
+    try:
+        route = "1:2:0:3"
+        t0 = time.time() - 100
+        sid = await st.create_llm_session(3, 1, 2, conversation_id=f"{route}#old")
+        reset_at = t0 + 50
+        await st.end_llm_session(sid, ended_at=_iso_utc(reset_at))
+        raw = await st.last_route_activity_before(
+            1, route, f"{route}#new", instance_not_after=_iso_utc(t0))
+        assert raw is not None and raw >= _iso_utc(reset_at)
+    finally:
+        await st.close_all_connections(checkpoint=False)
+
+
+async def test_a_failed_marker_write_is_retried(monkeypatch):
+    """PR 111 council review: a failed end-marker write is retried, not
+    taken as done."""
+    import app.discord_client as dc
+
+    monkeypatch.setattr(dc, "_SAVED_ROW_RETRY_DELAY", 0.01)
+    key = ConversationKey(guild_id=1, channel_id=2, thread_id=None, user_id=3)
+    create = AsyncMock(side_effect=[RuntimeError("locked")] * 7 + [5])
+    bot = SimpleNamespace(storage=SimpleNamespace(
+        find_llm_session_id=AsyncMock(return_value=None), create_llm_session=create))
+    bot._store_route_end_marker = (
+        lambda *a, **k: BBSBot._store_route_end_marker(bot, *a, **k))
+    BBSBot._end_saved_row_in_background(bot, key, "1:2:0:3#x", time.time())
+    await _drain_end_writes()
+    assert create.await_count == 8
+
+
+async def test_a_hushed_session_stays_hushed_when_its_row_lookup_fails():
+    """PR 111 council review: a failed lookup does not unhush the user;
+    the hush is kept in a new session with none of the old conversation."""
+    now = time.time()
+    item = {
+        "guild_id": 1, "channel_id": 2, "thread_id": None, "user_id": 3,
+        "session_channel_id": 2, "instance_id": "abc123", "session_id": None,
+        "started_at": now - 600, "last_active_at": now - 10, "hush": True,
+        "history": [{"role": "user", "content": "old"}],
+    }
+    fake = _restore_fake(json.dumps({"saved_at": now, "sessions": [item], "reactions": {}}))
+    fake.storage.find_llm_session_id = AsyncMock(side_effect=RuntimeError("locked"))
+    fake._route_ended_at = {}
+    fake._mark_route_ended = lambda *a, **k: None
+    fake._note_previous_conversation_end = lambda *a: None
+    fake._end_saved_row_in_background = lambda *a, **k: None
+    await BBSBot._restore_runtime_state(fake)
+    key = ConversationKey(guild_id=1, channel_id=2, thread_id=None, user_id=3)
+    s = fake._sessions[key]
+    assert s.hush is True and s.history == [] and s.instance_id != "abc123"
+
+
+async def test_a_shared_thread_keeps_its_hushed_members_when_the_end_check_fails(tmp_path, monkeypatch):
+    """PR 111 council review: per-member hush in a shared thread survives a
+    failed end check, in a new session with nothing of the old one."""
+    import app.discord_client as dc
+    from app.storage import Storage
+
+    monkeypatch.setattr(dc, "_SAVED_ROW_RETRY_DELAY", 0.01)
+    st = Storage(str(tmp_path / "t.db"))
+    await st.init()
+    try:
+        key = ConversationKey(guild_id=1, channel_id=2, thread_id=5, user_id=0)
+        sid = await st.create_llm_session(9, 1, 5, conversation_id=f"{key.to_db_string()}#th1")
+        now = time.time()
+        item = {
+            "guild_id": 1, "channel_id": 2, "thread_id": 5, "user_id": 0,
+            "session_channel_id": 5, "instance_id": "th1", "session_id": None,
+            "started_at": now - 600, "last_active_at": now - 10,
+            "hushed_users": [42], "history": [{"role": "user", "content": "old"}],
+        }
+        bot = _restore_bot(st)
+        bot.storage.get_runtime_kv = AsyncMock(return_value=json.dumps(
+            {"saved_at": now, "sessions": [item], "reactions": {}}))
+        bot.storage.llm_session_has_ended = AsyncMock(side_effect=RuntimeError("locked"))
+        await BBSBot._restore_runtime_state(bot)
+        s = bot._sessions[key]
+        assert s.hushed_users == {42} and s.history == [] and s.instance_id != "th1"
+        await _drain_end_writes()
+        assert await st.llm_session_has_ended(1, sid) is True
+    finally:
+        await st.close_all_connections(checkpoint=False)
+
+
+async def test_the_cap_ignores_a_retired_instances_late_open_row(tmp_path):
+    """#100 item 5: an open row of a retired instance that started after
+    this process's end does not move the boundary; with no cap it does."""
+    from app.storage import Storage
+    from app.discord_client import _iso_utc
+
+    st = Storage(str(tmp_path / "t.db"))
+    await st.init()
+    try:
+        route = "1:2:0:3"
+        cap = time.time() - 60
+        await st.create_llm_session(3, 1, 2, conversation_id=f"{route}#late")
+        capped = await st.last_route_activity_before(
+            1, route, f"{route}#new", instance_not_after=_iso_utc(cap))
+        uncapped = await st.last_route_activity_before(1, route, f"{route}#new")
+        assert capped is None
+        assert uncapped is not None and uncapped > _iso_utc(cap)
+    finally:
+        await st.close_all_connections(checkpoint=False)
+
+
+async def test_an_estimated_end_bounds_recall_without_capping_activity():
+    """PR 111 council review: a snapshot-time end (restart) bounds recall
+    while the database has nothing, but never caps later stored activity."""
+    lookup = AsyncMock(return_value=None)
+    bot = _end_bot(lookup)
+    s = _Session(channel_id=2)
+    est = s.started_at - 30
+    BBSBot._mark_route_ended(bot, _KEY, est, observed=False)
+    got = await bot._previous_conversation_end(_KEY, s, 1, "1:2:0:3#new")
+    assert lookup.await_args.kwargs["instance_not_after"] is None
+    assert got is not None and got.timestamp() == pytest.approx(est)
+
+
+async def test_an_ended_row_keeps_the_hush(tmp_path):
+    """PR 111 council review: a /hush after the snapshot also ends the
+    adopted row, so an ended row keeps the hush (the conversation is not
+    restored)."""
+    from app.storage import Storage
+
+    st = Storage(str(tmp_path / "t.db"))
+    await st.init()
+    try:
+        key = ConversationKey(guild_id=1, channel_id=2, thread_id=None, user_id=3)
+        sid = await st.create_llm_session(3, 1, 2, conversation_id=f"{key.to_db_string()}#abc123")
+        await st.end_llm_session(sid)
+        now = time.time()
+        item = {
+            "guild_id": 1, "channel_id": 2, "thread_id": None, "user_id": 3,
+            "session_channel_id": 2, "instance_id": "abc123", "session_id": None,
+            "started_at": now - 600, "last_active_at": now - 10, "hush": True,
+            "history": [{"role": "user", "content": "old"}],
+        }
+        bot = _restore_bot(st)
+        bot.storage.get_runtime_kv = AsyncMock(return_value=json.dumps(
+            {"saved_at": now, "sessions": [item], "reactions": {}}))
+        await BBSBot._restore_runtime_state(bot)
+        s = bot._sessions[key]
+        assert s.hush is True and s.history == [] and s.instance_id != "abc123"
+    finally:
+        await st.close_all_connections(checkpoint=False)
+
+
+@pytest.mark.parametrize("reset_after", [True, False])
+async def test_a_rowless_session_reset_during_shutdown_stays_reset(tmp_path, reset_after):
+    """PR 111 council review: a saved session whose insert failed has no
+    row; a reset of it stores only an end marker. Restore finds that
+    marker, later than the session's last activity, and does not bring the
+    conversation back. With nothing later on the route it is restored."""
+    from app.storage import Storage
+
+    st = Storage(str(tmp_path / "t.db"))
+    await st.init()
+    try:
+        key = ConversationKey(guild_id=1, channel_id=2, thread_id=None, user_id=3)
+        now = time.time()
+        if reset_after:
+            await st.create_llm_session(
+                3, 1, 2, conversation_id=f"{key.to_db_string()}#reset-1",
+                ended_at=_iso_utc(now - 5))
+        item = {
+            "guild_id": 1, "channel_id": 2, "thread_id": None, "user_id": 3,
+            "session_channel_id": 2, "instance_id": "abc123", "session_id": None,
+            "started_at": now - 600, "last_active_at": now - 10,
+            "history": [{"role": "user", "content": "old"}],
+        }
+        bot = _restore_bot(st)
+        bot.storage.get_runtime_kv = AsyncMock(return_value=json.dumps(
+            {"saved_at": now, "sessions": [item], "reactions": {}}))
+        await BBSBot._restore_runtime_state(bot)
+        if reset_after:
+            assert key not in bot._sessions
+        else:
+            assert bot._sessions[key].history == [{"role": "user", "content": "old"}]
+    finally:
+        await st.close_all_connections(checkpoint=False)
+
+
+async def test_an_expired_session_whose_lookup_fails_is_ended_as_an_estimate(tmp_path, monkeypatch):
+    """PR 111 council review: a session that expired while the bot was
+    down and whose row lookup fails gets its row ended in the background,
+    with its last activity recorded as an estimated end, not a cap."""
+    import app.discord_client as dc
+    from app.storage import Storage
+
+    monkeypatch.setattr(dc, "_SAVED_ROW_RETRY_DELAY", 0.01)
+    st = Storage(str(tmp_path / "t.db"))
+    await st.init()
+    try:
+        key = ConversationKey(guild_id=1, channel_id=2, thread_id=None, user_id=3)
+        sid = await st.create_llm_session(3, 1, 2, conversation_id=f"{key.to_db_string()}#old1")
+        now = time.time()
+        item = {
+            "guild_id": 1, "channel_id": 2, "thread_id": None, "user_id": 3,
+            "session_channel_id": 2, "instance_id": "old1", "session_id": None,
+            "started_at": now - 9000, "last_active_at": now - 300, "history": [],
+        }
+        calls = {"n": 0}
+
+        async def flaky_find(*a):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError("locked")
+            return await st.find_llm_session_id(*a)
+
+        bot = _restore_bot(st, flaky_find)
+        bot._session_timeout_seconds = lambda: 60
+        bot.storage.get_runtime_kv = AsyncMock(return_value=json.dumps(
+            {"saved_at": now, "sessions": [item], "reactions": {}}))
+        await BBSBot._restore_runtime_state(bot)
+        assert key not in bot._sessions
+        assert bot._route_estimated_end_at[key] == pytest.approx(now - 300)
+        assert key not in bot._route_ended_at
+        await _drain_end_writes()
+        assert await st.llm_session_has_ended(1, sid) is True
+    finally:
+        await st.close_all_connections(checkpoint=False)
+
+
+async def test_an_open_row_inserted_after_a_reset_is_not_restored(tmp_path):
+    """PR 111 council review: a turn still running after a reset of a
+    rowless session can insert the retired instance's row. Restore adopts
+    that open row, but the reset marker after the session's last activity
+    keeps the conversation from coming back."""
+    from app.storage import Storage
+
+    st = Storage(str(tmp_path / "t.db"))
+    await st.init()
+    try:
+        key = ConversationKey(guild_id=1, channel_id=2, thread_id=None, user_id=3)
+        now = time.time()
+        await st.create_llm_session(
+            3, 1, 2, conversation_id=f"{key.to_db_string()}#reset-1",
+            ended_at=_iso_utc(now - 5))
+        sid = await st.create_llm_session(3, 1, 2, conversation_id=f"{key.to_db_string()}#abc123")
+        item = {
+            "guild_id": 1, "channel_id": 2, "thread_id": None, "user_id": 3,
+            "session_channel_id": 2, "instance_id": "abc123", "session_id": None,
+            "started_at": now - 600, "last_active_at": now - 10,
+            "history": [{"role": "user", "content": "old"}],
+        }
+        fake = _restore_fake(json.dumps({"saved_at": now, "sessions": [item], "reactions": {}}))
+        fake.storage.find_llm_session_id = st.find_llm_session_id
+        fake.storage.llm_session_has_ended = st.llm_session_has_ended
+        fake.storage.last_route_activity_before = st.last_route_activity_before
+        await BBSBot._restore_runtime_state(fake)
+        assert key not in fake._sessions
+        # The adopted open row is ended in the background.
+        assert fake.background_ends and fake.background_ends[0][1]["session_id"] == sid
+    finally:
+        await st.close_all_connections(checkpoint=False)
+
+
+async def test_a_failed_route_check_fails_closed_and_persists_the_end():
+    """PR 111 council review: when the route check of a rowless saved
+    session fails, the session is not restored and its end is still
+    written in the background, whatever the clock says."""
+    now = time.time()
+    item = {
+        "guild_id": 1, "channel_id": 2, "thread_id": None, "user_id": 3,
+        "session_channel_id": 2, "instance_id": "abc123", "session_id": None,
+        "started_at": now - 600, "last_active_at": now + 60,  # clock stepped back
+        "history": [{"role": "user", "content": "old"}],
+    }
+    fake = _restore_fake(json.dumps({"saved_at": now, "sessions": [item], "reactions": {}}))
+    fake.storage.last_route_activity_before = AsyncMock(side_effect=RuntimeError("locked"))
+    await BBSBot._restore_runtime_state(fake)
+    key = ConversationKey(guild_id=1, channel_id=2, thread_id=None, user_id=3)
+    assert key not in fake._sessions
+    assert len(fake.background_ends) == 1
+
+
+def test_an_observed_end_outlives_the_grace_window_as_a_cap():
+    """PR 111 council review: a session that starts after the recall grace
+    window still gets the reset's end as the cap on a retired turn's late
+    writes; another route's end does not sweep it."""
+    bot = object.__new__(BBSBot)
+    other = ConversationKey(guild_id=1, channel_id=9, thread_id=None, user_id=3)
+    reset_at = time.time() - 700
+    BBSBot._mark_route_ended(bot, _KEY, reset_at)
+    BBSBot._mark_route_ended(bot, other)  # sweeps ends past the grace window
+    s = _Session(channel_id=2)
+    BBSBot._note_previous_conversation_end(bot, _KEY, s)
+    assert s.prev_end_cap == pytest.approx(reset_at)
+
+
+def test_an_estimated_end_after_the_start_falls_back_to_the_start():
+    """PR 111 council review: with the clock stepped back across a restart,
+    a snapshot time later than the session's start still bounds recall,
+    at the start."""
+    bot = object.__new__(BBSBot)
+    s = _Session(channel_id=2)
+    BBSBot._mark_route_ended(bot, _KEY, s.started_at + 60, observed=False)
+    BBSBot._note_previous_conversation_end(bot, _KEY, s)
+    assert s.prev_session_ended_at == pytest.approx(s.started_at)
+    assert s.prev_end_cap is None
+
+
+def test_a_hush_placeholder_keeps_the_routes_end():
+    """PR 111 council review: a placeholder /hush creates takes the route's
+    end, so it still bounds recall after the route map drops it."""
+    bot = object.__new__(BBSBot)
+    bot._sessions = {}
+    thread = ConversationKey(guild_id=1, channel_id=2, thread_id=5, user_id=0)
+    est = time.time() - 30
+    BBSBot._mark_route_ended(bot, thread, est, observed=False)
+    BBSBot._hush_user_sessions(bot, 1, 42, thread)
+    assert bot._sessions[thread].prev_session_ended_at == pytest.approx(est)
