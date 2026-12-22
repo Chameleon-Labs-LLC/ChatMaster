@@ -140,9 +140,11 @@ async def test_requester_without_history_recalls_nothing(monkeypatch):
     got = await am.get_referenced_attachments(
         _guild_message(_member(), channel, "summarize that file"))
     assert got == ([], False)
-    # Not a guild member (a webhook or plain User): nothing either.
+    # Not a guild member (a webhook or plain User): nothing either, even in a
+    # channel everyone can read (council review: the check must be its own).
+    open_channel = SimpleNamespace(id=1, permissions_for=lambda who: _perms(True))
     got = await am.get_referenced_attachments(
-        _guild_message(MagicMock(spec=discord.User), channel, "summarize that file"))
+        _guild_message(MagicMock(spec=discord.User), open_channel, "summarize that file"))
     assert got == ([], False)
     assert called == []
 
@@ -183,3 +185,63 @@ async def test_cross_channel_under_thread_on_address_keeps_the_private_parent(mo
     await am.get_referenced_attachments(
         msg, storage=SimpleNamespace(get_all_private_channel_ids=privates))
     assert seen["current"] == 1
+
+
+async def test_cross_channel_drops_an_earlier_channel_lost_during_a_later_read(monkeypatch):
+    # PR 106 council: access to channel 1 is removed while channel 2 is read;
+    # channel 1's files must not be returned.
+    me, requester = object(), _member()
+    allowed = {1: True, 2: True}
+
+    def chan(cid):
+        return SimpleNamespace(
+            id=cid, name=f"c{cid}",
+            permissions_for=lambda who, cid=cid: _perms(who is me or allowed[cid]),
+        )
+
+    c1, c2 = chan(1), chan(2)
+    ref = lambda cid: am.AttachmentRef(  # noqa: E731
+        url="u", filename=f"f{cid}.txt", content_type=None, size=1,
+        message_id=cid, channel_id=cid, author_id=7, timestamp=cid)
+
+    async def fake_recent(channel, user_id, **kw):
+        if channel.id == 2:
+            allowed[1] = False
+        return [ref(channel.id)]
+
+    monkeypatch.setattr(am, "find_recent_attachments", fake_recent)
+    got = await am.find_attachments_cross_channel(
+        _guild([c1, c2], me), 7, 1, requester=requester)
+    assert [a.channel_id for a in got] == [2]
+
+
+async def test_cross_channel_checks_the_member_as_cached_now(monkeypatch):
+    # A role removed after the message was seen: the live member decides.
+    me, captured, live = object(), _member(), _member()
+    chan = SimpleNamespace(
+        id=1, name="c1",
+        permissions_for=lambda who: _perms(who is me or who is captured))
+    guild = SimpleNamespace(id=50, me=me, text_channels=[chan],
+                            get_channel=lambda cid: None,
+                            get_member=lambda uid: live)
+
+    async def fake_recent(channel, user_id, **kw):
+        return [am.AttachmentRef(url="u", filename="f.txt", content_type=None, size=1,
+                                 message_id=1, channel_id=1, author_id=7, timestamp=1)]
+
+    monkeypatch.setattr(am, "find_recent_attachments", fake_recent)
+    assert await am.find_attachments_cross_channel(guild, 7, 1, requester=captured) == []
+
+
+def test_a_new_upload_is_not_hidden_by_an_older_recalled_copy(monkeypatch):
+    # PR 106 council: recall report.pdf from another channel, then upload a
+    # new report.pdf here; the reader gets the new one.
+    clock = [1000.0]
+    monkeypatch.setattr(tools.time, "time", lambda: clock[0])
+    tools.cache_attachment(1, "report.pdf", b"old recalled", "application/pdf",
+                           source_channel_id=2, owner_id=7)
+    clock[0] += 10
+    tools.cache_attachment(1, "report.pdf", b"new upload", "application/pdf",
+                           owner_id=7)
+    assert tools.get_cached_attachment(1, "report.pdf", reader_id=7)[0] == b"new upload"
+    assert tools.get_cached_attachment(1, "report.pdf", reader_id=8)[0] == b"new upload"

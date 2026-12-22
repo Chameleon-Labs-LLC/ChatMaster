@@ -447,7 +447,7 @@ async def find_attachments_cross_channel(
         # Access can be taken away while an earlier channel's history read
         # waits on Discord: check again right before reading this one and
         # before keeping what it found (ops #179).
-        if not _can_read_history(channel, requester):
+        if not _can_read_history(channel, _live_requester(guild, requester)):
             continue
         try:
             channel_attachments = await find_recent_attachments(
@@ -457,7 +457,7 @@ async def find_attachments_cross_channel(
                 max_attachments=max_attachments - len(all_attachments),
                 since=since,
             )
-            if not _can_read_history(channel, requester):
+            if not _can_read_history(channel, _live_requester(guild, requester)):
                 continue
             all_attachments.extend(channel_attachments)
 
@@ -467,10 +467,28 @@ async def find_attachments_cross_channel(
             log.debug(f"Could not search channel {channel.name}: {e}")
             continue
 
+    # Access to a channel searched earlier can be taken away while a later
+    # one is read: keep only files from channels the requester can still
+    # read now (PR 106 council review).
+    live = _live_requester(guild, requester)
+    by_id = {ch.id: ch for ch in text_channels}
+    all_attachments = [
+        a for a in all_attachments
+        if a.channel_id in by_id and _can_read_history(by_id[a.channel_id], live)
+    ]
+
     # Sort by timestamp, most recent first
     all_attachments.sort(key=lambda a: a.timestamp, reverse=True)
 
     return all_attachments[:max_attachments]
+
+
+def _live_requester(guild: Any, requester: Any) -> Any:
+    """The requester as the member cache holds them now, so a role change
+    after the message is seen; the captured member if the cache has none."""
+    getter = getattr(guild, "get_member", None)
+    live = getter(requester.id) if callable(getter) else None
+    return live if isinstance(live, discord.Member) else requester
 
 
 def _source_channel(message: Any) -> Any:

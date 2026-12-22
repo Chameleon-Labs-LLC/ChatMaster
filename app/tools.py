@@ -164,21 +164,24 @@ def _cache_entry_visible(entry: tuple, channel_id: int, reader_id: Optional[int]
 def get_cached_attachment(
     channel_id: int, filename: str, reader_id: Optional[int] = None,
 ) -> Optional[Tuple[bytes, str]]:
-    """Retrieve cached attachment data the reader may see: the reader's own
-    recalled copy first, then the one posted in this channel."""
+    """Retrieve cached attachment data the reader may see: the newest of the
+    reader's own recalled copy and the one posted in this channel, so an old
+    recalled copy never hides a file uploaded since (PR 106 council review)."""
     keys = [(channel_id, filename, None)]
     if reader_id is not None:
-        keys.insert(0, (channel_id, filename, reader_id))
+        keys.append((channel_id, filename, reader_id))
+    best = None
+    now = time.time()
     for key in keys:
         entry = _attachment_cache.get(key)
         if entry is None:
             continue
-        data, mime_type, ts = entry[0], entry[1], entry[2]
-        if time.time() - ts > ATTACHMENT_CACHE_TTL:
+        if now - entry[2] > ATTACHMENT_CACHE_TTL:
             del _attachment_cache[key]
         elif _cache_entry_visible(entry, channel_id, reader_id):
-            return data, mime_type
-    return None
+            if best is None or entry[2] >= best[2]:
+                best = entry
+    return (best[0], best[1]) if best else None
 
 
 def list_cached_attachments(channel_id: int, reader_id: Optional[int] = None) -> List[str]:
