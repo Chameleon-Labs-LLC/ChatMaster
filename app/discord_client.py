@@ -29668,22 +29668,24 @@ class BBSBot(commands.Bot):
                             # (#100, PR 105 review), but keep any hush.
                             _keep_hush()
                             continue
-                    elif item.get("session_id") is None and item.get("instance_id"):
-                        # No row was stored (its insert failed). A reset of
-                        # such a session stores only an end marker, so look
-                        # for any end or activity on the route after this
-                        # session's last activity: if there is one, or the
-                        # check fails, fail closed (PR 111 council review).
+                    if item.get("session_id") is None and item.get("instance_id"):
+                        # A reset of a session saved with no id can store only
+                        # an end marker (no insert was pending then), and a
+                        # turn still running may insert the row afterwards.
+                        # So look for any end or activity on the route after
+                        # this session's last activity, with or without an
+                        # adopted row: if there is one, or the check fails,
+                        # fail closed (PR 111 council review).
                         try:
                             later = await self.storage.last_route_activity_before(
                                 key.guild_id, key.to_db_string(), saved_conv,
                             )
+                            moved_on = bool(later) and later > _iso_utc(float(last_active_at))
                         except Exception:
                             log.warning("Could not check the route of a saved session", exc_info=True)
-                            later = _iso_utc(time.time())
-                        if later and later > _iso_utc(float(last_active_at)):
-                            self._mark_route_ended(key, float(last_active_at), observed=False)
-                            _keep_hush()
+                            moved_on = True
+                        if moved_on:
+                            _fail_closed(s.session_id)
                             continue
                     inst = item.get("instance_id")
                     if inst:

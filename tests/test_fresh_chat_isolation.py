@@ -122,6 +122,12 @@ def _restore_fake(blob: str):
         last_route_activity_before=AsyncMock(return_value=None),
     )
     fake._llm_session_has_ended = lambda scope, sid: BBSBot._llm_session_has_ended(fake, scope, sid)
+    fake._route_ended_at = {}
+    fake._mark_route_ended = lambda *a, **k: BBSBot._mark_route_ended(fake, *a, **k)
+    fake._note_previous_conversation_end = (
+        lambda k, sess: BBSBot._note_previous_conversation_end(fake, k, sess))
+    fake.background_ends = []
+    fake._end_saved_row_in_background = lambda *a, **k: fake.background_ends.append((a, k))
     return fake
 
 
@@ -1450,6 +1456,7 @@ async def test_restore_adopts_the_row_of_a_session_saved_mid_insert(tmp_path):
             del_runtime_kv=AsyncMock(),
             find_llm_session_id=st.find_llm_session_id,
             llm_session_has_ended=st.llm_session_has_ended,
+            last_route_activity_before=st.last_route_activity_before,
         )
         await BBSBot._restore_runtime_state(fake)
         assert fake._sessions[key].session_id == sid
@@ -1459,14 +1466,15 @@ async def test_restore_adopts_the_row_of_a_session_saved_mid_insert(tmp_path):
         fake._sessions.clear()
         await BBSBot._restore_runtime_state(fake)
         assert key not in fake._sessions
-        # /hush ends only a row the session already held, so a hushed
-        # session saved with no id whose adopted row ended was reset too:
-        # it is not brought back either (PR 111 council review).
+        # A hushed session whose adopted row ended (a reset, or a /hush
+        # after the snapshot) does not get its conversation back, but stays
+        # hushed in an empty session (PR 111 council review).
         fake._sessions.clear()
         fake.storage.get_runtime_kv = AsyncMock(return_value=json.dumps(
             {"saved_at": now, "sessions": [dict(item, hush=True)], "reactions": {}}))
         await BBSBot._restore_runtime_state(fake)
-        assert key not in fake._sessions
+        quiet = fake._sessions[key]
+        assert quiet.hush is True and quiet.history == [] and quiet.instance_id != "abc123"
         # Another server's row of the same id never counts as ended.
         assert await st.llm_session_has_ended(2, sid) is False
         assert await st.llm_session_has_ended(1, sid) is True
@@ -1940,3 +1948,56 @@ async def test_an_expired_session_whose_lookup_fails_is_ended_as_an_estimate(tmp
         assert await st.llm_session_has_ended(1, sid) is True
     finally:
         await st.close_all_connections(checkpoint=False)
+
+
+async def test_an_open_row_inserted_after_a_reset_is_not_restored(tmp_path):
+    """PR 111 council review: a turn still running after a reset of a
+    rowless session can insert the retired instance's row. Restore adopts
+    that open row, but the reset marker after the session's last activity
+    keeps the conversation from coming back."""
+    from app.storage import Storage
+
+    st = Storage(str(tmp_path / "t.db"))
+    await st.init()
+    try:
+        key = ConversationKey(guild_id=1, channel_id=2, thread_id=None, user_id=3)
+        now = time.time()
+        await st.create_llm_session(
+            3, 1, 2, conversation_id=f"{key.to_db_string()}#reset-1",
+            ended_at=_iso_utc(now - 5))
+        sid = await st.create_llm_session(3, 1, 2, conversation_id=f"{key.to_db_string()}#abc123")
+        item = {
+            "guild_id": 1, "channel_id": 2, "thread_id": None, "user_id": 3,
+            "session_channel_id": 2, "instance_id": "abc123", "session_id": None,
+            "started_at": now - 600, "last_active_at": now - 10,
+            "history": [{"role": "user", "content": "old"}],
+        }
+        fake = _restore_fake(json.dumps({"saved_at": now, "sessions": [item], "reactions": {}}))
+        fake.storage.find_llm_session_id = st.find_llm_session_id
+        fake.storage.llm_session_has_ended = st.llm_session_has_ended
+        fake.storage.last_route_activity_before = st.last_route_activity_before
+        await BBSBot._restore_runtime_state(fake)
+        assert key not in fake._sessions
+        # The adopted open row is ended in the background.
+        assert fake.background_ends and fake.background_ends[0][1]["session_id"] == sid
+    finally:
+        await st.close_all_connections(checkpoint=False)
+
+
+async def test_a_failed_route_check_fails_closed_and_persists_the_end():
+    """PR 111 council review: when the route check of a rowless saved
+    session fails, the session is not restored and its end is still
+    written in the background, whatever the clock says."""
+    now = time.time()
+    item = {
+        "guild_id": 1, "channel_id": 2, "thread_id": None, "user_id": 3,
+        "session_channel_id": 2, "instance_id": "abc123", "session_id": None,
+        "started_at": now - 600, "last_active_at": now + 60,  # clock stepped back
+        "history": [{"role": "user", "content": "old"}],
+    }
+    fake = _restore_fake(json.dumps({"saved_at": now, "sessions": [item], "reactions": {}}))
+    fake.storage.last_route_activity_before = AsyncMock(side_effect=RuntimeError("locked"))
+    await BBSBot._restore_runtime_state(fake)
+    key = ConversationKey(guild_id=1, channel_id=2, thread_id=None, user_id=3)
+    assert key not in fake._sessions
+    assert len(fake.background_ends) == 1
