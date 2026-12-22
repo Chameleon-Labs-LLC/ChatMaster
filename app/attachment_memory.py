@@ -358,8 +358,18 @@ async def find_recent_attachments(
 
 
 def _can_read_history(ch, who) -> bool:
-    perms = ch.permissions_for(who)
-    return bool(perms.view_channel and perms.read_message_history)
+    """View Channel and Read Message History for ``who`` now. False for a
+    channel that cannot be checked (a PartialMessageable) or on any error
+    (PR 106 security review)."""
+    check = getattr(ch, "permissions_for", None)
+    if who is None or not callable(check):
+        return False
+    try:
+        perms = check(who)
+        return bool(perms.view_channel and perms.read_message_history)
+    except Exception:
+        log.warning("Could not check channel history access", exc_info=True)
+        return False
 
 
 async def _private_channel_ids(storage: Any) -> Optional[set]:
@@ -707,6 +717,14 @@ async def get_referenced_attachments(
     # In a server the bot reads history with its own permissions, so the
     # requester must be able to read it too: in a drop box channel (post but
     # no history) a member gets nothing back (ops #179).
+    # A server channel whose server is not cached arrives with no guild but
+    # a guild_id: it cannot be checked, so nothing is recalled (PR 106
+    # security review).
+    if getattr(message, "guild", None) is None and getattr(
+        getattr(message, "channel", None), "guild_id", None
+    ) is not None:
+        log.info("Server not cached for this message; recalling nothing")
+        return [], False
     if getattr(message, "guild", None) is not None:
         author = getattr(message, "author", None)
         source = _source_channel(message)

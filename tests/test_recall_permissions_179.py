@@ -365,3 +365,32 @@ def test_channel_history_reader_fails_closed_on_an_uncheckable_channel():
     member = MagicMock(spec=discord.Member)
     ch = SimpleNamespace(guild=SimpleNamespace(get_member=lambda uid: member), permissions_for=boom)
     assert tools.channel_history_reader(ch)(7) is False
+
+
+async def test_uncached_server_channel_recalls_nothing(monkeypatch):
+    # PR 106 security review: no guild but a guild_id is a server channel
+    # that cannot be checked, not a DM.
+    called = []
+
+    async def spy(*a, **k):
+        called.append(1)
+        return []
+
+    monkeypatch.setattr(am, "find_reply_target_attachments", spy)
+    monkeypatch.setattr(am, "find_recent_attachments", spy)
+    partial = SimpleNamespace(id=5, guild_id=50)
+    msg = SimpleNamespace(content="summarize that file", attachments=[],
+                          author=MagicMock(spec=discord.User), channel=partial,
+                          guild=None, reference=None)
+    assert await am.get_referenced_attachments(msg) == ([], False)
+    assert called == []
+
+
+def test_can_read_history_fails_closed_on_an_uncheckable_channel():
+    assert am._can_read_history(SimpleNamespace(), _member()) is False
+
+    def boom(who):
+        raise RuntimeError("no")
+
+    assert am._can_read_history(SimpleNamespace(permissions_for=boom), _member()) is False
+    assert am._can_read_history(SimpleNamespace(permissions_for=lambda w: _perms(True)), None) is False
