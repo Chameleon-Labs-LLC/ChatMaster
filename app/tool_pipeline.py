@@ -252,6 +252,7 @@ class AgentLoop:
         model: str,
         tool_context: Optional[ToolContext] = None,
         fallback_llm_kwargs: Optional[Dict[str, Any]] = None,
+        before_call: Optional[Callable[[], Any]] = None,
         **llm_kwargs,
     ) -> AgentLoopResult:
         """Run the agentic loop to completion.
@@ -269,6 +270,12 @@ class AgentLoop:
             Complete ``acompletion`` kwargs (including ``model``) to retry
             with, once, if a call raises: for example the main model when a
             report model times out. Later rounds keep using the fallback.
+        before_call:
+            Optional sync callback run right before every model call (each
+            round, the fallback retry and the final answer). The caller
+            uses it to check access once more and take out what the
+            requester can no longer read (ops #180). If it raises, the run
+            stops and the error reaches the caller: nothing is sent.
         **llm_kwargs:
             Extra keyword arguments forwarded to ``litellm.acompletion``.
 
@@ -303,7 +310,9 @@ class AgentLoop:
             # Queued work (a report, a file) is handled by the caller from
             # the text the model already gave; don't talk over it.
             if iteration > 0 and not deferred_actions:
-                text = await self._final_answer(messages, model, llm_kwargs)
+                text = await self._final_answer(
+                    messages, model, llm_kwargs, before_call=before_call
+                )
             return AgentLoopResult(
                 text=text or last_text or canned,
                 deferred_actions=deferred_actions,
@@ -322,6 +331,8 @@ class AgentLoop:
                 )
 
             # --- Call the LLM ---
+            if before_call is not None:
+                before_call()
             try:
                 resp = await self.litellm.acompletion(
                     model=model, messages=messages, **llm_kwargs
@@ -543,7 +554,11 @@ class AgentLoop:
                 )
 
     async def _final_answer(
-        self, messages: List[Dict[str, Any]], model: str, llm_kwargs: Dict[str, Any]
+        self,
+        messages: List[Dict[str, Any]],
+        model: str,
+        llm_kwargs: Dict[str, Any],
+        before_call: Optional[Callable[[], Any]] = None,
     ) -> str:
         """One last model call, with tools switched off, so the work the tools
         already did reaches the user. Returns "" when the call fails or says
@@ -557,6 +572,8 @@ class AgentLoop:
             "role": "user",
             "content": _FINAL_ANSWER_NOTE,
         }
+        if before_call is not None:
+            before_call()
         try:
             resp = await self.litellm.acompletion(
                 model=model, messages=messages + [note], **kwargs

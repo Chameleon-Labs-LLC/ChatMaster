@@ -3,7 +3,7 @@ import asyncio
 import json
 import logging
 from types import SimpleNamespace
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from app.config import LLMSettings
 
@@ -337,6 +337,7 @@ class LLMClient:
         thinking_effort: Optional[str] = None,
         use_max_tokens: bool = False,
         model_override: Optional[str] = None,
+        before_send: Optional[Callable[[], Any]] = None,
     ) -> str:
         """Call litellm with OpenAI-style messages. Returns assistant content.
 
@@ -365,6 +366,11 @@ class LLMClient:
             thinking_effort: Explicit thinking effort level ('ultra', 'high', 'medium', 'low')
             use_max_tokens: If True, use model's maximum output tokens (for large file generation)
             model_override: Override the default model for this request
+            before_send: Optional sync callback run right before the model
+                call, after every other await here (a web search can run
+                first). The caller uses it to check access once more and
+                take out of ``messages`` what the requester can no longer
+                read (ops #180). If it raises, nothing is sent.
 
         Raises LLMBlockedError on safety/content filter blocks, and re-raises
         other exceptions for the caller to handle/log.
@@ -615,7 +621,10 @@ class LLMClient:
             else:
                 log.info(f"Tools disabled (enable_tools={tools_enabled}) for user {user_id}")
 
-            # Make the LLM call
+            # Make the LLM call. The last access check runs here, after the
+            # web search await above (ops #180).
+            if before_send is not None:
+                before_send()
             kwargs["messages"] = conversation_messages
             resp = await self._acompletion_compat(**kwargs)
 

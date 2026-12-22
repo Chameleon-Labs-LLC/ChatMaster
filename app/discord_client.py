@@ -27485,14 +27485,10 @@ class BBSBot(commands.Bot):
                         memory_attachments = [a for a in attachment_data if a.get('from_memory')]
                         memory_note_part = None
                         recalled_parts = []
-                        if memory_attachments:
-                            from app.attachment_memory import recalled_files_note
-
-                            memory_note_part = {
-                                "type": "text",
-                                "text": recalled_files_note([a['filename'] for a in memory_attachments]),
-                            }
-                            multimodal_content.append(memory_note_part)
+                        # The note naming recalled files goes here once the
+                        # files are processed: it names only those that made
+                        # it into the prompt (ops #180).
+                        memory_note_at = len(multimodal_content)
     
                         # Add text first if present
                         if content:
@@ -27564,6 +27560,13 @@ class BBSBot(commands.Bot):
                                 else:
                                     failed_files.append((filename, str(e)))
     
+                        if memory_attachments:
+                            from app.attachment_memory import insert_recalled_note
+
+                            memory_note_part = insert_recalled_note(
+                                multimodal_content, memory_note_at, recalled_parts
+                            )
+
                         # If some files failed, add a note to the content
                         if failed_files:
                             fail_note = "Note: Some files could not be processed:\n"
@@ -27700,6 +27703,20 @@ class BBSBot(commands.Bot):
                         personality_name, len(bound_tools), message.author.id,
                     )
 
+                    def _last_recall_check():
+                        """Check recalled files once more and take any the
+                        requester can no longer read out of the prompt. Run
+                        right before each model call, after the last await
+                        (ops #180)."""
+                        nonlocal attachment_memory_used
+                        from app.attachment_memory import strip_revoked_recalled
+
+                        attachment_memory_used = strip_revoked_recalled(
+                            message, attachment_data, recalled_prompt
+                        )
+
+                    recall_check = _last_recall_check if recalled_prompt is not None else None
+
                     if personality_enable_tools and self._tool_registry and self.llm_client:
                         used_pipeline = True
     
@@ -27716,14 +27733,6 @@ class BBSBot(commands.Bot):
                         tool_settings = await self._get_tool_settings(
                             message.guild.id if message.guild else 0
                         )
-                        # Last await before the model call: drop recalled
-                        # files whose access went away meanwhile (ops #180).
-                        if recalled_prompt is not None:
-                            from app.attachment_memory import strip_revoked_recalled
-
-                            attachment_memory_used = strip_revoked_recalled(
-                                message, attachment_data, recalled_prompt
-                            )
     
                         # llm.show_tool_progress false: one line with a running
                         # count instead of a line per tool call and result.
@@ -27807,6 +27816,9 @@ class BBSBot(commands.Bot):
                             model=llm_kwargs.pop("model"),
                             tool_context=tool_ctx,
                             fallback_llm_kwargs=fallback_llm_kwargs,
+                            # Recalled files are checked again right before
+                            # every model call, the fallback included (ops #180).
+                            before_call=recall_check,
                             **llm_kwargs,
                         )
     
@@ -27960,14 +27972,6 @@ class BBSBot(commands.Bot):
                         # It may still run repository tools and channel searches
                         # with no record kept here, so its reports stay private.
                         note_report_turn_exposure(s, report_turn=is_report_context, legacy_path=True)
-                        # Drop recalled files whose access went away since
-                        # the prompt was built (ops #180).
-                        if recalled_prompt is not None:
-                            from app.attachment_memory import strip_revoked_recalled
-
-                            attachment_memory_used = strip_revoked_recalled(
-                                message, attachment_data, recalled_prompt
-                            )
                         async def _legacy_complete(model_override):
                             return await self.llm_client.complete(
                                 message.author.id,
@@ -27983,6 +27987,9 @@ class BBSBot(commands.Bot):
                                 enable_search=personality_enable_search,
                                 enable_tools=personality_enable_tools,
                                 model_override=model_override,
+                                # Recalled files are checked again after the
+                                # web search, on each try (ops #180).
+                                before_send=recall_check,
                                 # A picture turn gets the same room as on the tool path.
                                 max_tokens=self.llm_client.bounded_output_tokens(
                                     petscii_budget, model_override),

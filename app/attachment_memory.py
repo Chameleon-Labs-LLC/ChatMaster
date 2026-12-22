@@ -627,6 +627,23 @@ def recalled_files_note(names: List[str]) -> str:
     )
 
 
+def insert_recalled_note(
+    content: list, at: int, recalled_parts: List[Tuple[dict, dict]]
+) -> Optional[dict]:
+    """Put the note naming the recalled files at ``content[at]``, once the
+    files are processed: it names only those whose part is in the prompt,
+    never one that failed (ops #180). Returns the note, or None when no
+    recalled file made it in."""
+    if not recalled_parts:
+        return None
+    note = {
+        "type": "text",
+        "text": recalled_files_note([a.get("filename", "file") for a, _ in recalled_parts]),
+    }
+    content.insert(at, note)
+    return note
+
+
 @dataclass
 class RecalledPromptParts:
     """Where the recalled files sit in a built user turn, so they can be
@@ -661,21 +678,30 @@ def strip_revoked_recalled(
     if not isinstance(content, list):
         return left
     note = recalled.note
+    new_note = None
     rebuilt: list = []
     for part in content:
         if id(part) in gone:
             continue
         if note is not None and part is note:
-            if still:
-                part = {"type": "text", "text": recalled_files_note([a.get("filename", "file") for a, _ in still])}
-            else:
+            if not still:
                 continue
+            # Name only the recalled files still in the prompt.
+            part = new_note = {
+                "type": "text",
+                "text": recalled_files_note([a.get("filename", "file") for a, _ in still]),
+            }
         rebuilt.append(part)
-    if not still:
+    if still:
+        note_text = RECALL_DROPPED_NOTE
+    else:
         note_text = RECALL_DROPPED_NOTE if recalled.has_other else RECALL_GONE_NOTE
+    # Said once, even when this runs again before a later model call.
+    if not any(isinstance(p, dict) and p.get("text") == note_text for p in rebuilt):
         rebuilt.append({"type": "text", "text": note_text})
     recalled.turn["content"] = rebuilt
     recalled.parts = still
+    recalled.note = new_note
     log.info("Took %d recalled file(s) out of the prompt: access changed before the model call", len(gone))
     return left
 
