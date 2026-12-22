@@ -936,6 +936,26 @@ def _record_synced_commands(bot, synced) -> None:
 # Background reads of a server's command settings started from a chat turn
 # (#112); held here so they aren't garbage-collected mid-run.
 _BACKGROUND_TASKS: set = set()
+
+
+# When a provider overload was last auto-reported, per (server, error type)
+# (auto-report #430).
+_OVERLOAD_REPORTED_AT: dict = {}
+_OVERLOAD_REPORT_INTERVAL = 3600.0
+
+
+def _overload_report_due(guild_id: int, error_type: str, now: float | None = None) -> bool:
+    """True, and noted, when no provider overload of this type was reported
+    for this server in the last hour."""
+    now = time.monotonic() if now is None else now
+    key = (int(guild_id or 0), error_type)
+    last = _OVERLOAD_REPORTED_AT.get(key)
+    if last is not None and now - last < _OVERLOAD_REPORT_INTERVAL:
+        return False
+    _OVERLOAD_REPORTED_AT[key] = now
+    return True
+
+
 # First wait before retrying the end of a saved conversation (#100 item 10).
 _SAVED_ROW_RETRY_DELAY = 2.0
 # How long an end this process saw keeps capping a retired turn's late
@@ -28740,9 +28760,18 @@ class BBSBot(commands.Bot):
                 log.error("LLM error for user %s: %s", message.author.id, e, exc_info=True)
                 self._leave_report_mode_after_llm_failure(s, message.author.id)
                 error_text = str(e).lower()
-    
+                from app.llm_client import is_provider_overload
+                overloaded = is_provider_overload(e)
+
                 # Check for file/document-related errors and provide helpful messages
-                if attachment_data:
+                if overloaded:
+                    # Retried already (OVERLOAD_RETRY_DELAYS); the provider
+                    # is still busy. Say so plainly (auto-report #430).
+                    error_msg = (
+                        "The AI model's provider is overloaded right now. "
+                        "Please try again in a minute or two."
+                    )
+                elif attachment_data:
                     # This message goes to the whole channel: name only files
                     # uploaded here this turn, never recalled ones (PR 108 review).
                     from app.attachment_memory import shared_file_names
@@ -28786,7 +28815,13 @@ class BBSBot(commands.Bot):
                 except Exception:
                     pass
     
-                # Auto-report the error
+                # Auto-report the error. A provider overload is reported
+                # once an hour per server, so an outage doesn't flood
+                # /reports (auto-report #430).
+                if overloaded and not _overload_report_due(
+                        message.guild.id if message.guild else 0, type(e).__name__):
+                    log.info("Provider overload already reported this hour; not filing another")
+                    return
                 try:
                     await self._auto_report_error(
                         error=e,

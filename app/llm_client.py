@@ -30,6 +30,32 @@ log = logging.getLogger("llm")
 # How long a chat model call may stay silent before it is treated as a dead
 # connection. Not a response-time budget: no real answer takes this long.
 LLM_HANG_GUARD_SECONDS = 600
+
+# A provider that answers "overloaded" (HTTP 503/529, e.g. Gemini's "high
+# demand") usually recovers within seconds: retry after these waits before
+# the turn fails (auto-report #430).
+OVERLOAD_RETRY_DELAYS: tuple[float, ...] = (2.0, 5.0)
+_OVERLOAD_STATUS = (503, 529)
+_OVERLOAD_TEXT = ("overloaded", "high demand", "service unavailable", "unavailable")
+
+
+def is_provider_overload(exc: BaseException) -> bool:
+    """Whether an error is a model provider's temporary overload (HTTP 503 or
+    529, or litellm's ServiceUnavailableError), not a fault in the request.
+    Rate limits (429) are not counted: a retry seconds later rarely helps."""
+    status = getattr(exc, "status_code", None)
+    try:
+        status = int(status) if status is not None else None
+    except (TypeError, ValueError):
+        status = None
+    if status in _OVERLOAD_STATUS:
+        return True
+    if type(exc).__name__ == "ServiceUnavailableError":
+        return True
+    if status in (None, 500) and type(exc).__name__ in ("InternalServerError", "APIError"):
+        text = str(exc).lower()
+        return any(t in text for t in _OVERLOAD_TEXT)
+    return False
 log_interactions = logging.getLogger("llm.interactions")
 
 
@@ -168,7 +194,7 @@ class LLMClient:
         ):
             kwargs = {**kwargs, "reasoning_effort": "none"}
         try:
-            return await self._litellm.acompletion(**kwargs)
+            return await self._acompletion_overload_retry(kwargs, before_retry)
         except Exception as e:
             msg = str(e)
             retry_kwargs = None
@@ -218,7 +244,27 @@ class LLMClient:
                 raise
             if before_retry is not None:
                 before_retry()
-            return await self._litellm.acompletion(**retry_kwargs)
+            return await self._acompletion_overload_retry(retry_kwargs, before_retry)
+
+    async def _acompletion_overload_retry(self, kwargs: dict, before_retry=None):
+        """litellm.acompletion, retried after a short wait while the provider
+        reports a temporary overload. ``before_retry`` (the caller's last
+        access check, ops #180) runs before each retry, after the wait."""
+        delays = OVERLOAD_RETRY_DELAYS
+        for attempt in range(len(delays) + 1):
+            try:
+                return await self._litellm.acompletion(**kwargs)
+            except Exception as e:
+                if attempt >= len(delays) or not is_provider_overload(e):
+                    raise
+                log.warning(
+                    "Model %s is overloaded (%s); retrying in %.0f s (attempt %d of %d)",
+                    kwargs.get("model"), type(e).__name__, delays[attempt],
+                    attempt + 2, len(delays) + 1,
+                )
+                await asyncio.sleep(delays[attempt])
+                if before_retry is not None:
+                    before_retry()
 
     @property
     def litellm_compat(self):
