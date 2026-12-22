@@ -21435,8 +21435,11 @@ class BBSBot(commands.Bot):
 
         await self._register_pending_spam_views()
 
-    async def _load_command_access(self, guild_ids: list[int], spacing: float = 1.0) -> None:
-        """Read the command settings of each server, one at a time (#112)."""
+    async def _load_command_access(self, guild_ids: list[int], spacing: float = 1.0,
+                                   force: bool = False) -> None:
+        """Read the command settings of each server, one at a time (#112).
+        ``force`` reads even while an older read is in flight (a rejoin);
+        the cache drops that older read's result."""
         from app.command_access import load_guild_permissions
 
         if self.command_access.app_id is None:
@@ -21446,7 +21449,7 @@ class BBSBot(commands.Bot):
             log.warning("Command permissions not read: application id unknown")
             return
         for i, guild_id in enumerate(guild_ids):
-            if guild_id in self._command_access_loads:
+            if guild_id in self._command_access_loads and not force:
                 continue
             self._command_access_loads.add(guild_id)
             try:
@@ -21526,7 +21529,7 @@ class BBSBot(commands.Bot):
             return set()
 
     async def on_guild_join(self, guild: discord.Guild) -> None:
-        await self._load_command_access([guild.id], spacing=0)
+        await self._load_command_access([guild.id], spacing=0, force=True)
 
     async def on_guild_remove(self, guild: discord.Guild) -> None:
         self.command_access.forget_guild(guild.id)
@@ -28645,11 +28648,11 @@ class BBSBot(commands.Bot):
                             can_view_costs=self._cost_guidance_allowed(message),
                             hidden=hidden_commands)
                     elif hidden_commands:
-                        # ADMIN_OVERRIDE shows the fixed lists, but a server's own
-                        # command settings still apply (PR 115 review).
+                        # ADMIN_OVERRIDE lifts the bot's fixed lists only; a
+                        # server's own command limits still apply (#112).
                         reply = filter_unauthorized_commands(
-                            reply, is_admin=True, is_moderator=True, can_view_costs=True,
-                            hidden=hidden_commands)
+                            reply, is_admin=True, is_moderator=True,
+                            can_view_costs=True, hidden=hidden_commands)
                     # else: ADMIN_OVERRIDE present - don't filter bot response, but execution will still use emulated perms
             except TurnStopped:
                 # A recalled file the model already read went out of reach

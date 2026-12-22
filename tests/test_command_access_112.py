@@ -2,6 +2,7 @@
 model's context, the reply and /help."""
 
 import asyncio
+import inspect
 from types import SimpleNamespace
 
 
@@ -238,7 +239,12 @@ def test_awareness_prompt_leaves_out_hidden_commands():
     allowed = _names(text.split("exact list:", 1)[1].split("\n", 1)[0])
     assert not any(n == "report" or n.startswith("report ") for n in allowed)
     assert "reports" in allowed and "roll" in allowed
-    assert "/report" in text.split("FORBIDDEN", 1)[1]
+    # A limited command is never named, not even as forbidden (PR 115 review).
+    import re
+    assert not re.search(r"/report(?![\w-])", text)
+    assert "Use /help" in text
+    no_help = get_command_awareness_prompt(hidden={"help"})
+    assert "/help" not in no_help.split("exact list:", 1)[1].split("\n", 1)[1]
     plain = _names(get_command_awareness_prompt().split("exact list:", 1)[1].split("\n", 1)[0])
     assert any(n == "report" or n.startswith("report ") for n in plain)
 
@@ -483,36 +489,6 @@ def test_parse_reads_the_permission_id_and_skips_unknown_targets():
     assert ca._parse_permissions([good, unknown]) == [(5, 1, True)]
 
 
-async def test_a_read_that_overlaps_an_update_is_repeated():
-    cache = _cache()
-    calls = []
-
-    class Http:
-        async def get_guild_application_command_permissions(self, app_id, guild_id):
-            calls.append(guild_id)
-            if len(calls) == 1:
-                # The owner lifts a deny while the first read is in flight.
-                cache.update_target(guild_id, 71, [])
-                return [{"id": 71, "permissions": [{"id": GUILD, "type": 1, "permission": False}]}]
-            return []
-
-    assert await load_guild_permissions(cache, Http(), APP, GUILD) is True
-    assert len(calls) == 2
-    assert cache.usable_for(_member(), None)("report") is True
-
-
-async def test_a_read_that_keeps_overlapping_updates_is_marked_failed():
-    cache = _cache()
-
-    class Http:
-        async def get_guild_application_command_permissions(self, app_id, guild_id):
-            cache.update_target(guild_id, 71, [])
-            return []
-
-    assert await load_guild_permissions(cache, Http(), APP, GUILD) is False
-    assert not cache.is_loaded(GUILD)
-
-
 def test_bridged_help_uses_the_message_channel():
     from app.discord_client import BBSBot
     bot = BBSBot.__new__(BBSBot)
@@ -548,3 +524,101 @@ def test_each_on_ready_reads_command_settings_again():
     from app.discord_client import BBSBot
     assert "self._command_access_task is None or self._command_access_task.done()" in inspect.getsource(BBSBot)
 
+# --- PR 115 review ---------------------------------------------------------------
+
+async def test_an_update_during_a_read_is_applied_on_top_of_it():
+    c = _cache()
+
+    class Http:
+        async def get_guild_application_command_permissions(self, app_id, guild_id):
+            # The owner changes /poll while the read is in flight; the read's
+            # answer predates the change.
+            c.update_target(GUILD, 72, [{"id": GUILD, "type": PERM_ROLE, "permission": False}])
+            return []
+
+    assert await load_guild_permissions(c, Http(), APP, GUILD) is True
+    assert c.usable_for(_member(), None)("poll") is False
+
+
+async def test_a_read_retired_by_removal_or_a_newer_read_is_dropped():
+    c = _cache()
+    gate = asyncio.Event()
+
+    class Http:
+        async def get_guild_application_command_permissions(self, app_id, guild_id):
+            await gate.wait()
+            return [{"id": 72, "permissions": [{"id": GUILD, "type": 1, "permission": False}]}]
+
+    old = asyncio.ensure_future(load_guild_permissions(c, Http(), APP, GUILD))
+    await asyncio.sleep(0)
+    c.forget_guild(GUILD)
+    gate.set()
+    assert await old is False
+    assert not c.is_loaded(GUILD)
+
+    # A rejoin reads again; the older read in flight is dropped.
+    gate2 = asyncio.Event()
+
+    class Slow:
+        async def get_guild_application_command_permissions(self, app_id, guild_id):
+            await gate2.wait()
+            return [{"id": 72, "permissions": [{"id": GUILD, "type": 1, "permission": False}]}]
+
+    class Fast:
+        async def get_guild_application_command_permissions(self, app_id, guild_id):
+            return []
+
+    stale = asyncio.ensure_future(load_guild_permissions(c, Slow(), APP, GUILD))
+    await asyncio.sleep(0)
+    assert await load_guild_permissions(c, Fast(), APP, GUILD) is True
+    gate2.set()
+    assert await stale is False
+    assert c.usable_for(_member(), None)("poll") is True
+
+
+async def test_rejoin_reads_even_with_a_read_in_flight():
+    from app.discord_client import BBSBot
+
+    bot = BBSBot.__new__(BBSBot)
+    bot.command_access = _cache()
+    bot._command_access_loads = {GUILD}
+    seen = []
+
+    class Http:
+        async def get_guild_application_command_permissions(self, app_id, guild_id):
+            seen.append(guild_id)
+            return []
+
+    bot.http = Http()
+    await bot.on_guild_join(SimpleNamespace(id=GUILD))
+    assert seen == [GUILD]
+
+
+def test_a_channel_that_denies_application_commands_hides_them_all():
+    c = _cache()
+    c.set_guild_permissions(GUILD, [])
+
+    def perms(admin):
+        return SimpleNamespace(value=0, administrator=admin, use_application_commands=False)
+
+    channel = SimpleNamespace(id=CHAN, permissions_for=lambda m: perms(False))
+    assert c.hidden_roots(c.usable_for(_member(), channel)) == {"report", "poll", "wall"}
+    admin_channel = SimpleNamespace(id=CHAN, permissions_for=lambda m: perms(True))
+    assert c.hidden_roots(c.usable_for(_member(), admin_channel)) == set()
+
+
+def test_help_text_that_names_a_limited_command_stays_out():
+    entries = {
+        "report_admin add_repo": {"description": "Add a GitHub repo for /report", "long": "x", "usages": []},
+        "roll": {"description": "Roll dice", "long": "Roll help", "usages": []},
+    }
+    out = build_command_context("/report_admin add_repo and /roll", entries, is_admin=True, hidden={"report"})
+    assert "/report " not in out and "for /report" not in out and "/roll" in out
+
+
+def test_admin_override_still_applies_server_limits():
+    from app.discord_client import BBSBot
+
+    src = inspect.getsource(BBSBot)
+    at = src.index("elif hidden_commands:")
+    assert "filter_unauthorized_commands(" in src[at:at + 400]

@@ -43,8 +43,6 @@ PERM_CHANNEL = 3
 
 # After a failed read, wait this long before a chat turn asks for another.
 RETRY_AFTER_SECONDS = 600.0
-# Reads of one server's settings before giving up while updates keep arriving.
-READ_ATTEMPTS = 3
 
 # (target id, type, allowed)
 Override = tuple[int, int, bool]
@@ -149,8 +147,12 @@ class CommandAccessCache:
         # root command name -> (command id, default member permissions or None)
         self._commands: dict[str, tuple[int, Optional[int]]] = {}
         self._guilds: dict[int, _GuildState] = {}
-        self._update_counts: dict[int, int] = {}
         self.app_id: Optional[int] = None
+        # Per server: a counter that retires reads started before the server
+        # was dropped or read again, and the update events that arrive while
+        # a read is in flight, replayed on top of it (PR 115 review).
+        self._generation: dict[int, int] = {}
+        self._in_flight: dict[int, list[tuple[int, list[Override]]]] = {}
 
     # --- filling the cache ------------------------------------------------
 
@@ -180,30 +182,68 @@ class CommandAccessCache:
             state.overrides[target] = _parse_permissions(perms)
         self._guilds[int(guild_id)] = state
 
-    def update_target(self, guild_id: int, target_id: int, permissions: Iterable[Any]) -> None:
-        """Apply Discord's permission-update event for one command or the app."""
-        self._update_counts[int(guild_id)] = self.update_count(guild_id) + 1
-        state = self._guilds.get(int(guild_id))
-        if state is None or not state.loaded:
-            # A partial update can't stand in for a full read; keep asking.
+    def begin_load(self, guild_id: int) -> int:
+        """Start a full read of a server's settings; returns its token."""
+        gid = int(guild_id)
+        token = self._generation.get(gid, 0) + 1
+        self._generation[gid] = token
+        self._in_flight[gid] = []
+        return token
+
+    def finish_load(self, guild_id: int, token: int, entries: Iterable[Any]) -> bool:
+        """Store a read's result, unless a later read or the server's removal
+        retired it. Updates that arrived meanwhile are applied on top, since
+        the read may predate them. Returns whether it was stored."""
+        gid = int(guild_id)
+        if self._generation.get(gid) != token:
+            return False
+        updates = self._in_flight.pop(gid, [])
+        self.set_guild_permissions(gid, entries)
+        state = self._guilds[gid]
+        for target, parsed in updates:
+            self._apply(state, target, parsed)
+        return True
+
+    def fail_load(self, guild_id: int, token: int) -> None:
+        gid = int(guild_id)
+        if self._generation.get(gid) != token:
             return
-        parsed = _parse_permissions(permissions)
+        self._in_flight.pop(gid, None)
+        self.mark_failed(gid)
+
+    @staticmethod
+    def _apply(state: "_GuildState", target_id: int, parsed: list[Override]) -> None:
         if parsed:
             state.overrides[int(target_id)] = parsed
         else:
             state.overrides.pop(int(target_id), None)
 
-    def update_count(self, guild_id: int) -> int:
-        """How many permission updates have arrived for a server; a read
-        that overlaps one is repeated."""
-        return self._update_counts.get(int(guild_id), 0)
+    def update_target(self, guild_id: int, target_id: int, permissions: Iterable[Any]) -> None:
+        """Apply Discord's permission-update event for one command or the app."""
+        gid = int(guild_id)
+        parsed = _parse_permissions(permissions)
+        if gid in self._in_flight:
+            # A read in flight may have been answered before this change.
+            self._in_flight[gid].append((int(target_id), parsed))
+        state = self._guilds.get(gid)
+        if state is None or not state.loaded:
+            # A partial update can't stand in for a full read; keep asking.
+            return
+        if parsed:
+            state.overrides[int(target_id)] = parsed
+        else:
+            state.overrides.pop(int(target_id), None)
 
     def mark_failed(self, guild_id: int) -> None:
         state = self._guilds.setdefault(int(guild_id), _GuildState())
         state.failed_at = time.monotonic()
 
     def forget_guild(self, guild_id: int) -> None:
-        self._guilds.pop(int(guild_id), None)
+        gid = int(guild_id)
+        self._guilds.pop(gid, None)
+        self._in_flight.pop(gid, None)
+        # A read still in flight for this server is no longer stored.
+        self._generation[gid] = self._generation.get(gid, 0) + 1
 
     def is_loaded(self, guild_id: int) -> bool:
         state = self._guilds.get(int(guild_id))
@@ -235,8 +275,18 @@ class CommandAccessCache:
         state = self._guilds.get(guild_id)
         overrides = state.overrides if state and state.loaded else {}
         perms = getattr(member, "guild_permissions", None)
+        # The member's permissions in this channel, where known: a channel
+        # can deny Use Application Commands (PR 115 review).
+        permissions_for = getattr(channel, "permissions_for", None)
+        if callable(permissions_for):
+            try:
+                perms = permissions_for(member)
+            except Exception:
+                pass
         perm_value = int(getattr(perms, "value", 0) or 0)
         is_admin = bool(getattr(perms, "administrator", False))
+        no_app_commands = (not is_admin
+                           and getattr(perms, "use_application_commands", True) is False)
         role_ids = [int(r.id) for r in getattr(member, "roles", []) or []]
         channel_ids: list[int] = []
         if channel is not None and getattr(channel, "id", None) is not None:
@@ -254,7 +304,9 @@ class CommandAccessCache:
             if root in memo:
                 return memo[root]
             known = commands.get(root)
-            if known is None:
+            if known is not None and no_app_commands:
+                result = False  # can't use any of the bot's commands here
+            elif known is None:
                 result = True  # not a registered command; the fixed lists decide
             else:
                 cid, default = known
@@ -285,22 +337,17 @@ class CommandAccessCache:
 async def load_guild_permissions(cache: CommandAccessCache, http: Any, app_id: int, guild_id: int) -> bool:
     """Read one server's command settings from Discord into the cache.
 
-    Errors are logged, and the server is retried later. A read that overlaps
-    a permission-update event may predate it, so it is repeated."""
-    for _attempt in range(READ_ATTEMPTS):
-        seen = cache.update_count(guild_id)
-        try:
-            entries = await http.get_guild_application_command_permissions(app_id, guild_id)
-        except Exception as e:
-            if getattr(e, "status", None) == 404:
-                entries = []  # no settings stored for this server
-            else:
-                cache.mark_failed(guild_id)
-                log.warning("Could not read command permissions for guild %s: %s", guild_id, e)
-                return False
-        if cache.update_count(guild_id) == seen:
-            cache.set_guild_permissions(guild_id, entries or [])
-            return True
-    cache.mark_failed(guild_id)
-    log.warning("Command permissions for guild %s kept changing during the read; retrying later", guild_id)
-    return False
+    Errors are logged, and the server is retried later. A read that a later
+    one, or the server's removal, retired is dropped."""
+    token = cache.begin_load(guild_id)
+    try:
+        entries = await http.get_guild_application_command_permissions(app_id, guild_id)
+    except Exception as e:
+        status = getattr(e, "status", None)
+        if status == 404:
+            # No settings stored for this server.
+            return cache.finish_load(guild_id, token, [])
+        cache.fail_load(guild_id, token)
+        log.warning("Could not read command permissions for guild %s: %s", guild_id, e)
+        return False
+    return cache.finish_load(guild_id, token, entries or [])

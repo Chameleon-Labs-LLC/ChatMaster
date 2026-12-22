@@ -389,8 +389,12 @@ def get_command_awareness_prompt(is_admin: bool = False, is_moderator: bool = Fa
             "/channel require_key", "/channel remove_key", "/channel group_context", "/repo index",
         ])
     if hidden_roots:
+        # A limited command is left out of the list, never named (#112).
         forbidden_commands = [c for c in forbidden_commands if not _in_hidden(c[1:], hidden_roots)]
-        forbidden_commands.extend(f"/{r}" for r in sorted(hidden_roots))
+
+    unavailable_reply = ("That command isn't available here."
+                         if _in_hidden("help", hidden_roots)
+                         else "That command doesn't exist. Use /help to see available commands")
 
     forbidden_text = ""
     if forbidden_commands:
@@ -400,7 +404,7 @@ def get_command_awareness_prompt(is_admin: bool = False, is_moderator: bool = Fa
     return f"""When discussing Discord commands:
 - ONLY mention commands from this exact list: {command_list}
 - Never suggest or invent commands not in this list
-- If asked about unavailable functionality, say "That command doesn't exist. Use /help to see available commands"
+- If asked about unavailable functionality, say "{unavailable_reply}"
 - Never use placeholder syntax like [command] or <command> unless explicitly showing an example pattern{forbidden_text}
 - When suggesting solutions, ONLY use commands from the allowed list above
 - Do not work around restrictions by describing what admin commands do without naming them"""
@@ -430,8 +434,14 @@ def build_command_context(content: str, help_entries: dict, is_admin: bool = Fal
     hidden_roots = _hidden_roots(hidden)
     allowed_commands = {}
     for name, entry in help_entries.items():
-        # A command this server's settings keep from the member (#112)
+        # A command this server's settings keep from the member (#112), or
+        # help text that names one (PR 115 review)
         if _in_hidden(name, hidden_roots):
+            continue
+        if hidden_roots and _mentions_hidden(
+                " ".join([str(entry.get("description", "")), str(entry.get("long", "")),
+                          " ".join(map(str, entry.get("usages") or []))]).lower(),
+                hidden_roots):
             continue
         # Admin can access all commands
         if is_admin:
