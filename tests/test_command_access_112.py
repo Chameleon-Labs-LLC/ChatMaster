@@ -622,3 +622,27 @@ def test_admin_override_still_applies_server_limits():
     src = inspect.getsource(BBSBot)
     at = src.index("elif hidden_commands:")
     assert "filter_unauthorized_commands(" in src[at:at + 400]
+
+
+async def test_bridge_help_follows_the_bridge_channel():
+    from app.discord_client import BBSBot
+
+    bot = BBSBot.__new__(BBSBot)
+    bot.command_access = _cache()
+    bot._command_access_loads = set()
+    bot.command_access.set_guild_permissions(GUILD, [
+        {"id": 72, "permissions": [{"id": CHAN, "type": PERM_CHANNEL, "permission": False}]},
+    ])
+    bot.cfg = SimpleNamespace(llm=SimpleNamespace(admin_user_ids=[]))
+    bot.help_entries = {
+        "poll": {"name": "poll", "description": "Poll", "category": "Fun", "usages": []},
+        "report": {"name": "report", "description": "Report", "category": "Fun", "usages": []},
+    }
+    member = _member()
+    here = SimpleNamespace(author=member, guild=member.guild, channel=SimpleNamespace(id=CHAN))
+    elsewhere = SimpleNamespace(author=member, guild=member.guild, channel=SimpleNamespace(id=CHAN + 5))
+
+    assert "poll" not in await bot._bridge_command_help(here, {"category": "Fun"})
+    assert "poll" in await bot._bridge_command_help(elsewhere, {"category": "Fun"})
+    assert "poll" not in await bot._bridge_command_help_inline(here, {})
+    assert "poll" in await bot._bridge_command_help_inline(elsewhere, {})

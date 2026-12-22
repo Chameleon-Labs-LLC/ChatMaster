@@ -3585,7 +3585,9 @@ class BBSBot(commands.Bot):
     ) -> str:
         visible = [
             e for e in self.help_entries.values()
-            if self._entry_visible_for_user(e, user=user, guild=guild, interaction=interaction, channel=channel)
+            if self._entry_visible_for_user(
+                e, user=user, guild=guild, interaction=interaction, channel=channel
+            )
         ]
         if command:
             key = self._normalize_command_name(command)
@@ -3623,7 +3625,9 @@ class BBSBot(commands.Bot):
     ) -> str:
         visible = [
             e for e in self.help_entries.values()
-            if self._entry_visible_for_user(e, user=user, guild=guild, interaction=interaction, channel=channel)
+            if self._entry_visible_for_user(
+                e, user=user, guild=guild, interaction=interaction, channel=channel
+            )
         ]
         by_category: dict[str, list[str]] = {}
         for entry in visible:
@@ -3920,8 +3924,12 @@ class BBSBot(commands.Bot):
         requester: discord.abc.User | discord.Member | None = None,
     ) -> str:
         effective_requester = requester or message.author
-        return self._render_help_inline_bridge_text(user=effective_requester, guild=message.guild, interaction=None,
-                                                    channel=getattr(message, "channel", None))
+        return self._render_help_inline_bridge_text(
+            user=effective_requester,
+            guild=message.guild,
+            interaction=None,
+            channel=getattr(message, "channel", None),
+        )
 
     async def _bridge_command_llm_stats(
         self,
