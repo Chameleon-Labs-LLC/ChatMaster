@@ -29161,7 +29161,8 @@ class BBSBot(commands.Bot):
             # during the wait, so settle in up to five passes, then serialize
             # with no await in between. The cap keeps new turns from holding
             # a restart open; a session still pending after it is saved with
-            # no row id, as before PR 102 (#100).
+            # no row id, and the restore adopts the row its insert left by
+            # conversation id (_saved_session_row, #100).
             for _ in range(5):
                 waiting = [
                     sess for sess in self._sessions.values()
@@ -29206,6 +29207,26 @@ class BBSBot(commands.Bot):
         except Exception:
             pass
 
+    @staticmethod
+    async def _saved_session_row(storage, key, item: dict) -> int | None:
+        """The llm_sessions row of a saved session. The snapshot stops
+        waiting on inserts after a few passes, so a session can be saved
+        with no id while its insert still commits: adopt that row rather
+        than leave it with no owner to end it (#100, PR 105 review)."""
+        sid = item.get("session_id")
+        if sid is not None:
+            return int(sid)
+        inst = item.get("instance_id")
+        if not inst:
+            return None
+        try:
+            return await storage.find_llm_session_id(
+                f"{key.to_db_string()}#{inst}", key.user_id,
+            )
+        except Exception:
+            log.warning("Could not look up the saved session row", exc_info=True)
+            return None
+
     async def _restore_runtime_state(self):
         import json
         txt = await self.storage.get_runtime_kv("bot_state")
@@ -29241,17 +29262,15 @@ class BBSBot(commands.Bot):
                     if idle > timeout_seconds:
                         # Expired while the bot was down: record where it
                         # ended, as idle eviction would have (#93).
-                        sid = item.get("session_id")
                         stale = _Session(channel_id=int(item.get("session_channel_id", item.get("channel_id", 0))))
-                        stale.session_id = int(sid) if sid is not None else None
+                        stale.session_id = await BBSBot._saved_session_row(self.storage, key, item)
                         await self._end_evicted_session(key, stale, ended_at=float(last_active_at))
                         continue
                     s = _Session(channel_id=int(item.get("session_channel_id", item.get("channel_id", 0))))
                     s.hush = bool(item.get("hush", False))
                     s.hushed_users = set(item.get("hushed_users", []))
                     s.auto_follow = bool(item.get("auto_follow", True))
-                    sid = item.get("session_id")
-                    s.session_id = int(sid) if sid is not None else None
+                    s.session_id = await BBSBot._saved_session_row(self.storage, key, item)
                     inst = item.get("instance_id")
                     if inst:
                         s.instance_id = str(inst)

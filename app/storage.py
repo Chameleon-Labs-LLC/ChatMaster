@@ -3976,6 +3976,21 @@ class Storage:
             await db.commit()
             return int(cur.lastrowid)
 
+    async def find_llm_session_id(
+        self, conversation_id: str, user_id: int,
+    ) -> int | None:
+        """The row stored for this conversation instance, if any. A restart
+        that saved a session before its insert finished adopts the row the
+        insert left, instead of storing a second one (#100)."""
+        async with self.get_connection() as db:
+            cur = await db.execute(
+                "SELECT id FROM llm_sessions WHERE conversation_id = ? "
+                "AND user_id = ? ORDER BY id LIMIT 1",
+                (conversation_id, str(user_id)),
+            )
+            row = await cur.fetchone()
+            return int(row[0]) if row else None
+
     async def end_llm_session(self, session_id: int, ended_at: str | None = None):
         """Record a session's end. ``ended_at`` (ISO-8601, UTC) defaults to
         now; a restart passes the session's last activity instead (#93)."""

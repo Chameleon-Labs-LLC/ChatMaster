@@ -117,6 +117,7 @@ def _restore_fake(blob: str):
     fake.storage = SimpleNamespace(
         get_runtime_kv=AsyncMock(return_value=blob),
         del_runtime_kv=AsyncMock(),
+        find_llm_session_id=AsyncMock(return_value=None),
     )
     return fake
 
@@ -1311,7 +1312,47 @@ async def test_snapshot_wait_is_bounded():
     try:
         await asyncio.wait_for(BBSBot._save_runtime_state(bot), 2)
     finally:
-        BBSBot._settle_pending_row = orig
+        BBSBot._settle_pending_row = staticmethod(orig)
         never.cancel()
     assert calls == 5
     assert json.loads(saved["blob"])["sessions"][0]["session_id"] is None
+
+
+async def test_restore_adopts_the_row_of_a_session_saved_mid_insert(tmp_path):
+    """PR 105 review: a session saved before its insert finished gets the
+    row that insert left, not a second one, so its end still closes it."""
+    from app.storage import Storage
+
+    st = Storage(str(tmp_path / "t.db"))
+    await st.init()
+    try:
+        key = ConversationKey(guild_id=1, channel_id=2, thread_id=None, user_id=3)
+        sid = await st.create_llm_session(
+            3, 1, 2, conversation_id=f"{key.to_db_string()}#abc123")
+        now = time.time()
+        item = {
+            "guild_id": 1, "channel_id": 2, "thread_id": None, "user_id": 3,
+            "session_channel_id": 2, "instance_id": "abc123", "session_id": None,
+            "started_at": now - 60, "last_active_at": now - 10, "history": [],
+        }
+        assert await BBSBot._saved_session_row(st, key, item) == sid
+        # Another user's row on the same conversation id is not adopted.
+        other = ConversationKey(guild_id=1, channel_id=2, thread_id=None, user_id=4)
+        assert await BBSBot._saved_session_row(
+            st, other, dict(item, user_id=4)) is None
+        # A saved id wins over the lookup.
+        assert await BBSBot._saved_session_row(
+            st, key, dict(item, session_id=77)) == 77
+        # Through the restore path itself.
+        fake = _restore_fake(json.dumps(
+            {"saved_at": now, "sessions": [item], "reactions": {}}))
+        fake.storage = SimpleNamespace(
+            get_runtime_kv=AsyncMock(return_value=json.dumps(
+                {"saved_at": now, "sessions": [item], "reactions": {}})),
+            del_runtime_kv=AsyncMock(),
+            find_llm_session_id=st.find_llm_session_id,
+        )
+        await BBSBot._restore_runtime_state(fake)
+        assert fake._sessions[key].session_id == sid
+    finally:
+        await st.close_all_connections(checkpoint=False)
