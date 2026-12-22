@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.35.12] - 2026-12-22
+
+- ChatMaster no longer suggests or lists commands that a server owner has limited in Server Settings > Integrations. This covers chat replies, `/help` and relayed bot commands.
+- Relayed bot commands are refused while a server's command settings can't be read.
+
 ## [0.35.11] - 2026-12-22
 
 - A conversation you reset with `/llm reset` while the bot was shutting down now stays reset after the restart.
