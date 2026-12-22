@@ -21629,13 +21629,17 @@ class BBSBot(commands.Bot):
         if cache is None:
             return None
         try:
-            if getattr(getattr(member, "guild", None), "id", None) != guild.id:
-                # The settings read below are the member's own server's:
-                # use this server's member, or fail closed (PR 118 council).
-                get = getattr(guild, "get_member", None)
-                member = get(getattr(member, "id", None)) if get else None
-                if member is None:
-                    return "unknown"
+            # This server's current member object: the settings read below
+            # are the member's own server's, and a message's author can
+            # carry roles from before a change (PR 118 council). Without a
+            # cached copy, a same-server author is used; another server's
+            # object fails closed.
+            get = getattr(guild, "get_member", None)
+            current = get(getattr(member, "id", None)) if get else None
+            if current is not None:
+                member = current
+            elif getattr(getattr(member, "guild", None), "id", None) != guild.id:
+                return "unknown"
             usable = self._command_access_check(member, channel)
             if usable is None or not cache.is_current(guild.id) or not cache.has_command("report"):
                 # Not registered: an unknown command reads as allowed,
@@ -27297,7 +27301,17 @@ class BBSBot(commands.Bot):
                 # Detect if this is a new report request (for context isolation)
                 # This flag is used both for context isolation and DB flagging
                 is_report_context = detect_new_report_request(content)
-                if is_report_context:
+                # #112, PR 118 council: chat won't file for a member the
+                # server keeps from reporting, so their request doesn't hold
+                # the channel in report mode (the turn stays isolated).
+                report_blocked = None
+                if (is_report_context or s.in_report) and message.guild:
+                    report_blocked = self._report_block_reason(
+                        message.author, message.guild, message.channel)
+                if report_blocked and s.in_report and s.report_starter_id == message.author.id:
+                    self._leave_report_mode_after_llm_failure(
+                        s, message.author.id, why="a report chat may not file")
+                if is_report_context and not report_blocked:
                     # "please file it" during an active report submits that
                     # report; only a request naming a project ("bug for IAI")
                     # starts a new one with fresh, isolated context.

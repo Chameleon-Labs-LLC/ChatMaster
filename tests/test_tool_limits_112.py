@@ -195,3 +195,40 @@ def test_a_blocked_member_gets_no_report_note():
     at = src.index("report_repos = await self.storage.list_report_repos(message.guild.id)")
     gate = src.index('if enabled_repos and "create_report" not in chat_blocked_tools:', at)
     assert gate < src.index("build_report_context(repo_names", at)
+
+
+def test_the_current_member_is_checked_not_the_message_author():
+    """PR 118 council: a message author can carry a role the member has
+    since lost. The server's current member object decides."""
+    bot = _bot()
+    allowed_role = 555
+    bot.command_access.set_guild_permissions(GUILD, [{"id": 71, "permissions": [
+        {"id": GUILD, "type": PERM_ROLE, "permission": False},
+        {"id": allowed_role, "type": PERM_ROLE, "permission": True},
+    ]}])
+    stale = _member()
+    stale.roles = [SimpleNamespace(id=GUILD), SimpleNamespace(id=allowed_role)]
+    current = _member()
+    guild = SimpleNamespace(id=GUILD, get_member=lambda uid: current if uid == MEMBER else None)
+    stale.guild = guild
+    current.guild = guild
+    assert bot._report_block_reason(stale, guild, None) == "limited"
+    alone = SimpleNamespace(id=GUILD, get_member=lambda uid: None)
+    stale.guild = alone
+    assert bot._report_block_reason(stale, alone, None) is None  # no cached copy: the author decides
+
+
+def test_a_blocked_request_does_not_latch_report_mode():
+    """PR 118 council: with create_report blocked no tool call ends report
+    mode, so a blocked member's request must not enter it, and a starter who
+    is blocked later leaves it."""
+    import inspect
+    from app.discord_client import BBSBot
+
+    src = inspect.getsource(BBSBot)
+    at = src.index("is_report_context = detect_new_report_request(content)")
+    block = src.index("report_blocked = self._report_block_reason(", at)
+    leave = src.index('why="a report chat may not file"', at)
+    gate = src.index("if is_report_context and not report_blocked:", at)
+    latch = src.index("s.in_report = True", at)
+    assert block < leave < gate < latch
