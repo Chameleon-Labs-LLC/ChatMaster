@@ -2167,6 +2167,10 @@ async def test_a_reset_after_the_snapshot_is_not_undone_on_restore(tmp_path):
         fake.storage.route_reset_after = st.route_reset_after
         await BBSBot._restore_runtime_state(fake)
         assert key not in fake._sessions
+        # Its row is ended in the background too, in case the reset's own
+        # end write failed (PR 114 council review).
+        assert len(fake.background_ends) == 1
+        assert fake.background_ends[0][1]["session_id"] == sid
     finally:
         await st.close_all_connections(checkpoint=False)
 
@@ -2240,3 +2244,16 @@ def test_a_reset_that_ends_a_row_also_stores_its_reset_marker():
     i = src.index('"Could not record the end of session %s on reset"')
     j = src.index("else:", i)
     assert 'kind="reset"' in src[i:j]
+
+
+def test_admin_restart_and_shutdown_drain_end_writes_before_storage_closes():
+    """PR 114 council review: both non-supervised paths wait for the
+    conversation-end writes before their first close_all_connections."""
+    import inspect
+    src = inspect.getsource(BBSBot)
+    for marker in ("# Graceful path (non-supervised): close resources then spawn/exec",
+                   "async def _do_shutdown():"):
+        at = src.index(marker)
+        assert src.index("await _drain_pending_end_writes()", at) < src.index(
+            "await self.storage.close_all_connections()", at)
+

@@ -6566,6 +6566,12 @@ class BBSBot(commands.Bot):
                 except Exception:
                     pass
                 try:
+                    # Conversation-end writes finish before storage closes
+                    # (#100, PR 114 council review).
+                    await _drain_pending_end_writes()
+                except Exception:
+                    log.warning("Could not wait for conversation-end writes", exc_info=True)
+                try:
                     await self.storage.close_all_connections()
                 except Exception:
                     pass
@@ -6686,6 +6692,12 @@ class BBSBot(commands.Bot):
                     await self._stop_repo_visibility_heal()
                 except Exception:
                     pass
+                try:
+                    # Conversation-end writes finish before storage closes
+                    # (#100, PR 114 council review).
+                    await _drain_pending_end_writes()
+                except Exception:
+                    log.warning("Could not wait for conversation-end writes", exc_info=True)
                 try:
                     await self.storage.close_all_connections()
                 except Exception:
@@ -29808,7 +29820,10 @@ class BBSBot(commands.Bot):
                             _fail_closed(s.session_id)
                             continue
                         if reset_later:
-                            _keep_hush()
+                            # Not restored; its row is ended in the background
+                            # in case the reset's own end write failed (an end
+                            # already stored is kept). PR 114 council review.
+                            _fail_closed(s.session_id)
                             continue
                     if item.get("session_id") is None and item.get("instance_id"):
                         # A reset of a session saved with no id can store only
