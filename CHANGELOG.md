@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.35.5] - 2026-12-22
+
+### Fixed
+- fix(mentions): block role pings in the guard, leave links intact (ops #175)
+- fix(repo): a removal that lost the race for the row changes nothing (ops #177)
+
 ## [0.35.4] - 2026-12-21
 
 - Files the bot recalls stay with the people allowed to read them. A file brought in from another channel is readable only by the member who recalled it. A large file posted in a channel is readable by members who can read that channel's history.
