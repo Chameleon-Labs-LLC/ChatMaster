@@ -138,6 +138,9 @@ class _GuildState:
     overrides: dict[int, list[Override]] = field(default_factory=dict)
     loaded: bool = False
     failed_at: float = 0.0
+    # A refresh of loaded settings failed: the listings keep them, but they
+    # may be out of date, so the bridge refuses until a read succeeds.
+    stale: bool = False
 
 
 class CommandAccessCache:
@@ -237,6 +240,7 @@ class CommandAccessCache:
     def mark_failed(self, guild_id: int) -> None:
         state = self._guilds.setdefault(int(guild_id), _GuildState())
         state.failed_at = time.monotonic()
+        state.stale = state.loaded
 
     def forget_guild(self, guild_id: int) -> None:
         gid = int(guild_id)
@@ -249,12 +253,18 @@ class CommandAccessCache:
         state = self._guilds.get(int(guild_id))
         return bool(state and state.loaded)
 
+    def is_current(self, guild_id: int) -> bool:
+        """Loaded, and the last read of them didn't fail."""
+        state = self._guilds.get(int(guild_id))
+        return bool(state and state.loaded and not state.stale)
+
     def needs_load(self, guild_id: int, now: Optional[float] = None) -> bool:
-        """True when no read has succeeded and none failed recently."""
+        """True when no read has succeeded, or the last one failed, and none
+        failed recently."""
         state = self._guilds.get(int(guild_id))
         if state is None:
             return True
-        if state.loaded:
+        if state.loaded and not state.stale:
             return False
         now = time.monotonic() if now is None else now
         return now - state.failed_at >= RETRY_AFTER_SECONDS

@@ -21512,7 +21512,7 @@ class BBSBot(commands.Bot):
                 return True
             # Starts a background read when one is due.
             self._command_access_check(requester, None)
-            if not cache.is_loaded(guild.id):
+            if not cache.is_current(guild.id):
                 log.warning("Command settings for server %s are not read yet; bridge refuses",
                             getattr(guild, "id", None))
                 return True

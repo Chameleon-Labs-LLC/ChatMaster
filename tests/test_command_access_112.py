@@ -2,6 +2,7 @@
 model's context, the reply and /help."""
 
 import asyncio
+import time
 import inspect
 from types import SimpleNamespace
 
@@ -646,3 +647,20 @@ async def test_bridge_help_follows_the_bridge_channel():
     assert "poll" in await bot._bridge_command_help(elsewhere, {"category": "Fun"})
     assert "poll" not in await bot._bridge_command_help_inline(here, {})
     assert "poll" in await bot._bridge_command_help_inline(elsewhere, {})
+
+
+async def test_a_failed_refresh_makes_the_bridge_refuse_and_retries():
+    """PR 115 Greptile review: a refresh that fails after a good read keeps
+    the listings but leaves the bridge closed until a read succeeds."""
+    cache = _with_ping(_cache())
+    cache.set_guild_permissions(GUILD, [])
+    assert "pong" in await _run_bridge(cache)
+    cache.mark_failed(GUILD)
+    assert cache.is_loaded(GUILD) and not cache.is_current(GUILD)
+    assert "aren't available" in await _run_bridge(cache)
+    assert cache.needs_load(GUILD) is False
+    assert cache.needs_load(GUILD, now=time.monotonic() + ca.RETRY_AFTER_SECONDS + 1) is True
+    cache.set_guild_permissions(GUILD, [])
+    assert cache.is_current(GUILD)
+    assert "pong" in await _run_bridge(cache)
+
