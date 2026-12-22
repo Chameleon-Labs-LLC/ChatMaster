@@ -1343,6 +1343,12 @@ async def test_restore_adopts_the_row_of_a_session_saved_mid_insert(tmp_path):
         # A saved id wins over the lookup.
         assert await BBSBot._saved_session_row(
             st, key, dict(item, session_id=77)) == 77
+        # A shared thread's route has user 0; its row holds the first speaker.
+        shared = ConversationKey(guild_id=1, channel_id=2, thread_id=5, user_id=0)
+        shared_sid = await st.create_llm_session(
+            9, 1, 2, conversation_id=f"{shared.to_db_string()}#sh1")
+        assert await BBSBot._saved_session_row(st, shared, dict(
+            item, thread_id=5, user_id=0, instance_id="sh1")) == shared_sid
         # Through the restore path itself.
         fake = _restore_fake(json.dumps(
             {"saved_at": now, "sessions": [item], "reactions": {}}))

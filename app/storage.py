@@ -3977,17 +3977,21 @@ class Storage:
             return int(cur.lastrowid)
 
     async def find_llm_session_id(
-        self, conversation_id: str, user_id: int,
+        self, conversation_id: str, user_id: int | None,
     ) -> int | None:
         """The row stored for this conversation instance, if any. A restart
         that saved a session before its insert finished adopts the row the
-        insert left, instead of storing a second one (#100)."""
+        insert left, instead of storing a second one (#100). ``user_id``
+        None matches any member: a shared thread's route has no user, and
+        its row holds whoever spoke first. The conversation id carries the
+        server and instance either way."""
+        sql = "SELECT id FROM llm_sessions WHERE conversation_id = ?"
+        params: tuple = (conversation_id,)
+        if user_id is not None:
+            sql += " AND user_id = ?"
+            params += (str(user_id),)
         async with self.get_connection() as db:
-            cur = await db.execute(
-                "SELECT id FROM llm_sessions WHERE conversation_id = ? "
-                "AND user_id = ? ORDER BY id LIMIT 1",
-                (conversation_id, str(user_id)),
-            )
+            cur = await db.execute(sql + " ORDER BY id LIMIT 1", params)
             row = await cur.fetchone()
             return int(row[0]) if row else None
 
