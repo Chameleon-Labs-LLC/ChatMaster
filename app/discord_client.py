@@ -26610,22 +26610,13 @@ class BBSBot(commands.Bot):
             # waited for the lock; access to their channels can be taken
             # away meanwhile, so check again before they are used (ops #180).
             if message.guild and any(a.get('from_memory') for a in attachment_data):
-                from app.attachment_memory import still_readable
+                from app.attachment_memory import drop_unreadable_recalled
 
-                readable = still_readable(
-                    message.guild, message.author,
-                    {a.get('source_channel_id') for a in attachment_data if a.get('from_memory')},
-                )
-                kept = [
-                    a for a in attachment_data
-                    if not a.get('from_memory') or a.get('source_channel_id') in readable
-                ]
-                if len(kept) != len(attachment_data):
-                    log.info(
-                        f"Dropped {len(attachment_data) - len(kept)} recalled file(s): "
-                        "access changed while the turn waited"
-                    )
-                    attachment_data[:] = kept
+                attachment_data[:] = drop_unreadable_recalled(message, attachment_data)
+                if not content and not attachment_data:
+                    # The recalled file was all this turn had (a bare
+                    # mention replying to it): nothing is left to answer.
+                    return
             # Record this turn inside the lock and keep a reference to its exact
             # entry. The session fallback below reads the live s.history minus
             # this entry, so it reflects earlier replies and any clear (e.g. a

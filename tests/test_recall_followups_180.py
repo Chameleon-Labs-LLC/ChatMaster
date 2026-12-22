@@ -197,11 +197,15 @@ def test_channel_home_ids_is_the_threads_parent():
 
 # --- 9. private threads ------------------------------------------------------
 
-def _private_thread(members=(), owner_id=1, manage=False):
-    return SimpleNamespace(
-        type=discord.ChannelType.private_thread, owner_id=owner_id,
-        permissions_for=lambda who: _perms(True, manage_threads=manage),
-        get_member=lambda uid: object() if uid in members else None)
+def _private_thread(members=(), owner_id=1, manage=False, tid=40):
+    # spec=discord.Thread: the fake cannot use an API the real class lacks.
+    thread = MagicMock(spec=discord.Thread)
+    thread.id = tid
+    thread.type = discord.ChannelType.private_thread
+    thread.owner_id = owner_id
+    thread.permissions_for = lambda who: _perms(True, manage_threads=manage)
+    thread.members = [SimpleNamespace(id=uid) for uid in members]
+    return thread
 
 
 def test_private_thread_needs_membership():
@@ -210,6 +214,48 @@ def test_private_thread_needs_membership():
     assert am._can_read_history(_private_thread(members={7}), who)
     assert am._can_read_history(_private_thread(owner_id=7), who)
     assert am._can_read_history(_private_thread(manage=True), who)
+    # Posting in the thread this turn proves membership even when the
+    # gateway never filled its member cache.
+    assert am._can_read_history(_private_thread(), who, member_of={40})
+    assert not am._can_read_history(_private_thread(), who, member_of={41})
+
+
+def test_recall_in_a_private_thread_the_requester_posted_in():
+    member = _member()
+    thread = _private_thread()
+    guild = SimpleNamespace(id=50, get_channel_or_thread={40: thread}.get,
+                            get_member=lambda uid: member)
+    message = SimpleNamespace(guild=guild, author=member, channel=thread)
+    ref = am.AttachmentRef(url="u", filename="a.txt", content_type=None, size=1,
+                           message_id=1, channel_id=40, author_id=7, timestamp=1)
+    assert am._recheck(message, [ref]) == [ref]
+
+
+def test_drop_unreadable_recalled_after_the_lock():
+    member = _member()
+    allowed = {1: True, 2: False}
+    channels = {
+        cid: SimpleNamespace(id=cid, type=discord.ChannelType.text,
+                             permissions_for=lambda who, cid=cid: _perms(allowed[cid]))
+        for cid in (1, 2)
+    }
+    guild = SimpleNamespace(id=50, get_channel_or_thread=channels.get,
+                            get_member=lambda uid: member)
+    message = SimpleNamespace(guild=guild, author=member, channel=channels[1])
+    posted = {"filename": "new.png"}
+    kept_recall = {"filename": "a", "from_memory": True, "source_channel_id": 1}
+    lost_recall = {"filename": "b", "from_memory": True, "source_channel_id": 2}
+    got = am.drop_unreadable_recalled(message, [posted, kept_recall, lost_recall])
+    assert got == [posted, kept_recall]
+    dm = SimpleNamespace(guild=None, author=member)
+    assert am.drop_unreadable_recalled(dm, [lost_recall]) == [lost_recall]
+
+
+async def test_legacy_execute_tool_refuses_a_recalled_copy():
+    tools.cache_attachment(1, "r.txt", b"x", "text/plain", source_channel_id=2, owner_id=7)
+    with pytest.raises(tools.ToolExecutionError):
+        await tools.execute_tool(
+            "read_attachment_content", {"filename": "r.txt"}, channel_id=1, user_id=7)
 
 
 # --- 10. the production handler ---------------------------------------------

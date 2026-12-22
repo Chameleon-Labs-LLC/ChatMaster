@@ -257,7 +257,9 @@ def channel_source_reader(channel: Any) -> Optional[Callable[[int, int], bool]]:
     """A check that a user can still read a recalled file's source channel
     now (ops #180): a current member of this channel's server with View
     Channel and Read Message History there. A source the server no longer
-    has, or a user who left, reads nothing. None outside a server."""
+    has, or a user who left, reads nothing; so does an archived thread
+    that is not in the cache, and a private thread whose member cache does
+    not list the user (both fail closed). None outside a server."""
     guild = getattr(channel, "guild", None)
     if guild is None:
         return None
@@ -3308,9 +3310,12 @@ async def execute_tool(
         if not channel_id:
             raise ToolExecutionError("Channel context not available for attachment retrieval")
 
+        # No Discord channel here to check a recalled file's source against:
+        # files recalled from another channel are refused (ops #180).
         return await read_cached_attachment_text(
             channel_id, filename, start_line, end_line, tool_args.get("start_char"),
             reader_id=user_id,
+            can_read_source=lambda source, uid: False,
         )
 
     elif tool_name == "create_report":

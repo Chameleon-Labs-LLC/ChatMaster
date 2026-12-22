@@ -357,10 +357,11 @@ async def find_recent_attachments(
     return attachments
 
 
-def _can_read_history(ch, who) -> bool:
+def _can_read_history(ch, who, member_of: Any = ()) -> bool:
     """View Channel and Read Message History for ``who`` now. False for a
     channel that cannot be checked (a PartialMessageable) or on any error
-    (PR 106 security review)."""
+    (PR 106 security review). ``member_of``: ids of private threads ``who``
+    is known to belong to (they just posted there)."""
     check = getattr(ch, "permissions_for", None)
     if who is None or not callable(check):
         return False
@@ -369,14 +370,19 @@ def _can_read_history(ch, who) -> bool:
         if not (perms.view_channel and perms.read_message_history):
             return False
         # A thread takes its parent's permissions, which ignore who belongs
-        # to a private thread: there, only a member of the thread (from the
-        # cache) or someone who can manage threads reads it. A member not in
-        # the cache is refused, which fails closed (ops #180).
+        # to a private thread: there, only its owner, a member (known from
+        # this turn's message, or in the thread's member cache) or someone
+        # who can manage threads reads it. The gateway rarely fills that
+        # cache, so a member known only to Discord is refused, which fails
+        # closed (ops #180).
         if getattr(ch, "type", None) == discord.ChannelType.private_thread:
-            if perms.manage_threads or getattr(ch, "owner_id", None) == who.id:
+            if (
+                perms.manage_threads
+                or getattr(ch, "owner_id", None) == who.id
+                or getattr(ch, "id", None) in member_of
+            ):
                 return True
-            getter = getattr(ch, "get_member", None)
-            return callable(getter) and getter(who.id) is not None
+            return any(getattr(m, "id", None) == who.id for m in (getattr(ch, "members", None) or ()))
         return True
     except Exception:
         log.warning("Could not check channel history access", exc_info=True)
@@ -525,9 +531,9 @@ def _live_requester(guild: Any, requester: Any) -> Any:
     return live if isinstance(live, discord.Member) else None
 
 
-def _requester_can_read(guild: Any, channel: Any, requester: Any) -> bool:
+def _requester_can_read(guild: Any, channel: Any, requester: Any, member_of: Any = ()) -> bool:
     live = _live_requester(guild, requester)
-    return live is not None and _can_read_history(channel, live)
+    return live is not None and _can_read_history(channel, live, member_of)
 
 
 def _guild_channel(guild: Any, channel_id: Any) -> Any:
@@ -537,7 +543,7 @@ def _guild_channel(guild: Any, channel_id: Any) -> Any:
     return getter(channel_id) if callable(getter) else None
 
 
-def still_readable(guild: Any, requester: Any, channel_ids: Any) -> set:
+def still_readable(guild: Any, requester: Any, channel_ids: Any, member_of: Any = ()) -> set:
     """Which of ``channel_ids`` the requester can read now. Outside a server
     (a DM) every id counts. Used right before recalled files are handed on,
     since access can be taken away while Discord is read or while the turn
@@ -545,17 +551,46 @@ def still_readable(guild: Any, requester: Any, channel_ids: Any) -> set:
     ids = set(channel_ids)
     if guild is None:
         return ids
-    return {cid for cid in ids if _requester_can_read(guild, _guild_channel(guild, cid), requester)}
+    return {
+        cid for cid in ids
+        if _requester_can_read(guild, _guild_channel(guild, cid), requester, member_of)
+    }
+
+
+def _posted_in(message: Any) -> set:
+    """The channel the requester posted this turn's message in: posting in
+    a private thread proves they belong to it."""
+    source = _source_channel(message)
+    return {source.id} if getattr(source, "id", None) is not None else set()
+
+
+def drop_unreadable_recalled(message: Any, attachment_data: list) -> list:
+    """``attachment_data`` without recalled files (``from_memory``) whose
+    source channel the requester can no longer read. Run after the turn
+    takes its conversation lock, since the files were found before it
+    waited (ops #180)."""
+    guild = getattr(message, "guild", None)
+    recalled = {a.get("source_channel_id") for a in attachment_data if a.get("from_memory")}
+    if guild is None or not recalled:
+        return attachment_data
+    ok = still_readable(guild, message.author, recalled, _posted_in(message))
+    kept = [a for a in attachment_data if not a.get("from_memory") or a.get("source_channel_id") in ok]
+    if len(kept) != len(attachment_data):
+        log.info(
+            "Dropped %d recalled file(s): access changed while the turn waited",
+            len(attachment_data) - len(kept),
+        )
+    return kept
 
 
 def _recheck(message: Any, refs: List["AttachmentRef"]) -> List["AttachmentRef"]:
     guild = getattr(message, "guild", None)
     if guild is None or not refs:
         return refs
-    ok = still_readable(guild, message.author, {r.channel_id for r in refs})
+    ok = still_readable(guild, message.author, {r.channel_id for r in refs}, _posted_in(message))
     kept = [r for r in refs if r.channel_id in ok]
     if len(kept) != len(refs):
-        log.info(f"Dropped {len(refs) - len(kept)} recalled file(s): access changed during recall")
+        log.info("Dropped %d recalled file(s): access changed during recall", len(refs) - len(kept))
     return kept
 
 
@@ -780,7 +815,7 @@ async def get_referenced_attachments(
         if (
             not isinstance(author, discord.Member)
             or source is None
-            or not _requester_can_read(message.guild, source, author)
+            or not _requester_can_read(message.guild, source, author, _posted_in(message))
         ):
             log.info(f"Requester {getattr(author, 'id', '?')} cannot read history here; recalling nothing")
             return [], False
