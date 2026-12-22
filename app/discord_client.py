@@ -8,7 +8,7 @@ import re
 import time
 import hashlib
 from collections import deque
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Dict, Tuple, List, NamedTuple, Optional, Union
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -921,6 +921,8 @@ def _is_reportable_image(att) -> bool:
 # Background end writes started from a done callback, kept referenced
 # until they finish (#100 item 6).
 _PENDING_END_WRITES: set = set()
+# First wait before retrying the end of a saved conversation (#100 item 10).
+_SAVED_ROW_RETRY_DELAY = 2.0
 
 
 def _end_row_when_stored(storage: Any, ended_at: float):
@@ -1020,28 +1022,10 @@ class _Session:
     # The llm_sessions insert in flight, so two turns that race on a new
     # session share one row (#93). Not persisted.
     row_pending: Any = field(default=None, repr=False, compare=False)
-    # A restored session whose saved row could not be looked up at
-    # startup: look again before storing a new row or ending it, so the
-    # committed row is not left open (#100). Not persisted.
+    # Set by _saved_session_row when a saved session's row could not be
+    # looked up at startup. Such a session is never restored: its row is
+    # ended in the background instead (#100 item 10). Not persisted.
     adopt_saved_row: bool = field(default=False, repr=False, compare=False)
-
-    # Kept when a session starts over in place: where it is, whether it is
-    # hushed, and the row bookkeeping of the turn doing the restart.
-    _KEPT_ON_FRESH_START = frozenset({
-        "channel_id", "hush", "last_active", "last_active_at",
-        "row_pending", "adopt_saved_row",
-    })
-
-    def start_fresh(self) -> None:
-        """Start a new conversation in place, as a reset does: a new
-        instance id and start time, no history, and no session state from
-        before. Used when a restored session's saved row turns out to have
-        been ended by a reset, since the turn holds this object and cannot
-        swap it for a new one (PR 111 council review)."""
-        fresh = _Session(channel_id=self.channel_id)
-        for f in fields(self):
-            if f.name not in self._KEPT_ON_FRESH_START:
-                setattr(self, f.name, getattr(fresh, f.name))
 
     def conversation_instance_id(self, route_id: str) -> str:
         """Unique persisted conversation ID for this session instance.
@@ -19065,13 +19049,6 @@ class BBSBot(commands.Bot):
                 # A session published before its row was stored: end that
                 # row, not a separate marker (#93).
                 await self._settle_pending_row(old, self.storage, ended_at)
-                if old.session_id is None and old.adopt_saved_row:
-                    # Its row could not be looked up at startup: end that
-                    # row, not a marker beside it (#100 item 10).
-                    await self._adopt_saved_row(
-                        old, key.guild_id, f"{key.to_db_string()}#{old.instance_id}",
-                        key.user_id or None,
-                    )
             if old is not None and old.session_id is not None:
                 try:
                     await self.storage.end_llm_session(
@@ -25042,11 +25019,6 @@ class BBSBot(commands.Bot):
             ended_at = time.time()
         self._mark_route_ended(key, ended_at)
         await self._settle_pending_row(session, self.storage, ended_at)
-        if session.session_id is None and session.adopt_saved_row:
-            await self._adopt_saved_row(
-                session, key.guild_id, f"{key.to_db_string()}#{session.instance_id}",
-                key.user_id or None,
-            )
         if session.session_id is not None:
             try:
                 await self.storage.end_llm_session(
@@ -25063,38 +25035,45 @@ class BBSBot(commands.Bot):
                 key.thread_id or key.channel_id, kind="end", ended_at=ended_at,
             )
 
-    async def _adopt_saved_row(
-        self, session: "_Session", scope_id: int, conversation_id: str,
-        user_id: int | None,
-    ) -> bool:
-        """Retry the startup lookup of a restored session's row, with the
-        same user filter (None for a shared thread's route). True when the
-        row was found and adopted. A row a reset already ended is not
-        adopted: the session must not write into it. The flag is cleared
-        once a lookup answers (#100, PR 105 and PR 111 reviews)."""
-        try:
-            sid = await self.storage.find_llm_session_id(scope_id, conversation_id, user_id)
-            ended = sid is not None and await self.storage.llm_session_has_ended(scope_id, sid)
-        except Exception:
-            log.warning("Could not look up the saved session row again", exc_info=True)
-            # Fail closed: the row may have been reset, so its restored
-            # context is not used. The flag stays set, so the next turn or
-            # end looks again (PR 111 council review).
-            if not session.hush:
-                session.history.clear()
-            return False
-        session.adopt_saved_row = False
-        if ended and not session.hush:
-            # A reset ended it while the bot shut down: start a new
-            # conversation, as the reset did. Clearing the history alone
-            # would keep the old conversation id, whose stored messages and
-            # recall window would come back (PR 111 council review).
-            session.start_fresh()
-        if sid is None or ended:
-            return False
-        if session.session_id is None:
-            session.session_id = sid
-        return True
+    def _end_saved_row_in_background(
+        self, key, conversation_id: str, ended_at: float,
+        session_id: int | None = None,
+    ) -> None:
+        """End the row of a saved session that is not restored because its
+        row could not be looked up or checked at startup (#100 item 10).
+        Retries while the database is unavailable, so the row is not left
+        open with no owner. The end only moves later, so an end a reset
+        already stored is kept. With no row found, an end marker keeps the
+        conversation's boundary for attachment recall (ops #172)."""
+        async def _run() -> None:
+            delay = _SAVED_ROW_RETRY_DELAY
+            for attempt in range(6):
+                try:
+                    sid = session_id
+                    if sid is None:
+                        sid = await self.storage.find_llm_session_id(
+                            key.guild_id, conversation_id, key.user_id or None,
+                        )
+                    if sid is not None:
+                        await self.storage.end_llm_session(sid, ended_at=_iso_utc(ended_at))
+                    else:
+                        await self._store_route_end_marker(
+                            key, key.user_id, key.guild_id,
+                            key.thread_id or key.channel_id, kind="end", ended_at=ended_at,
+                        )
+                    return
+                except Exception:
+                    log.warning(
+                        "Could not end the saved conversation %s (attempt %d)",
+                        conversation_id, attempt + 1, exc_info=True,
+                    )
+                    await asyncio.sleep(delay)
+                    delay *= 2
+            log.error("Gave up ending the saved conversation %s", conversation_id)
+
+        t = asyncio.ensure_future(_run())
+        _PENDING_END_WRITES.add(t)
+        t.add_done_callback(_PENDING_END_WRITES.discard)
 
     @staticmethod
     async def _settle_pending_row(
@@ -25155,36 +25134,10 @@ class BBSBot(commands.Bot):
             return
         pending = s.row_pending
         if pending is None:
-            async def _store_row() -> int | None:
-                # A restored session whose row lookup failed at startup
-                # looks again first. Inside the shared task, so a second
-                # turn waits on this lookup instead of inserting a row of
-                # its own (#100 item 10, PR 111 review).
-                conv = conversation_id
-                if s.adopt_saved_row:
-                    instance = s.instance_id
-                    # The route's user, as at startup; None for a shared
-                    # thread, whose route id ends in user 0.
-                    route_user = (
-                        None if conversation_id.split("#", 1)[0].endswith(":0") else user_id
-                    )
-                    if await self._adopt_saved_row(s, scope_id, conversation_id, route_user):
-                        return s.session_id
-                    if s.adopt_saved_row:
-                        # The lookup failed again: store no row, or the
-                        # saved one would be left open with no owner. The
-                        # next turn retries (PR 111 council review).
-                        raise RuntimeError("the saved session row could not be looked up")
-                    if s.instance_id != instance:
-                        # The retry found a reset row and started the
-                        # session fresh: store the new conversation's id.
-                        conv = s.conversation_instance_id(conversation_id.split("#", 1)[0])
-                return await self.storage.create_llm_session(
-                    user_id, scope_id, channel_id, conversation_id=conv,
-                )
-
             try:
-                pending = asyncio.ensure_future(_store_row())
+                pending = asyncio.ensure_future(self.storage.create_llm_session(
+                    user_id, scope_id, channel_id, conversation_id=conversation_id,
+                ))
             except Exception:
                 log.warning("Could not store the session for %s", conversation_id, exc_info=True)
                 return
@@ -26248,16 +26201,6 @@ class BBSBot(commands.Bot):
         if should_respond and key.user_id == 0 and s and message.author.id in s.hushed_users:
             should_respond = False
 
-        # A restored session whose saved row could not be looked up at
-        # startup looks again before its conversation id is used: if a reset
-        # ended that row, the session starts fresh with a new id (PR 111
-        # council review).
-        if should_respond and s is not None and s.session_id is None and s.adopt_saved_row:
-            await self._ensure_llm_session_row(
-                s, message.author.id, scope_id, message.channel.id,
-                s.conversation_instance_id(route_id),
-            )
-
         # Persisted conversation ID: unique per session instance so a new
         # session on the same route never resumes an old conversation.
         conversation_id = s.conversation_instance_id(route_id) if s is not None else route_id
@@ -26665,11 +26608,7 @@ class BBSBot(commands.Bot):
         # up (ops #172): the reply is the pointer, no words are needed.
         from app.attachment_memory import wants_attachment_lookup
 
-        # While a restored session's saved row is still unchecked (the
-        # lookup failed again), its old window may belong to a conversation
-        # a reset ended: no recall until the check answers (PR 111 council).
-        if (not attachment_data and wants_attachment_lookup(content, message)
-                and not getattr(s, "adopt_saved_row", False)):
+        if not attachment_data and wants_attachment_lookup(content, message):
             try:
                 from app.attachment_memory import (
                     get_referenced_attachments,
@@ -26880,8 +26819,6 @@ class BBSBot(commands.Bot):
                 await self._ensure_llm_session_row(
                     s, message.author.id, scope_id, message.channel.id, conversation_id,
                 )
-                # A retry here may have started the session fresh.
-                conversation_id = s.conversation_instance_id(route_id)
                 if s.session_id is not None:
                     try:
                         await self.storage.incr_llm_user_chat(s.session_id)
@@ -27419,9 +27356,7 @@ class BBSBot(commands.Bot):
                     else:
                         # Try to build context from Discord channel history (primary source)
                         channel_history_messages = []
-                        # Not while the saved row is unchecked: its stored
-                        # messages may be a reset conversation (PR 111 council).
-                        if hasattr(message.channel, 'history') and not s.adopt_saved_row:
+                        if hasattr(message.channel, 'history'):
                             try:
                                 from app.model_config import estimate_tokens as _est_tokens
                                 system_estimate = sum(_est_tokens(e) for e in extras) + 2000
@@ -29568,7 +29503,8 @@ class BBSBot(commands.Bot):
         waiting on inserts after a few passes, so a session can be saved
         with no id while its insert still commits: adopt that row rather
         than leave it with no owner to end it (#100, PR 105 review). If the
-        lookup fails, ``session`` is marked to look again later."""
+        lookup fails, ``session.adopt_saved_row`` is set: the caller does
+        not restore it and ends its row in the background."""
         sid = item.get("session_id")
         if sid is not None:
             return int(sid)
@@ -29587,14 +29523,15 @@ class BBSBot(commands.Bot):
                 session.adopt_saved_row = True
             return None
 
-    async def _llm_session_has_ended(self, scope_id: int, session_id: int) -> bool:
-        """Fails closed: if the check fails, the saved conversation is not
-        restored, since it may be one the user reset (PR 111 review)."""
+    async def _llm_session_has_ended(self, scope_id: int, session_id: int) -> bool | None:
+        """Whether a saved session's row was ended, or None if the check
+        failed. The caller fails closed on None: the conversation may be one
+        the user reset, so it is not restored (PR 111 review)."""
         try:
             return await self.storage.llm_session_has_ended(scope_id, session_id)
         except Exception:
             log.warning("Could not check whether session %s ended", session_id, exc_info=True)
-            return True
+            return None
 
     async def _restore_runtime_state(self):
         import json
@@ -29635,25 +29572,51 @@ class BBSBot(commands.Bot):
                         stale.instance_id = str(item.get("instance_id") or stale.instance_id)
                         stale.session_id = await BBSBot._saved_session_row(
                             self.storage, key, item, stale)
-                        await self._end_evicted_session(key, stale, ended_at=float(last_active_at))
+                        if stale.adopt_saved_row:
+                            self._mark_route_ended(key, float(last_active_at))
+                            self._end_saved_row_in_background(
+                                key, f"{key.to_db_string()}#{stale.instance_id}",
+                                float(last_active_at),
+                            )
+                        else:
+                            await self._end_evicted_session(key, stale, ended_at=float(last_active_at))
                         continue
                     s = _Session(channel_id=int(item.get("session_channel_id", item.get("channel_id", 0))))
                     s.hush = bool(item.get("hush", False))
                     s.hushed_users = set(item.get("hushed_users", []))
                     s.auto_follow = bool(item.get("auto_follow", True))
                     s.session_id = await BBSBot._saved_session_row(self.storage, key, item, s)
+                    saved_conv = f"{key.to_db_string()}#{item.get('instance_id') or s.instance_id}"
+                    if s.adopt_saved_row:
+                        # The row could not be looked up, so whether a reset
+                        # ended it is unknown. Fail closed, as a reset does:
+                        # the conversation is not restored, and its row is
+                        # ended once the database answers (#100 items 9 and
+                        # 10, PR 111 council review).
+                        self._mark_route_ended(key, float(last_active_at))
+                        self._end_saved_row_in_background(key, saved_conv, float(last_active_at))
+                        continue
                     if (
                         item.get("session_id") is None
                         # /hush also ends the row, and a hushed session may
                         # be resumed: keep it (PR 111 review).
                         and not s.hush
                         and s.session_id is not None
-                        and await self._llm_session_has_ended(key.guild_id, s.session_id)
                     ):
-                        # The adopted row was ended by a reset while the
-                        # bot shut down: the user reset this conversation,
-                        # so do not bring it back (#100, PR 105 review).
-                        continue
+                        ended = await self._llm_session_has_ended(key.guild_id, s.session_id)
+                        if ended is None:
+                            # The check failed: do not restore, and end the
+                            # adopted row so it is not left open.
+                            self._mark_route_ended(key, float(last_active_at))
+                            self._end_saved_row_in_background(
+                                key, saved_conv, float(last_active_at), session_id=s.session_id,
+                            )
+                            continue
+                        if ended:
+                            # The adopted row was ended by a reset while the
+                            # bot shut down: the user reset this conversation,
+                            # so do not bring it back (#100, PR 105 review).
+                            continue
                     inst = item.get("instance_id")
                     if inst:
                         s.instance_id = str(inst)
