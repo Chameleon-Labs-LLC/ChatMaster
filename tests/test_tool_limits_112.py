@@ -66,11 +66,13 @@ async def test_agent_loop_sends_only_allowed_tools():
 
 def _member():
     guild = SimpleNamespace(id=GUILD)
-    return SimpleNamespace(
+    m = SimpleNamespace(
         id=MEMBER, guild=guild, roles=[SimpleNamespace(id=GUILD)],
         guild_permissions=SimpleNamespace(value=0, administrator=False, manage_roles=False,
                                           manage_channels=False, manage_messages=False),
     )
+    guild.get_member = lambda uid: m if uid == MEMBER else None
+    return m
 
 
 def _bot(*, loaded=True, report_denied=False):
@@ -160,7 +162,7 @@ def test_every_chat_report_path_leaves_report_mode_on_a_refusal():
     src = inspect.getsource(dc.BBSBot)
     calls = src.count("report_result = await self._execute_report_creation(")
     assert calls == 3
-    assert src.count("elif report_result in _REPORT_BLOCK_REPLIES.values():") == calls
+    assert src.count("elif (report_result in _REPORT_BLOCK_REPLIES.values()") == calls
 
 
 def test_report_refused_when_the_report_command_is_not_registered():
@@ -213,9 +215,10 @@ def test_the_current_member_is_checked_not_the_message_author():
     stale.guild = guild
     current.guild = guild
     assert bot._report_block_reason(stale, guild, None) == "limited"
+    # Gone from the server (no cached member, members intent on): refused.
     alone = SimpleNamespace(id=GUILD, get_member=lambda uid: None)
     stale.guild = alone
-    assert bot._report_block_reason(stale, alone, None) is None  # no cached copy: the author decides
+    assert bot._report_block_reason(stale, alone, None) == "unknown"
 
 
 def test_a_blocked_request_does_not_latch_report_mode():
@@ -229,6 +232,22 @@ def test_a_blocked_request_does_not_latch_report_mode():
     at = src.index("is_report_context = detect_new_report_request(content)")
     block = src.index("report_blocked = self._report_block_reason(", at)
     leave = src.index('why="a report chat may not file"', at)
+    ordinary = src.index("is_report_context = False", at)
     gate = src.index("if is_report_context and not report_blocked:", at)
     latch = src.index("s.in_report = True", at)
-    assert block < leave < gate < latch
+    assert block < leave < ordinary < gate < latch
+    # The refusal holds for the whole turn.
+    tools = src.index("chat_blocked_tools = self._blocked_chat_tools(", at)
+    assert src.index('chat_blocked_tools = chat_blocked_tools | {"create_report"}', tools) < src.index(
+        "bound_tools = bound_tool_names(", tools)
+
+
+def test_a_refusal_leaves_report_mode_only_for_its_starter():
+    """PR 118 council: in a shared thread, another member's refused report
+    must not end the starter's report (all three chat paths)."""
+    import inspect
+    from app.discord_client import BBSBot
+
+    src = inspect.getsource(BBSBot)
+    assert src.count('why="a refused report"') == 3
+    assert src.count("and s.report_starter_id == message.author.id):") == 3

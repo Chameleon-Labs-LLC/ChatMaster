@@ -21631,14 +21631,12 @@ class BBSBot(commands.Bot):
         try:
             # This server's current member object: the settings read below
             # are the member's own server's, and a message's author can
-            # carry roles from before a change (PR 118 council). Without a
-            # cached copy, a same-server author is used; another server's
-            # object fails closed.
+            # carry roles from before a change, or be gone (PR 118
+            # council). The bot has the members intent, so no cached
+            # member means not a member now: fail closed.
             get = getattr(guild, "get_member", None)
-            current = get(getattr(member, "id", None)) if get else None
-            if current is not None:
-                member = current
-            elif getattr(getattr(member, "guild", None), "id", None) != guild.id:
+            member = get(getattr(member, "id", None)) if get else None
+            if member is None:
                 return "unknown"
             usable = self._command_access_check(member, channel)
             if usable is None or not cache.is_current(guild.id) or not cache.has_command("report"):
@@ -27311,6 +27309,11 @@ class BBSBot(commands.Bot):
                 if report_blocked and s.in_report and s.report_starter_id == message.author.id:
                     self._leave_report_mode_after_llm_failure(
                         s, message.author.id, why="a report chat may not file")
+                if report_blocked and not s.in_report:
+                    # No report can be filed on this turn (create_report
+                    # stays unbound for it, below), so it is ordinary chat,
+                    # not a report turn missing its isolation marker.
+                    is_report_context = False
                 if is_report_context and not report_blocked:
                     # "please file it" during an active report submits that
                     # report; only a request naming a project ("bug for IAI")
@@ -27767,6 +27770,10 @@ class BBSBot(commands.Bot):
                     chat_blocked_tools = self._blocked_chat_tools(
                         message.author, message.guild, message.channel
                     )
+                    if report_blocked:
+                        # Refused at the start of the turn: a settings read
+                        # finishing meanwhile doesn't re-enable it here.
+                        chat_blocked_tools = chat_blocked_tools | {"create_report"}
                     bound_tools = bound_tool_names(
                         personality_enable_tools, self._tool_registry, self.llm_client is not None
                     ) - chat_blocked_tools
@@ -28413,7 +28420,8 @@ class BBSBot(commands.Bot):
                                         if report_result.startswith("✅"):
                                             s.end_report(message.author.id)
                                             s.history.clear()
-                                        elif report_result in _REPORT_BLOCK_REPLIES.values():
+                                        elif (report_result in _REPORT_BLOCK_REPLIES.values()
+                                              and s.report_starter_id == message.author.id):
                                             # Refused (#112): leave report mode, keep staged images.
                                             self._leave_report_mode_after_llm_failure(
                                                 s, message.author.id, why="a refused report")
@@ -28659,7 +28667,8 @@ class BBSBot(commands.Bot):
                                             if report_result.startswith("✅"):
                                                 s.end_report(message.author.id)
                                                 s.history.clear()
-                                            elif report_result in _REPORT_BLOCK_REPLIES.values():
+                                            elif (report_result in _REPORT_BLOCK_REPLIES.values()
+                                              and s.report_starter_id == message.author.id):
                                                 # Refused (#112): leave report mode, keep staged images.
                                                 self._leave_report_mode_after_llm_failure(
                                                     s, message.author.id, why="a refused report")
@@ -28849,7 +28858,8 @@ class BBSBot(commands.Bot):
                                             if report_result.startswith("✅"):
                                                 s.end_report(message.author.id)
                                                 s.history.clear()
-                                            elif report_result in _REPORT_BLOCK_REPLIES.values():
+                                            elif (report_result in _REPORT_BLOCK_REPLIES.values()
+                                              and s.report_starter_id == message.author.id):
                                                 # Refused (#112): leave report mode, keep staged images.
                                                 self._leave_report_mode_after_llm_failure(
                                                     s, message.author.id, why="a refused report")
