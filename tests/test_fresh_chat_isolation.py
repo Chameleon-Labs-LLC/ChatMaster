@@ -2067,6 +2067,9 @@ async def test_shutdown_waits_for_an_end_write_started_while_waiting():
     written = []
 
     async def second():
+        # Still running when the first write ends, so a drain that waited
+        # only for the writes it saw first would return before this one.
+        await asyncio.sleep(0.05)
         written.append("second")
 
     async def first():

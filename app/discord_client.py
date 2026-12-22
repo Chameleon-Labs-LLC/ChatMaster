@@ -937,8 +937,10 @@ async def _drain_pending_end_writes(timeout: float = _END_WRITES_SHUTDOWN_WAIT) 
     """At shutdown, before storage closes: wait, at most ``timeout`` seconds
     in all, for the background writes that record conversation ends,
     including any they start meanwhile. One still running then (a database
-    that stays unavailable) is cancelled, so it never writes to closed
-    storage. Returns how many were cancelled (#100, PR 111 final review)."""
+    that stays unavailable) is cancelled. A cancelled write that still holds
+    a checked-out connection keeps it: closing storage closes only pooled
+    connections, and restart recovery ends the row it meant to end. Returns
+    how many were cancelled (#100, PR 111 final review)."""
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
     while True:
