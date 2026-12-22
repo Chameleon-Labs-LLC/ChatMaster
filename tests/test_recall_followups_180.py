@@ -506,3 +506,47 @@ async def test_a_copy_id_with_trailing_punctuation_still_matches(monkeypatch):
     with pytest.raises(tools.ToolExecutionError, match="no longer available"):
         await tools.read_cached_attachment_text(
             1, "a.txt", reader_id=7, can_read_source=allow, copy="deadbeef0000")
+
+
+async def test_a_continued_read_keeps_the_access_checks(monkeypatch):
+    """PR 109 review: a copy id never widens access. Through the production
+    handler, the owner's copy of a recalled file is refused once the source
+    is gone, and another member cannot read it by its copy id."""
+    import re
+
+    monkeypatch.setattr(tools, "ATTACHMENT_READ_MAX_CHARS", 10)
+    tools.cache_attachment(1, "far.txt", b"AAAAAAAAAABBBBBBBBBB", "text/plain",
+                           source_channel_id=2, owner_id=7)
+    state = {"ok": True}
+    monkeypatch.setattr(tools, "channel_source_reader",
+                        lambda ch, poster_id=None: (lambda s, u: state["ok"]))
+    reg = tools.get_pipeline_registry()
+
+    def ctx(uid):
+        return ToolContext(channel_id=1, guild_id=50, user_id=uid,
+                           discord_channel=SimpleNamespace(id=1))
+
+    first = await reg.execute("read_attachment_content", {"filename": "far.txt"}, ctx(7))
+    assert first.status == "success"
+    copy = re.search(r"copy=([0-9a-f]+)", first.content).group(1)
+    args = {"filename": "far.txt", "start_line": 1, "start_char": 10, "copy": copy}
+    second = await reg.execute("read_attachment_content", args, ctx(7))
+    assert second.status == "success" and "BBBBBBBBBB" in second.content
+    other = await reg.execute("read_attachment_content", args, ctx(8))
+    assert other.status != "success" and "BBBB" not in str(other.content)
+    state["ok"] = False
+    revoked = await reg.execute("read_attachment_content", args, ctx(7))
+    assert revoked.status != "success" and "BBBB" not in str(revoked.content)
+
+
+async def test_execute_tool_forwards_the_copy_id(monkeypatch):
+    seen = {}
+
+    async def fake(*a, **k):
+        seen.update(k)
+        return "ok"
+
+    monkeypatch.setattr(tools, "read_cached_attachment_text", fake)
+    await tools.execute_tool("read_attachment_content",
+                             {"filename": "x.txt", "copy": "abc123"}, channel_id=1, user_id=7)
+    assert seen.get("copy") == "abc123"

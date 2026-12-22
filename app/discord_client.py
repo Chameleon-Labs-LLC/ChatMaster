@@ -5324,6 +5324,9 @@ class BBSBot(commands.Bot):
                     # A press is being handled: another one (a double click,
                     # or one queued meanwhile) is refused.
                     self.busy = False
+                    # The preview is being redrawn in the reporter's own
+                    # words: busy, but nothing is being filed (PR 109 review).
+                    self.switching = False
                     # When the requester was last asked again (#18): a press
                     # made before that never saw the change and is refused.
                     self.reasked_at = None
@@ -5385,6 +5388,7 @@ class BBSBot(commands.Bot):
                     # switch_to_original succeeds only when not busy, so
                     # this claim is ours to release.
                     self.busy = True
+                    self.switching = True
                     try:
                         if acknowledge is not None:
                             try:
@@ -5399,6 +5403,7 @@ class BBSBot(commands.Bot):
                         # screen: a Confirm pressed during the redraw still
                         # saw the corrected text (PR 109 review).
                         self.switched_at = discord.utils.utcnow()
+                        self.switching = False
                         self.busy = False
                     return True
 
@@ -5458,7 +5463,7 @@ class BBSBot(commands.Bot):
                             "ℹ️ This report was cancelled." if self.cancelled else
                             "ℹ️ The preview switched to your own wording after you pressed "
                             f"Confirm. Check it, then press {_confirm_names} again."
-                            if before_switch else
+                            if before_switch or self.switching else
                             "ℹ️ This report is already being filed." if self.busy else
                             "ℹ️ Where this report goes changed after you pressed Confirm. "
                             f"Read the notice on the preview, then press {_confirm_names} again.",
@@ -5816,6 +5821,9 @@ class BBSBot(commands.Bot):
                         # the outcome.
                         await interaction.response.send_message(
                             "ℹ️ This report was cancelled." if self.cancelled else
+                            "ℹ️ The preview is switching to your own wording. "
+                            "Press Cancel again once it updates."
+                            if self.switching else
                             "ℹ️ This report is already being filed.", ephemeral=True,
                         )
                         return

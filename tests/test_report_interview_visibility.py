@@ -2606,3 +2606,28 @@ async def test_a_press_during_the_redraw_is_refused_once_it_ends(env):
     await confirm.callback(pressed)
     assert env.issue_calls == []
     assert "own wording" in pressed.response.send_message.await_args.args[0]
+
+
+async def test_a_press_handled_during_the_redraw_is_asked_again(env):
+    """PR 109 review: a Confirm or Cancel handled while "Use my wording" is
+    still redrawing is told the preview is switching, never that the
+    report is being filed, and nothing is filed or cancelled."""
+    await add_target(env.store, public=False)
+    env.bot.decision_model = FakeModel()
+    message, embed, view = await _proofread_preview(env)
+    confirm = next(i for i in view.children if getattr(i, "label", None) == "Confirm")
+    cancel = next(i for i in view.children if getattr(i, "label", None) == "Cancel")
+    pressed, cancelled = make_interaction(), make_interaction()
+
+    async def edit_while_pressed(**kwargs):
+        pressed.created_at = dc.discord.utils.utcnow()
+        await confirm.callback(pressed)
+        await cancel.callback(cancelled)
+
+    view.message = SimpleNamespace(embeds=[embed], edit=edit_while_pressed)
+    assert await view.use_original()
+    assert env.issue_calls == []
+    assert "own wording" in pressed.response.send_message.await_args.args[0]
+    assert "being filed" not in pressed.response.send_message.await_args.args[0]
+    assert "switching" in cancelled.response.send_message.await_args.args[0]
+    assert not view.cancelled and not view.busy and not view.switching
