@@ -986,6 +986,10 @@ class _Session:
     # The llm_sessions insert in flight, so two turns that race on a new
     # session share one row (#93). Not persisted.
     row_pending: Any = field(default=None, repr=False, compare=False)
+    # A restored session whose saved row could not be looked up at
+    # startup: look again before storing a new row or ending it, so the
+    # committed row is not left open (#100). Not persisted.
+    adopt_saved_row: bool = field(default=False, repr=False, compare=False)
 
     def conversation_instance_id(self, route_id: str) -> str:
         """Unique persisted conversation ID for this session instance.
@@ -24979,6 +24983,10 @@ class BBSBot(commands.Bot):
             ended_at = time.time()
         self._mark_route_ended(key, ended_at)
         await self._settle_pending_row(session)
+        if session.session_id is None and session.adopt_saved_row and session.instance_id:
+            await self._adopt_saved_row(
+                session, key.guild_id, f"{key.to_db_string()}#{session.instance_id}",
+            )
         if session.session_id is not None:
             try:
                 await self.storage.end_llm_session(
@@ -24994,6 +25002,24 @@ class BBSBot(commands.Bot):
                 key, key.user_id, key.guild_id,
                 key.thread_id or key.channel_id, kind="end", ended_at=ended_at,
             )
+
+    async def _adopt_saved_row(
+        self, session: "_Session", scope_id: int, conversation_id: str,
+    ) -> bool:
+        """Retry the startup lookup of a restored session's row. True when
+        the row was found and adopted. The flag is cleared once a lookup
+        answers, found or not (#100, PR 105 review)."""
+        try:
+            sid = await self.storage.find_llm_session_id(scope_id, conversation_id, None)
+        except Exception:
+            log.warning("Could not look up the saved session row again", exc_info=True)
+            return False
+        session.adopt_saved_row = False
+        if sid is None:
+            return False
+        if session.session_id is None:
+            session.session_id = sid
+        return True
 
     @staticmethod
     async def _settle_pending_row(session: "_Session") -> None:
@@ -25040,6 +25066,9 @@ class BBSBot(commands.Bot):
         row (#93)."""
         if s.session_id is not None:
             return
+        if s.adopt_saved_row and s.row_pending is None:
+            if await self._adopt_saved_row(s, scope_id, conversation_id):
+                return
         pending = s.row_pending
         if pending is None:
             try:
@@ -29395,11 +29424,14 @@ class BBSBot(commands.Bot):
             pass
 
     @staticmethod
-    async def _saved_session_row(storage, key, item: dict) -> int | None:
+    async def _saved_session_row(
+        storage, key, item: dict, session: "_Session | None" = None,
+    ) -> int | None:
         """The llm_sessions row of a saved session. The snapshot stops
         waiting on inserts after a few passes, so a session can be saved
         with no id while its insert still commits: adopt that row rather
-        than leave it with no owner to end it (#100, PR 105 review)."""
+        than leave it with no owner to end it (#100, PR 105 review). If the
+        lookup fails, ``session`` is marked to look again later."""
         sid = item.get("session_id")
         if sid is not None:
             return int(sid)
@@ -29414,7 +29446,16 @@ class BBSBot(commands.Bot):
             )
         except Exception:
             log.warning("Could not look up the saved session row", exc_info=True)
+            if session is not None:
+                session.adopt_saved_row = True
             return None
+
+    async def _llm_session_has_ended(self, scope_id: int, session_id: int) -> bool:
+        try:
+            return await self.storage.llm_session_has_ended(scope_id, session_id)
+        except Exception:
+            log.warning("Could not check whether session %s ended", session_id, exc_info=True)
+            return False
 
     async def _restore_runtime_state(self):
         import json
@@ -29452,14 +29493,25 @@ class BBSBot(commands.Bot):
                         # Expired while the bot was down: record where it
                         # ended, as idle eviction would have (#93).
                         stale = _Session(channel_id=int(item.get("session_channel_id", item.get("channel_id", 0))))
-                        stale.session_id = await BBSBot._saved_session_row(self.storage, key, item)
+                        stale.instance_id = str(item.get("instance_id") or stale.instance_id)
+                        stale.session_id = await BBSBot._saved_session_row(
+                            self.storage, key, item, stale)
                         await self._end_evicted_session(key, stale, ended_at=float(last_active_at))
                         continue
                     s = _Session(channel_id=int(item.get("session_channel_id", item.get("channel_id", 0))))
                     s.hush = bool(item.get("hush", False))
                     s.hushed_users = set(item.get("hushed_users", []))
                     s.auto_follow = bool(item.get("auto_follow", True))
-                    s.session_id = await BBSBot._saved_session_row(self.storage, key, item)
+                    s.session_id = await BBSBot._saved_session_row(self.storage, key, item, s)
+                    if (
+                        item.get("session_id") is None
+                        and s.session_id is not None
+                        and await self._llm_session_has_ended(key.guild_id, s.session_id)
+                    ):
+                        # The adopted row was ended by a reset while the
+                        # bot shut down: the user reset this conversation,
+                        # so do not bring it back (#100, PR 105 review).
+                        continue
                     inst = item.get("instance_id")
                     if inst:
                         s.instance_id = str(inst)

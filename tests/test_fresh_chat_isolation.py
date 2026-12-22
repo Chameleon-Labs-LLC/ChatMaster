@@ -118,7 +118,9 @@ def _restore_fake(blob: str):
         get_runtime_kv=AsyncMock(return_value=blob),
         del_runtime_kv=AsyncMock(),
         find_llm_session_id=AsyncMock(return_value=None),
+        llm_session_has_ended=AsyncMock(return_value=False),
     )
+    fake._llm_session_has_ended = lambda scope, sid: BBSBot._llm_session_has_ended(fake, scope, sid)
     return fake
 
 
@@ -1384,8 +1386,58 @@ async def test_restore_adopts_the_row_of_a_session_saved_mid_insert(tmp_path):
                 {"saved_at": now, "sessions": [item], "reactions": {}})),
             del_runtime_kv=AsyncMock(),
             find_llm_session_id=st.find_llm_session_id,
+            llm_session_has_ended=st.llm_session_has_ended,
         )
         await BBSBot._restore_runtime_state(fake)
         assert fake._sessions[key].session_id == sid
+        # A reset ended that row during shutdown: the conversation the
+        # user reset is not brought back (#100 item 9).
+        await st.end_llm_session(sid)
+        fake._sessions.clear()
+        await BBSBot._restore_runtime_state(fake)
+        assert key not in fake._sessions
+        # Another server's row of the same id never counts as ended.
+        assert await st.llm_session_has_ended(2, sid) is False
+        assert await st.llm_session_has_ended(1, sid) is True
     finally:
         await st.close_all_connections(checkpoint=False)
+
+
+async def test_a_failed_startup_lookup_is_retried_before_a_new_row():
+    """#100 item 10: a restored session whose row lookup failed looks
+    again before storing a second row, and again before ending."""
+    key = ConversationKey(guild_id=1, channel_id=2, thread_id=None, user_id=3)
+    item = {"instance_id": "abc123", "session_id": None}
+    s = _Session(channel_id=2)
+    s.instance_id = "abc123"
+    failing = SimpleNamespace(find_llm_session_id=AsyncMock(side_effect=RuntimeError("locked")))
+    assert await BBSBot._saved_session_row(failing, key, item, s) is None
+    assert s.adopt_saved_row is True
+
+    conv = f"{key.to_db_string()}#abc123"
+    bot = SimpleNamespace(storage=SimpleNamespace(
+        find_llm_session_id=AsyncMock(return_value=42),
+        create_llm_session=AsyncMock(return_value=99),
+    ))
+    bot._adopt_saved_row = lambda *a: BBSBot._adopt_saved_row(bot, *a)
+    await BBSBot._ensure_llm_session_row(bot, s, 3, 1, 2, conv)
+    assert s.session_id == 42 and s.adopt_saved_row is False
+    bot.storage.find_llm_session_id.assert_awaited_once_with(1, conv, None)
+    bot.storage.create_llm_session.assert_not_awaited()
+
+    # Ending a session whose lookup failed at startup ends the found row.
+    s2 = _Session(channel_id=2)
+    s2.instance_id = "abc123"
+    s2.adopt_saved_row = True
+    ender = SimpleNamespace(
+        storage=SimpleNamespace(find_llm_session_id=AsyncMock(return_value=42),
+                                end_llm_session=AsyncMock()),
+        _mark_route_ended=lambda *a: None,
+        _settle_pending_row=BBSBot._settle_pending_row,
+        _store_route_end_marker=AsyncMock(),
+    )
+    ender._adopt_saved_row = lambda *a: BBSBot._adopt_saved_row(ender, *a)
+    await BBSBot._end_evicted_session(ender, key, s2, ended_at=time.time())
+    ender.storage.end_llm_session.assert_awaited_once()
+    assert ender.storage.end_llm_session.await_args.args[0] == 42
+    ender._store_route_end_marker.assert_not_awaited()

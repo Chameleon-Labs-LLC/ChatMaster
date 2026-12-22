@@ -3995,6 +3995,16 @@ class Storage:
             row = await cur.fetchone()
             return int(row[0]) if row else None
 
+    async def llm_session_has_ended(self, scope_id: int, session_id: int) -> bool:
+        """Whether this server's session row has an end recorded."""
+        async with self.get_connection() as db:
+            cur = await db.execute(
+                "SELECT ended_at FROM llm_sessions WHERE id = ? AND scope_id = ?",
+                (session_id, str(scope_id)),
+            )
+            row = await cur.fetchone()
+            return bool(row and row[0])
+
     async def end_llm_session(self, session_id: int, ended_at: str | None = None):
         """Record a session's end. ``ended_at`` (ISO-8601, UTC) defaults to
         now; a restart passes the session's last activity instead (#93)."""
