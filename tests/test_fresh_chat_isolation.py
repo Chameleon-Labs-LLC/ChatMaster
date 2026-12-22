@@ -3,6 +3,7 @@ session timeouts, stale runtime-state rejection, disabled live-history fallback
 for normal chat, and session-bounded attachment recall."""
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from contextlib import asynccontextmanager
@@ -18,7 +19,7 @@ from app.attachment_memory import (
     get_referenced_attachments,
 )
 from app.conversation_router import ConversationKey
-from app.discord_client import BBSBot, _Session
+from app.discord_client import BBSBot, _Session, _iso_utc
 
 
 # ---------------------------------------------------------------------------
@@ -654,8 +655,10 @@ async def test_idle_eviction_end_is_stored():
     bot.storage = SimpleNamespace(end_llm_session=AsyncMock())
     s = _Session(channel_id=2, session_id=55)
     await bot._end_evicted_session(_KEY, s)
-    bot.storage.end_llm_session.assert_awaited_once_with(55, ended_at=None)
-    assert _KEY in bot._route_ended_at
+    # The stored end is the same instant as the in-memory one (#100).
+    (sid,), kw = bot.storage.end_llm_session.await_args
+    assert sid == 55
+    assert kw["ended_at"] == _iso_utc(bot._route_ended_at[_KEY])
 
 
 def _file_msg(author_id, filename, message_id, created_at=None):
@@ -782,8 +785,9 @@ async def test_rowless_idle_eviction_stores_an_end_marker():
     args, kwargs = bot.storage.create_llm_session.await_args
     assert args == (3, 1, 2)
     assert kwargs["conversation_id"].startswith(f"{_KEY.to_db_string()}#end-")
-    bot.storage.end_llm_session.assert_awaited_once_with(77, ended_at=None)
-    assert _KEY in bot._route_ended_at
+    # The marker is stored ended, in one write (#100).
+    assert kwargs["ended_at"] == _iso_utc(bot._route_ended_at[_KEY])
+    bot.storage.end_llm_session.assert_not_awaited()
 
 
 async def test_failed_end_writes_are_logged_with_detail(caplog):
@@ -833,7 +837,8 @@ async def test_restore_records_the_end_of_sessions_that_expired_while_down():
     calls = bot.storage.end_llm_session.await_args_list
     assert any(c.args == (31,) and c.kwargs == {"ended_at": ended_at} for c in calls)
     # The rowless one got a marker, ended at its last activity.
-    assert any(c.args == (77,) and c.kwargs == {"ended_at": ended_at} for c in calls)
+    marker = bot.storage.create_llm_session.await_args
+    assert marker.kwargs["ended_at"] == _iso_utc(now - 7200)
     key5 = ConversationKey(guild_id=1, channel_id=2, thread_id=None, user_id=5)
     assert bot._route_ended_at[key5] == pytest.approx(now - 7200)
 
@@ -896,6 +901,29 @@ async def test_last_route_activity_counts_an_unclosed_sessions_start(tmp_path):
                 (f"{route}#crashed",),
             )
             await db.commit()
+        got = await st.last_route_activity_before(1, route, f"{route}#cur")
+        assert got == "2026-12-01T10:45:00.000000Z"
+    finally:
+        await st.close_all_connections(checkpoint=False)
+
+
+async def test_a_late_insert_start_does_not_move_an_earlier_end(tmp_path):
+    # A reset takes its end time, then an insert that waited on a connection
+    # stores a later start; the end is the boundary (council review, PR 102).
+    from app.storage import Storage
+
+    st = Storage(str(tmp_path / "t.db"))
+    await st.init()
+    route = "1:2:0:3"
+    try:
+        sid = await st.create_llm_session(3, 1, 2, conversation_id=f"{route}#old")
+        async with st.get_connection() as db:
+            await db.execute(
+                "UPDATE llm_sessions SET started_at = '2026-12-01T10:50:00.000000Z' WHERE id = ?",
+                (sid,),
+            )
+            await db.commit()
+        await st.end_llm_session(sid, ended_at="2026-12-01T10:45:00.000000Z")
         got = await st.last_route_activity_before(1, route, f"{route}#cur")
         assert got == "2026-12-01T10:45:00.000000Z"
     finally:
@@ -1088,10 +1116,17 @@ async def test_reset_ends_the_row_of_a_session_still_being_stored():
     await asyncio.sleep(0)
     evict = asyncio.ensure_future(bot._end_evicted_session(_KEY, s))
     await asyncio.sleep(0)
+    await asyncio.sleep(0.01)
+    released_at = time.time()
     gate.set()
     await asyncio.gather(turn, evict)
     # The in-flight row is the one ended; no separate marker is written.
-    bot.storage.end_llm_session.assert_awaited_once_with(61, ended_at=None)
+    # Its end was taken before the insert finished, not after (#100).
+    (sid,), kw = bot.storage.end_llm_session.await_args
+    assert sid == 61
+    assert kw["ended_at"] == _iso_utc(bot._route_ended_at[_KEY])
+    assert bot._route_ended_at[_KEY] < released_at
+    bot.storage.end_llm_session.assert_awaited_once()
     assert bot.storage.create_llm_session.await_count == 1
 
 
@@ -1106,3 +1141,104 @@ async def test_an_insert_that_already_finished_gives_its_id_at_once():
     s.row_pending = done  # finished, its done callbacks not yet run
     await bot._ensure_llm_session_row(s, 3, 1, 2, "c")
     assert s.session_id == 73
+
+
+@pytest.mark.parametrize("text, recalled", [
+    ("summarize what i uploaded on steam engines", True),
+    ("summarize file i uploaded on steam engines", True),
+    ("what i uploaded on x-ray results", True),
+    ("what i uploaded on threads of silk", True),
+    ("describe what i uploaded on monday", True),
+    ("what i uploaded to this channel", True),
+    ("what i uploaded to youtube", False),
+    ("what i uploaded on youtube", False),
+    ("what i uploaded on youtube yesterday", False),
+    ("what i uploaded to steam", False),
+    ("summarize screenshot i uploaded on steam.", False),
+    ("what i just posted on reddit about my bug", False),
+    ("what i uploaded on youtube from my trip", False),
+    ("what i uploaded on youtube\u2019s channel", False),
+    ("what i uploaded to steam-powered engines", True),
+    # "and" ends a site phrase, so this topic stays blocked (a trade-off).
+    ("what i uploaded on steam and coal power", False),
+    ("what i uploaded on youtube 2 days ago", False),
+    ("what i uploaded on youtube two weeks ago", False),
+    ("what i uploaded on 2 days of rain", True),
+])
+def test_on_a_topic_is_not_an_outside_site(text, recalled):
+    """#100: "on steam engines" is a topic; "on Steam" is a site."""
+    import re
+
+    from app.attachment_memory import REFERENCE_PATTERNS
+
+    assert any(re.search(p, text) for p in REFERENCE_PATTERNS) is recalled
+
+
+async def test_snapshot_waits_for_an_insert_in_flight():
+    """#100: a session saved while its insert runs keeps the row id."""
+    gate = asyncio.Event()
+
+    async def create(*a, **k):
+        await gate.wait()
+        return 91
+
+    bot = object.__new__(BBSBot)
+    bot._sessions = {}
+    bot._reaction_profiles = {}
+    saved = {}
+
+    async def set_kv(name, value):
+        saved["blob"] = value
+
+    bot.storage = SimpleNamespace(
+        create_llm_session=AsyncMock(side_effect=create),
+        set_runtime_kv=AsyncMock(side_effect=set_kv),
+    )
+    s = _Session(channel_id=2)
+    bot._sessions[_KEY] = s
+    turn = asyncio.ensure_future(bot._ensure_llm_session_row(s, 3, 1, 2, "c"))
+    await asyncio.sleep(0)
+    save = asyncio.ensure_future(BBSBot._save_runtime_state(bot))
+    await asyncio.sleep(0)
+    gate.set()
+    await asyncio.gather(turn, save)
+    assert json.loads(saved["blob"])["sessions"][0]["session_id"] == 91
+
+
+async def test_snapshot_settles_a_session_started_during_the_wait():
+    """PR 102 review: a session published while the snapshot waits is
+    settled too before it is serialized."""
+    gates = {"a": asyncio.Event(), "b": asyncio.Event()}
+
+    async def create(*a, conversation_id=None, **k):
+        await gates[conversation_id].wait()
+        return {"a": 1, "b": 2}[conversation_id]
+
+    bot = object.__new__(BBSBot)
+    bot._sessions = {}
+    bot._reaction_profiles = {}
+    saved = {}
+
+    async def set_kv(name, value):
+        saved["blob"] = value
+
+    bot.storage = SimpleNamespace(
+        create_llm_session=AsyncMock(side_effect=create),
+        set_runtime_kv=AsyncMock(side_effect=set_kv),
+    )
+    key_b = ConversationKey(guild_id=1, channel_id=2, thread_id=None, user_id=9)
+    sa, sb = _Session(channel_id=2), _Session(channel_id=2)
+    bot._sessions[_KEY] = sa
+    ta = asyncio.ensure_future(bot._ensure_llm_session_row(sa, 3, 1, 2, "a"))
+    await asyncio.sleep(0)
+    save = asyncio.ensure_future(BBSBot._save_runtime_state(bot))
+    await asyncio.sleep(0)
+    bot._sessions[key_b] = sb
+    tb = asyncio.ensure_future(bot._ensure_llm_session_row(sb, 9, 1, 2, "b"))
+    await asyncio.sleep(0)
+    gates["a"].set()
+    await asyncio.sleep(0.01)
+    gates["b"].set()
+    await asyncio.gather(ta, tb, save)
+    ids = sorted(x["session_id"] for x in json.loads(saved["blob"])["sessions"])
+    assert ids == [1, 2]

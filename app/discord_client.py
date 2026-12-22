@@ -18934,15 +18934,21 @@ class BBSBot(commands.Bot):
                     thread_id=None,
                     user_id=interaction.user.id,
                 )
+            # One end time for memory and the stored row, taken before any
+            # wait: a later write time could pass an upload posted right
+            # after the reset (#100).
+            ended_at = time.time()
             old = self._sessions.pop(key, None)
-            self._mark_route_ended(key)
+            self._mark_route_ended(key, ended_at)
             if old is not None:
                 # A session published before its row was stored: end that
                 # row, not a separate marker (#93).
                 await self._settle_pending_row(old)
             if old is not None and old.session_id is not None:
                 try:
-                    await self.storage.end_llm_session(old.session_id)
+                    await self.storage.end_llm_session(
+                        old.session_id, ended_at=_iso_utc(ended_at),
+                    )
                 except Exception:
                     log.warning(
                         "Could not record the end of session %s on reset",
@@ -18954,6 +18960,7 @@ class BBSBot(commands.Bot):
                 # restart (ops #172).
                 await self._store_route_end_marker(
                     key, interaction.user.id, guild_id, channel.id, kind="reset",
+                    ended_at=ended_at,
                 )
             if old is not None:
                 msg = "Conversation reset — your next message starts a fresh chat with no memory of the previous one."
@@ -24901,6 +24908,10 @@ class BBSBot(commands.Bot):
         stale session's last activity. A session with no stored row (a hush
         placeholder, or one whose insert failed) gets an end marker row
         instead (#93)."""
+        if ended_at is None:
+            # Fixed before the wait below, so the stored end is not the
+            # later write time (#100).
+            ended_at = time.time()
         self._mark_route_ended(key, ended_at)
         await self._settle_pending_row(session)
         if session.session_id is not None:
@@ -24919,7 +24930,8 @@ class BBSBot(commands.Bot):
                 key.thread_id or key.channel_id, kind="end", ended_at=ended_at,
             )
 
-    async def _settle_pending_row(self, session: "_Session") -> None:
+    @staticmethod
+    async def _settle_pending_row(session: "_Session") -> None:
         """Wait for a session's llm_sessions insert still in flight, so the
         caller ends the row it creates instead of leaving it open (#93)."""
         pending = session.row_pending
@@ -24940,13 +24952,14 @@ class BBSBot(commands.Bot):
         """Store an ended llm_sessions row that only marks where the route's
         conversation ended (ops #172, #93). Listings and counts of sessions
         leave these rows out (``storage.ROUTE_END_MARKERS``)."""
-        iso = _iso_utc(ended_at)
+        iso = _iso_utc(time.time() if ended_at is None else ended_at)
         try:
-            row_id = await self.storage.create_llm_session(
+            # One write: a marker never exists without its end (#100).
+            await self.storage.create_llm_session(
                 user_id, scope_id, channel_id,
                 conversation_id=f"{key.to_db_string()}#{kind}-{uuid.uuid4().hex[:8]}",
+                ended_at=iso,
             )
-            await self.storage.end_llm_session(row_id, ended_at=iso)
         except Exception:
             log.warning(
                 "Could not store the conversation end for %s", key.to_db_string(),
@@ -29142,7 +29155,22 @@ class BBSBot(commands.Bot):
         try:
             # Save limited history to keep payload small
             state_sessions: list[dict] = []
-            for key, sess in self._sessions.items():
+            # An insert still in flight would be saved with no row id, and
+            # the restored session would insert a second row (#100).
+            # Errors are logged where the insert ran. A session can start
+            # during the wait, so settle until none has an insert in flight,
+            # then serialize with no await in between (PR 102 review).
+            while True:
+                waiting = [
+                    sess for sess in self._sessions.values()
+                    if sess.session_id is None and sess.row_pending is not None
+                ]
+                if not waiting:
+                    break
+                await asyncio.gather(*(
+                    BBSBot._settle_pending_row(sess) for sess in waiting
+                ))
+            for key, sess in list(self._sessions.items()):
                 try:
                     hist = sess.history[-10:] if sess.history else []
                     state_sessions.append({

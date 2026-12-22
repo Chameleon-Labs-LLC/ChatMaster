@@ -3961,13 +3961,17 @@ class Storage:
         ]
 
     # -------------------- LLM session / stats --------------------
-    async def create_llm_session(self, user_id: int, scope_id: int, channel_id: int, conversation_id: str | None = None) -> int:
+    async def create_llm_session(
+        self, user_id: int, scope_id: int, channel_id: int,
+        conversation_id: str | None = None, ended_at: str | None = None,
+    ) -> int:
+        """Store a session row. ``ended_at`` stores an already-ended row in
+        the same write (a route-end marker, #100)."""
         async with self.get_connection() as db:
-            from datetime import datetime
             now = now_iso()
             cur = await db.execute(
-                "INSERT INTO llm_sessions(scope_id, channel_id, user_id, conversation_id, started_at) VALUES (?, ?, ?, ?, ?)",
-                (str(scope_id), str(channel_id), str(user_id), conversation_id, now),
+                "INSERT INTO llm_sessions(scope_id, channel_id, user_id, conversation_id, started_at, ended_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (str(scope_id), str(channel_id), str(user_id), conversation_id, now, ended_at),
             )
             await db.commit()
             return int(cur.lastrowid)
@@ -4022,12 +4026,16 @@ class Storage:
             # crash an earlier row can have no end and no messages (#93).
             # Not an end marker's: it was written when the end was stored
             # (a restart, for a session that expired while down), which is
-            # not activity; its ended_at is the boundary.
+            # not activity; its ended_at is the boundary. Only rows with no
+            # end count: an ended row's ended_at is its boundary, and a row
+            # whose insert waited on a connection past a reset can carry a
+            # start later than that end (council review, PR 102).
             cur = await db.execute(
                 "SELECT MAX(started_at) FROM llm_sessions "
                 "WHERE scope_id = ? AND (conversation_id = ? OR "
                 "(conversation_id >= ? AND conversation_id < ?)) "
-                "AND conversation_id != ? AND " + _NOT_ROUTE_END_MARKER,
+                "AND conversation_id != ? AND ended_at IS NULL AND "
+                + _NOT_ROUTE_END_MARKER,
                 (str(scope_id), route_id, lo, hi, exclude_conversation_id),
             )
             row = await cur.fetchone()
