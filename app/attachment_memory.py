@@ -366,7 +366,18 @@ def _can_read_history(ch, who) -> bool:
         return False
     try:
         perms = check(who)
-        return bool(perms.view_channel and perms.read_message_history)
+        if not (perms.view_channel and perms.read_message_history):
+            return False
+        # A thread takes its parent's permissions, which ignore who belongs
+        # to a private thread: there, only a member of the thread (from the
+        # cache) or someone who can manage threads reads it. A member not in
+        # the cache is refused, which fails closed (ops #180).
+        if getattr(ch, "type", None) == discord.ChannelType.private_thread:
+            if perms.manage_threads or getattr(ch, "owner_id", None) == who.id:
+                return True
+            getter = getattr(ch, "get_member", None)
+            return callable(getter) and getter(who.id) is not None
+        return True
     except Exception:
         log.warning("Could not check channel history access", exc_info=True)
         return False
@@ -437,9 +448,15 @@ async def find_attachments_cross_channel(
     ):
         return []
     private_ids = private_channel_ids or set()
+    # The member as the cache holds them now, so a role taken away before
+    # the search does not fill max_channels with channels skipped later
+    # (ops #180).
+    live = _live_requester(guild, requester)
+    if live is None:
+        return []
     text_channels = [
         ch for ch in guild.text_channels
-        if _can_read_history(ch, guild.me) and _can_read_history(ch, requester)
+        if _can_read_history(ch, guild.me) and _can_read_history(ch, live)
         and (ch.id == current_channel_id or ch.id not in private_ids)
     ]
 
@@ -480,10 +497,13 @@ async def find_attachments_cross_channel(
     # Access to a channel searched earlier can be taken away while a later
     # one is read: keep only files from channels the requester can still
     # read now (PR 106 council review).
-    by_id = {ch.id: ch for ch in text_channels}
+    # The live channel, not the snapshot: a channel deleted meanwhile is
+    # gone from the guild and keeps nothing (ops #180).
+    searched_ids = {ch.id for ch in text_channels}
     all_attachments = [
         a for a in all_attachments
-        if a.channel_id in by_id and _requester_can_read(guild, by_id[a.channel_id], requester)
+        if a.channel_id in searched_ids
+        and _requester_can_read(guild, guild.get_channel(a.channel_id), requester)
     ]
 
     # Sort by timestamp, most recent first
@@ -508,6 +528,35 @@ def _live_requester(guild: Any, requester: Any) -> Any:
 def _requester_can_read(guild: Any, channel: Any, requester: Any) -> bool:
     live = _live_requester(guild, requester)
     return live is not None and _can_read_history(channel, live)
+
+
+def _guild_channel(guild: Any, channel_id: Any) -> Any:
+    """A channel or thread of this server as the cache holds it now; None
+    if it is gone."""
+    getter = getattr(guild, "get_channel_or_thread", None) or getattr(guild, "get_channel", None)
+    return getter(channel_id) if callable(getter) else None
+
+
+def still_readable(guild: Any, requester: Any, channel_ids: Any) -> set:
+    """Which of ``channel_ids`` the requester can read now. Outside a server
+    (a DM) every id counts. Used right before recalled files are handed on,
+    since access can be taken away while Discord is read or while the turn
+    waits for its conversation lock (ops #180)."""
+    ids = set(channel_ids)
+    if guild is None:
+        return ids
+    return {cid for cid in ids if _requester_can_read(guild, _guild_channel(guild, cid), requester)}
+
+
+def _recheck(message: Any, refs: List["AttachmentRef"]) -> List["AttachmentRef"]:
+    guild = getattr(message, "guild", None)
+    if guild is None or not refs:
+        return refs
+    ok = still_readable(guild, message.author, {r.channel_id for r in refs})
+    kept = [r for r in refs if r.channel_id in ok]
+    if len(kept) != len(refs):
+        log.info(f"Dropped {len(refs) - len(kept)} recalled file(s): access changed during recall")
+    return kept
 
 
 def _source_channel(message: Any) -> Any:
@@ -748,7 +797,7 @@ async def get_referenced_attachments(
             f"Using {len(reply_refs)} attachment(s) from the replied-to message "
             f"for {message.author.id} (conv={conversation_id})"
         )
-        return reply_refs[:max_attachments], False
+        return _recheck(message, reply_refs[:max_attachments]), False
 
     # Check if message explicitly references a previous attachment
     explicit_reference = message_references_attachment(content)
@@ -830,4 +879,4 @@ async def get_referenced_attachments(
     else:
         log.info(f"No attachments found in history for user {message.author.id}")
 
-    return attachments, cross_channel
+    return _recheck(message, attachments), cross_channel

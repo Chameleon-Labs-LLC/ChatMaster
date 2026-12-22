@@ -53,8 +53,9 @@ async def test_cache_read_error_does_not_name_another_members_file():
 
 
 def _guild(channels, me):
+    by_id = {c.id: c for c in channels}
     return SimpleNamespace(id=50, me=me, text_channels=channels,
-                           get_channel=lambda cid: None)
+                           get_channel=by_id.get)
 
 
 async def test_cross_channel_skips_other_private_channels(monkeypatch):

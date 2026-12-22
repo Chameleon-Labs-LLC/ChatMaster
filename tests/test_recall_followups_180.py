@@ -1,0 +1,240 @@
+"""Ops #180: follow-ups from the PR 106 security reviews of recall."""
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import discord
+import pytest
+
+from app import attachment_memory as am
+from app import tools
+from app.tool_pipeline import ToolContext
+
+
+def _perms(ok, manage_threads=False):
+    return SimpleNamespace(view_channel=ok, read_message_history=ok,
+                           manage_threads=manage_threads)
+
+
+def _member(uid=7, guild_id=50):
+    m = MagicMock(spec=discord.Member)
+    m.id = uid
+    m.guild = SimpleNamespace(id=guild_id)
+    return m
+
+
+@pytest.fixture(autouse=True)
+def _clean_cache():
+    tools._attachment_cache.clear()
+    yield
+    tools._attachment_cache.clear()
+
+
+# --- 1. shared progress messages ------------------------------------------
+
+def test_progress_preview_does_not_name_the_attachment():
+    from app.discord_client import BBSBot
+
+    fake = SimpleNamespace(_PRIVATE_TOOL_ARGS=BBSBot._PRIVATE_TOOL_ARGS)
+    text = BBSBot._format_tool_call_preview(
+        fake, "read_attachment_content", {"filename": "secret-plan.pdf", "start_line": 3})
+    assert "secret-plan" not in text
+    assert "start_line=3" in text
+    other = BBSBot._format_tool_call_preview(fake, "web_search", {"query": "weather"})
+    assert "query=weather" in other
+
+
+# --- 2. revocation while a recalled file sits in the cache -----------------
+
+def test_recalled_copy_needs_the_owner_to_still_read_its_source():
+    tools.cache_attachment(1, "r.txt", b"x", "text/plain", source_channel_id=2, owner_id=7)
+    allowed = {"ok": True}
+
+    def can_read_source(source, uid):
+        assert (source, uid) == (2, 7)
+        return allowed["ok"]
+
+    assert tools.get_cached_attachment(1, "r.txt", 7, can_read_source=can_read_source)
+    allowed["ok"] = False
+    assert tools.get_cached_attachment(1, "r.txt", 7, can_read_source=can_read_source) is None
+    assert tools.list_cached_attachments(1, 7, can_read_source=can_read_source) == []
+
+
+def test_owner_reads_a_file_posted_here_without_a_source_check():
+    tools.cache_attachment(1, "p.txt", b"x", "text/plain", owner_id=7)
+    assert tools.get_cached_attachment(1, "p.txt", 7, can_read_source=lambda s, u: False)
+
+
+def test_channel_source_reader_uses_the_live_guild():
+    member = _member()
+    source = SimpleNamespace(id=2, type=discord.ChannelType.text,
+                             permissions_for=lambda who: _perms(True))
+    channels = {2: source}
+    guild = SimpleNamespace(get_channel_or_thread=channels.get,
+                            get_member=lambda uid: member if uid == 7 else None)
+    check = tools.channel_source_reader(SimpleNamespace(guild=guild))
+    assert check(2, 7)
+    assert not check(2, 8)          # no longer a member
+    del channels[2]
+    assert not check(2, 7)          # channel deleted
+    assert tools.channel_source_reader(SimpleNamespace(guild=None)) is None
+
+
+# --- 3 and 4. rechecks before recalled files are used ----------------------
+
+def test_still_readable_drops_channels_lost_meanwhile():
+    member = _member()
+    allowed = {1: True, 2: False}
+    channels = {
+        cid: SimpleNamespace(id=cid, type=discord.ChannelType.text,
+                             permissions_for=lambda who, cid=cid: _perms(allowed[cid]))
+        for cid in (1, 2)
+    }
+    guild = SimpleNamespace(id=50, get_channel_or_thread=channels.get,
+                            get_member=lambda uid: member)
+    assert am.still_readable(guild, member, {1, 2, 3}) == {1}
+    assert am.still_readable(None, member, {1, 2}) == {1, 2}
+
+
+def test_recheck_before_returning_refs():
+    member = _member()
+    allowed = {"ok": True}
+    chan = SimpleNamespace(id=1, type=discord.ChannelType.text,
+                           permissions_for=lambda who: _perms(allowed["ok"]))
+    guild = SimpleNamespace(id=50, get_channel_or_thread={1: chan}.get,
+                            get_member=lambda uid: member)
+    message = SimpleNamespace(guild=guild, author=member)
+    ref = am.AttachmentRef(url="u", filename="a.txt", content_type=None, size=1,
+                           message_id=1, channel_id=1, author_id=7, timestamp=1)
+    assert am._recheck(message, [ref]) == [ref]
+    allowed["ok"] = False
+    assert am._recheck(message, [ref]) == []
+
+
+# --- 5 and 6. cross-channel search uses live state --------------------------
+
+def _ref(cid):
+    return am.AttachmentRef(url="u", filename=f"f{cid}.txt", content_type=None, size=1,
+                            message_id=cid, channel_id=cid, author_id=7, timestamp=cid)
+
+
+async def test_cross_channel_drops_a_channel_deleted_mid_search(monkeypatch):
+    requester = _member()
+    c1, c2 = (SimpleNamespace(id=cid, name=f"c{cid}", type=discord.ChannelType.text,
+                              permissions_for=lambda who: _perms(True)) for cid in (1, 2))
+    live = {1: c1, 2: c2}
+    guild = SimpleNamespace(id=50, me=object(), text_channels=[c1, c2],
+                            get_channel=live.get, get_member=lambda uid: requester)
+
+    async def fake_recent(channel, user_id, **kw):
+        if channel.id == 2:
+            del live[1]
+        return [_ref(channel.id)]
+
+    monkeypatch.setattr(am, "find_recent_attachments", fake_recent)
+    got = await am.find_attachments_cross_channel(guild, 7, 1, requester=requester)
+    assert [a.channel_id for a in got] == [2]
+
+
+async def test_max_channels_counts_only_channels_the_live_member_reads(monkeypatch):
+    stale, live_member = _member(), _member()
+    me = object()
+
+    def chan(cid):
+        # The bot and the member as captured read everything; the member
+        # as the cache holds them now (a role taken away) only channel 3.
+        return SimpleNamespace(
+            id=cid, name=f"c{cid}", type=discord.ChannelType.text,
+            permissions_for=lambda who, cid=cid: _perms(who is not live_member or cid == 3))
+
+    channels = [chan(1), chan(2), chan(3)]
+    guild = SimpleNamespace(id=50, me=me, text_channels=channels,
+                            get_channel={c.id: c for c in channels}.get,
+                            get_member=lambda uid: live_member)
+    searched = []
+
+    async def fake_recent(channel, user_id, **kw):
+        searched.append(channel.id)
+        return [_ref(channel.id)]
+
+    monkeypatch.setattr(am, "find_recent_attachments", fake_recent)
+    got = await am.find_attachments_cross_channel(
+        guild, 7, 99, max_channels=1, requester=stale)
+    assert searched == [3]
+    assert [a.channel_id for a in got] == [3]
+
+
+# --- 7. one owner, two files of the same name -------------------------------
+
+def test_posted_and_recalled_copies_of_one_name_are_separate():
+    tools.cache_attachment(1, "report.pdf", b"posted", "text/plain", owner_id=7)
+    tools.cache_attachment(1, "report.pdf", b"recalled", "text/plain",
+                           source_channel_id=2, owner_id=7)
+    # Another reader in the channel still gets the posted copy.
+    got = tools.get_cached_attachment(1, "report.pdf", 8, can_read_here=lambda uid: True)
+    assert got == (b"posted", "text/plain")
+
+
+# --- 8. thread opened for the reply -----------------------------------------
+
+def test_file_recalled_from_the_parent_is_shared_in_its_thread():
+    tools.cache_attachment(10, "a.txt", b"x", "text/plain", source_channel_id=1, owner_id=7)
+    assert tools.get_cached_attachment(
+        10, "a.txt", 8, can_read_here=lambda uid: True, home_ids={1}) is not None
+    # Without the parent link it stays the owner's.
+    assert tools.get_cached_attachment(10, "a.txt", 8, can_read_here=lambda uid: True) is None
+    # Someone who cannot read the thread still cannot.
+    assert tools.get_cached_attachment(
+        10, "a.txt", 8, can_read_here=lambda uid: False, home_ids={1}) is None
+
+
+def test_channel_home_ids_is_the_threads_parent():
+    thread = MagicMock(spec=discord.Thread)
+    thread.parent_id = 1
+    assert tools.channel_home_ids(thread) == {1}
+    assert tools.channel_home_ids(SimpleNamespace(parent_id=1)) == set()
+    assert tools.channel_home_ids(None) == set()
+
+
+# --- 9. private threads ------------------------------------------------------
+
+def _private_thread(members=(), owner_id=1, manage=False):
+    return SimpleNamespace(
+        type=discord.ChannelType.private_thread, owner_id=owner_id,
+        permissions_for=lambda who: _perms(True, manage_threads=manage),
+        get_member=lambda uid: object() if uid in members else None)
+
+
+def test_private_thread_needs_membership():
+    who = SimpleNamespace(id=7)
+    assert not am._can_read_history(_private_thread(), who)
+    assert am._can_read_history(_private_thread(members={7}), who)
+    assert am._can_read_history(_private_thread(owner_id=7), who)
+    assert am._can_read_history(_private_thread(manage=True), who)
+
+
+# --- 10. the production handler ---------------------------------------------
+
+async def test_read_attachment_handler_applies_owner_and_source_checks():
+    owner, other = _member(7), _member(8)
+    allowed = {"source": True}
+    source = SimpleNamespace(id=2, type=discord.ChannelType.text,
+                             permissions_for=lambda who: _perms(allowed["source"]))
+    members = {7: owner, 8: other}
+    guild = SimpleNamespace(get_channel_or_thread={2: source}.get, get_member=members.get)
+    here = MagicMock(spec=discord.TextChannel)
+    here.guild = guild
+    here.permissions_for = lambda who: _perms(True)
+    tools.cache_attachment(1, "r.txt", b"secret text", "text/plain",
+                           source_channel_id=2, owner_id=7)
+    registry = tools.get_pipeline_registry()
+
+    async def read(uid):
+        ctx = ToolContext(channel_id=1, guild_id=50, user_id=uid, discord_channel=here)
+        return await registry.execute("read_attachment_content", {"filename": "r.txt"}, ctx)
+
+    assert "secret text" in (await read(7)).content
+    other_result = await read(8)
+    assert other_result.status == "error" and "secret text" not in other_result.content
+    allowed["source"] = False
+    lost = await read(7)
+    assert lost.status == "error" and "secret text" not in lost.content
