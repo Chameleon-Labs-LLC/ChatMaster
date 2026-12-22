@@ -2566,21 +2566,20 @@ async def test_a_confirm_pressed_before_the_switch_files_nothing(env):
     assert kwargs["title"] == TITLE and kwargs["body"].endswith(DETAILS)
 
 
-async def test_proofreading_uses_the_report_model(env):
-    """Ops #178: the report is proofread by the model that drafted it."""
+async def test_a_press_from_before_the_switch_hears_about_it_while_redrawing(env):
+    """PR 109 review: while the switch's redraw holds busy, a Confirm from
+    before the switch is told about the switch, not that it is being filed."""
+    import datetime
+
     await add_target(env.store, public=False)
-    seen = []
-
-    class _Recording(_Proofreader):
-        async def query(self, prompt, max_tokens=50, system_prompt=None, model=None):
-            seen.append(model)
-            return self.answer
-
-    env.bot.cfg.llm.report_model = "report-model"
-    env.bot.llm_classifier = _Recording(TITLE + ".", DETAILS + ".")
-    user = chat_user()
-    await env.bot._execute_report_creation(
-        ReportCreationRequest(PROJECT, "error", TITLE, DETAILS), GUILD_OBJ, user,
-        message=chat_message(user), shared_context=False,
-    )
-    assert seen == ["report-model"]
+    message, embed, view = await _proofread_preview(env)
+    view.message = SimpleNamespace(embeds=[embed], edit=AsyncMock())
+    pressed = dc.discord.utils.utcnow() - datetime.timedelta(seconds=1)
+    assert view.switch_to_original()
+    view.busy = True   # the redraw is still running
+    confirm = next(i for i in view.children if getattr(i, "label", None) == "Confirm")
+    early = make_interaction()
+    early.created_at = pressed
+    await confirm.callback(early)
+    assert env.issue_calls == []
+    assert "own wording" in early.response.send_message.await_args.args[0]

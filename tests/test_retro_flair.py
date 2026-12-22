@@ -70,9 +70,10 @@ def test_an_oversized_probability_uses_the_default():
 def test_symbols_end_a_reply_but_punctuation_does_not():
     """Ops #178: symbols count as an emoji ending by Unicode category, not by
     code point; CJK punctuation does not."""
-    for reply in ("Brand™", "Done ✓", "Love it ❤️", "Wave 👋🏽", "Arrow →"):
+    england = "\U0001f3f4\U000e0067\U000e0062\U000e0065\U000e006e\U000e0067\U000e007f"
+    for reply in ("Brand™", "Done ✓", "Love it ❤️", "Wave 👋🏽", "Arrow →", f"Go {england}"):
         assert retro_flair(reply, 1.0, rng=_Always()) == reply, reply
-    for reply in ("おわり。", "Fine!", "Really?"):
+    for reply in ("おわり。", "Fine!", "Really?", "Try `x`", "~", "a | b"):
         assert retro_flair(reply, 1.0, rng=_Always()) != reply, reply
 
 

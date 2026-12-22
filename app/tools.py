@@ -111,7 +111,8 @@ _cache_manager: Optional[RepoCacheManager] = None
 
 # Attachment content cache for lazy loading
 # Key: (channel_id, filename, owner, source_channel_id) -> (file_data,
-# mime_type, timestamp, source_channel_id, owner_id). The source is part of
+# mime_type, timestamp, source_channel_id, owner_id, recalled, copy_id).
+# The source is part of
 # the key, so one member's posted file and their recalled file of the same
 # name are two entries (ops #180). A cached file is readable only by the member
 # whose turn cached it (ops #179): the channel may be post-only, and anyone
@@ -119,7 +120,7 @@ _cache_manager: Optional[RepoCacheManager] = None
 # on their own turn. Only an entry with no owner, posted in this channel, is
 # shared (callers that predate owners).
 _attachment_cache: Dict[
-    Tuple[int, str, Optional[int], int], Tuple[bytes, str, float, int, Optional[int]]
+    Tuple[int, str, Optional[int], int], Tuple[bytes, str, float, int, Optional[int], bool, str]
 ] = {}
 ATTACHMENT_CACHE_TTL = 300  # 5 minutes
 # Most characters one read_attachment_content call returns (about 15k tokens).
@@ -161,8 +162,10 @@ def cache_attachment(
         log.warning(f"Not caching {filename}: recalled from another channel without an owner")
         return
     recalled = bool(recalled) or source != channel_id
+    # The copy id is computed once here, not on every continued read (#100).
     _attachment_cache[(channel_id, filename, owner_id, source)] = (
-        file_data, mime_type, now, source, owner_id, recalled
+        file_data, mime_type, now, source, owner_id, recalled,
+        attachment_copy_id(file_data),
     )
     log.debug(f"Cached attachment {filename} for channel {channel_id} ({len(file_data)} bytes)")
 
@@ -223,6 +226,26 @@ def attachment_copy_id(file_data: bytes) -> str:
     return hashlib.sha256(file_data).hexdigest()[:12]
 
 
+def _entry_copy_id(entry: tuple) -> str:
+    return entry[6] if len(entry) > 6 else attachment_copy_id(entry[0])
+
+
+_COPY_ID_RE = re.compile(r"[0-9a-f]{12}")
+
+
+def _normalize_copy_id(copy: Any) -> Optional[str]:
+    """The copy id in a tool argument, tolerating the punctuation a model
+    may carry over from the cut note (``abc123def456.``); None when absent.
+    Anything else is kept as given, so it matches no copy (#100)."""
+    if copy is None:
+        return None
+    text = str(copy).strip().lower()
+    if not text:
+        return None
+    found = _COPY_ID_RE.search(text)
+    return found.group(0) if found else text
+
+
 def get_cached_attachment(
     channel_id: int, filename: str, reader_id: Optional[int] = None,
     can_read_here: Optional[Callable[[int], bool]] = None,
@@ -247,7 +270,7 @@ def _newest_visible_entry(channel_id, filename, reader_id, can_read_here, home_i
     for _, entry in _visible_entries(
         channel_id, reader_id, can_read_here, filename, home_ids, can_read_source
     ):
-        if copy is not None and attachment_copy_id(entry[0]) != copy:
+        if copy is not None and _entry_copy_id(entry) != copy:
             continue
         if best is None or entry[2] > best[2] or (
             entry[2] == best[2] and entry[4] == reader_id
@@ -532,7 +555,7 @@ async def read_cached_attachment_text(
     if skip < 0:
         raise ToolExecutionError("start_char must be 0 or more.")
 
-    copy = (str(copy).strip() or None) if copy is not None else None
+    copy = _normalize_copy_id(copy)
     entry = _newest_visible_entry(
         channel_id, filename, reader_id, can_read_here, home_ids, can_read_source, copy
     )
@@ -623,7 +646,7 @@ async def read_cached_attachment_text(
         resume = f"start_line={next_line}"
         if shown_of_line:
             resume += f" and start_char={shown_of_line}"
-        resume += f" and copy={attachment_copy_id(file_data)}"
+        resume += f" and copy={_entry_copy_id(entry)}"
         note = (
             f"\n[... cut at {ATTACHMENT_READ_MAX_CHARS:,} characters, in line "
             f"{next_line} of {total_lines}. Continue with {resume}"

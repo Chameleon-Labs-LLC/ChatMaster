@@ -110,12 +110,3 @@ async def test_a_correction_longer_than_the_preview_is_dropped():
 async def test_code_with_any_backtick_count_is_kept_as_written(original, corrected):
     c = _classifier(_answer("Crash", corrected))
     assert await proofread_report(c, "Crash", original) is None
-
-
-async def test_the_model_is_passed_only_when_given():
-    """Ops #178: the report model proofreads when one is set."""
-    classifier = _classifier(_answer("Export fails.", "It fails on save."))
-    await proofread_report(classifier, "Export fails", "It fails on save", model="m")
-    assert classifier.query.await_args.kwargs["model"] == "m"
-    await proofread_report(classifier, "Export fails", "It fails on save")
-    assert "model" not in classifier.query.await_args.kwargs

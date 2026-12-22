@@ -178,9 +178,13 @@ def retro_flair(reply: str, probability: float, rng=random) -> str:
         return reply
     last = tail[-1]
     # U+20E3 ends a keycap emoji such as 1️⃣; U+FE0F ends an emoji such as ❤️.
-    # Symbols (So, Sk, Sm) count as an emoji ending, such as ™ or ✓;
-    # punctuation (P*) such as 。 does not (ops #178).
-    if last in ("\u20e3", "\ufe0f") or unicodedata.category(last) in ("So", "Sk", "Sm"):
+    # Non-ASCII symbols (So, Sk, Sm) count as an emoji ending, such as ™ or
+    # ✓; punctuation (P*) such as 。 does not (ops #178). ASCII symbols
+    # (~ ` | + ...) end ordinary text and still get the flair.
+    # U+E007F (CANCEL TAG) ends a tag-sequence flag such as England's.
+    if last in ("\u20e3", "\ufe0f", "\U000e007f") or (
+        ord(last) > 0x7F and unicodedata.category(last) in ("So", "Sk", "Sm")
+    ):
         return reply  # already ends in a symbol or emoji
     return f"{tail} {rng.choice(RETRO_REPLY_EMOJIS)}"
 

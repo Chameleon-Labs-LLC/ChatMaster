@@ -4391,7 +4391,11 @@ class BBSBot(commands.Bot):
                 pass  # Message may already be deleted or we lack permissions
 
     # Tool arguments left out of the shared progress message (ops #180).
-    _PRIVATE_TOOL_ARGS = frozenset({("read_attachment_content", "filename")})
+    _PRIVATE_TOOL_ARGS = frozenset({
+        ("read_attachment_content", "filename"),
+        # The copy id fingerprints the file content (PR 109 review).
+        ("read_attachment_content", "copy"),
+    })
 
     def _format_tool_call_preview(self, tool_name: str, tool_args: dict | None = None) -> str:
         """Render a short human-readable preview of a tool call."""
@@ -5180,9 +5184,7 @@ class BBSBot(commands.Bot):
             # typing orig) files the reporter's exact words instead.
             original_title, original_details = title, details
             proofread = await proofread_report(
-                getattr(self, "llm_classifier", None), title, details,
-                # The model that drafted the report, when one is set (ops #178).
-                model=getattr(getattr(self.cfg, "llm", None), "report_model", None) or None,
+                getattr(self, "llm_classifier", None), title, details
             )
             if proofread is not None:
                 title, details = proofread.title, proofread.details
@@ -5435,6 +5437,9 @@ class BBSBot(commands.Bot):
 
                 async def _confirm(self, interaction: discord.Interaction, attachments: list):
                     pressed_at = getattr(interaction, "created_at", None)
+                    # pressed_at is Discord's time and switched_at /
+                    # reasked_at the bot's clock: host clock skew moves the
+                    # cut-off by that much either way (PR 109 review).
                     before_switch = (
                         self.switched_at is not None and pressed_at is not None
                         and pressed_at <= self.switched_at
@@ -5443,12 +5448,14 @@ class BBSBot(commands.Bot):
                         self.reasked_at is not None and pressed_at is not None
                         and pressed_at <= self.reasked_at
                     ):
+                        # A press from before the switch hears about the
+                        # switch even while the redraw holds busy (PR 109).
                         await interaction.response.send_message(
                             "ℹ️ This report was cancelled." if self.cancelled else
-                            "ℹ️ This report is already being filed." if self.busy else
                             "ℹ️ The preview switched to your own wording after you pressed "
                             f"Confirm. Check it, then press {_confirm_names} again."
                             if before_switch else
+                            "ℹ️ This report is already being filed." if self.busy else
                             "ℹ️ Where this report goes changed after you pressed Confirm. "
                             f"Read the notice on the preview, then press {_confirm_names} again.",
                             ephemeral=True,
