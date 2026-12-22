@@ -3581,10 +3581,11 @@ class BBSBot(commands.Bot):
         command: str | None = None,
         category: str | None = None,
         interaction: discord.Interaction | None = None,
+        channel=None,
     ) -> str:
         visible = [
             e for e in self.help_entries.values()
-            if self._entry_visible_for_user(e, user=user, guild=guild, interaction=interaction)
+            if self._entry_visible_for_user(e, user=user, guild=guild, interaction=interaction, channel=channel)
         ]
         if command:
             key = self._normalize_command_name(command)
@@ -3618,10 +3619,11 @@ class BBSBot(commands.Bot):
         user: discord.abc.User | discord.Member | None,
         guild: discord.Guild | None,
         interaction: discord.Interaction | None = None,
+        channel=None,
     ) -> str:
         visible = [
             e for e in self.help_entries.values()
-            if self._entry_visible_for_user(e, user=user, guild=guild, interaction=interaction)
+            if self._entry_visible_for_user(e, user=user, guild=guild, interaction=interaction, channel=channel)
         ]
         by_category: dict[str, list[str]] = {}
         for entry in visible:
@@ -3833,6 +3835,13 @@ class BBSBot(commands.Bot):
                 mention_author=False,
             )
             return True
+        if self._bridge_settings_unknown(requester, getattr(message, "guild", None)):
+            await message.reply(
+                f"🤖 Access denied for `/{command_name}`: this server's command settings "
+                "aren't available right now. Try again in a few minutes.",
+                mention_author=False,
+            )
+            return True
         if not self._entry_visible_for_user(entry, user=requester, guild=message.guild, interaction=None,
                                             channel=message.channel):
             await message.reply(f"🤖 Access denied for `/{command_name}`.", mention_author=False)
@@ -3900,6 +3909,7 @@ class BBSBot(commands.Bot):
             command=args.get("command"),
             category=args.get("category"),
             interaction=None,
+            channel=getattr(message, "channel", None),
         )
 
     async def _bridge_command_help_inline(
@@ -3910,7 +3920,8 @@ class BBSBot(commands.Bot):
         requester: discord.abc.User | discord.Member | None = None,
     ) -> str:
         effective_requester = requester or message.author
-        return self._render_help_inline_bridge_text(user=effective_requester, guild=message.guild, interaction=None)
+        return self._render_help_inline_bridge_text(user=effective_requester, guild=message.guild, interaction=None,
+                                                    channel=getattr(message, "channel", None))
 
     async def _bridge_command_llm_stats(
         self,
@@ -21470,6 +21481,39 @@ class BBSBot(commands.Bot):
             log.exception("Could not check command access for member %s", getattr(member, "id", None))
             return None
 
+    def _bridge_settings_unknown(self, requester, guild) -> bool:
+        """True when the bridge can't apply this server's command settings (#112).
+
+        The bridge runs a command's handler itself, so Discord never enforces
+        the owner's limits there. It fails closed: in a server, a command is
+        refused while the settings are unread or their read failed, when no
+        registered commands are known, when the requester isn't a member of
+        the server, or when the check raises."""
+        if guild is None:
+            return False  # direct message: no server settings apply
+        cache = getattr(self, "command_access", None)
+        if cache is None:
+            return False  # no cache at all (the bot always creates one)
+        try:
+            if getattr(requester, "guild", None) is None:
+                log.warning("Bridge requester %s is not a member of server %s; refusing",
+                            getattr(requester, "id", None), getattr(guild, "id", None))
+                return True
+            # Starts a background read when one is due.
+            self._command_access_check(requester, None)
+            if not cache.is_loaded(guild.id):
+                log.warning("Command settings for server %s are not read yet; bridge refuses",
+                            getattr(guild, "id", None))
+                return True
+            if cache.usable_for(requester, None) is None:
+                log.warning("No registered commands known for server %s; bridge refuses",
+                            getattr(guild, "id", None))
+                return True
+            return False
+        except Exception:
+            log.exception("Could not check command settings for the bridge; refusing")
+            return True
+
     def _hidden_commands(self, member, channel) -> set[str]:
         """Top-level commands this server's settings keep from the member (#112)."""
         usable = self._command_access_check(member, channel)
@@ -21540,7 +21584,9 @@ class BBSBot(commands.Bot):
                 self._sync_petscii_tiles(), name="petscii-sync"
             )
         # #112: read each server's slash command settings in the background.
-        if self._command_access_task is None:
+        # A new session after a reconnect may have missed permission-update
+        # events, so each on_ready reads them again (PR 115 review).
+        if self._command_access_task is None or self._command_access_task.done():
             self._command_access_task = asyncio.create_task(
                 self._load_command_access([g.id for g in self.guilds]),
                 name="command-access-load",
@@ -28597,6 +28643,12 @@ class BBSBot(commands.Bot):
                         reply = filter_unauthorized_commands(
                             reply, is_admin=effective_is_admin, is_moderator=effective_is_mod,
                             can_view_costs=self._cost_guidance_allowed(message),
+                            hidden=hidden_commands)
+                    elif hidden_commands:
+                        # ADMIN_OVERRIDE shows the fixed lists, but a server's own
+                        # command settings still apply (PR 115 review).
+                        reply = filter_unauthorized_commands(
+                            reply, is_admin=True, is_moderator=True, can_view_costs=True,
                             hidden=hidden_commands)
                     # else: ADMIN_OVERRIDE present - don't filter bot response, but execution will still use emulated perms
             except TurnStopped:

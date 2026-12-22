@@ -4,7 +4,6 @@ model's context, the reply and /help."""
 import asyncio
 from types import SimpleNamespace
 
-import pytest
 
 from app import command_access as ca
 from app.command_access import (
@@ -298,7 +297,7 @@ async def test_bot_applies_permission_update_event():
                               permissions=[{"id": GUILD, "type": 1, "permission": False}])
     await bot.on_raw_app_command_permissions_update(payload)
     assert bot._hidden_commands(_member(), None) == {"poll", "wall"}
-    other_app = SimpleNamespace(application_id=APP + 1, target_id=73, guild=SimpleNamespace(id=GUILD),
+    other_app = SimpleNamespace(application_id=APP + 1, target_id=71, guild=SimpleNamespace(id=GUILD),
                                 permissions=[{"id": GUILD, "type": 1, "permission": False}])
     await bot.on_raw_app_command_permissions_update(other_app)
     assert bot._hidden_commands(_member(), None) == {"poll", "wall"}
@@ -348,3 +347,204 @@ def test_synced_commands_are_recorded():
     bot.command_access.app_id = APP
     assert bot.command_access.hidden_roots(bot.command_access.usable_for(_member(), None)) == {"wall"}
     _record_synced_commands(SimpleNamespace(), [])  # a bot without the cache is left alone
+
+
+# --- the command bridge fails closed (PR 115 review) -------------------------
+
+def _bridge_message(guild, author):
+    from unittest.mock import AsyncMock
+    channel = SimpleNamespace(id=CHAN, name="ops", send=AsyncMock())
+    return SimpleNamespace(
+        author=author, mentions=[SimpleNamespace(id=999)], guild=guild, channel=channel,
+        content="<@999> cmd ping", reply=AsyncMock(),
+    )
+
+
+def _bridge_bot(cache):
+    from tests.test_discord_client_regressions import make_bot
+
+    bot = make_bot()
+    bot.command_access = cache
+    bot._command_access_loads = set()
+    bot._load_command_access = lambda *a, **k: asyncio.sleep(0)
+    return bot
+
+
+def _bridge_author(guild):
+    author = _member(member_id=123)
+    author.guild = guild
+    author.bot = True
+    author.name = author.display_name = "Hermes"
+    author.mention = "<@123>"
+    return author
+
+
+async def _run_bridge(cache):
+    guild = SimpleNamespace(id=GUILD, name="Test", member_count=3)
+    bot = _bridge_bot(cache)
+    message = _bridge_message(guild, _bridge_author(guild))
+    assert await bot._maybe_handle_bot_command_bridge(message) is True
+    return message.reply.await_args.args[0]
+
+
+def _with_ping(cache):
+    cache.set_commands([_cmd("ping", 75), _cmd("report", 71)])
+    return cache
+
+
+async def test_bridge_refuses_while_settings_are_unread():
+    reply = await _run_bridge(_with_ping(_cache()))
+    assert "aren't available" in reply and "pong" not in reply
+
+
+async def test_bridge_refuses_after_a_failed_read():
+    cache = _with_ping(_cache())
+    cache.mark_failed(GUILD)
+    reply = await _run_bridge(cache)
+    assert "aren't available" in reply and "pong" not in reply
+
+
+async def test_bridge_refuses_when_the_check_raises():
+    cache = _with_ping(_cache())
+    cache.set_guild_permissions(GUILD, [])
+
+    def boom(*a, **k):
+        raise RuntimeError("broken")
+
+    cache.usable_for = boom
+    reply = await _run_bridge(cache)
+    assert "aren't available" in reply and "pong" not in reply
+
+
+async def test_bridge_refuses_with_no_registered_commands():
+    cache = CommandAccessCache()
+    cache.app_id = APP
+    cache.set_guild_permissions(GUILD, [])
+    reply = await _run_bridge(cache)
+    assert "aren't available" in reply and "pong" not in reply
+
+
+async def test_bridge_refuses_a_requester_outside_the_server():
+    cache = _with_ping(_cache())
+    cache.set_guild_permissions(GUILD, [])
+    bot = _bridge_bot(cache)
+    assert bot._bridge_settings_unknown(SimpleNamespace(id=5), SimpleNamespace(id=GUILD)) is True
+
+
+async def test_bridge_runs_once_settings_are_read():
+    cache = _with_ping(_cache())
+    cache.set_guild_permissions(GUILD, [])
+    reply = await _run_bridge(cache)
+    assert "pong" in reply
+
+
+async def test_bridge_still_applies_an_owner_limit_once_read():
+    cache = _with_ping(_cache())
+    cache.set_guild_permissions(GUILD, [
+        {"id": 75, "permissions": [{"id": GUILD, "type": PERM_ROLE, "permission": False}]},
+    ])
+    reply = await _run_bridge(cache)
+    assert "Access denied" in reply and "pong" not in reply
+
+
+def test_bridge_check_is_skipped_in_direct_messages():
+    bot = _bridge_bot(_cache())
+    assert bot._bridge_settings_unknown(_member(), None) is False
+
+
+# --- PR 115 review --------------------------------------------------------------
+
+def test_app_level_settings_skip_a_command_with_its_own():
+    ovs = {APP: [(GUILD - 1, PERM_CHANNEL, False)], CMD: [(GUILD, PERM_ROLE, True)]}
+    assert usable(ovs) is True
+    assert usable({APP: [(GUILD - 1, PERM_CHANNEL, False)]}) is False
+
+
+def test_an_app_level_allow_does_not_lift_default_permissions():
+    ovs = {APP: [(GUILD, PERM_ROLE, False), (ROLE_FAN, PERM_ROLE, True)]}
+    assert usable(ovs, roles=[ROLE_FAN], default=MANAGE_MESSAGES) is False
+    assert usable(ovs, roles=[ROLE_FAN], default=MANAGE_MESSAGES, perms=MANAGE_MESSAGES) is True
+    assert usable(ovs, roles=[ROLE_FAN]) is True
+    assert usable(ovs) is False
+
+
+def test_a_command_level_allow_lifts_default_permissions():
+    assert usable({CMD: [(ROLE_FAN, PERM_ROLE, True)]}, roles=[ROLE_FAN], default=0) is True
+
+
+def test_parse_reads_the_permission_id_and_skips_unknown_targets():
+    from enum import IntEnum
+
+    class T(IntEnum):
+        role = 1
+
+    good = SimpleNamespace(id=5, type=T.role, permission=True)
+    unknown = SimpleNamespace(type=T.role, permission=False, target=None)
+    assert ca._parse_permissions([good, unknown]) == [(5, 1, True)]
+
+
+async def test_a_read_that_overlaps_an_update_is_repeated():
+    cache = _cache()
+    calls = []
+
+    class Http:
+        async def get_guild_application_command_permissions(self, app_id, guild_id):
+            calls.append(guild_id)
+            if len(calls) == 1:
+                # The owner lifts a deny while the first read is in flight.
+                cache.update_target(guild_id, 71, [])
+                return [{"id": 71, "permissions": [{"id": GUILD, "type": 1, "permission": False}]}]
+            return []
+
+    assert await load_guild_permissions(cache, Http(), APP, GUILD) is True
+    assert len(calls) == 2
+    assert cache.usable_for(_member(), None)("report") is True
+
+
+async def test_a_read_that_keeps_overlapping_updates_is_marked_failed():
+    cache = _cache()
+
+    class Http:
+        async def get_guild_application_command_permissions(self, app_id, guild_id):
+            cache.update_target(guild_id, 71, [])
+            return []
+
+    assert await load_guild_permissions(cache, Http(), APP, GUILD) is False
+    assert not cache.is_loaded(GUILD)
+
+
+def test_bridged_help_uses_the_message_channel():
+    from app.discord_client import BBSBot
+    bot = BBSBot.__new__(BBSBot)
+    bot.command_access = _cache()
+    bot._command_access_loads = set()
+    bot.command_access.set_guild_permissions(GUILD, [
+        {"id": 71, "permissions": [{"id": GUILD - 1, "type": PERM_CHANNEL, "permission": False},
+                                   {"id": CHAN, "type": PERM_CHANNEL, "permission": True}]},
+    ])
+    bot.cfg = SimpleNamespace(llm=SimpleNamespace(admin_user_ids=[]))
+    bot.help_entries = {"report": {"name": "report", "description": "File a report", "usages": []}}
+    member = _member()
+    text = bot._render_help_bridge_text(user=member, guild=member.guild, command="report",
+                                        channel=SimpleNamespace(id=CHAN))
+    assert text.startswith("/report")
+    assert bot._render_help_bridge_text(user=member, guild=member.guild, command="report",
+                                        channel=SimpleNamespace(id=CHAN + 5)) == "Unknown or unavailable command."
+    import inspect
+    src = inspect.getsource(BBSBot._bridge_command_help) + inspect.getsource(BBSBot._bridge_command_help_inline)
+    assert src.count('channel=getattr(message, "channel", None)') == 2
+
+
+def test_admin_override_still_filters_server_limited_commands():
+    import inspect
+    from app.discord_client import BBSBot
+    src = inspect.getsource(BBSBot)
+    at = src.index("if not has_admin_override:\n                        reply = filter_unauthorized_commands(")
+    assert "elif hidden_commands:" in src[at:at + 700]
+
+
+def test_each_on_ready_reads_command_settings_again():
+    import inspect
+    from app.discord_client import BBSBot
+    assert "self._command_access_task is None or self._command_access_task.done()" in inspect.getsource(BBSBot)
+

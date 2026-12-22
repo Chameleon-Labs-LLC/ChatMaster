@@ -8,8 +8,12 @@ context, so the chat prompt, the reply filter and /help ask this module.
 The rules follow Discord's documentation:
 
 - Members with the Administrator permission can use every command.
-- Command-level settings override the app-level ones (the entry whose id is
-  the application id).
+- App-level settings (the entry whose id is the application id) apply only
+  to a command with no settings of its own ("the permissions apply to all
+  commands that do not contain explicit overwrites"). A command with any
+  setting of its own uses only those.
+- An app-level allow never grants more than the command's default member
+  permissions: the docs don't say it can, so this reads the narrower way.
 - A channel setting for the channel (a thread takes its parent's) beats the
   "All Channels" setting (id ``guild_id - 1``). A deny there hides the
   command whatever the member's roles.
@@ -39,6 +43,8 @@ PERM_CHANNEL = 3
 
 # After a failed read, wait this long before a chat turn asks for another.
 RETRY_AFTER_SECONDS = 600.0
+# Reads of one server's settings before giving up while updates keep arriving.
+READ_ATTEMPTS = 3
 
 # (target id, type, allowed)
 Override = tuple[int, int, bool]
@@ -55,8 +61,11 @@ def _parse_permissions(perms: Iterable[Any]) -> list[Override]:
         if isinstance(p, dict):
             out.append((int(p["id"]), int(p["type"]), bool(p["permission"])))
             continue
-        target = getattr(p, "target", None)
-        target_id = getattr(target, "id", None)
+        target_id = getattr(p, "id", None)
+        if target_id is None:
+            target_id = getattr(getattr(p, "target", None), "id", None)
+        if target_id is None:
+            continue  # nothing to apply it to
         ptype = getattr(p, "type", None)
         ptype = int(getattr(ptype, "value", ptype))
         out.append((int(target_id), ptype, bool(getattr(p, "permission", False))))
@@ -108,20 +117,17 @@ def command_usable(
     """
     if is_administrator:
         return True
-    levels = [overrides.get(command_id) or [] if command_id is not None else [],
-              overrides.get(app_id) or []]
+    own = overrides.get(command_id) or [] if command_id is not None else []
+    from_app = not own
+    level = own or overrides.get(app_id) or []
     channels = [int(c) for c in channel_ids if c is not None]
-    for level in levels:
-        decided = _decide_channel(level, channels, guild_id - 1)
-        if decided is not None:
-            if not decided:
-                return False
-            break
-    roles = {int(r) for r in role_ids}
-    for level in levels:
-        decided = _decide_member(level, member_id, roles, guild_id)
-        if decided is not None:
-            return decided
+    if _decide_channel(level, channels, guild_id - 1) is False:
+        return False
+    decided = _decide_member(level, member_id, {int(r) for r in role_ids}, guild_id)
+    if decided is False:
+        return False
+    if decided is True and not from_app:
+        return True
     if default_permissions is None:
         return True
     if default_permissions == 0:
@@ -143,6 +149,7 @@ class CommandAccessCache:
         # root command name -> (command id, default member permissions or None)
         self._commands: dict[str, tuple[int, Optional[int]]] = {}
         self._guilds: dict[int, _GuildState] = {}
+        self._update_counts: dict[int, int] = {}
         self.app_id: Optional[int] = None
 
     # --- filling the cache ------------------------------------------------
@@ -175,6 +182,7 @@ class CommandAccessCache:
 
     def update_target(self, guild_id: int, target_id: int, permissions: Iterable[Any]) -> None:
         """Apply Discord's permission-update event for one command or the app."""
+        self._update_counts[int(guild_id)] = self.update_count(guild_id) + 1
         state = self._guilds.get(int(guild_id))
         if state is None or not state.loaded:
             # A partial update can't stand in for a full read; keep asking.
@@ -184,6 +192,11 @@ class CommandAccessCache:
             state.overrides[int(target_id)] = parsed
         else:
             state.overrides.pop(int(target_id), None)
+
+    def update_count(self, guild_id: int) -> int:
+        """How many permission updates have arrived for a server; a read
+        that overlaps one is repeated."""
+        return self._update_counts.get(int(guild_id), 0)
 
     def mark_failed(self, guild_id: int) -> None:
         state = self._guilds.setdefault(int(guild_id), _GuildState())
@@ -272,17 +285,22 @@ class CommandAccessCache:
 async def load_guild_permissions(cache: CommandAccessCache, http: Any, app_id: int, guild_id: int) -> bool:
     """Read one server's command settings from Discord into the cache.
 
-    Errors are logged, and the server is retried later."""
-    try:
-        entries = await http.get_guild_application_command_permissions(app_id, guild_id)
-    except Exception as e:
-        status = getattr(e, "status", None)
-        if status == 404:
-            # No settings stored for this server.
-            cache.set_guild_permissions(guild_id, [])
+    Errors are logged, and the server is retried later. A read that overlaps
+    a permission-update event may predate it, so it is repeated."""
+    for _attempt in range(READ_ATTEMPTS):
+        seen = cache.update_count(guild_id)
+        try:
+            entries = await http.get_guild_application_command_permissions(app_id, guild_id)
+        except Exception as e:
+            if getattr(e, "status", None) == 404:
+                entries = []  # no settings stored for this server
+            else:
+                cache.mark_failed(guild_id)
+                log.warning("Could not read command permissions for guild %s: %s", guild_id, e)
+                return False
+        if cache.update_count(guild_id) == seen:
+            cache.set_guild_permissions(guild_id, entries or [])
             return True
-        cache.mark_failed(guild_id)
-        log.warning("Could not read command permissions for guild %s: %s", guild_id, e)
-        return False
-    cache.set_guild_permissions(guild_id, entries or [])
-    return True
+    cache.mark_failed(guild_id)
+    log.warning("Command permissions for guild %s kept changing during the read; retrying later", guild_id)
+    return False
