@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.35.6] - 2026-12-22
+
+- Files the bot recalls from earlier messages are checked again each time they are used, so losing access to a channel also stops the bot from reading its files for you.
+- Progress and error messages no longer show the names of recalled files.
+- In a private thread, the bot only shares files with the thread's members.
+
 ## [0.35.5] - 2026-12-22
 
 ### Fixed

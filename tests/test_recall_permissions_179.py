@@ -34,13 +34,15 @@ def test_cache_recalled_file_is_only_for_who_recalled_it():
     # A file posted here: anyone in the channel (ops #136).
     assert tools.get_cached_attachment(1, "own.txt", reader_id=8) is not None
     assert tools.get_cached_attachment(1, "own.txt") is not None
-    # Recalled from another channel: only the member who recalled it.
-    assert tools.get_cached_attachment(1, "secret.txt", reader_id=7) is not None
+    # Recalled from another channel: only the member who recalled it, while
+    # they can still read the source (PR 108 review).
+    ok = lambda s, u: True  # noqa: E731
+    assert tools.get_cached_attachment(1, "secret.txt", reader_id=7, can_read_source=ok) is not None
     assert tools.get_cached_attachment(1, "secret.txt", reader_id=8) is None
     assert tools.get_cached_attachment(1, "secret.txt") is None
     # Its name is not listed to anyone else either.
     assert tools.list_cached_attachments(1, reader_id=8) == ["own.txt"]
-    assert sorted(tools.list_cached_attachments(1, reader_id=7)) == ["own.txt", "secret.txt"]
+    assert sorted(tools.list_cached_attachments(1, reader_id=7, can_read_source=ok)) == ["own.txt", "secret.txt"]
 
 
 async def test_cache_read_error_does_not_name_another_members_file():
@@ -53,8 +55,9 @@ async def test_cache_read_error_does_not_name_another_members_file():
 
 
 def _guild(channels, me):
+    by_id = {c.id: c for c in channels}
     return SimpleNamespace(id=50, me=me, text_channels=channels,
-                           get_channel=lambda cid: None)
+                           get_channel=by_id.get)
 
 
 async def test_cross_channel_skips_other_private_channels(monkeypatch):
@@ -153,9 +156,10 @@ def test_recalled_copy_does_not_replace_a_posted_file_of_the_same_name():
     tools.cache_attachment(1, "report.pdf", b"public", "application/pdf")
     tools.cache_attachment(1, "report.pdf", b"mine", "application/pdf",
                            source_channel_id=2, owner_id=7)
-    assert tools.get_cached_attachment(1, "report.pdf", reader_id=7)[0] == b"mine"
+    ok = lambda s, u: True  # noqa: E731
+    assert tools.get_cached_attachment(1, "report.pdf", reader_id=7, can_read_source=ok)[0] == b"mine"
     assert tools.get_cached_attachment(1, "report.pdf", reader_id=8)[0] == b"public"
-    assert tools.list_cached_attachments(1, reader_id=7) == ["report.pdf"]
+    assert tools.list_cached_attachments(1, reader_id=7, can_read_source=ok) == ["report.pdf"]
 
 
 async def test_cross_channel_under_thread_on_address_keeps_the_private_parent(monkeypatch):
@@ -222,7 +226,7 @@ async def test_cross_channel_checks_the_member_as_cached_now(monkeypatch):
         id=1, name="c1",
         permissions_for=lambda who: _perms(who is me or who is captured))
     guild = SimpleNamespace(id=50, me=me, text_channels=[chan],
-                            get_channel=lambda cid: None,
+                            get_channel={chan.id: chan}.get,
                             get_member=lambda uid: live)
 
     async def fake_recent(channel, user_id, **kw):
@@ -243,7 +247,10 @@ def test_a_new_upload_is_not_hidden_by_an_older_recalled_copy(monkeypatch):
     clock[0] += 10
     tools.cache_attachment(1, "report.pdf", b"new upload", "application/pdf",
                            owner_id=7)
-    assert tools.get_cached_attachment(1, "report.pdf", reader_id=7)[0] == b"new upload"
+    # The old copy stays visible to its owner, so newest-wins is what picks
+    # the new upload (PR 108 review).
+    ok = lambda s, u: True  # noqa: E731
+    assert tools.get_cached_attachment(1, "report.pdf", reader_id=7, can_read_source=ok)[0] == b"new upload"
     # Owner-bound: another member asks through recall on their own turn.
     assert tools.get_cached_attachment(1, "report.pdf", reader_id=8) is None
 
@@ -299,7 +306,7 @@ async def test_cross_channel_keeps_nothing_once_the_requester_left(monkeypatch):
     members = {7: requester}
     chan = SimpleNamespace(id=1, name="c1", permissions_for=lambda who: _perms(True))
     guild = SimpleNamespace(id=50, me=me, text_channels=[chan],
-                            get_channel=lambda cid: None,
+                            get_channel={chan.id: chan}.get,
                             get_member=lambda uid: members.get(uid))
 
     async def fake_recent(channel, user_id, **kw):
@@ -338,7 +345,8 @@ def test_an_older_owned_copy_loses_to_a_newer_file_posted_here(monkeypatch):
                            source_channel_id=2, owner_id=7)
     clock[0] += 5
     tools.cache_attachment(1, "r.pdf", b"new", "application/pdf")
-    assert tools.get_cached_attachment(1, "r.pdf", reader_id=7)[0] == b"new"
+    ok = lambda s, u: True  # noqa: E731
+    assert tools.get_cached_attachment(1, "r.pdf", reader_id=7, can_read_source=ok)[0] == b"new"
 
 
 def test_channel_history_reader_checks_the_live_member():

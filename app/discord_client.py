@@ -4379,6 +4379,9 @@ class BBSBot(commands.Bot):
             except Exception:
                 pass  # Message may already be deleted or we lack permissions
 
+    # Tool arguments left out of the shared progress message (ops #180).
+    _PRIVATE_TOOL_ARGS = frozenset({("read_attachment_content", "filename")})
+
     def _format_tool_call_preview(self, tool_name: str, tool_args: dict | None = None) -> str:
         """Render a short human-readable preview of a tool call."""
         if not tool_args:
@@ -4386,6 +4389,12 @@ class BBSBot(commands.Bot):
 
         preview_bits = []
         for key, value in list(tool_args.items())[:3]:
+            if (tool_name, key) in self._PRIVATE_TOOL_ARGS:
+                # The progress message is shared with the channel; a file
+                # recalled from a channel others can't see must not be named
+                # there (ops #180).
+                preview_bits.append(f"{key}=…")
+                continue
             value_text = str(value).replace("\n", " ").strip()
             if len(value_text) > 32:
                 value_text = value_text[:29] + "..."
@@ -26597,6 +26606,17 @@ class BBSBot(commands.Bot):
         # Set when every repository read in this turn failed (ops #153).
         repo_read_notice = False
         async with self._conversation_turn(conversation_lock, key, s):
+            # Recalled files were found and downloaded before this turn
+            # waited for the lock; access to their channels can be taken
+            # away meanwhile, so check again before they are used (ops #180).
+            if any(a.get('from_memory') for a in attachment_data):
+                from app.attachment_memory import recheck_recalled
+
+                attachment_memory_used = recheck_recalled(message, attachment_data)
+                if not content and not attachment_data:
+                    # The recalled file was all this turn had (a bare
+                    # mention replying to it): nothing is left to answer.
+                    return
             # Record this turn inside the lock and keep a reference to its exact
             # entry. The session fallback below reads the live s.history minus
             # this entry, so it reflects earlier replies and any clear (e.g. a
@@ -27206,6 +27226,17 @@ class BBSBot(commands.Bot):
                             recent_history = history_without_current[-8:] if len(history_without_current) > 8 else history_without_current[:]
                             messages_to_send = recent_history[:]
     
+                    # Seconds of preparation ran since the check at lock
+                    # entry: check recalled files again right before they go
+                    # into the prompt (PR 108 review).
+                    recalled_dropped = False
+                    if any(a.get('from_memory') for a in attachment_data):
+                        from app.attachment_memory import recheck_recalled
+
+                        before_recheck = len(attachment_data)
+                        attachment_memory_used = recheck_recalled(message, attachment_data)
+                        recalled_dropped = len(attachment_data) < before_recheck
+
                     # Now create and append current message with optional multimodal content
                     if attachment_data:
                         # Create multimodal content with text, images, and/or documents
@@ -27282,6 +27313,7 @@ class BBSBot(commands.Bot):
                                             attachment['mime_type'],
                                             source_channel_id=attachment.get('source_channel_id'),
                                             owner_id=message.author.id,
+                                            recalled=bool(attachment.get('from_memory')),
                                         )
                                         cached_count += 1
                                         log.info(f"Large file {attachment['filename']} ({file_size} bytes) cached for lazy loading")
@@ -27317,9 +27349,17 @@ class BBSBot(commands.Bot):
                     else:
                         # Just text message
                         user_turn = content
+                        if recalled_dropped and not (content or "").strip():
+                            # A bare reply whose only file is no longer
+                            # readable: never send an empty turn (PR 108 review).
+                            user_turn = (
+                                "[System: The file the user referred to is no longer "
+                                "available to them, so it was not included. Tell them "
+                                "briefly that you can't open it.]"
+                            )
                         if group_ctx_block:
                             from app.group_context import prepend_to_user_content
-                            user_turn = prepend_to_user_content(content, group_ctx_block)
+                            user_turn = prepend_to_user_content(user_turn, group_ctx_block)
                         messages_to_send.append({"role": "user", "content": user_turn})
     
                     # If user wants to remember or see more, fetch from database
@@ -28132,7 +28172,11 @@ class BBSBot(commands.Bot):
     
                 # Check for file/document-related errors and provide helpful messages
                 if attachment_data:
-                    file_names = [a.get('filename', 'file') for a in attachment_data]
+                    # This message goes to the whole channel: name only files
+                    # uploaded here this turn, never recalled ones (PR 108 review).
+                    from app.attachment_memory import shared_file_names
+
+                    file_names = shared_file_names(attachment_data)
                     file_list = ', '.join(file_names[:3])
                     if len(file_names) > 3:
                         file_list += f" (+{len(file_names) - 3} more)"
