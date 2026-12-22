@@ -290,3 +290,22 @@ async def test_cross_channel_inside_a_thread_keeps_its_private_parent(monkeypatc
     await am.get_referenced_attachments(
         msg, storage=SimpleNamespace(get_all_private_channel_ids=privates))
     assert seen["current"] == 1
+
+
+async def test_cross_channel_keeps_nothing_once_the_requester_left(monkeypatch):
+    # PR 106 security review: the member leaves (or is kicked) while a
+    # channel is read; the cache no longer has them, so nothing is kept.
+    me, requester = object(), _member()
+    members = {7: requester}
+    chan = SimpleNamespace(id=1, name="c1", permissions_for=lambda who: _perms(True))
+    guild = SimpleNamespace(id=50, me=me, text_channels=[chan],
+                            get_channel=lambda cid: None,
+                            get_member=lambda uid: members.get(uid))
+
+    async def fake_recent(channel, user_id, **kw):
+        members.clear()
+        return [am.AttachmentRef(url="u", filename="f.txt", content_type=None, size=1,
+                                 message_id=1, channel_id=1, author_id=7, timestamp=1)]
+
+    monkeypatch.setattr(am, "find_recent_attachments", fake_recent)
+    assert await am.find_attachments_cross_channel(guild, 7, 1, requester=requester) == []

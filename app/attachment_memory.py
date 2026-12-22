@@ -447,7 +447,7 @@ async def find_attachments_cross_channel(
         # Access can be taken away while an earlier channel's history read
         # waits on Discord: check again right before reading this one and
         # before keeping what it found (ops #179).
-        if not _can_read_history(channel, _live_requester(guild, requester)):
+        if not _requester_can_read(guild, channel, requester):
             continue
         try:
             channel_attachments = await find_recent_attachments(
@@ -457,7 +457,7 @@ async def find_attachments_cross_channel(
                 max_attachments=max_attachments - len(all_attachments),
                 since=since,
             )
-            if not _can_read_history(channel, _live_requester(guild, requester)):
+            if not _requester_can_read(guild, channel, requester):
                 continue
             all_attachments.extend(channel_attachments)
 
@@ -470,11 +470,10 @@ async def find_attachments_cross_channel(
     # Access to a channel searched earlier can be taken away while a later
     # one is read: keep only files from channels the requester can still
     # read now (PR 106 council review).
-    live = _live_requester(guild, requester)
     by_id = {ch.id: ch for ch in text_channels}
     all_attachments = [
         a for a in all_attachments
-        if a.channel_id in by_id and _can_read_history(by_id[a.channel_id], live)
+        if a.channel_id in by_id and _requester_can_read(guild, by_id[a.channel_id], requester)
     ]
 
     # Sort by timestamp, most recent first
@@ -485,10 +484,20 @@ async def find_attachments_cross_channel(
 
 def _live_requester(guild: Any, requester: Any) -> Any:
     """The requester as the member cache holds them now, so a role change
-    after the message is seen; the captured member if the cache has none."""
+    after the message is seen counts. None if they are no longer a member
+    (left, kicked or banned while recall ran): recall then keeps nothing
+    (PR 106 security review). The bot runs with the members intent, so the
+    cache holds every member."""
     getter = getattr(guild, "get_member", None)
-    live = getter(requester.id) if callable(getter) else None
-    return live if isinstance(live, discord.Member) else requester
+    if not callable(getter):
+        return requester
+    live = getter(requester.id)
+    return live if isinstance(live, discord.Member) else None
+
+
+def _requester_can_read(guild: Any, channel: Any, requester: Any) -> bool:
+    live = _live_requester(guild, requester)
+    return live is not None and _can_read_history(channel, live)
 
 
 def _source_channel(message: Any) -> Any:
