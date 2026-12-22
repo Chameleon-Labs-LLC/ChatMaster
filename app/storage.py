@@ -4005,6 +4005,21 @@ class Storage:
             row = await cur.fetchone()
             return bool(row and row[0])
 
+    async def route_reset_after(self, scope_id: int, route_id: str, after: str) -> bool:
+        """Whether ``/llm reset`` on this route stored its reset marker with
+        an end later than ``after`` (ISO-8601, UTC). A reset records one even
+        when it ends a stored row, so a restart can tell it from a /hush,
+        which ends the row only (#100, PR 111 final review). Scoped to one
+        server (scope_id)."""
+        lo, hi = f"{route_id}#reset-", f"{route_id}#reset."  # '.' sorts after '-'
+        async with self.get_connection() as db:
+            cur = await db.execute(
+                "SELECT 1 FROM llm_sessions WHERE scope_id = ? "
+                "AND conversation_id >= ? AND conversation_id < ? AND ended_at > ? LIMIT 1",
+                (str(scope_id), lo, hi, after),
+            )
+            return await cur.fetchone() is not None
+
     async def end_llm_session(self, session_id: int, ended_at: str | None = None):
         """Record a session's end. ``ended_at`` (ISO-8601, UTC) defaults to
         now; a restart passes the session's last activity instead (#93)."""

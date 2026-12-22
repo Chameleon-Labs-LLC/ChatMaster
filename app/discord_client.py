@@ -928,6 +928,37 @@ _SAVED_ROW_RETRY_DELAY = 2.0
 _ROUTE_END_CAP_SECONDS = 3600
 
 
+# How long shutdown waits for background end writes before storage closes
+# (#100, PR 111 final review).
+_END_WRITES_SHUTDOWN_WAIT = 10.0
+
+
+async def _drain_pending_end_writes(timeout: float = _END_WRITES_SHUTDOWN_WAIT) -> int:
+    """At shutdown, before storage closes: wait, at most ``timeout`` seconds
+    in all, for the background writes that record conversation ends,
+    including any they start meanwhile. One still running then (a database
+    that stays unavailable) is cancelled, so it never writes to closed
+    storage. Returns how many were cancelled (#100, PR 111 final review)."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while True:
+        pending = {t for t in _PENDING_END_WRITES if not t.done()}
+        if not pending:
+            return 0
+        left = deadline - loop.time()
+        if left <= 0:
+            break
+        await asyncio.wait(pending, timeout=left)
+    for t in pending:
+        t.cancel()
+    await asyncio.wait(pending, timeout=1.0)
+    log.warning(
+        "%d conversation end write(s) did not finish before shutdown and "
+        "were cancelled; those session rows may stay open", len(pending),
+    )
+    return len(pending)
+
+
 def _end_row_when_stored(storage: Any, ended_at: float):
     """A done callback for a session insert whose waiting caller was
     cancelled: end the row the insert stored. Does nothing if the insert
@@ -19070,6 +19101,13 @@ class BBSBot(commands.Bot):
                         "Could not record the end of session %s on reset",
                         old.session_id, exc_info=True,
                     )
+                # A /hush ends the row too. The marker says this end was a
+                # reset, so a restart that saved this session before the
+                # reset does not bring it back (#100, PR 111 final review).
+                await self._store_route_end_marker(
+                    key, interaction.user.id, guild_id, channel.id, kind="reset",
+                    ended_at=ended_at,
+                )
             else:
                 # No stored session to close: store the reset itself as an
                 # ended row, so attachment recall's boundary survives a
@@ -21591,6 +21629,12 @@ class BBSBot(commands.Bot):
             await cost_audit.shutdown()
         except Exception:
             log.exception("Could not remove the cost audit recorder on shutdown")
+        # Conversation ends still being written in the background are
+        # finished (or, bounded, cancelled) before storage closes (#100).
+        try:
+            await _drain_pending_end_writes()
+        except Exception:
+            log.exception("Could not finish conversation end writes on shutdown")
         # Close all storage connections and checkpoint WAL
         try:
             await self.storage.close_all_connections()
@@ -29747,6 +29791,23 @@ class BBSBot(commands.Bot):
                             # Ended while the bot shut down, by a reset (or a
                             # /hush): do not bring the conversation back
                             # (#100, PR 105 review), but keep any hush.
+                            _keep_hush()
+                            continue
+                    if item.get("session_id") is not None:
+                        # A reset after the snapshot (during shutdown) ended
+                        # the row and stored its reset marker; a /hush ends
+                        # the row only, and stays resumable. If the check
+                        # fails, fail closed (#100, PR 111 final review).
+                        try:
+                            reset_later = await self.storage.route_reset_after(
+                                key.guild_id, key.to_db_string(),
+                                _iso_utc(float(last_active_at)),
+                            )
+                        except Exception:
+                            log.warning("Could not check a saved session for a later reset", exc_info=True)
+                            _fail_closed(s.session_id)
+                            continue
+                        if reset_later:
                             _keep_hush()
                             continue
                     if item.get("session_id") is None and item.get("instance_id"):

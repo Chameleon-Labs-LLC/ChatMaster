@@ -120,6 +120,7 @@ def _restore_fake(blob: str):
         find_llm_session_id=AsyncMock(return_value=None),
         llm_session_has_ended=AsyncMock(return_value=False),
         last_route_activity_before=AsyncMock(return_value=None),
+        route_reset_after=AsyncMock(return_value=False),
     )
     fake._llm_session_has_ended = lambda scope, sid: BBSBot._llm_session_has_ended(fake, scope, sid)
     fake._route_ended_at = {}
@@ -1556,6 +1557,7 @@ def _restore_bot(st, find=None):
             end_llm_session=st.end_llm_session,
             create_llm_session=st.create_llm_session,
             last_route_activity_before=st.last_route_activity_before,
+            route_reset_after=st.route_reset_after,
         ),
         _sessions={}, _reaction_profiles={}, _route_ended_at={},
         _session_timeout_seconds=lambda: 1800,
@@ -2039,3 +2041,202 @@ def test_a_hush_placeholder_keeps_the_routes_end():
     BBSBot._mark_route_ended(bot, thread, est, observed=False)
     BBSBot._hush_user_sessions(bot, 1, 42, thread)
     assert bot._sessions[thread].prev_session_ended_at == pytest.approx(est)
+
+
+# --- #100, PR 111 final review: end writes are awaited at shutdown ----------
+
+import app.discord_client as dc  # noqa: E402
+
+async def test_shutdown_waits_for_a_background_end_write():
+    gate = asyncio.Event()
+    written = []
+
+    async def write():
+        await gate.wait()
+        written.append("end")
+
+    t = asyncio.ensure_future(write())
+    dc._PENDING_END_WRITES.add(t)
+    t.add_done_callback(dc._PENDING_END_WRITES.discard)
+    asyncio.get_running_loop().call_later(0.05, gate.set)
+    assert await dc._drain_pending_end_writes(timeout=5) == 0
+    assert written == ["end"] and not dc._PENDING_END_WRITES
+
+
+async def test_shutdown_waits_for_an_end_write_started_while_waiting():
+    written = []
+
+    async def second():
+        written.append("second")
+
+    async def first():
+        await asyncio.sleep(0.02)
+        t2 = asyncio.ensure_future(second())
+        dc._PENDING_END_WRITES.add(t2)
+        t2.add_done_callback(dc._PENDING_END_WRITES.discard)
+
+    t = asyncio.ensure_future(first())
+    dc._PENDING_END_WRITES.add(t)
+    t.add_done_callback(dc._PENDING_END_WRITES.discard)
+    assert await dc._drain_pending_end_writes(timeout=5) == 0
+    assert written == ["second"]
+
+
+async def test_shutdown_cancels_an_end_write_that_cannot_finish(caplog):
+    never = asyncio.Event()
+
+    async def stuck():
+        await never.wait()
+
+    t = asyncio.ensure_future(stuck())
+    dc._PENDING_END_WRITES.add(t)
+    t.add_done_callback(dc._PENDING_END_WRITES.discard)
+    with caplog.at_level("WARNING"):
+        assert await dc._drain_pending_end_writes(timeout=0.05) == 1
+    assert t.cancelled()
+    assert "did not finish before shutdown" in caplog.text
+
+
+async def test_close_finishes_end_writes_before_storage_closes(monkeypatch):
+    from unittest.mock import AsyncMock
+    from app import cost_audit
+
+    order = []
+    gate = asyncio.Event()
+
+    async def write():
+        await gate.wait()
+        order.append("end written")
+
+    class Store:
+        async def close_all_connections(self):
+            order.append("storage closed")
+
+    t = asyncio.ensure_future(write())
+    dc._PENDING_END_WRITES.add(t)
+    t.add_done_callback(dc._PENDING_END_WRITES.discard)
+    bot = dc.BBSBot.__new__(dc.BBSBot)
+    bot._embedding_service = None
+    bot._repo_visibility_heal_task = None
+    bot.storage = Store()
+    monkeypatch.setattr(cost_audit, "shutdown", AsyncMock())
+    parent = next(c for c in dc.BBSBot.__mro__[1:] if "close" in c.__dict__)
+    monkeypatch.setattr(parent, "close", AsyncMock())
+    closing = asyncio.ensure_future(dc.BBSBot.close(bot))
+    await asyncio.sleep(0.02)
+    assert order == []
+    gate.set()
+    await closing
+    assert order == ["end written", "storage closed"]
+
+
+
+# --- #100, PR 111 final review: a reset during shutdown is not undone ------
+
+def _saved_item(now, sid, **extra):
+    item = {
+        "guild_id": 1, "channel_id": 2, "thread_id": None, "user_id": 3,
+        "session_channel_id": 2, "instance_id": "abc123", "session_id": sid,
+        "started_at": now - 600, "last_active_at": now - 10,
+        "history": [{"role": "user", "content": "old"}],
+    }
+    item.update(extra)
+    return item
+
+
+async def _saved_with_row(tmp_path):
+    from app.storage import Storage
+
+    st = Storage(str(tmp_path / "t.db"))
+    await st.init()
+    key = ConversationKey(guild_id=1, channel_id=2, thread_id=None, user_id=3)
+    sid = await st.create_llm_session(3, 1, 2, conversation_id=f"{key.to_db_string()}#abc123")
+    return st, key, sid
+
+
+async def test_a_reset_after_the_snapshot_is_not_undone_on_restore(tmp_path):
+    st, key, sid = await _saved_with_row(tmp_path)
+    try:
+        now = time.time()
+        # The reset during shutdown ended the row and stored its marker.
+        await st.end_llm_session(sid, ended_at=_iso_utc(now - 2))
+        await st.create_llm_session(3, 1, 2, conversation_id=f"{key.to_db_string()}#reset-1",
+                                    ended_at=_iso_utc(now - 2))
+        fake = _restore_fake(json.dumps({"saved_at": now, "sessions": [_saved_item(now, sid)],
+                                         "reactions": {}}))
+        fake.storage.route_reset_after = st.route_reset_after
+        await BBSBot._restore_runtime_state(fake)
+        assert key not in fake._sessions
+    finally:
+        await st.close_all_connections(checkpoint=False)
+
+
+async def test_a_hush_after_the_snapshot_is_still_restored_hushed(tmp_path):
+    st, key, sid = await _saved_with_row(tmp_path)
+    try:
+        now = time.time()
+        await st.end_llm_session(sid, ended_at=_iso_utc(now - 2))  # /hush: no marker
+        fake = _restore_fake(json.dumps({"saved_at": now, "sessions": [
+            _saved_item(now, sid, hushed_users=[3])], "reactions": {}}))
+        fake.storage.route_reset_after = st.route_reset_after
+        await BBSBot._restore_runtime_state(fake)
+        assert fake._sessions[key].session_id == sid
+        assert fake._sessions[key].hushed_users == {3}
+        assert fake._sessions[key].history
+    finally:
+        await st.close_all_connections(checkpoint=False)
+
+
+async def test_a_reset_before_the_saved_activity_does_not_block_restore(tmp_path):
+    st, key, sid = await _saved_with_row(tmp_path)
+    try:
+        now = time.time()
+        await st.create_llm_session(3, 1, 2, conversation_id=f"{key.to_db_string()}#reset-1",
+                                    ended_at=_iso_utc(now - 900))
+        fake = _restore_fake(json.dumps({"saved_at": now, "sessions": [_saved_item(now, sid)],
+                                         "reactions": {}}))
+        fake.storage.route_reset_after = st.route_reset_after
+        await BBSBot._restore_runtime_state(fake)
+        assert fake._sessions[key].session_id == sid
+    finally:
+        await st.close_all_connections(checkpoint=False)
+
+
+async def test_a_failed_reset_check_fails_closed_and_keeps_the_hush():
+    now = time.time()
+    fake = _restore_fake(json.dumps({"saved_at": now, "sessions": [
+        _saved_item(now, 55, hushed_users=[3])], "reactions": {}}))
+    fake.storage.find_llm_session_id = AsyncMock(return_value=55)
+    fake.storage.route_reset_after = AsyncMock(side_effect=RuntimeError("locked"))
+    await BBSBot._restore_runtime_state(fake)
+    key = ConversationKey(guild_id=1, channel_id=2, thread_id=None, user_id=3)
+    assert not fake._sessions[key].history and fake._sessions[key].hushed_users == {3}
+    assert len(fake.background_ends) == 1
+
+
+async def test_route_reset_after_is_scoped_to_its_server_and_route(tmp_path):
+    from app.storage import Storage
+
+    st = Storage(str(tmp_path / "t.db"))
+    await st.init()
+    try:
+        now = time.time()
+        await st.create_llm_session(3, 9, 2, conversation_id="g1:c2:u3#reset-1",
+                                    ended_at=_iso_utc(now))
+        await st.create_llm_session(3, 1, 2, conversation_id="g1:c2:u33#reset-1",
+                                    ended_at=_iso_utc(now))
+        assert not await st.route_reset_after(1, "g1:c2:u3", _iso_utc(now - 60))
+        assert await st.route_reset_after(9, "g1:c2:u3", _iso_utc(now - 60))
+        assert not await st.route_reset_after(9, "g1:c2:u3", _iso_utc(now + 60))
+    finally:
+        await st.close_all_connections(checkpoint=False)
+
+
+def test_a_reset_that_ends_a_row_also_stores_its_reset_marker():
+    """The marker is what tells the reset from a /hush at restore. The
+    command is a nested slash-command callback, so this reads its source."""
+    import inspect
+    src = inspect.getsource(BBSBot)
+    i = src.index('"Could not record the end of session %s on reset"')
+    j = src.index("else:", i)
+    assert 'kind="reset"' in src[i:j]
