@@ -4026,12 +4026,16 @@ class Storage:
             # crash an earlier row can have no end and no messages (#93).
             # Not an end marker's: it was written when the end was stored
             # (a restart, for a session that expired while down), which is
-            # not activity; its ended_at is the boundary.
+            # not activity; its ended_at is the boundary. Only rows with no
+            # end count: an ended row's ended_at is its boundary, and a row
+            # whose insert waited on a connection past a reset can carry a
+            # start later than that end (council review, PR 102).
             cur = await db.execute(
                 "SELECT MAX(started_at) FROM llm_sessions "
                 "WHERE scope_id = ? AND (conversation_id = ? OR "
                 "(conversation_id >= ? AND conversation_id < ?)) "
-                "AND conversation_id != ? AND " + _NOT_ROUTE_END_MARKER,
+                "AND conversation_id != ? AND ended_at IS NULL AND "
+                + _NOT_ROUTE_END_MARKER,
                 (str(scope_id), route_id, lo, hi, exclude_conversation_id),
             )
             row = await cur.fetchone()

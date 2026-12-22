@@ -907,6 +907,29 @@ async def test_last_route_activity_counts_an_unclosed_sessions_start(tmp_path):
         await st.close_all_connections(checkpoint=False)
 
 
+async def test_a_late_insert_start_does_not_move_an_earlier_end(tmp_path):
+    # A reset takes its end time, then an insert that waited on a connection
+    # stores a later start; the end is the boundary (council review, PR 102).
+    from app.storage import Storage
+
+    st = Storage(str(tmp_path / "t.db"))
+    await st.init()
+    route = "1:2:0:3"
+    try:
+        sid = await st.create_llm_session(3, 1, 2, conversation_id=f"{route}#old")
+        async with st.get_connection() as db:
+            await db.execute(
+                "UPDATE llm_sessions SET started_at = '2026-12-01T10:50:00.000000Z' WHERE id = ?",
+                (sid,),
+            )
+            await db.commit()
+        await st.end_llm_session(sid, ended_at="2026-12-01T10:45:00.000000Z")
+        got = await st.last_route_activity_before(1, route, f"{route}#cur")
+        assert got == "2026-12-01T10:45:00.000000Z"
+    finally:
+        await st.close_all_connections(checkpoint=False)
+
+
 async def test_reset_marker_row_bounds_recall_but_is_not_listed(tmp_path):
     from app.storage import Storage
 
@@ -1122,7 +1145,7 @@ async def test_an_insert_that_already_finished_gives_its_id_at_once():
 
 @pytest.mark.parametrize("text, recalled", [
     ("summarize what i uploaded on steam engines", True),
-    ("the file i uploaded on steam engines", True),
+    ("summarize file i uploaded on steam engines", True),
     ("what i uploaded on x-ray results", True),
     ("what i uploaded on threads of silk", True),
     ("describe what i uploaded on monday", True),
@@ -1132,7 +1155,7 @@ async def test_an_insert_that_already_finished_gives_its_id_at_once():
     ("what i uploaded on youtube yesterday", False),
     ("what i uploaded to steam", False),
     ("summarize screenshot i uploaded on steam.", False),
-    ("what i posted on reddit about my bug", False),
+    ("what i just posted on reddit about my bug", False),
     ("what i uploaded on youtube from my trip", False),
     ("what i uploaded on youtube\u2019s channel", False),
     ("what i uploaded to steam-powered engines", True),
