@@ -2293,6 +2293,28 @@ async def test_shutdown_drain_waits_for_an_insert_whose_caller_was_cancelled():
     assert not dc._PENDING_END_WRITES
 
 
+async def test_an_insert_done_as_its_caller_is_cancelled_still_gets_one_end():
+    """PR 117 council: the insert finishes on the same loop turn the caller
+    is cancelled. The end is scheduled at once (not by a done callback that
+    runs a turn later), drained before close, and written once."""
+    loop = asyncio.get_running_loop()
+    s = _Session(channel_id=2)
+    s.row_pending = loop.create_future()
+    storage = SimpleNamespace(end_llm_session=AsyncMock())
+    ended = time.time() - 5
+    waiter = asyncio.ensure_future(BBSBot._settle_pending_row(s, storage, ended))
+    await asyncio.sleep(0)
+    s.row_pending.set_result(78)
+    waiter.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiter
+    assert s.row_pending.done()
+    assert await dc._drain_pending_end_writes(timeout=5) == 0
+    storage.end_llm_session.assert_awaited_once_with(78, ended_at=_iso_utc(ended))
+    await asyncio.sleep(0)
+    assert not {t for t in dc._PENDING_END_WRITES if not t.done()}
+
+
 async def test_privacy_delete_keeps_shared_route_markers_without_the_member(tmp_path):
     from app.storage import SHARED_ROUTE_MARKERS_ANONYMIZE_SQL, Storage
 
