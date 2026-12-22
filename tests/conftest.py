@@ -93,3 +93,13 @@ def _fresh_cost_audit_deletions(monkeypatch):
     import app.model_prices as model_prices
 
     monkeypatch.setattr(model_prices, "_prices", {})
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _mention_guard_installed():
+    """The @everyone/@here guard patches discord.py's payload builders, as the
+    bot does at startup. Installed once for the whole run, so no test's
+    outcome depends on which module was collected first (ops #175)."""
+    from app import mention_guard
+
+    mention_guard.install()
