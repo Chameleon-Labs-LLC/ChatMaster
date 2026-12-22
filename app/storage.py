@@ -3976,6 +3976,25 @@ class Storage:
             await db.commit()
             return int(cur.lastrowid)
 
+    async def find_llm_session_id(
+        self, scope_id: int, conversation_id: str, user_id: int | None,
+    ) -> int | None:
+        """The row stored for this conversation instance, if any. A restart
+        that saved a session before its insert finished adopts the row the
+        insert left, instead of storing a second one (#100). ``user_id``
+        None matches any member: a shared thread's route has no user, and
+        its row holds whoever spoke first. Scoped to one server (scope_id),
+        like every llm_sessions query."""
+        sql = "SELECT id FROM llm_sessions WHERE scope_id = ? AND conversation_id = ?"
+        params: tuple = (str(scope_id), conversation_id)
+        if user_id is not None:
+            sql += " AND user_id = ?"
+            params += (str(user_id),)
+        async with self.get_connection() as db:
+            cur = await db.execute(sql + " ORDER BY id LIMIT 1", params)
+            row = await cur.fetchone()
+            return int(row[0]) if row else None
+
     async def end_llm_session(self, session_id: int, ended_at: str | None = None):
         """Record a session's end. ``ended_at`` (ISO-8601, UTC) defaults to
         now; a restart passes the session's last activity instead (#93)."""
