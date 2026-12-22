@@ -26609,10 +26609,10 @@ class BBSBot(commands.Bot):
             # Recalled files were found and downloaded before this turn
             # waited for the lock; access to their channels can be taken
             # away meanwhile, so check again before they are used (ops #180).
-            if message.guild and any(a.get('from_memory') for a in attachment_data):
-                from app.attachment_memory import drop_unreadable_recalled
+            if any(a.get('from_memory') for a in attachment_data):
+                from app.attachment_memory import recheck_recalled
 
-                attachment_data[:] = drop_unreadable_recalled(message, attachment_data)
+                attachment_memory_used = recheck_recalled(message, attachment_data)
                 if not content and not attachment_data:
                     # The recalled file was all this turn had (a bare
                     # mention replying to it): nothing is left to answer.
@@ -27226,6 +27226,14 @@ class BBSBot(commands.Bot):
                             recent_history = history_without_current[-8:] if len(history_without_current) > 8 else history_without_current[:]
                             messages_to_send = recent_history[:]
     
+                    # Seconds of preparation ran since the check at lock
+                    # entry: check recalled files again right before they go
+                    # into the prompt (PR 108 review).
+                    if any(a.get('from_memory') for a in attachment_data):
+                        from app.attachment_memory import recheck_recalled
+
+                        attachment_memory_used = recheck_recalled(message, attachment_data)
+
                     # Now create and append current message with optional multimodal content
                     if attachment_data:
                         # Create multimodal content with text, images, and/or documents
@@ -27302,6 +27310,7 @@ class BBSBot(commands.Bot):
                                             attachment['mime_type'],
                                             source_channel_id=attachment.get('source_channel_id'),
                                             owner_id=message.author.id,
+                                            recalled=bool(attachment.get('from_memory')),
                                         )
                                         cached_count += 1
                                         log.info(f"Large file {attachment['filename']} ({file_size} bytes) cached for lazy loading")
@@ -28152,7 +28161,11 @@ class BBSBot(commands.Bot):
     
                 # Check for file/document-related errors and provide helpful messages
                 if attachment_data:
-                    file_names = [a.get('filename', 'file') for a in attachment_data]
+                    # This message goes to the whole channel: name only files
+                    # uploaded here this turn, never recalled ones (PR 108 review).
+                    from app.attachment_memory import shared_file_names
+
+                    file_names = shared_file_names(attachment_data)
                     file_list = ', '.join(file_names[:3])
                     if len(file_names) > 3:
                         file_list += f" (+{len(file_names) - 3} more)"

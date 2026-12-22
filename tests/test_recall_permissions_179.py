@@ -34,13 +34,15 @@ def test_cache_recalled_file_is_only_for_who_recalled_it():
     # A file posted here: anyone in the channel (ops #136).
     assert tools.get_cached_attachment(1, "own.txt", reader_id=8) is not None
     assert tools.get_cached_attachment(1, "own.txt") is not None
-    # Recalled from another channel: only the member who recalled it.
-    assert tools.get_cached_attachment(1, "secret.txt", reader_id=7) is not None
+    # Recalled from another channel: only the member who recalled it, while
+    # they can still read the source (PR 108 review).
+    ok = lambda s, u: True  # noqa: E731
+    assert tools.get_cached_attachment(1, "secret.txt", reader_id=7, can_read_source=ok) is not None
     assert tools.get_cached_attachment(1, "secret.txt", reader_id=8) is None
     assert tools.get_cached_attachment(1, "secret.txt") is None
     # Its name is not listed to anyone else either.
     assert tools.list_cached_attachments(1, reader_id=8) == ["own.txt"]
-    assert sorted(tools.list_cached_attachments(1, reader_id=7)) == ["own.txt", "secret.txt"]
+    assert sorted(tools.list_cached_attachments(1, reader_id=7, can_read_source=ok)) == ["own.txt", "secret.txt"]
 
 
 async def test_cache_read_error_does_not_name_another_members_file():
@@ -154,9 +156,10 @@ def test_recalled_copy_does_not_replace_a_posted_file_of_the_same_name():
     tools.cache_attachment(1, "report.pdf", b"public", "application/pdf")
     tools.cache_attachment(1, "report.pdf", b"mine", "application/pdf",
                            source_channel_id=2, owner_id=7)
-    assert tools.get_cached_attachment(1, "report.pdf", reader_id=7)[0] == b"mine"
+    ok = lambda s, u: True  # noqa: E731
+    assert tools.get_cached_attachment(1, "report.pdf", reader_id=7, can_read_source=ok)[0] == b"mine"
     assert tools.get_cached_attachment(1, "report.pdf", reader_id=8)[0] == b"public"
-    assert tools.list_cached_attachments(1, reader_id=7) == ["report.pdf"]
+    assert tools.list_cached_attachments(1, reader_id=7, can_read_source=ok) == ["report.pdf"]
 
 
 async def test_cross_channel_under_thread_on_address_keeps_the_private_parent(monkeypatch):

@@ -139,10 +139,13 @@ def get_cache_manager() -> RepoCacheManager:
 def cache_attachment(
     channel_id: int, filename: str, file_data: bytes, mime_type: str,
     source_channel_id: Optional[int] = None, owner_id: Optional[int] = None,
+    recalled: bool = False,
 ) -> None:
     """Cache attachment data for later retrieval by LLM tool.
     ``source_channel_id`` is where the file was posted (default: this
-    channel); ``owner_id`` is who brought it here."""
+    channel); ``owner_id`` is who brought it here. ``recalled`` marks a file
+    found in message history rather than uploaded this turn: its owner
+    reads it only while they can still read its source (PR 108 review)."""
     global _attachment_cache
     # Clean up expired entries (lazy cleanup)
     now = time.time()
@@ -156,8 +159,9 @@ def cache_attachment(
         # unreadable: keep it out of the cache (PR 106 council review).
         log.warning(f"Not caching {filename}: recalled from another channel without an owner")
         return
+    recalled = bool(recalled) or source != channel_id
     _attachment_cache[(channel_id, filename, owner_id, source)] = (
-        file_data, mime_type, now, source, owner_id
+        file_data, mime_type, now, source, owner_id, recalled
     )
     log.debug(f"Cached attachment {filename} for channel {channel_id} ({len(file_data)} bytes)")
 
@@ -179,12 +183,16 @@ def _cache_entry_visible(
     ``home_ids`` are other channels that count as this one: a thread's
     parent, so a file recalled from the parent into a thread opened for the
     reply is shared in that thread like a file posted there (ops #180)."""
-    _, _, _, source, owner = entry
+    source, owner = entry[3], entry[4]
+    recalled = entry[5] if len(entry) > 5 else source != channel_id
     posted_here = source == channel_id or (home_ids is not None and source in home_ids)
     if owner is not None and reader_id is not None and reader_id == owner:
-        if posted_here or can_read_source is None:
+        if not recalled:
             return True
-        return bool(can_read_source(source, reader_id))
+        # A recalled file, from this channel, a thread's parent or elsewhere:
+        # its owner must still read the source now; with no check, nothing
+        # (PR 108 review).
+        return can_read_source is not None and bool(can_read_source(source, reader_id))
     if not posted_here:
         return False
     if owner is None:
@@ -260,9 +268,15 @@ def channel_source_reader(channel: Any) -> Optional[Callable[[int, int], bool]]:
     has, or a user who left, reads nothing; so does an archived thread
     that is not in the cache, and a private thread whose member cache does
     not list the user (both fail closed). None outside a server."""
+    if channel is None:
+        return None
     guild = getattr(channel, "guild", None)
     if guild is None:
-        return None
+        if getattr(channel, "guild_id", None) is not None:
+            return None  # a server channel whose server is not cached
+        # A DM holds only its participants, and recall there reads only it.
+        here = getattr(channel, "id", None)
+        return lambda source_id, uid: source_id == here
     from app.attachment_memory import _can_read_history
 
     def can_read(source_id: int, uid: int) -> bool:
@@ -495,10 +509,20 @@ async def read_cached_attachment_text(
 
     file_data, mime_type = cached
     need_line = first or 1
-    content, partial_note = await asyncio.to_thread(
-        _attachment_text, filename, file_data, mime_type,
-        need_line, skip + ATTACHMENT_READ_MAX_CHARS, last,
-    )
+    try:
+        content, partial_note = await asyncio.to_thread(
+            _attachment_text, filename, file_data, mime_type,
+            need_line, skip + ATTACHMENT_READ_MAX_CHARS, last,
+        )
+    finally:
+        # Access can be taken away while the text is extracted: check again
+        # before anything read from the file, an error included, goes back
+        # (PR 108 review).
+        still = get_cached_attachment(
+            channel_id, filename, reader_id, can_read_here, home_ids, can_read_source
+        )
+        if still is None or still[0] is not file_data:
+            raise ToolExecutionError(f"File '{filename}' is no longer available.")
 
     lines = content.split('\n')
     total_lines = len(lines)

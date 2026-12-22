@@ -76,7 +76,12 @@ def test_channel_source_reader_uses_the_live_guild():
     assert not check(2, 8)          # no longer a member
     del channels[2]
     assert not check(2, 7)          # channel deleted
-    assert tools.channel_source_reader(SimpleNamespace(guild=None)) is None
+    # A DM reads only itself; a server channel without its server and no
+    # channel at all cannot be checked (PR 108 review).
+    dm = tools.channel_source_reader(SimpleNamespace(guild=None, id=9))
+    assert dm(9, 7) and not dm(2, 7)
+    assert tools.channel_source_reader(SimpleNamespace(guild=None, guild_id=50, id=9)) is None
+    assert tools.channel_source_reader(None) is None
 
 
 # --- 3 and 4. rechecks before recalled files are used ----------------------
@@ -308,3 +313,80 @@ def test_thread_share_needs_private_thread_membership():
     assert tools.get_cached_attachment(
         40, "a.txt", 7, can_read_here=tools.channel_history_reader(thread),
         home_ids=tools.channel_home_ids(thread)) is not None
+
+
+# --- PR 108 review ---------------------------------------------------------
+
+def test_a_recalled_file_from_here_or_the_parent_needs_the_source_for_its_owner():
+    # Recalled from this channel, or from a thread's parent: the owner loses
+    # it with the source; others in the thread still see it as before.
+    tools.cache_attachment(5, "here.pdf", b"h", "application/pdf",
+                           source_channel_id=5, owner_id=7, recalled=True)
+    tools.cache_attachment(5, "parent.pdf", b"p", "application/pdf",
+                           source_channel_id=4, owner_id=7, recalled=True)
+    deny = lambda s, u: False  # noqa: E731
+    allow = lambda s, u: True  # noqa: E731
+    for name in ("here.pdf", "parent.pdf"):
+        assert tools.get_cached_attachment(5, name, 7, home_ids={4}, can_read_source=deny) is None
+        assert tools.get_cached_attachment(5, name, 7, home_ids={4}, can_read_source=allow)
+        assert tools.get_cached_attachment(5, name, 7, home_ids={4}) is None  # no check: nothing
+
+
+def test_a_recalled_file_with_no_source_check_reads_nothing():
+    tools.cache_attachment(1, "far.pdf", b"f", "application/pdf",
+                           source_channel_id=2, owner_id=7)
+    assert tools.get_cached_attachment(1, "far.pdf", 7) is None
+    assert tools.list_cached_attachments(1, 7) == []
+
+
+async def test_the_handler_with_no_channel_does_not_serve_a_recalled_file():
+    tools.cache_attachment(1, "far.txt", b"secret text", "text/plain",
+                           source_channel_id=2, owner_id=7)
+    ctx = ToolContext(channel_id=1, guild_id=50, user_id=7, discord_channel=None)
+    result = await tools.get_pipeline_registry().execute(
+        "read_attachment_content", {"filename": "far.txt"}, ctx)
+    assert result.status != "success"
+    assert "secret" not in str(result.content)
+
+
+async def test_a_read_checks_access_again_after_extraction(monkeypatch):
+    tools.cache_attachment(1, "far.txt", b"secret text", "text/plain",
+                           source_channel_id=2, owner_id=7)
+    state = {"ok": True}
+
+    def extract(*a, **k):
+        state["ok"] = False  # access is taken away while the worker runs
+        return "secret text", ""
+
+    monkeypatch.setattr(tools, "_attachment_text", extract)
+    with pytest.raises(tools.ToolExecutionError) as err:
+        await tools.read_cached_attachment_text(
+            1, "far.txt", reader_id=7, can_read_source=lambda s, u: state["ok"])
+    assert "secret" not in str(err.value)
+
+
+def test_recheck_recalled_drops_lost_files_and_clears_the_memory_footer(monkeypatch):
+    data = [{"from_memory": True, "source_channel_id": 2, "filename": "far.pdf"},
+            {"filename": "new.png"}]
+    monkeypatch.setattr(am, "still_readable", lambda *a, **k: set())
+    msg = SimpleNamespace(guild=SimpleNamespace(id=50), author=_member(), channel=SimpleNamespace(id=1))
+    assert am.recheck_recalled(msg, data) is False   # no footer
+    assert data == [{"filename": "new.png"}]
+    kept = [{"from_memory": True, "source_channel_id": 2, "filename": "far.pdf"}]
+    monkeypatch.setattr(am, "still_readable", lambda *a, **k: {2})
+    assert am.recheck_recalled(msg, kept) is True and len(kept) == 1
+
+
+def test_the_turn_rechecks_recalled_files_twice_before_the_prompt():
+    import inspect
+    from app.discord_client import BBSBot
+    src = inspect.getsource(BBSBot)
+    assert src.count("attachment_memory_used = recheck_recalled(message, attachment_data)") == 2
+    assert src.index("recheck_recalled(message, attachment_data)", src.index("async with self._conversation_turn(")) \
+        < src.index("# Now create and append current message with optional multimodal content")
+
+
+def test_shared_error_message_names_no_recalled_file():
+    names = am.shared_file_names([{"filename": "secret-plan.pdf", "from_memory": True},
+                                  {"filename": "mine.png"}])
+    assert names == ["a recalled file", "mine.png"]

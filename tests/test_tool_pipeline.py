@@ -1190,7 +1190,9 @@ class TestReadAttachmentFromModuleCache:
         tools.cache_attachment(111, "notes.txt", b"x", "text/plain")
         result = await self._read({"filename": "notes.txt"})
         assert result.status == "success"
-        assert seen == [loop_thread]
+        # Looked up before extraction and again after it (PR 108 review),
+        # both times on the event loop.
+        assert seen and set(seen) == {loop_thread}
 
     @pytest.mark.asyncio
     async def test_single_long_line_can_be_read_to_the_end(self, monkeypatch):

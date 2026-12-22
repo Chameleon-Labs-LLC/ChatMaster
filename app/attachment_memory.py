@@ -583,6 +583,27 @@ def drop_unreadable_recalled(message: Any, attachment_data: list) -> list:
     return kept
 
 
+def recheck_recalled(message: Any, attachment_data: list) -> bool:
+    """Drop recalled files the requester can no longer read, in place, and
+    say whether any recalled file is left (for the "Memory" footer, which
+    must not show for files that were dropped). Run at lock entry and again
+    right before the files go into the prompt (PR 108 review)."""
+    if getattr(message, "guild", None) is not None and any(
+        a.get("from_memory") for a in attachment_data
+    ):
+        attachment_data[:] = drop_unreadable_recalled(message, attachment_data)
+    return any(a.get("from_memory") for a in attachment_data)
+
+
+def shared_file_names(attachment_data: list) -> List[str]:
+    """Names for a message the whole channel sees: files uploaded this turn
+    by name, recalled ones never (PR 108 review)."""
+    return [
+        "a recalled file" if a.get("from_memory") else a.get("filename", "file")
+        for a in attachment_data
+    ]
+
+
 def _recheck(message: Any, refs: List["AttachmentRef"]) -> List["AttachmentRef"]:
     guild = getattr(message, "guild", None)
     if guild is None or not refs:
