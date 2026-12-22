@@ -31,6 +31,23 @@ SHARED_ROUTE_MARKERS_ANONYMIZE_SQL = (
     + ")"
 )
 
+# runtime_kv keys of saved-row end jobs not yet done (#100, PR 114 review).
+ROW_END_JOB_PREFIX = "row_end_job:"
+
+# /privacy delete removes a member's unfinished row-end jobs: each names the
+# member (user id, conversation id). A job on a shared thread route (user 0)
+# names no member and is kept (PR 117 review).
+ROW_END_JOBS_DELETE_SQL = (
+    "DELETE FROM runtime_kv WHERE key >= ? AND key < ? AND "
+    "CASE WHEN json_valid(value) THEN CAST(json_extract(value, '$.user_id') AS TEXT) END = ?"
+)
+
+
+def row_end_jobs_delete_args(user_id: int) -> tuple[str, str, str]:
+    hi = ROW_END_JOB_PREFIX[:-1] + chr(ord(ROW_END_JOB_PREFIX[-1]) + 1)
+    return (ROW_END_JOB_PREFIX, hi, str(int(user_id)))
+
+
 _last_draft_stamp = ""
 
 

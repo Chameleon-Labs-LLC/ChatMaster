@@ -2408,3 +2408,79 @@ async def test_end_jobs_are_recorded_before_the_snapshot_is_dropped():
     await BBSBot._restore_runtime_state(fake)
     assert order.index(("set", "row_end_job")) < order.index(("del", "bot_state"))
     assert await dc._drain_pending_end_writes(timeout=5) == 0
+
+
+async def test_privacy_delete_removes_only_the_members_row_end_jobs(tmp_path):
+    """PR 117 review: a member's unfinished row-end jobs name them, so
+    /privacy delete removes them, across servers like the rest of the delete.
+    Other members' jobs, shared thread jobs (user 0) and other keys stay."""
+    from app.storage import ROW_END_JOBS_DELETE_SQL, Storage, row_end_jobs_delete_args
+
+    st = Storage(str(tmp_path / "t.db"))
+    await st.init()
+    try:
+        p = dc._ROW_END_JOB_PREFIX
+
+        def job(guild, user, route):
+            return json.dumps({"guild_id": guild, "channel_id": 2, "thread_id": None, "user_id": user,
+                               "conversation_id": f"{route}#x", "ended_at": 1.0, "session_id": None})
+
+        await st.set_runtime_kv(f"{p}a", job(1, 5, "1:2:0:5"))
+        await st.set_runtime_kv(f"{p}b", job(0, 5, "0:7:0:5"))   # a DM, another scope
+        await st.set_runtime_kv(f"{p}c", job(1, 6, "1:2:0:6"))
+        await st.set_runtime_kv(f"{p}d", job(1, 0, "1:2:9:0"))
+        await st.set_runtime_kv(f"{p}e", "not json")
+        await st.set_runtime_kv("bot_state", job(1, 5, "1:2:0:5"))
+        async with st.get_connection() as db:
+            await db.execute(ROW_END_JOBS_DELETE_SQL, row_end_jobs_delete_args(5))
+            await db.commit()
+        assert [k for k, _ in await st.list_runtime_kv(p)] == [f"{p}c", f"{p}d", f"{p}e"]
+        assert await st.get_runtime_kv("bot_state") is not None
+    finally:
+        await st.close_all_connections(checkpoint=False)
+
+
+def test_privacy_delete_removes_row_end_jobs_in_its_transaction():
+    import inspect
+    src = inspect.getsource(BBSBot)
+    at = src.index("async def privacy_delete(")
+    assert src.index("ROW_END_JOBS_DELETE_SQL, row_end_jobs_delete_args(user_id)", at) < src.index(
+        "await db.commit()", at)
+
+
+async def test_a_running_row_end_job_writes_nothing_after_privacy_delete(tmp_path, monkeypatch):
+    """PR 117 review: a job running (or resumed) when the member deletes
+    their data stops, instead of storing an end marker with their id."""
+    import functools
+    from app.storage import ROW_END_JOBS_DELETE_SQL, Storage, row_end_jobs_delete_args
+
+    monkeypatch.setattr(dc, "_SAVED_ROW_RETRY_DELAY", 0.01)
+    st = Storage(str(tmp_path / "t.db"))
+    await st.init()
+    try:
+        key = ConversationKey(guild_id=1, channel_id=2, thread_id=None, user_id=5)
+        fake = SimpleNamespace(storage=st, _row_end_job_records=[])
+        fake._store_route_end_marker = functools.partial(BBSBot._store_route_end_marker, fake)
+        real_find = st.find_llm_session_id
+        calls = []
+
+        async def find(*a, **k):
+            calls.append(1)
+            if len(calls) == 1:
+                # The member deletes their data while the end write fails.
+                async with st.get_connection() as db:
+                    await db.execute(ROW_END_JOBS_DELETE_SQL, row_end_jobs_delete_args(5))
+                    await db.commit()
+                raise RuntimeError("database is locked")
+            return await real_find(*a, **k)
+
+        st.find_llm_session_id = find
+        BBSBot._end_saved_row_in_background(fake, key, f"{key.to_db_string()}#abc", time.time() - 60)
+        assert await dc._drain_pending_end_writes(timeout=5) == 0
+        async with st.get_connection() as db:
+            cur = await db.execute("SELECT COUNT(*) FROM llm_sessions WHERE user_id = '5'")
+            assert (await cur.fetchone())[0] == 0
+        assert await st.list_runtime_kv(dc._ROW_END_JOB_PREFIX) == []
+        assert len(calls) == 1
+    finally:
+        await st.close_all_connections(checkpoint=False)

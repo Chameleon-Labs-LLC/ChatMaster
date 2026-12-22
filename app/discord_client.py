@@ -965,7 +965,7 @@ def _overload_report_release(guild_id: int, error_type: str) -> None:
 # First wait before retrying the end of a saved conversation (#100 item 10).
 _SAVED_ROW_RETRY_DELAY = 2.0
 # runtime_kv keys of saved-row end jobs not yet done (#100, PR 114 review).
-_ROW_END_JOB_PREFIX = "row_end_job:"
+from app.storage import ROW_END_JOB_PREFIX as _ROW_END_JOB_PREFIX  # noqa: E402
 # How long an end this process saw keeps capping a retired turn's late
 # writes for new sessions on the route (#100 item 5, PR 111 council).
 _ROUTE_END_CAP_SECONDS = 3600
@@ -16162,8 +16162,15 @@ class BBSBot(commands.Bot):
                     # Delete LLM sessions. End markers on shared (thread)
                     # routes are kept without the member's id: other
                     # members' saved conversations rely on them (#100).
-                    from app.storage import SHARED_ROUTE_MARKERS_ANONYMIZE_SQL
+                    from app.storage import (
+                        ROW_END_JOBS_DELETE_SQL,
+                        SHARED_ROUTE_MARKERS_ANONYMIZE_SQL,
+                        row_end_jobs_delete_args,
+                    )
                     await db.execute(SHARED_ROUTE_MARKERS_ANONYMIZE_SQL, (str(user_id),))
+                    # Unfinished row-end jobs name the member; a running one
+                    # stops once its entry is gone (PR 117 review).
+                    await db.execute(ROW_END_JOBS_DELETE_SQL, row_end_jobs_delete_args(user_id))
                     cur = await db.execute("DELETE FROM llm_sessions WHERE user_id = ?", (str(user_id),))
                     deleted_counts['sessions'] = cur.rowcount
 
@@ -25341,11 +25348,13 @@ class BBSBot(commands.Bot):
             "session_id": session_id,
         })
 
-        async def _record() -> None:
+        async def _record() -> bool:
             try:
                 await self.storage.set_runtime_kv(job_key, job)
+                return True
             except Exception:
                 log.warning("Could not record the end job for %s", conversation_id, exc_info=True)
+                return False
 
         recorded = asyncio.ensure_future(_record())
         records = getattr(self, "_row_end_job_records", None)
@@ -25353,11 +25362,16 @@ class BBSBot(commands.Bot):
             records.append(recorded)
 
         async def _run() -> None:
-            await recorded
+            stored = await recorded
             delay = _SAVED_ROW_RETRY_DELAY
             attempt = 0
             while True:
                 try:
+                    if stored and await self.storage.get_runtime_kv(job_key) is None:
+                        # /privacy delete withdrew it: writing an end marker
+                        # now would store the member's id again (PR 117 review).
+                        log.info("Conversation end job withdrawn; not ending %s", conversation_id)
+                        return
                     sid = session_id
                     if sid is None:
                         sid = await self.storage.find_llm_session_id(
