@@ -8,6 +8,7 @@ Also supports file generation via create_file tool and GitHub repository access.
 from __future__ import annotations
 import asyncio
 import contextvars
+import hashlib
 import json
 import logging
 import os
@@ -215,26 +216,39 @@ def _visible_entries(channel_id, reader_id, can_read_here, filename=None,
             yield fn, entry
 
 
+def attachment_copy_id(file_data: bytes) -> str:
+    """A short id for one copy of a cached file, by its content. A read cut
+    in parts names it, so the next part comes from the same copy even when
+    another file of that name is cached meanwhile (#100)."""
+    return hashlib.sha256(file_data).hexdigest()[:12]
+
+
 def get_cached_attachment(
     channel_id: int, filename: str, reader_id: Optional[int] = None,
     can_read_here: Optional[Callable[[int], bool]] = None,
     home_ids: Optional[Set[int]] = None,
     can_read_source: Optional[Callable[[int, int], bool]] = None,
+    copy: Optional[str] = None,
 ) -> Optional[Tuple[bytes, str]]:
     """Retrieve cached attachment data the reader may see: the newest copy
     of that name they may read, so an old recalled copy never hides a file
-    uploaded since (PR 106 council review)."""
+    uploaded since (PR 106 council review). With ``copy``, only the copy with
+    that id (``attachment_copy_id``), or None when the reader can no longer
+    see it (#100)."""
     best = _newest_visible_entry(
-        channel_id, filename, reader_id, can_read_here, home_ids, can_read_source
+        channel_id, filename, reader_id, can_read_here, home_ids, can_read_source, copy
     )
     return (best[0], best[1]) if best else None
 
 
-def _newest_visible_entry(channel_id, filename, reader_id, can_read_here, home_ids, can_read_source):
+def _newest_visible_entry(channel_id, filename, reader_id, can_read_here, home_ids,
+                          can_read_source, copy=None):
     best = None
     for _, entry in _visible_entries(
         channel_id, reader_id, can_read_here, filename, home_ids, can_read_source
     ):
+        if copy is not None and attachment_copy_id(entry[0]) != copy:
+            continue
         if best is None or entry[2] > best[2] or (
             entry[2] == best[2] and entry[4] == reader_id
         ):
@@ -497,10 +511,12 @@ async def read_cached_attachment_text(
     can_read_here: Optional[Callable[[int], bool]] = None,
     home_ids: Optional[Set[int]] = None,
     can_read_source: Optional[Callable[[int, int], bool]] = None,
+    copy: Optional[str] = None,
 ) -> str:
     """Full text of an attachment cached for this channel, optionally a line
     range. ``start_char`` skips that many characters of the first line, so a
-    read can resume inside a line longer than one read's cap. Shared by the pipeline tool and the legacy ``execute_tool`` branch.
+    read can resume inside a line longer than one read's cap. ``copy`` (from
+    a cut read's note) keeps a continuation on the copy it started on (#100). Shared by the pipeline tool and the legacy ``execute_tool`` branch.
 
     The cache lookup runs on the event loop (the cache is a plain dict that
     cache_attachment() also changes there); only extraction runs in a worker
@@ -516,9 +532,15 @@ async def read_cached_attachment_text(
     if skip < 0:
         raise ToolExecutionError("start_char must be 0 or more.")
 
+    copy = (str(copy).strip() or None) if copy is not None else None
     entry = _newest_visible_entry(
-        channel_id, filename, reader_id, can_read_here, home_ids, can_read_source
+        channel_id, filename, reader_id, can_read_here, home_ids, can_read_source, copy
     )
+    if not entry and copy is not None:
+        raise ToolExecutionError(
+            f"The copy of '{filename}' this read started on is no longer available. "
+            "Read the file again from the start, without copy."
+        )
     if not entry:
         available = list_cached_attachments(
             channel_id, reader_id, can_read_here, home_ids, can_read_source
@@ -601,6 +623,7 @@ async def read_cached_attachment_text(
         resume = f"start_line={next_line}"
         if shown_of_line:
             resume += f" and start_char={shown_of_line}"
+        resume += f" and copy={attachment_copy_id(file_data)}"
         note = (
             f"\n[... cut at {ATTACHMENT_READ_MAX_CHARS:,} characters, in line "
             f"{next_line} of {total_lines}. Continue with {resume}"
@@ -2693,6 +2716,13 @@ def get_pipeline_registry() -> ToolRegistry:
                         "inside a very long line (as a cut result says)."
                     ),
                 },
+                "copy": {
+                    "type": "string",
+                    "description": (
+                        "When continuing a cut read, the copy id the cut result "
+                        "names, so the rest comes from the same file."
+                    ),
+                },
             },
             "required": ["filename"],
         },
@@ -2705,6 +2735,7 @@ def get_pipeline_registry() -> ToolRegistry:
         start_line: Optional[int] = None,
         end_line: Optional[int] = None,
         start_char: Optional[int] = None,
+        copy: Optional[str] = None,
     ) -> ToolResult:
         cache = ctx.attachment_cache
         if cache is None:
@@ -2725,6 +2756,7 @@ def get_pipeline_registry() -> ToolRegistry:
                     can_read_here=channel_history_reader(ctx.discord_channel, ctx.user_id),
                     home_ids=channel_home_ids(ctx.discord_channel),
                     can_read_source=channel_source_reader(ctx.discord_channel, ctx.user_id),
+                    copy=copy,
                 )
             except ToolExecutionError as e:
                 return ToolResult(content=str(e), status="error")
@@ -3377,6 +3409,7 @@ async def execute_tool(
             channel_id, filename, start_line, end_line, tool_args.get("start_char"),
             reader_id=user_id,
             can_read_source=lambda source, uid: False,
+            copy=tool_args.get("copy"),
         )
 
     elif tool_name == "create_report":

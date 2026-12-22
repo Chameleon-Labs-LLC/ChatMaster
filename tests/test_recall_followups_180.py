@@ -457,3 +457,37 @@ def test_group_context_keeps_the_unavailable_file_note():
     from app.group_context import prepend_to_user_content
     note = "[System: The file the user referred to is no longer available]"
     assert note in prepend_to_user_content(note, "[Group: Bob said hi]")
+
+async def test_a_cut_read_continues_on_the_same_copy(monkeypatch):
+    """#100 (PR 108 CodeRabbit): a read cut in parts names its copy, and the
+    next part comes from that copy or not at all, never from another file of
+    the same name at the old offset."""
+    import re
+
+    monkeypatch.setattr(tools, "ATTACHMENT_READ_MAX_CHARS", 10)
+    clock = [1000.0]
+    monkeypatch.setattr(tools.time, "time", lambda: clock[0])
+    tools.cache_attachment(1, "log.txt", b"AAAAAAAAAABBBBBBBBBB", "text/plain", owner_id=7)
+    allow = lambda source, uid: True  # noqa: E731
+    first = await tools.read_cached_attachment_text(1, "log.txt", reader_id=7,
+                                                    can_read_source=allow)
+    copy = re.search(r"copy=([0-9a-f]+)", first).group(1)
+    assert copy == tools.attachment_copy_id(b"AAAAAAAAAABBBBBBBBBB")
+    # A newer file of the same name is recalled from another channel; the
+    # continuation stays on the first copy.
+    clock[0] += 1
+    tools.cache_attachment(1, "log.txt", b"ZZZZZZZZZZYYYYYYYYYY", "text/plain",
+                           source_channel_id=2, owner_id=7)
+    assert tools.get_cached_attachment(1, "log.txt", 7, can_read_source=allow)[0].startswith(b"Z")
+    second = await tools.read_cached_attachment_text(
+        1, "log.txt", start_line=1, start_char=10, reader_id=7, copy=copy,
+        can_read_source=allow)
+    assert "BBBBBBBBBB" in second and "Y" not in second
+    # Once that copy is gone, the continuation is refused, not switched.
+    clock[0] += tools.ATTACHMENT_CACHE_TTL
+    tools.cache_attachment(1, "log.txt", b"ZZZZZZZZZZYYYYYYYYYY", "text/plain",
+                           source_channel_id=2, owner_id=7)
+    with pytest.raises(tools.ToolExecutionError, match="no longer available"):
+        await tools.read_cached_attachment_text(
+            1, "log.txt", start_line=1, start_char=10, reader_id=7, copy=copy,
+        can_read_source=allow)
