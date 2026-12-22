@@ -2415,6 +2415,17 @@ class RepositoryKnowledge:
         # and a clone is never deleted while it is in use.
         lock = _CLONE_LOCKS.setdefault(f"{owner}/{name}".lower(), asyncio.Lock())
         async with lock:
+            # Re-read the row under the lock: a concurrent /repo remove of the
+            # same row may have deleted it (and queued a failed checkout
+            # deletion) while this one waited. Such a request no longer owns
+            # the removal, so it changes nothing: it must not clear that
+            # queued retry, nor report the checkout it did not touch (ops
+            # #177).
+            async with self.db.execute(
+                "SELECT 1 FROM repo_index WHERE id = ?", (repo_id,)
+            ) as cur:
+                if await cur.fetchone() is None:
+                    return None
             if not delete_clone:
                 # Asked to keep the checkout: a deletion queued for it by an
                 # earlier removal must not delete it later. Cleared before the
@@ -2425,7 +2436,13 @@ class RepositoryKnowledge:
                 await self._unqueue_checkout_deletion(owner, name)
             # Delete from database (CASCADE will handle related tables)
             async with self._write_tx():
-                await self.db.execute("DELETE FROM repo_index WHERE id = ?", (repo_id,))
+                deleted = await self.db.execute(
+                    "DELETE FROM repo_index WHERE id = ?", (repo_id,)
+                )
+                if deleted.rowcount == 0:
+                    # Gone since the recheck above (not expected: every
+                    # remover of this row takes this clone lock).
+                    return None
                 # aiosqlite runs the commit in its worker thread, so a
                 # cancellation that arrives while it is queued does not stop
                 # it. Learn its outcome (under the clone lock): a committed
