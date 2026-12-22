@@ -309,3 +309,44 @@ async def test_cross_channel_keeps_nothing_once_the_requester_left(monkeypatch):
 
     monkeypatch.setattr(am, "find_recent_attachments", fake_recent)
     assert await am.find_attachments_cross_channel(guild, 7, 1, requester=requester) == []
+
+
+def test_a_file_posted_here_is_shared_with_members_who_can_read_history():
+    # PR 106 security review: in a shared thread another member's follow-up
+    # still reads a large file posted there; in a post-only channel a member
+    # without Read Message History does not, and does not see its name.
+    tools.cache_attachment(1, "spec.pdf", b"x" * 20000, "application/pdf", owner_id=7)
+    readers = {8}
+    can_read = lambda uid: uid in readers  # noqa: E731
+    assert tools.get_cached_attachment(1, "spec.pdf", reader_id=8, can_read_here=can_read) is not None
+    assert tools.list_cached_attachments(1, reader_id=8, can_read_here=can_read) == ["spec.pdf"]
+    assert tools.get_cached_attachment(1, "spec.pdf", reader_id=9, can_read_here=can_read) is None
+    assert tools.list_cached_attachments(1, reader_id=9, can_read_here=can_read) == []
+    # A file recalled from another channel stays with its owner even for
+    # members who can read this channel.
+    tools.cache_attachment(1, "secret.pdf", b"s", "application/pdf",
+                           source_channel_id=2, owner_id=7)
+    assert tools.get_cached_attachment(1, "secret.pdf", reader_id=8, can_read_here=can_read) is None
+
+
+def test_an_older_owned_copy_loses_to_a_newer_file_posted_here(monkeypatch):
+    # Newest wins across different keys (council review): an owned recalled
+    # copy, then an ownerless file posted here later.
+    clock = [1000.0]
+    monkeypatch.setattr(tools.time, "time", lambda: clock[0])
+    tools.cache_attachment(1, "r.pdf", b"old", "application/pdf",
+                           source_channel_id=2, owner_id=7)
+    clock[0] += 5
+    tools.cache_attachment(1, "r.pdf", b"new", "application/pdf")
+    assert tools.get_cached_attachment(1, "r.pdf", reader_id=7)[0] == b"new"
+
+
+def test_channel_history_reader_checks_the_live_member():
+    member = MagicMock(spec=discord.Member)
+    guild = SimpleNamespace(get_member=lambda uid: member if uid == 7 else None)
+    ch = SimpleNamespace(guild=guild, permissions_for=lambda m: _perms(m is member))
+    check = tools.channel_history_reader(ch)
+    assert check(7) is True
+    assert check(8) is False
+    assert tools.channel_history_reader(None) is None
+    assert tools.channel_history_reader(SimpleNamespace(guild=None))(5) is True

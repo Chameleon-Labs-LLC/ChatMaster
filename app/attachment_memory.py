@@ -713,7 +713,7 @@ async def get_referenced_attachments(
         if (
             not isinstance(author, discord.Member)
             or source is None
-            or not _can_read_history(source, author)
+            or not _requester_can_read(message.guild, source, author)
         ):
             log.info(f"Requester {getattr(author, 'id', '?')} cannot read history here; recalling nothing")
             return [], False
