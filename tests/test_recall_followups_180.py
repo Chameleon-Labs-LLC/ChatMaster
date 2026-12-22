@@ -449,7 +449,8 @@ def test_a_bare_reply_that_loses_its_file_sends_no_empty_turn():
     src = inspect.getsource(BBSBot)
     i = src.index("recalled_dropped = len(attachment_data) < before_recheck")
     j = src.index("if recalled_dropped and not (content or \"\").strip():", i)
-    assert "no longer" in src[j:j + 400]
+    assert "user_turn = RECALL_GONE_NOTE" in src[j:j + 400]
+    assert "no longer available" in am.RECALL_GONE_NOTE
     # Group context is added to the note, not to the empty content.
     assert "prepend_to_user_content(user_turn, group_ctx_block)" in src[j:j + 900]
 
@@ -550,3 +551,92 @@ async def test_execute_tool_forwards_the_copy_id(monkeypatch):
     await tools.execute_tool("read_attachment_content",
                              {"filename": "x.txt", "copy": "abc123"}, channel_id=1, user_id=7)
     assert seen.get("copy") == "abc123"
+
+
+# --- Deferred from the PR 108 security review -------------------------------
+
+def _turn_with(recalled, *, text="what's in these?", other=None):
+    note = {"type": "text", "text": am.recalled_files_note([a["filename"] for a in recalled])}
+    parts = [(a, {"type": "text", "text": f"<<{a['filename']} body>>"}) for a in recalled]
+    content = [{"type": "text", "text": "[Group: Bob said hi]"}, note]
+    if text:
+        content.append({"type": "text", "text": text})
+    content += [p for _, p in parts]
+    if other:
+        content.append({"type": "text", "text": "<<posted file>>"})
+    turn = {"role": "user", "content": content}
+    rp = am.RecalledPromptParts(turn=turn, parts=parts, note=note,
+                                has_other=bool(text) or bool(other))
+    return turn, rp
+
+
+def _msg():
+    return SimpleNamespace(guild=SimpleNamespace(id=50), author=_member(), channel=SimpleNamespace(id=1))
+
+
+def test_access_lost_before_the_model_call_takes_the_file_out_of_the_prompt(monkeypatch):
+    near = {"filename": "near.txt", "from_memory": True, "source_channel_id": 1}
+    far = {"filename": "far-secret.txt", "from_memory": True, "source_channel_id": 2}
+    data = [near, far]
+    turn, rp = _turn_with(data)
+    # Access to channel 2 is revoked after the prompt was built.
+    monkeypatch.setattr(am, "still_readable", lambda *a, **k: {1})
+    assert am.strip_revoked_recalled(_msg(), data, rp) is True
+    text = str(turn["content"])
+    assert "far-secret" not in text
+    assert "<<near.txt body>>" in text and "near.txt" in text
+    assert "[Group: Bob said hi]" in text and "what's in these?" in text
+    assert am.RECALL_GONE_NOTE not in text
+    assert data == [near]
+
+
+def test_a_bare_reply_whose_file_goes_away_before_the_call_gets_the_note(monkeypatch):
+    far = {"filename": "far-secret.txt", "from_memory": True, "source_channel_id": 2}
+    data = [far]
+    turn, rp = _turn_with(data, text="")
+    monkeypatch.setattr(am, "still_readable", lambda *a, **k: set())
+    assert am.strip_revoked_recalled(_msg(), data, rp) is False   # no Memory footer
+    text = str(turn["content"])
+    assert "far-secret" not in text
+    assert am.RECALL_GONE_NOTE in text
+    assert "[Group: Bob said hi]" in text
+
+
+def test_nothing_changes_while_access_holds(monkeypatch):
+    far = {"filename": "far.txt", "from_memory": True, "source_channel_id": 2}
+    data = [far]
+    turn, rp = _turn_with(data)
+    before = list(turn["content"])
+    monkeypatch.setattr(am, "still_readable", lambda *a, **k: {2})
+    assert am.strip_revoked_recalled(_msg(), data, rp) is True
+    assert turn["content"] == before
+
+
+def test_the_last_recall_check_runs_after_every_await_before_the_model_call():
+    import inspect
+    import re
+    from app.discord_client import BBSBot
+    src = inspect.getsource(BBSBot)
+    settings = src.index("tool_settings = await self._get_tool_settings(")
+    strip = src.index("strip_revoked_recalled(", settings)
+    call = src.index("loop_result = await loop.run(", strip)
+    between = src[strip:call]
+    # Only progress callbacks are defined in between; none is awaited here.
+    awaited = [ln for ln in between.splitlines()
+               if re.search(r"\bawait\b", ln) and "_update_progress_message" not in ln]
+    assert awaited == []
+    legacy = src.index("# --- Legacy path: tools disabled or registry unavailable ---")
+    assert src.index("strip_revoked_recalled(", legacy) < src.index("async def _legacy_complete(", legacy)
+    # The remember / show-more history fetch comes before both checks.
+    assert src.index("history_rows = await self.storage.get_llm_messages_for_channel(") < settings
+
+
+def test_a_bare_mention_whose_file_is_dropped_at_the_lock_gets_a_reply():
+    import inspect
+    from app.discord_client import BBSBot
+    src = inspect.getsource(BBSBot)
+    i = src.index("async with self._conversation_turn(")
+    j = src.index("if not content and not attachment_data:", i)
+    block = src[j:j + 700]
+    assert "message.reply(_sanitize(RECALL_GONE_REPLY)" in block
+    assert block.index("message.reply(") < block.index("return")

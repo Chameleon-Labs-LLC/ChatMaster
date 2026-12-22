@@ -26671,7 +26671,14 @@ class BBSBot(commands.Bot):
                 attachment_memory_used = recheck_recalled(message, attachment_data)
                 if not content and not attachment_data:
                     # The recalled file was all this turn had (a bare
-                    # mention replying to it): nothing is left to answer.
+                    # mention replying to it): say so rather than stay
+                    # silent (ops #180).
+                    from app.attachment_memory import RECALL_GONE_REPLY
+
+                    try:
+                        await message.reply(_sanitize(RECALL_GONE_REPLY), mention_author=False)
+                    except discord.HTTPException:
+                        log.warning("Could not tell the user their recalled file is gone", exc_info=True)
                     return
             # Record this turn inside the lock and keep a reference to its exact
             # entry. The session fallback below reads the live s.history minus
@@ -27286,6 +27293,9 @@ class BBSBot(commands.Bot):
                     # entry: check recalled files again right before they go
                     # into the prompt (PR 108 review).
                     recalled_dropped = False
+                    # Where recalled files sit in the prompt, for the last
+                    # check right before the model call (ops #180).
+                    recalled_prompt = None
                     if any(a.get('from_memory') for a in attachment_data):
                         from app.attachment_memory import recheck_recalled
 
@@ -27322,13 +27332,16 @@ class BBSBot(commands.Bot):
     
                         # Check if any attachments came from memory (conversation history)
                         memory_attachments = [a for a in attachment_data if a.get('from_memory')]
+                        memory_note_part = None
+                        recalled_parts = []
                         if memory_attachments:
-                            memory_note = (
-                                f"[System: The user is referencing {len(memory_attachments)} file(s) "
-                                f"from earlier in this conversation: {', '.join(a['filename'] for a in memory_attachments)}. "
-                                f"These have been automatically retrieved from message history.]"
-                            )
-                            multimodal_content.append({"type": "text", "text": memory_note})
+                            from app.attachment_memory import recalled_files_note
+
+                            memory_note_part = {
+                                "type": "text",
+                                "text": recalled_files_note([a['filename'] for a in memory_attachments]),
+                            }
+                            multimodal_content.append(memory_note_part)
     
                         # Add text first if present
                         if content:
@@ -27352,6 +27365,8 @@ class BBSBot(commands.Bot):
                                         }
                                     })
                                     image_count += 1
+                                    if attachment.get('from_memory'):
+                                        recalled_parts.append((attachment, multimodal_content[-1]))
                                 else:
                                     # Documents: handle based on type (text extraction or PDF)
                                     file_size = len(attachment['data'])
@@ -27385,6 +27400,8 @@ class BBSBot(commands.Bot):
                                     )
                                     multimodal_content.append(doc_content)
                                     doc_count += 1
+                                    if attachment.get('from_memory'):
+                                        recalled_parts.append((attachment, doc_content))
                             except Exception as e:
                                 filename = attachment.get('filename', 'unknown')
                                 log.error(f"Failed to process file {filename}: {e}", exc_info=True)
@@ -27400,7 +27417,18 @@ class BBSBot(commands.Bot):
                         if group_ctx_block:
                             from app.group_context import prepend_to_user_content
                             multimodal_content = prepend_to_user_content(multimodal_content, group_ctx_block)
-                        messages_to_send.append({"role": "user", "content": multimodal_content})
+                        user_turn_msg = {"role": "user", "content": multimodal_content}
+                        messages_to_send.append(user_turn_msg)
+                        if memory_attachments:
+                            from app.attachment_memory import RecalledPromptParts
+
+                            recalled_prompt = RecalledPromptParts(
+                                turn=user_turn_msg,
+                                parts=recalled_parts,
+                                note=memory_note_part,
+                                has_other=bool((content or "").strip())
+                                or any(not a.get('from_memory') for a in attachment_data),
+                            )
                         log.info(f"Created multimodal message with {image_count} image(s), {doc_count} document(s), {cached_count} cached for lazy loading, {len(failed_files)} failed")
                     else:
                         # Just text message
@@ -27408,11 +27436,9 @@ class BBSBot(commands.Bot):
                         if recalled_dropped and not (content or "").strip():
                             # A bare reply whose only file is no longer
                             # readable: never send an empty turn (PR 108 review).
-                            user_turn = (
-                                "[System: The file the user referred to is no longer "
-                                "available to them, so it was not included. Tell them "
-                                "briefly that you can't open it.]"
-                            )
+                            from app.attachment_memory import RECALL_GONE_NOTE
+
+                            user_turn = RECALL_GONE_NOTE
                         if group_ctx_block:
                             from app.group_context import prepend_to_user_content
                             user_turn = prepend_to_user_content(user_turn, group_ctx_block)
@@ -27523,6 +27549,14 @@ class BBSBot(commands.Bot):
                         tool_settings = await self._get_tool_settings(
                             message.guild.id if message.guild else 0
                         )
+                        # Last await before the model call: drop recalled
+                        # files whose access went away meanwhile (ops #180).
+                        if recalled_prompt is not None:
+                            from app.attachment_memory import strip_revoked_recalled
+
+                            attachment_memory_used = strip_revoked_recalled(
+                                message, attachment_data, recalled_prompt
+                            )
     
                         # llm.show_tool_progress false: one line with a running
                         # count instead of a line per tool call and result.
@@ -27759,6 +27793,14 @@ class BBSBot(commands.Bot):
                         # It may still run repository tools and channel searches
                         # with no record kept here, so its reports stay private.
                         note_report_turn_exposure(s, report_turn=is_report_context, legacy_path=True)
+                        # Drop recalled files whose access went away since
+                        # the prompt was built (ops #180).
+                        if recalled_prompt is not None:
+                            from app.attachment_memory import strip_revoked_recalled
+
+                            attachment_memory_used = strip_revoked_recalled(
+                                message, attachment_data, recalled_prompt
+                            )
                         async def _legacy_complete(model_override):
                             return await self.llm_client.complete(
                                 message.author.id,

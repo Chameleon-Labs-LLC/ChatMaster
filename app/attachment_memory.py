@@ -595,6 +595,77 @@ def recheck_recalled(message: Any, attachment_data: list) -> bool:
     return any(a.get("from_memory") for a in attachment_data)
 
 
+RECALL_GONE_NOTE = (
+    "[System: The file the user referred to is no longer available to them, "
+    "so it was not included. Tell them briefly that you can't open it.]"
+)
+
+# Sent instead of a model reply when a bare reply's only file was dropped
+# before the turn started: the turn has nothing else to answer.
+RECALL_GONE_REPLY = "I can't open that file for you anymore."
+
+
+def recalled_files_note(names: List[str]) -> str:
+    """The system note that tells the model which files were recalled."""
+    return (
+        f"[System: The user is referencing {len(names)} file(s) "
+        f"from earlier in this conversation: {', '.join(names)}. "
+        f"These have been automatically retrieved from message history.]"
+    )
+
+
+@dataclass
+class RecalledPromptParts:
+    """Where the recalled files sit in a built user turn, so they can be
+    taken out again if access goes away before the model call (ops #180)."""
+
+    turn: dict
+    # (attachment dict, prompt part) for each recalled file's part.
+    parts: List[Tuple[dict, dict]]
+    # The system note naming the recalled files.
+    note: Optional[dict] = None
+    # Whether the turn has the user's own text or other files besides them.
+    has_other: bool = False
+
+
+def strip_revoked_recalled(
+    message: Any, attachment_data: list, recalled: Optional[RecalledPromptParts]
+) -> bool:
+    """Check recalled files once more right before the model call and take
+    the parts of any the requester can no longer read out of the prompt.
+    Several awaits run between building the prompt and sending it, and
+    access can be revoked in that time (ops #180). Returns whether any
+    recalled file is left (for the "Memory" footer)."""
+    left = recheck_recalled(message, attachment_data)
+    if recalled is None or not recalled.parts:
+        return left
+    kept = {id(a) for a in attachment_data}
+    gone = {id(part) for att, part in recalled.parts if id(att) not in kept}
+    if not gone:
+        return left
+    still = [(att, part) for att, part in recalled.parts if id(att) in kept]
+    content = recalled.turn.get("content")
+    if not isinstance(content, list):
+        return left
+    note = recalled.note
+    rebuilt: list = []
+    for part in content:
+        if id(part) in gone:
+            continue
+        if note is not None and part is note:
+            if still:
+                part = {"type": "text", "text": recalled_files_note([a.get("filename", "file") for a, _ in still])}
+            else:
+                continue
+        rebuilt.append(part)
+    if not still and not recalled.has_other:
+        rebuilt.append({"type": "text", "text": RECALL_GONE_NOTE})
+    recalled.turn["content"] = rebuilt
+    recalled.parts = still
+    log.info("Took %d recalled file(s) out of the prompt: access changed before the model call", len(gone))
+    return left
+
+
 def shared_file_names(attachment_data: list) -> List[str]:
     """Names for a message the whole channel sees: files uploaded this turn
     by name, recalled ones never (PR 108 review)."""
