@@ -118,7 +118,7 @@ async def test_private_channel_lookup_failure_fails_closed(monkeypatch):
     assert await am._private_channel_ids(None) == set()
 
 
-def _guild_message(author, channel, content="what did i upload everywhere"):
+def _guild_message(author, channel, content="find that pdf in all channels"):
     return SimpleNamespace(
         content=content, attachments=[], author=author, channel=channel,
         guild=SimpleNamespace(id=50), reference=None,
@@ -145,3 +145,41 @@ async def test_requester_without_history_recalls_nothing(monkeypatch):
         _guild_message(MagicMock(spec=discord.User), channel, "summarize that file"))
     assert got == ([], False)
     assert called == []
+
+
+def test_recalled_copy_does_not_replace_a_posted_file_of_the_same_name():
+    tools.cache_attachment(1, "report.pdf", b"public", "application/pdf")
+    tools.cache_attachment(1, "report.pdf", b"mine", "application/pdf",
+                           source_channel_id=2, owner_id=7)
+    assert tools.get_cached_attachment(1, "report.pdf", reader_id=7)[0] == b"mine"
+    assert tools.get_cached_attachment(1, "report.pdf", reader_id=8)[0] == b"public"
+    assert tools.list_cached_attachments(1, reader_id=7) == ["report.pdf"]
+
+
+async def test_cross_channel_under_thread_on_address_keeps_the_private_parent(monkeypatch):
+    """The current channel for the private-channel rule is the one the user
+    posted in, not the new thread (PR 106 review)."""
+    seen = {}
+
+    async def fake_cross(guild, user_id, current_channel_id, **kw):
+        seen["current"] = current_channel_id
+        return []
+
+    monkeypatch.setattr(am, "find_attachments_cross_channel", fake_cross)
+
+    async def no_reply(_m):
+        return []
+
+    monkeypatch.setattr(am, "find_reply_target_attachments", no_reply)
+    parent = SimpleNamespace(id=1, permissions_for=lambda who: _perms(True))
+    thread = SimpleNamespace(id=99, permissions_for=lambda who: _perms(True))
+    original = SimpleNamespace(channel=parent)
+    msg = _guild_message(_member(), thread, "find that pdf in all channels")
+    msg._original = original
+
+    async def privates():
+        return {1}
+
+    await am.get_referenced_attachments(
+        msg, storage=SimpleNamespace(get_all_private_channel_ids=privates))
+    assert seen["current"] == 1

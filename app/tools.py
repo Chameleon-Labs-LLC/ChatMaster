@@ -109,11 +109,13 @@ ALLOWED_BOT_IDS: set[int] = {
 _cache_manager: Optional[RepoCacheManager] = None
 
 # Attachment content cache for lazy loading
-# Key: (channel_id, filename) -> (file_data, mime_type, timestamp,
+# Key: (channel_id, filename, owner) -> (file_data, mime_type, timestamp,
 # source_channel_id, owner_id). A file posted in this channel is readable by
-# anyone here (ops #136). A file recalled from another channel is readable
-# only by the member who recalled it (ops #179).
-_attachment_cache: Dict[Tuple[int, str], Tuple[bytes, str, float, int, Optional[int]]] = {}
+# anyone here (ops #136) and keyed with owner None. A file recalled from
+# another channel is readable only by the member who recalled it (ops #179)
+# and keyed with that member, so it never replaces another member's file of
+# the same name.
+_attachment_cache: Dict[Tuple[int, str, Optional[int]], Tuple[bytes, str, float, int, Optional[int]]] = {}
 ATTACHMENT_CACHE_TTL = 300  # 5 minutes
 # Most characters one read_attachment_content call returns (about 15k tokens).
 ATTACHMENT_READ_MAX_CHARS = 60_000
@@ -145,7 +147,8 @@ def cache_attachment(
         del _attachment_cache[k]
 
     source = channel_id if source_channel_id is None else source_channel_id
-    _attachment_cache[(channel_id, filename)] = (file_data, mime_type, now, source, owner_id)
+    key_owner = None if source == channel_id else owner_id
+    _attachment_cache[(channel_id, filename, key_owner)] = (file_data, mime_type, now, source, owner_id)
     log.debug(f"Cached attachment {filename} for channel {channel_id} ({len(file_data)} bytes)")
 
 
@@ -161,10 +164,15 @@ def _cache_entry_visible(entry: tuple, channel_id: int, reader_id: Optional[int]
 def get_cached_attachment(
     channel_id: int, filename: str, reader_id: Optional[int] = None,
 ) -> Optional[Tuple[bytes, str]]:
-    """Retrieve cached attachment data the reader may see."""
-    key = (channel_id, filename)
-    if key in _attachment_cache:
-        entry = _attachment_cache[key]
+    """Retrieve cached attachment data the reader may see: the reader's own
+    recalled copy first, then the one posted in this channel."""
+    keys = [(channel_id, filename, None)]
+    if reader_id is not None:
+        keys.insert(0, (channel_id, filename, reader_id))
+    for key in keys:
+        entry = _attachment_cache.get(key)
+        if entry is None:
+            continue
         data, mime_type, ts = entry[0], entry[1], entry[2]
         if time.time() - ts > ATTACHMENT_CACHE_TTL:
             del _attachment_cache[key]
@@ -177,11 +185,11 @@ def list_cached_attachments(channel_id: int, reader_id: Optional[int] = None) ->
     """List filenames of cached attachments for a channel that the reader
     may see."""
     now = time.time()
-    return [
-        filename for (cid, filename), entry in _attachment_cache.items()
+    return sorted({
+        filename for (cid, filename, _), entry in _attachment_cache.items()
         if cid == channel_id and now - entry[2] <= ATTACHMENT_CACHE_TTL
         and _cache_entry_visible(entry, channel_id, reader_id)
-    ]
+    })
 
 
 def _attachment_text(
