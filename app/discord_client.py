@@ -21629,8 +21629,17 @@ class BBSBot(commands.Bot):
         if cache is None:
             return None
         try:
+            if getattr(getattr(member, "guild", None), "id", None) != guild.id:
+                # The settings read below are the member's own server's:
+                # use this server's member, or fail closed (PR 118 council).
+                get = getattr(guild, "get_member", None)
+                member = get(getattr(member, "id", None)) if get else None
+                if member is None:
+                    return "unknown"
             usable = self._command_access_check(member, channel)
-            if usable is None or not cache.is_current(guild.id):
+            if usable is None or not cache.is_current(guild.id) or not cache.has_command("report"):
+                # Not registered: an unknown command reads as allowed,
+                # so fail closed like the bridge (PR 118 council).
                 return "unknown"
             return None if usable("report") else "limited"
         except Exception:
@@ -27786,7 +27795,10 @@ class BBSBot(commands.Bot):
                         try:
                             report_repos = await self.storage.list_report_repos(message.guild.id)
                             enabled_repos = [r for r in report_repos if r[4]]  # r[4] is enabled flag
-                            if enabled_repos:
+                            # #112, PR 118 council: a member the server keeps
+                            # from reporting gets no report note; its no-tool
+                            # wording would send them to the command.
+                            if enabled_repos and "create_report" not in chat_blocked_tools:
                                 repo_names = ", ".join(r[1] for r in enabled_repos)  # r[1] is name
                                 extras.append(build_report_context(repo_names, "create_report" in bound_tools))
                                 log.debug(f"Injected report projects context: {len(enabled_repos)} projects available")

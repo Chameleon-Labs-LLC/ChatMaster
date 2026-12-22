@@ -271,6 +271,10 @@ class CommandAccessCache:
 
     # --- answering --------------------------------------------------------
 
+    def has_command(self, name: str) -> bool:
+        """Whether ``name`` is one of the bot's registered commands."""
+        return name in self._commands
+
     def usable_for(self, member: Any, channel: Any) -> Optional[Callable[[str], bool]]:
         """A check ``usable(command name) -> bool`` for this member here.
 

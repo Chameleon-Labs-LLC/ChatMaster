@@ -161,3 +161,37 @@ def test_every_chat_report_path_leaves_report_mode_on_a_refusal():
     calls = src.count("report_result = await self._execute_report_creation(")
     assert calls == 3
     assert src.count("elif report_result in _REPORT_BLOCK_REPLIES.values():") == calls
+
+
+def test_report_refused_when_the_report_command_is_not_registered():
+    """PR 118 council: a non-empty command list without "report" reads as
+    allowed in the cache, so chat fails closed instead."""
+    bot = _bot()
+    bot.command_access.set_commands([SimpleNamespace(name="roll", id=72, default_member_permissions=None)])
+    m = _member()
+    assert bot._report_block_reason(m, m.guild, SimpleNamespace(id=CHAN)) == "unknown"
+
+
+def test_a_member_of_another_server_is_checked_against_this_one():
+    """PR 118 council: the settings read are the member's guild's, so a
+    member object from another server is swapped for this server's member,
+    or chat fails closed."""
+    bot = _bot(report_denied=True)
+    here = _member()
+    elsewhere = SimpleNamespace(**{**vars(_member()), "guild": SimpleNamespace(id=GUILD + 1)})
+    guild = SimpleNamespace(id=GUILD, get_member=lambda uid: here if uid == MEMBER else None)
+    assert bot._report_block_reason(elsewhere, guild, None) == "limited"
+    nobody = SimpleNamespace(id=GUILD, get_member=lambda uid: None)
+    assert bot._report_block_reason(elsewhere, nobody, None) == "unknown"
+
+
+def test_a_blocked_member_gets_no_report_note():
+    """PR 118 council: the no-tool report note says to use /report, so a
+    member the server keeps from reporting gets no note at all."""
+    import inspect
+    from app.discord_client import BBSBot
+
+    src = inspect.getsource(BBSBot)
+    at = src.index("report_repos = await self.storage.list_report_repos(message.guild.id)")
+    gate = src.index('if enabled_repos and "create_report" not in chat_blocked_tools:', at)
+    assert gate < src.index("build_report_context(repo_names", at)
