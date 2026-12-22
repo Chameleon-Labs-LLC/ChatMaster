@@ -1167,6 +1167,14 @@ async def test_an_insert_that_already_finished_gives_its_id_at_once():
     ("what i uploaded on 2 days of rain", True),
     ("show what i uploaded on youtube please", False),
     ("what i uploaded on youtube just now", False),
+    # Trailing requests and remarks after the site (#100, PR 102 council).
+    ("what i uploaded on youtube can you summarize it", False),
+    ("what i uploaded on youtube lol", False),
+    ("what i uploaded on yt thx", False),
+    ("what i uploaded on youtube btw", False),
+    ("what i uploaded on yt rn", False),
+    ("what i uploaded on youtube 5 min ago", False),
+    ("what i uploaded on youtube tho", False),
 ])
 def test_on_a_topic_is_not_an_outside_site(text, recalled):
     """#100: "on steam engines" is a topic; "on Steam" is a site."""
