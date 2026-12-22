@@ -918,6 +918,40 @@ def _is_reportable_image(att) -> bool:
     return is_supported_image(mime_type) and size <= MAX_IMAGE_SIZE
 
 
+# Background end writes started from a done callback, kept referenced
+# until they finish (#100 item 6).
+_PENDING_END_WRITES: set = set()
+
+
+def _end_row_when_stored(storage: Any, ended_at: float):
+    """A done callback for a session insert whose waiting caller was
+    cancelled: end the row the insert stored. Does nothing if the insert
+    failed or was cancelled; logs its own errors (it can run at shutdown)."""
+
+    def _callback(task: "asyncio.Future") -> None:
+        if task.cancelled() or task.exception() is not None:
+            return
+        sid = task.result()
+        if sid is None:
+            return
+
+        async def _end() -> None:
+            try:
+                await storage.end_llm_session(sid, ended_at=_iso_utc(ended_at))
+            except Exception:
+                log.warning("Could not record the end of session %s", sid, exc_info=True)
+
+        try:
+            t = asyncio.get_running_loop().create_task(_end())
+        except RuntimeError:
+            log.warning("Could not record the end of session %s: no running loop", sid)
+            return
+        _PENDING_END_WRITES.add(t)
+        t.add_done_callback(_PENDING_END_WRITES.discard)
+
+    return _callback
+
+
 def _iso_utc(ts: float | None) -> str | None:
     """A time.time() value as the ISO-8601 UTC text storage compares as
     strings, or None. Always with microseconds, so two values compare in
@@ -19012,7 +19046,7 @@ class BBSBot(commands.Bot):
             if old is not None:
                 # A session published before its row was stored: end that
                 # row, not a separate marker (#93).
-                await self._settle_pending_row(old)
+                await self._settle_pending_row(old, self.storage, ended_at)
             if old is not None and old.session_id is not None:
                 try:
                     await self.storage.end_llm_session(
@@ -24982,7 +25016,7 @@ class BBSBot(commands.Bot):
             # later write time (#100).
             ended_at = time.time()
         self._mark_route_ended(key, ended_at)
-        await self._settle_pending_row(session)
+        await self._settle_pending_row(session, self.storage, ended_at)
         if session.session_id is None and session.adopt_saved_row and session.instance_id:
             await self._adopt_saved_row(
                 session, key.guild_id, f"{key.to_db_string()}#{session.instance_id}",
@@ -25022,14 +25056,24 @@ class BBSBot(commands.Bot):
         return True
 
     @staticmethod
-    async def _settle_pending_row(session: "_Session") -> None:
+    async def _settle_pending_row(
+        session: "_Session", storage: Any = None, ended_at: float | None = None,
+    ) -> None:
         """Wait for a session's llm_sessions insert still in flight, so the
-        caller ends the row it creates instead of leaving it open (#93)."""
+        caller ends the row it creates instead of leaving it open (#93).
+
+        With ``storage`` and ``ended_at``, a caller cancelled during the
+        wait (a reset or eviction cut short) still gets the row ended: the
+        insert ends its own row when it finishes (#100 item 6)."""
         pending = session.row_pending
         if session.session_id is None and pending is not None:
             try:
                 sid = await asyncio.shield(pending)
             except asyncio.CancelledError:
+                if storage is not None and ended_at is not None:
+                    pending.add_done_callback(
+                        _end_row_when_stored(storage, ended_at)
+                    )
                 raise
             except Exception:
                 return  # logged by _ensure_llm_session_row
@@ -25158,9 +25202,16 @@ class BBSBot(commands.Bot):
             # after the await, so a concurrent turn never sees "known" with
             # no boundary set; it runs its own lookup instead.
             ended_at: float | None = None
+            # An end this process saw caps the retired instances' activity:
+            # a turn that outlived a reset must not move the boundary past
+            # it (#100 item 5).
+            seen_end = getattr(self, "_route_ended_at", {}).get(key)
+            if seen_end is not None and seen_end > session.started_at:
+                seen_end = None
             try:
                 raw = await self.storage.last_route_activity_before(
-                    scope_id, key.to_db_string(), conversation_id
+                    scope_id, key.to_db_string(), conversation_id,
+                    instance_not_after=_iso_utc(seen_end),
                 )
             except Exception:
                 log.exception("Could not look up the previous conversation's end")

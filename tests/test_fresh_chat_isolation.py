@@ -487,6 +487,61 @@ async def test_last_route_activity_before_scopes_to_route_and_server(tmp_path):
         await st.close_all_connections(checkpoint=False)
 
 
+async def test_a_retired_instances_late_write_does_not_move_the_boundary(tmp_path):
+    """#100 item 5: a turn that outlived a reset stores under the old
+    instance; with the reset time known, that later write is ignored, but
+    bare-route activity (multi-personality turns) still counts."""
+    from app.storage import Storage
+
+    st = Storage(str(tmp_path / "t.db"))
+    await st.init()
+    route = "1:2:0:3"
+    reset = "2026-12-01T11:00:00.000000Z"
+    async with st.get_connection() as db:
+        for conv, at in (
+            (f"{route}#old", "2026-12-01T10:00:00.000000Z"),
+            (f"{route}#old", "2026-12-01T11:00:05.000000Z"),  # late write
+        ):
+            await db.execute(
+                "INSERT INTO llm_messages(scope_id, channel_id, user_id, conversation_id, role, content, created_at) "
+                "VALUES ('1', '2', '3', ?, 'user', 'hi', ?)",
+                (conv, at),
+            )
+        await db.commit()
+    try:
+        cur = f"{route}#cur"
+        # Unknown end (after a restart): every write counts, as before.
+        assert await st.last_route_activity_before(1, route, cur) == "2026-12-01T11:00:05.000000Z"
+        got = await st.last_route_activity_before(1, route, cur, instance_not_after=reset)
+        assert got == "2026-12-01T10:00:00.000000Z"
+        async with st.get_connection() as db:
+            await db.execute(
+                "INSERT INTO llm_messages(scope_id, channel_id, user_id, conversation_id, role, content, created_at) "
+                "VALUES ('1', '2', '3', ?, 'user', 'hi', '2026-12-01T11:00:09.000000Z')",
+                (route,),
+            )
+            await db.commit()
+        got = await st.last_route_activity_before(1, route, cur, instance_not_after=reset)
+        assert got == "2026-12-01T11:00:09.000000Z"
+    finally:
+        await st.close_all_connections(checkpoint=False)
+
+
+async def test_the_lookup_passes_the_end_this_process_saw():
+    lookup = AsyncMock(return_value=None)
+    bot = _end_bot(lookup)
+    s = _Session(channel_id=2)
+    ended = s.started_at - 30
+    bot._route_ended_at = {_KEY: ended}
+    await bot._previous_conversation_end(_KEY, s, 1, "1:2:0:3#new")
+    assert lookup.await_args.kwargs["instance_not_after"] == _iso_utc(ended)
+    # With no end seen, nothing is capped.
+    s2 = _Session(channel_id=2)
+    bot._route_ended_at = {}
+    await bot._previous_conversation_end(_KEY, s2, 1, "1:2:0:3#new2")
+    assert lookup.await_args.kwargs["instance_not_after"] is None
+
+
 def test_reset_and_new_session_carry_the_previous_end():
     bot = object.__new__(BBSBot)
     key = ConversationKey(guild_id=1, channel_id=2, thread_id=None, user_id=3)
@@ -1441,3 +1496,52 @@ async def test_a_failed_startup_lookup_is_retried_before_a_new_row():
     ender.storage.end_llm_session.assert_awaited_once()
     assert ender.storage.end_llm_session.await_args.args[0] == 42
     ender._store_route_end_marker.assert_not_awaited()
+
+
+async def test_a_cancelled_end_lets_the_insert_end_its_own_row():
+    """#100 item 6: a reset or eviction cancelled while waiting on the
+    session insert still gets the stored row ended, at its end time."""
+    from app import discord_client as dc
+
+    gate = asyncio.Event()
+
+    async def insert():
+        await gate.wait()
+        return 55
+
+    s = _Session(channel_id=2)
+    s.row_pending = asyncio.ensure_future(insert())
+    storage = SimpleNamespace(end_llm_session=AsyncMock())
+    ended = time.time() - 5
+    waiter = asyncio.ensure_future(BBSBot._settle_pending_row(s, storage, ended))
+    await asyncio.sleep(0)
+    waiter.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiter
+    storage.end_llm_session.assert_not_awaited()
+    gate.set()
+    await s.row_pending
+    for _ in range(5):
+        await asyncio.sleep(0)
+    storage.end_llm_session.assert_awaited_once_with(55, ended_at=_iso_utc(ended))
+    assert not dc._PENDING_END_WRITES
+
+    # A failed insert has nothing to end; without an end time nothing is added.
+    async def boom():
+        raise RuntimeError("db")
+
+    s2 = _Session(channel_id=2)
+    s2.row_pending = asyncio.ensure_future(boom())
+    cb = dc._end_row_when_stored(storage, ended)
+    with pytest.raises(RuntimeError):
+        await s2.row_pending
+    cb(s2.row_pending)
+    assert storage.end_llm_session.await_count == 1
+
+
+def test_reset_and_eviction_pass_their_end_to_the_insert_wait():
+    import inspect
+
+    src = inspect.getsource(BBSBot)
+    assert "await self._settle_pending_row(old, self.storage, ended_at)" in src
+    assert "await self._settle_pending_row(session, self.storage, ended_at)" in src

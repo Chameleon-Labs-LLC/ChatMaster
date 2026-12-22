@@ -4021,7 +4021,8 @@ class Storage:
             await db.commit()
 
     async def last_route_activity_before(
-        self, scope_id: int, route_id: str, exclude_conversation_id: str
+        self, scope_id: int, route_id: str, exclude_conversation_id: str,
+        instance_not_after: str | None = None,
     ) -> str | None:
         """When the latest earlier conversation on a route last saw activity
         (ops #172): the newest of its stored messages and its recorded end.
@@ -4030,24 +4031,36 @@ class Storage:
         as multi-personality turns store); a range on that prefix uses
         idx_llm_sessions_conv / idx_llm_messages_conv. Scoped to one
         server (scope_id). Returns an ISO-8601 string, or None.
+
+        ``instance_not_after`` (ISO-8601 UTC, the end this process recorded
+        for the route) ignores later activity of ``route_id#instance`` rows:
+        a turn still running when a reset retired its session stores its
+        messages under the old instance, and they must not move the next
+        session's boundary (#100 item 5). Bare-route rows still count.
         """
         lo, hi = f"{route_id}#", f"{route_id}$"  # '$' sorts right after '#'
+
+        def scope(col: str) -> str:
+            limit = f" AND {col} <= ?" if instance_not_after else ""
+            return (
+                "WHERE scope_id = ? AND (conversation_id = ? OR "
+                f"(conversation_id >= ? AND conversation_id < ?{limit})) "
+                "AND conversation_id != ?"
+            )
+
+        params: tuple = (str(scope_id), route_id, lo, hi) + (
+            (instance_not_after,) if instance_not_after else ()
+        ) + (exclude_conversation_id,)
         async with self.get_connection() as db:
             cur = await db.execute(
-                "SELECT MAX(created_at) FROM llm_messages "
-                "WHERE scope_id = ? AND (conversation_id = ? OR "
-                "(conversation_id >= ? AND conversation_id < ?)) "
-                "AND conversation_id != ?",
-                (str(scope_id), route_id, lo, hi, exclude_conversation_id),
+                "SELECT MAX(created_at) FROM llm_messages " + scope("created_at"),
+                params,
             )
             row = await cur.fetchone()
             last_msg = row[0] if row else None
             cur = await db.execute(
-                "SELECT MAX(ended_at) FROM llm_sessions "
-                "WHERE scope_id = ? AND (conversation_id = ? OR "
-                "(conversation_id >= ? AND conversation_id < ?)) "
-                "AND conversation_id != ?",
-                (str(scope_id), route_id, lo, hi, exclude_conversation_id),
+                "SELECT MAX(ended_at) FROM llm_sessions " + scope("ended_at"),
+                params,
             )
             row = await cur.fetchone()
             last_end = row[0] if row else None
@@ -4060,12 +4073,9 @@ class Storage:
             # whose insert waited on a connection past a reset can carry a
             # start later than that end (council review, PR 102).
             cur = await db.execute(
-                "SELECT MAX(started_at) FROM llm_sessions "
-                "WHERE scope_id = ? AND (conversation_id = ? OR "
-                "(conversation_id >= ? AND conversation_id < ?)) "
-                "AND conversation_id != ? AND ended_at IS NULL AND "
-                + _NOT_ROUTE_END_MARKER,
-                (str(scope_id), route_id, lo, hi, exclude_conversation_id),
+                "SELECT MAX(started_at) FROM llm_sessions " + scope("started_at")
+                + " AND ended_at IS NULL AND " + _NOT_ROUTE_END_MARKER,
+                params,
             )
             row = await cur.fetchone()
             last_start = row[0] if row else None
