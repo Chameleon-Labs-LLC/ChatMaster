@@ -941,11 +941,20 @@ _TOOL_COMMANDS = {"create_report": "report"}
 
 # The prompt note for a turn that asked for a report chat may not file
 # (PR 118 council). It names no command.
-_REPORT_REFUSED_NOTE = (
-    "📝 REPORTS: You cannot file a report for this user here, and no report was "
-    "filed. If they asked for one, say plainly that filing reports isn't "
-    "available to them here. Never say or imply that a report was filed."
-)
+_REPORT_REFUSED_NOTES = {
+    "limited": (
+        "📝 REPORTS: You cannot file a report for this user here, and no report was "
+        "filed. If they asked for one, say plainly that filing reports isn't "
+        "available to them here. Never say or imply that a report was filed."
+    ),
+    # Temporary: the server's settings can't be confirmed yet.
+    "unknown": (
+        "📝 REPORTS: You cannot file reports from chat right now, and no report was "
+        "filed. If they asked for one, say it can't be filed from chat at the "
+        "moment and to try again in a few minutes. Never say or imply that a "
+        "report was filed."
+    ),
+}
 
 # What chat says when it may not file a report (#112). "limited" doesn't name
 # the command, which the member's server keeps from them.
@@ -27318,10 +27327,12 @@ class BBSBot(commands.Bot):
                 if (is_report_context or s.in_report) and message.guild:
                     report_blocked = self._report_block_reason(
                         message.author, message.guild, message.channel)
+                # Asked for a report, or replied inside one, and refused: the
+                # model is told no report was filed (PR 118 council).
+                report_refused_turn = bool(report_blocked and (is_report_context or s.in_report))
                 if report_blocked and s.in_report and s.report_starter_id == message.author.id:
                     self._leave_report_mode_after_llm_failure(
                         s, message.author.id, why="a report chat may not file")
-                report_refused_turn = bool(report_blocked and is_report_context)
                 if report_blocked and not s.in_report:
                     # No report can be filed on this turn (create_report
                     # stays unbound for it, below), so it is ordinary chat,
@@ -27838,7 +27849,7 @@ class BBSBot(commands.Bot):
                             if report_refused_turn:
                                 # PR 118 council: say so, without naming any
                                 # command, so the reply doesn't claim a report.
-                                extras.append(_REPORT_REFUSED_NOTE)
+                                extras.append(_REPORT_REFUSED_NOTES[report_blocked])
                                 log.debug(f"Injected report projects context: {len(enabled_repos)} projects available")
                         except Exception:
                             log.exception("Failed to inject report projects context")

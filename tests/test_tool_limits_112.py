@@ -283,8 +283,12 @@ def test_a_refused_report_turn_tells_the_model_no_report_was_filed():
     import inspect
     import app.discord_client as dc
 
-    assert "/" not in dc._REPORT_REFUSED_NOTE and "no report was filed" in dc._REPORT_REFUSED_NOTE
+    assert set(dc._REPORT_REFUSED_NOTES) == set(dc._REPORT_BLOCK_REPLIES)
+    for note in dc._REPORT_REFUSED_NOTES.values():
+        assert "/" not in note and "no report was filed" in note
+    assert "try again" in dc._REPORT_REFUSED_NOTES["unknown"]
     src = inspect.getsource(dc.BBSBot)
-    assert "extras.append(_REPORT_REFUSED_NOTE)" in src
-    at = src.index("report_refused_turn = bool(report_blocked and is_report_context)")
-    assert at < src.index("is_report_context = False", at)
+    assert "extras.append(_REPORT_REFUSED_NOTES[report_blocked])" in src
+    # Decided before report mode is left, so a reply inside a report counts.
+    at = src.index("report_refused_turn = bool(report_blocked and (is_report_context or s.in_report))")
+    assert at < src.index('why="a report chat may not file"', at) < src.index("is_report_context = False", at)
