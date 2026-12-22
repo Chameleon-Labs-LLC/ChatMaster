@@ -1684,3 +1684,63 @@ def test_the_end_check_reports_a_failure_as_unknown():
     bot = SimpleNamespace(storage=SimpleNamespace(
         llm_session_has_ended=AsyncMock(side_effect=RuntimeError("locked"))))
     assert asyncio.run(BBSBot._llm_session_has_ended(bot, 1, 5)) is None
+
+
+async def test_a_shutdown_reset_later_than_the_snapshot_still_bounds_recall(tmp_path):
+    """PR 111 council review: the late-write cap (this process's end) does
+    not hide a stored end that is later, such as a reset made while the bot
+    shut down after the snapshot was taken."""
+    from app.storage import Storage
+    from app.discord_client import _iso_utc
+
+    st = Storage(str(tmp_path / "t.db"))
+    await st.init()
+    try:
+        route = "1:2:0:3"
+        t0 = time.time() - 100
+        sid = await st.create_llm_session(3, 1, 2, conversation_id=f"{route}#old")
+        reset_at = t0 + 50
+        await st.end_llm_session(sid, ended_at=_iso_utc(reset_at))
+        raw = await st.last_route_activity_before(
+            1, route, f"{route}#new", instance_not_after=_iso_utc(t0))
+        assert raw is not None and raw >= _iso_utc(reset_at)
+    finally:
+        await st.close_all_connections(checkpoint=False)
+
+
+async def test_a_failed_marker_write_is_retried(monkeypatch):
+    """PR 111 council review: a failed end-marker write is retried, not
+    taken as done."""
+    import app.discord_client as dc
+
+    monkeypatch.setattr(dc, "_SAVED_ROW_RETRY_DELAY", 0.01)
+    key = ConversationKey(guild_id=1, channel_id=2, thread_id=None, user_id=3)
+    create = AsyncMock(side_effect=[RuntimeError("locked")] * 7 + [5])
+    bot = SimpleNamespace(storage=SimpleNamespace(
+        find_llm_session_id=AsyncMock(return_value=None), create_llm_session=create))
+    bot._store_route_end_marker = (
+        lambda *a, **k: BBSBot._store_route_end_marker(bot, *a, **k))
+    BBSBot._end_saved_row_in_background(bot, key, "1:2:0:3#x", time.time())
+    await _drain_end_writes()
+    assert create.await_count == 8
+
+
+async def test_a_hushed_session_stays_hushed_when_its_row_lookup_fails():
+    """PR 111 council review: a failed lookup does not unhush the user;
+    the hush is kept in a new session with none of the old conversation."""
+    now = time.time()
+    item = {
+        "guild_id": 1, "channel_id": 2, "thread_id": None, "user_id": 3,
+        "session_channel_id": 2, "instance_id": "abc123", "session_id": None,
+        "started_at": now - 600, "last_active_at": now - 10, "hush": True,
+        "history": [{"role": "user", "content": "old"}],
+    }
+    fake = _restore_fake(json.dumps({"saved_at": now, "sessions": [item], "reactions": {}}))
+    fake.storage.find_llm_session_id = AsyncMock(side_effect=RuntimeError("locked"))
+    fake._route_ended_at = {}
+    fake._mark_route_ended = lambda k, t=None: None
+    fake._end_saved_row_in_background = lambda *a, **k: None
+    await BBSBot._restore_runtime_state(fake)
+    key = ConversationKey(guild_id=1, channel_id=2, thread_id=None, user_id=3)
+    s = fake._sessions[key]
+    assert s.hush is True and s.history == [] and s.instance_id != "abc123"

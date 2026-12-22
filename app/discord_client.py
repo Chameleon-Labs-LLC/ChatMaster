@@ -25044,10 +25044,12 @@ class BBSBot(commands.Bot):
         Retries while the database is unavailable, so the row is not left
         open with no owner. The end only moves later, so an end a reset
         already stored is kept. With no row found, an end marker keeps the
-        conversation's boundary for attachment recall (ops #172)."""
+        conversation's boundary for attachment recall (ops #172). Retries
+        until it succeeds, backing off to five minutes (PR 111 council)."""
         async def _run() -> None:
             delay = _SAVED_ROW_RETRY_DELAY
-            for attempt in range(6):
+            attempt = 0
+            while True:
                 try:
                     sid = session_id
                     if sid is None:
@@ -25060,16 +25062,17 @@ class BBSBot(commands.Bot):
                         await self._store_route_end_marker(
                             key, key.user_id, key.guild_id,
                             key.thread_id or key.channel_id, kind="end", ended_at=ended_at,
+                            reraise=True,
                         )
                     return
                 except Exception:
+                    attempt += 1
                     log.warning(
                         "Could not end the saved conversation %s (attempt %d)",
-                        conversation_id, attempt + 1, exc_info=True,
+                        conversation_id, attempt, exc_info=True,
                     )
                     await asyncio.sleep(delay)
-                    delay *= 2
-            log.error("Gave up ending the saved conversation %s", conversation_id)
+                    delay = min(delay * 2, 300.0)
 
         t = asyncio.ensure_future(_run())
         _PENDING_END_WRITES.add(t)
@@ -25104,7 +25107,7 @@ class BBSBot(commands.Bot):
 
     async def _store_route_end_marker(
         self, key, user_id: int, scope_id: int, channel_id: int,
-        kind: str = "end", ended_at: float | None = None,
+        kind: str = "end", ended_at: float | None = None, reraise: bool = False,
     ) -> None:
         """Store an ended llm_sessions row that only marks where the route's
         conversation ended (ops #172, #93). Listings and counts of sessions
@@ -25118,6 +25121,8 @@ class BBSBot(commands.Bot):
                 ended_at=iso,
             )
         except Exception:
+            if reraise:
+                raise
             log.warning(
                 "Could not store the conversation end for %s", key.to_db_string(),
                 exc_info=True,
@@ -29595,6 +29600,16 @@ class BBSBot(commands.Bot):
                         # 10, PR 111 council review).
                         self._mark_route_ended(key, float(last_active_at))
                         self._end_saved_row_in_background(key, saved_conv, float(last_active_at))
+                        if s.hush or s.hushed_users:
+                            # Keep who asked for silence, in a new session
+                            # with nothing of the old conversation (PR 111
+                            # council review).
+                            quiet = _Session(channel_id=s.channel_id, hush=s.hush)
+                            quiet.hushed_users = set(s.hushed_users)
+                            quiet.auto_follow = s.auto_follow
+                            quiet.last_active_at = float(last_active_at)
+                            quiet.last_active = time.monotonic() - max(0.0, idle)
+                            self._sessions[key] = quiet
                         continue
                     if (
                         item.get("session_id") is None

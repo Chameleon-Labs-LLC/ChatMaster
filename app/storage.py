@@ -4036,15 +4036,18 @@ class Storage:
         for the route) ignores later activity of ``route_id#instance`` rows:
         a turn still running when a reset retired its session stores its
         messages under the old instance, and they must not move the next
-        session's boundary (#100 item 5). Bare-route rows still count. The
-        cap also applies to the open-row start below, which the PR 102
+        session's boundary (#100 item 5). Bare-route rows still count.
+        Stored ends are not capped: an end is written with the time it
+        happened, so a reset stored later than this process's end (one
+        made while the bot shut down) still wins (PR 111 council). The
+        cap applies to the open-row start below, which the PR 102
         council added so an insert landing after a reset moves the boundary:
         with the reset time known, that start counts only up to the reset.
         """
         lo, hi = f"{route_id}#", f"{route_id}$"  # '$' sorts right after '#'
 
-        def scope(col: str) -> str:
-            limit = f" AND {col} <= ?" if instance_not_after else ""
+        def scope(col: str, capped: bool = True) -> str:
+            limit = f" AND {col} <= ?" if instance_not_after and capped else ""
             return (
                 "WHERE scope_id = ? AND (conversation_id = ? OR "
                 f"(conversation_id >= ? AND conversation_id < ?{limit})) "
@@ -4054,6 +4057,7 @@ class Storage:
         params: tuple = (str(scope_id), route_id, lo, hi) + (
             (instance_not_after,) if instance_not_after else ()
         ) + (exclude_conversation_id,)
+        uncapped: tuple = (str(scope_id), route_id, lo, hi, exclude_conversation_id)
         async with self.get_connection() as db:
             cur = await db.execute(
                 "SELECT MAX(created_at) FROM llm_messages " + scope("created_at"),
@@ -4062,8 +4066,8 @@ class Storage:
             row = await cur.fetchone()
             last_msg = row[0] if row else None
             cur = await db.execute(
-                "SELECT MAX(ended_at) FROM llm_sessions " + scope("ended_at"),
-                params,
+                "SELECT MAX(ended_at) FROM llm_sessions " + scope("ended_at", capped=False),
+                uncapped,
             )
             row = await cur.fetchone()
             last_end = row[0] if row else None
