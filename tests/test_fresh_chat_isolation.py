@@ -1255,6 +1255,8 @@ async def test_cross_channel_search_skips_channels_the_requester_cannot_read(mon
     from app import attachment_memory as am
 
     me, requester = object(), MagicMock(spec=discord.Member)
+    requester.id = 7
+    requester.guild = SimpleNamespace(id=50)
 
     def chan(cid, requester_can):
         def perms(who):
@@ -1264,7 +1266,7 @@ async def test_cross_channel_search_skips_channels_the_requester_cannot_read(mon
 
     open_ch, hidden = chan(1, True), chan(2, False)
     guild = SimpleNamespace(
-        me=me, text_channels=[open_ch, hidden], get_channel=lambda cid: None,
+        id=50, me=me, text_channels=[open_ch, hidden], get_channel=lambda cid: None,
     )
     searched = []
 
@@ -1281,6 +1283,20 @@ async def test_cross_channel_search_skips_channels_the_requester_cannot_read(mon
     user = MagicMock(spec=discord.User)
     assert await am.find_attachments_cross_channel(
         guild, 7, 1, requester=user) == []
+    assert searched == []
+
+    # A member of another server, someone other than the user searched for,
+    # or a guild without the bot's member: no channel is searched (council).
+    stranger = MagicMock(spec=discord.Member)
+    stranger.id, stranger.guild = 7, SimpleNamespace(id=51)
+    assert await am.find_attachments_cross_channel(
+        guild, 7, 1, requester=stranger) == []
+    assert await am.find_attachments_cross_channel(
+        guild, 8, 1, requester=requester) == []
+    no_me = SimpleNamespace(
+        id=50, me=None, text_channels=[open_ch], get_channel=lambda cid: None)
+    assert await am.find_attachments_cross_channel(
+        no_me, 7, 1, requester=requester) == []
     assert searched == []
 
 
@@ -1336,10 +1352,13 @@ async def test_restore_adopts_the_row_of_a_session_saved_mid_insert(tmp_path):
             "started_at": now - 60, "last_active_at": now - 10, "history": [],
         }
         assert await BBSBot._saved_session_row(st, key, item) == sid
-        # Another user's row on the same conversation id is not adopted.
-        other = ConversationKey(guild_id=1, channel_id=2, thread_id=None, user_id=4)
-        assert await BBSBot._saved_session_row(
-            st, other, dict(item, user_id=4)) is None
+        # Another user's lookup of the same conversation id finds nothing,
+        # and neither does another server's (council review).
+        conv = f"{key.to_db_string()}#abc123"
+        assert await st.find_llm_session_id(1, conv, 4) is None
+        assert await st.find_llm_session_id(2, conv, 3) is None
+        assert await st.find_llm_session_id(2, conv, None) is None
+        assert await st.find_llm_session_id(1, conv, 3) == sid
         # A saved id wins over the lookup.
         assert await BBSBot._saved_session_row(
             st, key, dict(item, session_id=77)) == 77

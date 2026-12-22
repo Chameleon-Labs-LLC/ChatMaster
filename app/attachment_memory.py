@@ -401,7 +401,14 @@ async def find_attachments_cross_channel(
 
     # Only channels both the bot and the requester can read now. A plain
     # User (no guild roles) cannot be checked, so it fails closed.
-    if not isinstance(requester, discord.Member):
+    # The member must belong to this server and be the user searched for;
+    # without the bot's own member there is nothing to check against.
+    if (
+        not isinstance(requester, discord.Member)
+        or requester.guild.id != guild.id
+        or requester.id != user_id
+        or guild.me is None
+    ):
         return []
     text_channels = [
         ch for ch in guild.text_channels

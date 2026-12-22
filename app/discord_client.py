@@ -29223,7 +29223,7 @@ class BBSBot(commands.Bot):
             # A shared thread's route has user 0, but its row holds the
             # member who spoke first: match any member there (PR 105 review).
             return await storage.find_llm_session_id(
-                f"{key.to_db_string()}#{inst}", key.user_id or None,
+                key.guild_id, f"{key.to_db_string()}#{inst}", key.user_id or None,
             )
         except Exception:
             log.warning("Could not look up the saved session row", exc_info=True)
