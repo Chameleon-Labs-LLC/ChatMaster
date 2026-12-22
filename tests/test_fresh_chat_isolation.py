@@ -1164,6 +1164,8 @@ async def test_an_insert_that_already_finished_gives_its_id_at_once():
     ("what i uploaded on youtube 2 days ago", False),
     ("what i uploaded on youtube two weeks ago", False),
     ("what i uploaded on 2 days of rain", True),
+    ("show what i uploaded on youtube please", False),
+    ("what i uploaded on youtube just now", False),
 ])
 def test_on_a_topic_is_not_an_outside_site(text, recalled):
     """#100: "on steam engines" is a topic; "on Steam" is a site."""
@@ -1247,9 +1249,11 @@ async def test_snapshot_settles_a_session_started_during_the_wait():
 async def test_cross_channel_search_skips_channels_the_requester_cannot_read(monkeypatch):
     """#100: the guild-wide search covers only channels the requester can
     read now, not every channel the bot can read."""
+    from unittest.mock import MagicMock
+    import discord
     from app import attachment_memory as am
 
-    me, requester = object(), object()
+    me, requester = object(), MagicMock(spec=discord.Member)
 
     def chan(cid, requester_can):
         def perms(who):
@@ -1270,6 +1274,13 @@ async def test_cross_channel_search_skips_channels_the_requester_cannot_read(mon
     monkeypatch.setattr(am, "find_recent_attachments", fake_recent)
     await am.find_attachments_cross_channel(guild, 7, 1, requester=requester)
     assert searched == [1]
+
+    # A plain User (no guild roles) cannot be checked: no channel is searched.
+    searched.clear()
+    user = MagicMock(spec=discord.User)
+    assert await am.find_attachments_cross_channel(
+        guild, 7, 1, requester=user) == []
+    assert searched == []
 
 
 async def test_snapshot_wait_is_bounded():

@@ -29158,10 +29158,10 @@ class BBSBot(commands.Bot):
             # An insert still in flight would be saved with no row id, and
             # the restored session would insert a second row (#100).
             # Errors are logged where the insert ran. A session can start
-            # during the wait, so settle until none has an insert in flight,
-            # then serialize with no await in between (PR 102 review).
-            # A few passes at most: new turns can keep starting inserts, and
-            # a restart must not wait on them forever (#100).
+            # during the wait, so settle in up to five passes, then serialize
+            # with no await in between. The cap keeps new turns from holding
+            # a restart open; a session still pending after it is saved with
+            # no row id, as before PR 102 (#100).
             for _ in range(5):
                 waiting = [
                     sess for sess in self._sessions.values()

@@ -33,7 +33,7 @@ _OUTSIDE_SITES = (
 _SITE_ENDS_PHRASE = (
     r"(?![\w-])(?=\s*(?:$|[.,!?;:)\]'\"\u2019]|(?:yesterday|today|tonight|earlier|"
     r"recently|last|this|and|but|so|or|for|before|again|about|with|from|"
-    r"in|at|when|then)\b|(?:\d+|an?|one|two|three|four|five|six|seven|eight|"
+    r"in|at|when|then|please|pls|just|now)\b|(?:\d+|an?|one|two|three|four|five|six|seven|eight|"
     r"nine|ten|a\s+few|few|several|some)\s+(?:minutes?|hours?|days?|weeks?|"
     r"months?|years?)\s+ago\b))"
 )
@@ -357,6 +357,11 @@ async def find_recent_attachments(
     return attachments
 
 
+def _can_read_history(ch, who) -> bool:
+    perms = ch.permissions_for(who)
+    return bool(perms.view_channel and perms.read_message_history)
+
+
 async def find_attachments_cross_channel(
     guild: discord.Guild,
     user_id: int,
@@ -365,7 +370,8 @@ async def find_attachments_cross_channel(
     max_channels: int = 10,
     max_attachments: int = 10,
     since: Optional[datetime] = None,
-    requester: Any = None,
+    *,
+    requester: discord.Member,
 ) -> List[AttachmentRef]:
     """
     Search across multiple channels in a guild for user's attachments.
@@ -383,8 +389,9 @@ async def find_attachments_cross_channel(
         max_channels: Maximum channels to search
         max_attachments: Maximum total attachments to return
         since: If set, only consider messages created at/after this cutoff
-        requester: The member asking. Only channels they can read now are
-            searched, not every channel the bot can read (#100).
+        requester: The member asking (required). Only channels both the bot
+            and they can read now are searched (#100). Anything that is not
+            a guild member gets no results.
 
     Returns:
         List of AttachmentRef, most recent first, deduplicated
@@ -392,15 +399,13 @@ async def find_attachments_cross_channel(
     all_attachments = []
     searched_channels = set()
 
-    # Get text channels accessible to the user
-    def _readable(ch, who) -> bool:
-        perms = ch.permissions_for(who)
-        return bool(perms.view_channel and perms.read_message_history)
-
+    # Only channels both the bot and the requester can read now. A plain
+    # User (no guild roles) cannot be checked, so it fails closed.
+    if not isinstance(requester, discord.Member):
+        return []
     text_channels = [
         ch for ch in guild.text_channels
-        if _readable(ch, guild.me)
-        and (requester is None or _readable(ch, requester))
+        if _can_read_history(ch, guild.me) and _can_read_history(ch, requester)
     ]
 
     # Prioritize current channel
