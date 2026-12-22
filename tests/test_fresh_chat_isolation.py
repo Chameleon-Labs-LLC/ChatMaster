@@ -1677,3 +1677,74 @@ async def test_the_late_write_cap_survives_the_route_map_sweep():
     bot._note_previous_conversation_end = lambda k, sess: BBSBot._note_previous_conversation_end(bot, k, sess)
     await BBSBot._previous_conversation_end(bot, key, s, 1, f"{key.to_db_string()}#{s.instance_id}")
     assert last.await_args.kwargs["instance_not_after"] is not None
+
+
+async def test_a_reset_during_restart_stays_reset_when_the_lookup_failed(tmp_path):
+    """PR 111 council review: restart saves a session mid-insert, a reset
+    ends its row during shutdown, the startup lookup fails. On the next
+    turn the retry finds the reset row and the session starts fresh: a new
+    conversation id, so neither the stored chat nor the recall window of
+    the reset conversation comes back."""
+    from app.storage import Storage
+
+    st = Storage(str(tmp_path / "t.db"))
+    await st.init()
+    try:
+        key = ConversationKey(guild_id=1, channel_id=2, thread_id=None, user_id=3)
+        route = key.to_db_string()
+        old_conv = f"{route}#abc123"
+        sid = await st.create_llm_session(3, 1, 2, conversation_id=old_conv)
+        await st.log_llm_message(sid, 3, 1, 2, "user", "the secret plan",
+                                 conversation_id=old_conv)
+        now = time.time()
+        item = {
+            "guild_id": 1, "channel_id": 2, "thread_id": None, "user_id": 3,
+            "session_channel_id": 2, "instance_id": "abc123", "session_id": None,
+            "started_at": now - 600, "last_active_at": now - 10,
+            "history": [{"role": "user", "content": "the secret plan"}],
+        }
+        # Restart: the saved row's lookup fails, so the session comes back
+        # with its context and a flag to look again.
+        fake = _restore_fake(json.dumps({"saved_at": now, "sessions": [item], "reactions": {}}))
+        fake.storage.find_llm_session_id = AsyncMock(side_effect=RuntimeError("locked"))
+        await BBSBot._restore_runtime_state(fake)
+        s = fake._sessions[key]
+        assert s.adopt_saved_row is True and s.session_id is None
+        s.restricted_repos.add((1, 2, "read"))
+        # The reset that ran during shutdown ended the row.
+        await st.end_llm_session(sid)
+        await asyncio.sleep(0.01)
+
+        # Next turn, with the database answering again.
+        bot = SimpleNamespace(storage=st, _route_ended_at={})
+        bot._adopt_saved_row = lambda *a: BBSBot._adopt_saved_row(bot, *a)
+        bot._note_previous_conversation_end = (
+            lambda k, sess: BBSBot._note_previous_conversation_end(bot, k, sess))
+        await BBSBot._ensure_llm_session_row(bot, s, 3, 1, 2, s.conversation_instance_id(route))
+
+        assert s.instance_id != "abc123"
+        new_conv = s.conversation_instance_id(route)
+        assert s.session_id not in (None, sid)
+        assert await st.find_llm_session_id(1, new_conv, 3) == s.session_id
+        assert s.history == [] and s.restricted_repos == set()
+        assert s.started_at > now - 1 and s.adopt_saved_row is False
+        # The stored chat of the reset conversation is not this one's.
+        assert await st.get_llm_messages_for_channel(1, 2, conversation_id=new_conv) == []
+        # Recall's window starts after the reset conversation, not at its start.
+        boundary = await BBSBot._previous_conversation_end(bot, key, s, 1, new_conv)
+        assert boundary is not None and boundary.timestamp() > now - 600
+    finally:
+        await st.close_all_connections(checkpoint=False)
+
+
+def test_a_turn_checks_the_saved_row_before_using_the_conversation_id():
+    """PR 111 council review: on_message retries the saved-row lookup
+    before it computes the conversation id, and uses neither recall nor
+    stored history while the row is still unchecked."""
+    import inspect
+    src = inspect.getsource(BBSBot.on_message)
+    retry = src.index("s.session_id is None and s.adopt_saved_row")
+    conv = src.index("conversation_id = s.conversation_instance_id(route_id) if s is not None")
+    assert retry < conv
+    assert 'not getattr(s, "adopt_saved_row", False)' in src
+    assert "hasattr(message.channel, 'history') and not s.adopt_saved_row" in src

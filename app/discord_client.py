@@ -8,7 +8,7 @@ import re
 import time
 import hashlib
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from typing import Any, Awaitable, Callable, Dict, Tuple, List, NamedTuple, Optional, Union
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -1024,6 +1024,24 @@ class _Session:
     # startup: look again before storing a new row or ending it, so the
     # committed row is not left open (#100). Not persisted.
     adopt_saved_row: bool = field(default=False, repr=False, compare=False)
+
+    # Kept when a session starts over in place: where it is, whether it is
+    # hushed, and the row bookkeeping of the turn doing the restart.
+    _KEPT_ON_FRESH_START = frozenset({
+        "channel_id", "hush", "last_active", "last_active_at",
+        "row_pending", "adopt_saved_row",
+    })
+
+    def start_fresh(self) -> None:
+        """Start a new conversation in place, as a reset does: a new
+        instance id and start time, no history, and no session state from
+        before. Used when a restored session's saved row turns out to have
+        been ended by a reset, since the turn holds this object and cannot
+        swap it for a new one (PR 111 council review)."""
+        fresh = _Session(channel_id=self.channel_id)
+        for f in fields(self):
+            if f.name not in self._KEPT_ON_FRESH_START:
+                setattr(self, f.name, getattr(fresh, f.name))
 
     def conversation_instance_id(self, route_id: str) -> str:
         """Unique persisted conversation ID for this session instance.
@@ -25067,9 +25085,11 @@ class BBSBot(commands.Bot):
             return False
         session.adopt_saved_row = False
         if ended and not session.hush:
-            # A reset ended it while the bot shut down: drop the context
-            # restored with it, as the reset did (PR 111 review).
-            session.history.clear()
+            # A reset ended it while the bot shut down: start a new
+            # conversation, as the reset did. Clearing the history alone
+            # would keep the old conversation id, whose stored messages and
+            # recall window would come back (PR 111 council review).
+            session.start_fresh()
         if sid is None or ended:
             return False
         if session.session_id is None:
@@ -25140,7 +25160,9 @@ class BBSBot(commands.Bot):
                 # looks again first. Inside the shared task, so a second
                 # turn waits on this lookup instead of inserting a row of
                 # its own (#100 item 10, PR 111 review).
+                conv = conversation_id
                 if s.adopt_saved_row:
+                    instance = s.instance_id
                     # The route's user, as at startup; None for a shared
                     # thread, whose route id ends in user 0.
                     route_user = (
@@ -25153,8 +25175,12 @@ class BBSBot(commands.Bot):
                         # saved one would be left open with no owner. The
                         # next turn retries (PR 111 council review).
                         raise RuntimeError("the saved session row could not be looked up")
+                    if s.instance_id != instance:
+                        # The retry found a reset row and started the
+                        # session fresh: store the new conversation's id.
+                        conv = s.conversation_instance_id(conversation_id.split("#", 1)[0])
                 return await self.storage.create_llm_session(
-                    user_id, scope_id, channel_id, conversation_id=conversation_id,
+                    user_id, scope_id, channel_id, conversation_id=conv,
                 )
 
             try:
@@ -26222,6 +26248,16 @@ class BBSBot(commands.Bot):
         if should_respond and key.user_id == 0 and s and message.author.id in s.hushed_users:
             should_respond = False
 
+        # A restored session whose saved row could not be looked up at
+        # startup looks again before its conversation id is used: if a reset
+        # ended that row, the session starts fresh with a new id (PR 111
+        # council review).
+        if should_respond and s is not None and s.session_id is None and s.adopt_saved_row:
+            await self._ensure_llm_session_row(
+                s, message.author.id, scope_id, message.channel.id,
+                s.conversation_instance_id(route_id),
+            )
+
         # Persisted conversation ID: unique per session instance so a new
         # session on the same route never resumes an old conversation.
         conversation_id = s.conversation_instance_id(route_id) if s is not None else route_id
@@ -26629,7 +26665,11 @@ class BBSBot(commands.Bot):
         # up (ops #172): the reply is the pointer, no words are needed.
         from app.attachment_memory import wants_attachment_lookup
 
-        if not attachment_data and wants_attachment_lookup(content, message):
+        # While a restored session's saved row is still unchecked (the
+        # lookup failed again), its old window may belong to a conversation
+        # a reset ended: no recall until the check answers (PR 111 council).
+        if (not attachment_data and wants_attachment_lookup(content, message)
+                and not getattr(s, "adopt_saved_row", False)):
             try:
                 from app.attachment_memory import (
                     get_referenced_attachments,
@@ -26840,6 +26880,8 @@ class BBSBot(commands.Bot):
                 await self._ensure_llm_session_row(
                     s, message.author.id, scope_id, message.channel.id, conversation_id,
                 )
+                # A retry here may have started the session fresh.
+                conversation_id = s.conversation_instance_id(route_id)
                 if s.session_id is not None:
                     try:
                         await self.storage.incr_llm_user_chat(s.session_id)
@@ -27377,7 +27419,9 @@ class BBSBot(commands.Bot):
                     else:
                         # Try to build context from Discord channel history (primary source)
                         channel_history_messages = []
-                        if hasattr(message.channel, 'history'):
+                        # Not while the saved row is unchecked: its stored
+                        # messages may be a reset conversation (PR 111 council).
+                        if hasattr(message.channel, 'history') and not s.adopt_saved_row:
                             try:
                                 from app.model_config import estimate_tokens as _est_tokens
                                 system_estimate = sum(_est_tokens(e) for e in extras) + 2000
