@@ -251,3 +251,40 @@ def test_a_refusal_leaves_report_mode_only_for_its_starter():
     src = inspect.getsource(BBSBot)
     assert src.count('why="a refused report"') == 3
     assert src.count("and s.report_starter_id == message.author.id):") == 3
+
+
+async def test_a_turn_refusal_holds_even_once_the_settings_allow_it():
+    """PR 118 council: refused at the start of the turn (settings unread),
+    the legacy and JSON paths stay refused after the read succeeds."""
+    bot = _bot()  # settings now read and allowing
+    m = _member()
+
+    class Storage:
+        async def get_report_repo(self, *a, **k):
+            raise AssertionError("must not look up a repo")
+
+    bot.storage = Storage()
+    req = SimpleNamespace(project="p", category="error", title="t", details="d", extra_labels=None)
+    text = await bot._execute_report_creation(req, guild=m.guild, user=m, message=None,
+                                              turn_blocked="unknown")
+    assert "try again" in text and "/report" not in text
+
+
+def test_every_chat_report_path_passes_the_turn_refusal():
+    import inspect
+    from app.discord_client import BBSBot
+
+    src = inspect.getsource(BBSBot)
+    assert src.count("report_result = await self._execute_report_creation(") == 3
+    assert src.count("turn_blocked=report_blocked,") == 3
+
+
+def test_a_refused_report_turn_tells_the_model_no_report_was_filed():
+    import inspect
+    import app.discord_client as dc
+
+    assert "/" not in dc._REPORT_REFUSED_NOTE and "no report was filed" in dc._REPORT_REFUSED_NOTE
+    src = inspect.getsource(dc.BBSBot)
+    assert "extras.append(_REPORT_REFUSED_NOTE)" in src
+    at = src.index("report_refused_turn = bool(report_blocked and is_report_context)")
+    assert at < src.index("is_report_context = False", at)

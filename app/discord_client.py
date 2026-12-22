@@ -939,6 +939,14 @@ def _record_synced_commands(bot, synced) -> None:
 # moderator-or-thread-owner check.
 _TOOL_COMMANDS = {"create_report": "report"}
 
+# The prompt note for a turn that asked for a report chat may not file
+# (PR 118 council). It names no command.
+_REPORT_REFUSED_NOTE = (
+    "📝 REPORTS: You cannot file a report for this user here, and no report was "
+    "filed. If they asked for one, say plainly that filing reports isn't "
+    "available to them here. Never say or imply that a report was filed."
+)
+
 # What chat says when it may not file a report (#112). "limited" doesn't name
 # the command, which the member's server keeps from them.
 _REPORT_BLOCK_REPLIES = {
@@ -5284,6 +5292,7 @@ class BBSBot(commands.Bot):
         origin_session: "_Session | None" = None,
         shared_context: bool = True,
         message_attachments: bool = True,
+        turn_blocked: str | None = None,
     ) -> str:
         """Execute a report creation request with user confirmation.
 
@@ -5321,7 +5330,10 @@ class BBSBot(commands.Bot):
 
         # #112: chat files a report only for a member the server's own
         # settings let use the report command, here.
-        blocked = self._report_block_reason(
+        # ``turn_blocked``: the refusal at the start of the chat turn holds
+        # for the whole turn, even if a settings read finishes meanwhile
+        # (PR 118 council).
+        blocked = turn_blocked or self._report_block_reason(
             user, guild, getattr(message, "channel", None) if message else None
         )
         if blocked is not None:
@@ -27309,6 +27321,7 @@ class BBSBot(commands.Bot):
                 if report_blocked and s.in_report and s.report_starter_id == message.author.id:
                     self._leave_report_mode_after_llm_failure(
                         s, message.author.id, why="a report chat may not file")
+                report_refused_turn = bool(report_blocked and is_report_context)
                 if report_blocked and not s.in_report:
                     # No report can be filed on this turn (create_report
                     # stays unbound for it, below), so it is ordinary chat,
@@ -27822,6 +27835,10 @@ class BBSBot(commands.Bot):
                             if enabled_repos and "create_report" not in chat_blocked_tools:
                                 repo_names = ", ".join(r[1] for r in enabled_repos)  # r[1] is name
                                 extras.append(build_report_context(repo_names, "create_report" in bound_tools))
+                            if report_refused_turn:
+                                # PR 118 council: say so, without naming any
+                                # command, so the reply doesn't claim a report.
+                                extras.append(_REPORT_REFUSED_NOTE)
                                 log.debug(f"Injected report projects context: {len(enabled_repos)} projects available")
                         except Exception:
                             log.exception("Failed to inject report projects context")
@@ -28409,6 +28426,7 @@ class BBSBot(commands.Bot):
                                         guild=message.guild,
                                         user=message.author,
                                         message=message,
+                                        turn_blocked=report_blocked,
                                         **_report_image_args(s, message, content, quick=is_quick_report),
                                         origin_session=s,
                                         skip_confirmation=is_quick_report,
@@ -28655,6 +28673,7 @@ class BBSBot(commands.Bot):
                                             guild=message.guild,
                                             user=message.author,
                                             message=message,
+                                            turn_blocked=report_blocked,
                                             **_report_image_args(s, message, content, quick=is_quick_report),
                                             origin_session=s,
                                             skip_confirmation=is_quick_report,
@@ -28843,6 +28862,7 @@ class BBSBot(commands.Bot):
                                             guild=message.guild,
                                             user=message.author,
                                             message=message,
+                                            turn_blocked=report_blocked,
                                             **_report_image_args(s, message, content),
                                             origin_session=s,
                                             shared_context=not is_report_context or s.report_shared_context,
