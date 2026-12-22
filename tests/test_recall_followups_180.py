@@ -398,8 +398,9 @@ def test_source_check_counts_the_posters_private_thread():
     # A member missing from the partial thread member cache recalled a file
     # from the private thread they are posting in: they keep reading it.
     thread = _private_thread()
+    other = _private_thread(tid=41)
     member = _member()
-    guild = SimpleNamespace(get_channel_or_thread={40: thread}.get,
+    guild = SimpleNamespace(get_channel_or_thread={40: thread, 41: other}.get,
                             get_member=lambda uid: member if uid == 7 else None)
     thread.guild = guild
     check = tools.channel_source_reader(thread, poster_id=7)
@@ -409,10 +410,15 @@ def test_source_check_counts_the_posters_private_thread():
 
 
 async def test_a_newer_copy_cached_during_extraction_does_not_fail_the_read(monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(tools.time, "time", lambda: clock[0])
     tools.cache_attachment(1, "message.txt", b"mine", "text/plain", owner_id=7)
 
     def extract(*a, **k):
+        clock[0] += 5
         tools.cache_attachment(1, "message.txt", b"theirs", "text/plain", owner_id=8)
+        # The owner refreshes their own slot too: not a revocation.
+        tools.cache_attachment(1, "message.txt", b"mine", "text/plain", owner_id=7)
         return "mine", ""
 
     monkeypatch.setattr(tools, "_attachment_text", extract)
@@ -443,3 +449,11 @@ def test_a_bare_reply_that_loses_its_file_sends_no_empty_turn():
     i = src.index("recalled_dropped = len(attachment_data) < before_recheck")
     j = src.index("if recalled_dropped and not (content or \"\").strip():", i)
     assert "no longer" in src[j:j + 400]
+    # Group context is added to the note, not to the empty content.
+    assert "prepend_to_user_content(user_turn, group_ctx_block)" in src[j:j + 900]
+
+
+def test_group_context_keeps_the_unavailable_file_note():
+    from app.group_context import prepend_to_user_content
+    note = "[System: The file the user referred to is no longer available]"
+    assert note in prepend_to_user_content(note, "[Group: Bob said hi]")

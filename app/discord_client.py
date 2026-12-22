@@ -27359,7 +27359,7 @@ class BBSBot(commands.Bot):
                             )
                         if group_ctx_block:
                             from app.group_context import prepend_to_user_content
-                            user_turn = prepend_to_user_content(content, group_ctx_block)
+                            user_turn = prepend_to_user_content(user_turn, group_ctx_block)
                         messages_to_send.append({"role": "user", "content": user_turn})
     
                     # If user wants to remember or see more, fetch from database

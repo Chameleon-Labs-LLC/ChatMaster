@@ -243,10 +243,9 @@ def _newest_visible_entry(channel_id, filename, reader_id, can_read_here, home_i
 
 
 def _entry_still_visible(entry, channel_id, reader_id, can_read_here, home_ids, can_read_source) -> bool:
-    """The very entry that was read is still cached, unexpired and visible
-    to the reader (PR 108 review)."""
-    if not any(e is entry for e in _attachment_cache.values()):
-        return False
+    """The entry that was read is unexpired and still visible to the reader
+    now. A refresh of its cache slot is not a revocation, so the check is
+    on the entry itself, not on its place in the cache (PR 108 review)."""
     if time.time() - entry[2] > ATTACHMENT_CACHE_TTL:
         return False
     return _cache_entry_visible(entry, channel_id, reader_id, can_read_here, home_ids, can_read_source)
