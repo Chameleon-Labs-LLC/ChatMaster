@@ -146,6 +146,36 @@ async def test_a_draft_removed_during_the_turn_ends_it(monkeypatch):
     assert replies == [_PRIVACY_DRAFT_GONE_NOTE]
 
 
+async def test_a_delete_during_the_report_start_write_shows_no_preview():
+    """Done/submit: the delete lands while the report-start entry is written,
+    so the held draft is not previewed (ops #182)."""
+    from app.discord_client import _PRIVACY_DRAFT_GONE_NOTE
+
+    async def get_draft(_id):
+        raise AssertionError("the draft is not read again")
+
+    bot, msg, replies = _interview_bot(get_draft)
+    msg.content = "done"
+
+    async def start_written(*a, **k):
+        _delete(MEMBER)
+
+    async def preview(*a, **k):
+        raise AssertionError("no preview of a deleted draft")
+
+    bot._maybe_log_and_notify_report_start = start_written
+    bot._show_interview_submit_preview = preview
+
+    async def _turn():
+        privacy_gate.start_turn(MEMBER)
+        await BBSBot._handle_interview_message(
+            bot, msg, {"id": 4, "status": "active", "title": "t", "description": "d"},
+        )
+
+    await asyncio.create_task(_turn())
+    assert replies == [_PRIVACY_DRAFT_GONE_NOTE]
+
+
 async def test_a_quick_report_from_a_reset_conversation_is_not_filed():
     from unittest.mock import AsyncMock
 
@@ -241,3 +271,191 @@ def test_the_multi_model_store_checks_before_and_after():
     after = src[at:at + 900]
     assert "if stored_id and _reply_tainted():" in after
     assert "await self.storage.delete_llm_message(stored_id)" in after
+
+
+async def test_a_delete_during_extraction_ends_the_interview(monkeypatch):
+    """Extraction finds nothing, so no draft is re-read: the delete that
+    landed during the model call still ends the turn (ops #182)."""
+    import app.report_interview as ri
+    from app.discord_client import _PRIVACY_DRAFT_GONE_NOTE
+
+    async def extract(content, draft, client):
+        _delete(MEMBER)
+        return {}
+
+    async def follow_up(*a, **k):
+        raise AssertionError("no follow-up from a deleted draft")
+
+    monkeypatch.setattr(ri, "extract_from_message", extract)
+    monkeypatch.setattr(ri, "generate_follow_up", follow_up)
+
+    async def get_draft(_id):
+        raise AssertionError("the draft is not read again")
+
+    bot, msg, replies = _interview_bot(get_draft)
+
+    async def _turn():
+        privacy_gate.start_turn(MEMBER)
+        await BBSBot._handle_interview_message(bot, msg, {"id": 4, "status": "active"})
+
+    await asyncio.create_task(_turn())
+    assert replies == [_PRIVACY_DRAFT_GONE_NOTE]
+
+
+async def test_a_follow_up_written_during_a_delete_is_not_posted(monkeypatch):
+    import app.report_interview as ri
+    from app.discord_client import _PRIVACY_DRAFT_GONE_NOTE
+
+    async def extract(content, draft, client):
+        return {}
+
+    async def follow_up(*a, **k):
+        _delete(MEMBER)
+        return "What happens after it crashes on start?"
+
+    monkeypatch.setattr(ri, "extract_from_message", extract)
+    monkeypatch.setattr(ri, "generate_follow_up", follow_up)
+
+    async def get_draft(_id):
+        raise AssertionError("the draft is not read again")
+
+    bot, msg, replies = _interview_bot(get_draft)
+
+    async def _turn():
+        privacy_gate.start_turn(MEMBER)
+        await BBSBot._handle_interview_message(bot, msg, {"id": 4, "status": "active"})
+
+    await asyncio.create_task(_turn())
+    assert replies == [_PRIVACY_DRAFT_GONE_NOTE]
+
+
+async def test_a_quick_report_waits_out_a_delete_and_is_not_filed():
+    """The delete holds the reporter's lock when the save starts: the save
+    waits for it, sees the delete, and files nothing (ops #182)."""
+    from unittest.mock import AsyncMock
+
+    from app.discord_client import _REPORT_DATA_DELETED_NOTE
+
+    create = AsyncMock(side_effect=AssertionError("nothing is filed"))
+    bot = SimpleNamespace(
+        _report_block_reason=lambda *a, **k: None,
+        storage=SimpleNamespace(
+            get_report_repo=AsyncMock(return_value=(1, "ChatMaster", "u", "bug", 1)),
+            create_report=create,
+        ),
+    )
+    req = SimpleNamespace(project="ChatMaster", category="bug", title="t",
+                          details="d", extra_labels=None)
+    user = SimpleNamespace(id=OTHER, name="o", display_name="o", discriminator="0")
+    lock = privacy_gate.write_lock(OTHER)
+    await lock.acquire()  # the delete is running
+
+    async def _turn():
+        privacy_gate.start_turn(OTHER)
+        return await BBSBot._execute_report_creation(
+            bot, req, SimpleNamespace(id=1), user, message=None,
+            skip_confirmation=True, origin_session=_Session(channel_id=9))
+
+    task = asyncio.create_task(_turn())
+    for _ in range(20):
+        await asyncio.sleep(0)
+    privacy_gate.mark_deleted(OTHER)
+    privacy_gate.finish_delete(OTHER)
+    lock.release()
+    assert await task == _REPORT_DATA_DELETED_NOTE
+    create.assert_not_awaited()
+
+
+async def test_a_quick_report_whose_source_resets_during_the_wait_is_not_filed():
+    """Another member's delete resets the source conversation while the save
+    waits for the reporter's lock (ops #182)."""
+    from unittest.mock import AsyncMock
+
+    from app.discord_client import _REPORT_DATA_DELETED_NOTE
+
+    create = AsyncMock(side_effect=AssertionError("nothing is filed"))
+    bot = SimpleNamespace(
+        _report_block_reason=lambda *a, **k: None,
+        storage=SimpleNamespace(
+            get_report_repo=AsyncMock(return_value=(1, "ChatMaster", "u", "bug", 1)),
+            create_report=create,
+        ),
+    )
+    req = SimpleNamespace(project="ChatMaster", category="bug", title="t",
+                          details="d", extra_labels=None)
+    user = SimpleNamespace(id=OTHER, name="o", display_name="o", discriminator="0")
+    source = _Session(channel_id=9)
+    lock = privacy_gate.write_lock(OTHER)
+    await lock.acquire()  # unrelated work holds the reporter's lock
+
+    async def _turn():
+        privacy_gate.start_turn(OTHER)
+        return await BBSBot._execute_report_creation(
+            bot, req, SimpleNamespace(id=1), user, message=None,
+            skip_confirmation=True, origin_session=source)
+
+    task = asyncio.create_task(_turn())
+    for _ in range(20):
+        await asyncio.sleep(0)
+    source.cleared_by_delete = True  # MEMBER's delete reset it meanwhile
+    lock.release()
+    assert await task == _REPORT_DATA_DELETED_NOTE
+    create.assert_not_awaited()
+
+
+async def test_a_quick_report_whose_source_resets_during_the_save_is_removed():
+    """Another member's delete takes their own lock, so it can reset the
+    source while the report row is saved: the row goes again and nothing is
+    filed (PR 122 council)."""
+    from unittest.mock import AsyncMock
+
+    from app.discord_client import _REPORT_DATA_DELETED_NOTE
+
+    source = _Session(channel_id=9)
+
+    async def create_report(**k):
+        source.cleared_by_delete = True  # MEMBER's delete lands mid-save
+        return 41
+
+    removed = AsyncMock(return_value=True)
+    filed = AsyncMock(side_effect=AssertionError("nothing is filed"))
+    bot = SimpleNamespace(
+        _report_block_reason=lambda *a, **k: None,
+        storage=SimpleNamespace(
+            get_report_repo=AsyncMock(return_value=(1, "ChatMaster", "u", "bug", 1)),
+            create_report=create_report,
+            delete_new_report=removed,
+            update_report_target_repo=filed,
+        ),
+    )
+    req = SimpleNamespace(project="ChatMaster", category="bug", title="t",
+                          details="d", extra_labels=None)
+    user = SimpleNamespace(id=OTHER, name="o", display_name="o", discriminator="0")
+
+    async def _turn():
+        privacy_gate.start_turn(OTHER)
+        return await BBSBot._execute_report_creation(
+            bot, req, SimpleNamespace(id=1), user, message=None,
+            skip_confirmation=True, origin_session=source)
+
+    assert await asyncio.create_task(_turn()) == _REPORT_DATA_DELETED_NOTE
+    removed.assert_awaited_once_with(41)
+    filed.assert_not_awaited()
+
+
+async def test_delete_new_report_removes_only_a_bare_new_row(tmp_path, monkeypatch):
+    from app.storage import Storage
+
+    path = str(tmp_path / "r.sqlite3")
+    monkeypatch.setenv("DB_PATH", path)
+    st = Storage(path)
+    await st.init()
+    try:
+        bare = await st.create_report(guild_id=1, user_id=OTHER, category="error", title="t", details="d")
+        filed = await st.create_report(guild_id=1, user_id=OTHER, category="error", title="t2", details="d")
+        await st.update_report_github_url(filed, "https://example.invalid/1")
+        assert await st.delete_new_report(bare) is True
+        assert await st.delete_new_report(filed) is False
+        assert await st.get_report(filed) is not None
+    finally:
+        await st.close_all_connections()

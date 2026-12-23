@@ -52,6 +52,41 @@ UNFILED_DRAFTS_DELETE_SQL = (
     "DELETE FROM report_drafts WHERE user_id = ? AND status != 'submitted'"
 )
 
+
+async def _embeddings_table_exists(db) -> bool:
+    """The vector table exists only where semantic search was turned on."""
+    async with db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'message_embeddings'"
+    ) as cur:
+        return await cur.fetchone() is not None
+
+
+async def delete_orphan_embeddings(db) -> int:
+    """Remove vectors whose message is gone, whatever removed it (ops #182)."""
+    if not await _embeddings_table_exists(db):
+        return 0
+    cur = await db.execute(
+        "DELETE FROM message_embeddings "
+        "WHERE message_id NOT IN (SELECT id FROM llm_messages)"
+    )
+    return cur.rowcount
+
+
+async def delete_message_embeddings(db, where_sql: str, args) -> int:
+    """Remove the semantic-search vectors of the llm_messages rows that
+    ``where_sql`` selects (``SELECT id FROM llm_messages WHERE <where_sql>``),
+    before those rows are deleted (ops #182). Without the vector table
+    there is nothing to remove."""
+    if not await _embeddings_table_exists(db):
+        return 0
+    cur = await db.execute(
+        "DELETE FROM message_embeddings WHERE message_id IN "
+        f"(SELECT id FROM llm_messages WHERE {where_sql})",
+        args,
+    )
+    return cur.rowcount
+
+
 # /privacy delete removes a member's unfinished row-end jobs: each names the
 # member (user id, conversation id). A job on a shared thread route (user 0)
 # names no member and is kept (PR 117 review).
@@ -2497,6 +2532,23 @@ class Storage:
             await db.commit()
             return cur.rowcount > 0
 
+    async def delete_new_report(self, report_id: int) -> bool:
+        """Remove a report row just saved, before anything was filed or
+        attached to it: its source was deleted while it was saved (ops
+        #182). Nothing goes if it has an issue link, a comment, support or
+        an attachment. Returns True if a row was deleted."""
+        async with self.get_connection() as db:
+            cur = await db.execute(
+                """DELETE FROM reports
+                   WHERE id = ? AND github_issue_url IS NULL
+                     AND NOT EXISTS (SELECT 1 FROM report_supports s WHERE s.report_id = reports.id)
+                     AND NOT EXISTS (SELECT 1 FROM report_comments c WHERE c.report_id = reports.id)
+                     AND NOT EXISTS (SELECT 1 FROM report_attachments a WHERE a.report_id = reports.id)""",
+                (int(report_id),),
+            )
+            await db.commit()
+            return cur.rowcount > 0
+
     async def update_report_github_url(self, report_id: int, github_url: str) -> None:
         """Update the GitHub issue URL for a report."""
         async with self.get_connection() as db:
@@ -4343,6 +4395,18 @@ class Storage:
         async with self.get_connection() as db:
             await db.execute("DELETE FROM llm_messages WHERE id = ?", (int(msg_id),))
             await db.commit()
+            # Then its search vector. The message is gone whatever happens
+            # here; a vector left by a failure goes with the next purge's
+            # orphan sweep (ops #182).
+            try:
+                if await _embeddings_table_exists(db):
+                    await db.execute(
+                        "DELETE FROM message_embeddings WHERE message_id = ?", (int(msg_id),)
+                    )
+                    await db.commit()
+            except Exception:
+                log.warning("Could not remove the search vector of message %s", msg_id,
+                            exc_info=True)
 
     async def _log_llm_message(
         self,
@@ -8772,6 +8836,12 @@ class Storage:
             )
             await db.commit()
             deleted_count = cur.rowcount
+            # Vectors of purged (or otherwise removed) messages (ops #182).
+            try:
+                if await delete_orphan_embeddings(db):
+                    await db.commit()
+            except Exception:
+                log.warning("Could not remove orphaned search vectors", exc_info=True)
 
             # Log purge operation for compliance
             if deleted_count > 0:

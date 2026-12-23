@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.35.18] - 2026-12-23
+
+- `/privacy delete` now also removes the semantic-search data made from your messages, and a message deleted before it was indexed is no longer sent for indexing.
+- A report or interview step that was still running when you ran `/privacy delete` now stops instead of saving or posting from your deleted data.
+
+https://claude.ai/code/session_01XJ1CDV6U4gHBYdyLnXcEtM
+
 ## [0.35.17] - 2026-12-23
 
 - `/bbs location`, `/plan` and `/away` now say nothing was saved when your own `/privacy delete` refused the save, instead of confirming it.
