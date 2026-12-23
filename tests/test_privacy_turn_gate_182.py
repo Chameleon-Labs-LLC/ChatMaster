@@ -116,6 +116,31 @@ async def test_storage_stores_nothing_for_the_member_after_a_delete(tmp_path):
         await st.close_all_connections(checkpoint=False)
 
 
+async def test_a_turn_cannot_index_the_members_message_after_a_delete(tmp_path):
+    """The retrieval index takes nothing of the member's once their delete
+    ran during the turn; another member's message still goes in (ops #182)."""
+    from app.storage import Storage
+
+    st = Storage(str(tmp_path / "t.db"))
+    await st.init()
+    kw = dict(guild_id="1", channel_id="2", thread_id=None, timestamp="t")
+    try:
+        async def _turn():
+            first = await st.index_message("a", author_id=str(MEMBER), content="before", **kw)
+            _delete(MEMBER)
+            late = await st.index_message("b", author_id=str(MEMBER), content="after", **kw)
+            other = await st.index_message("c", author_id=str(OTHER), content="theirs", **kw)
+            return first, late, other
+
+        first, late, other = await _in_turn(MEMBER, _turn)
+        assert first and other and late is None
+        async with st.get_connection() as db:
+            cur = await db.execute("SELECT content FROM message_index ORDER BY id")
+            assert [r[0] for r in await cur.fetchall()] == ["before", "theirs"]
+    finally:
+        await st.close_all_connections(checkpoint=False)
+
+
 def test_on_message_starts_a_turn_and_lock_holders_leave_it():
     import inspect
 

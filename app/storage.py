@@ -10654,8 +10654,22 @@ class Storage:
         """Index a Discord message for later retrieval. Ignores duplicates.
 
         Returns:
-            Row ID if inserted, None if duplicate.
+            Row ID if inserted, None if duplicate, or None without a write
+            for a turn whose author ran /privacy delete after it began
+            (checked and written under the author's lock, ops #182).
         """
+        async with privacy_gate.turn_write_allowed(author_id) as allowed:
+            if not allowed:
+                return None
+            return await self._insert_message_index(
+                discord_message_id, guild_id, channel_id, thread_id, author_id,
+                content, timestamp, jump_url, attachment_metadata, tags,
+            )
+
+    async def _insert_message_index(
+        self, discord_message_id, guild_id, channel_id, thread_id, author_id,
+        content, timestamp, jump_url, attachment_metadata, tags,
+    ) -> Optional[int]:
         async with self.get_connection() as db:
             now = now_iso()
             cur = await db.execute(
