@@ -34,14 +34,17 @@ runs ChatMaster, or when its owner asks.
 2. Fill in every field, and write `—` in one that does not apply. Keep
    **Focus** to a few sentences about what your community does and who it is
    for.
-3. Open a pull request that adds your entry to the end of
-   [Servers](#servers), or open an issue with the
-   [Server registry form](https://github.com/Chameleon-Labs-LLC/ChatMaster/issues/new?template=server-registry.yml).
+3. Send it in one of two ways:
+   - Open a pull request that adds your entry to the end of
+     [Servers](#servers).
+   - Or join the [Chameleon Labs Discord server](https://discord.gg/chameleonlabs)
+     and message the filled-in template there, with your server's invite
+     link. A maintainer adds it for you.
 
-To change or remove your listing, open a pull request or an issue the same
-way.
+To change or remove your listing, open a pull request or message us on the
+Chameleon Labs server the same way.
 
-### Before a listing is merged
+### Before a listing goes in
 
 A maintainer checks every new or changed listing before it goes in:
 
@@ -52,8 +55,8 @@ A maintainer checks every new or changed listing before it goes in:
 4. Read the Focus and other fields for anything that breaks the
    requirements above.
 
-A listing that fails a check is not merged, and the maintainer says why on the
-pull request or issue.
+A listing that fails a check is not added, and the maintainer says why on the
+pull request or in Discord.
 
 ### Template
 
