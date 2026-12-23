@@ -26,7 +26,8 @@ private channels, and multi-provider LLM chat. It runs headless on a server.
   the member's id behind. The same holds for the member's unfiled report
   drafts and their first-message entries (`UNFILED_DRAFTS_DELETE_SQL`,
   `UNFILED_DRAFT_EVENTS_DELETE_SQL`), and the semantic-search vectors of
-  their messages (`delete_message_embeddings`). The retention purge's sweep
+  their messages (`delete_message_embeddings`) and their messages in the
+  retrieval index (`MESSAGE_INDEX_DELETE_SQL`). The retention purge's sweep
   of vectors whose message is gone (`delete_orphan_embeddings`) runs over
   every server too: those rows belong to no live message. Also:
   `/llm cost` and `/llm cost_export` read `llm_usage` for every server and

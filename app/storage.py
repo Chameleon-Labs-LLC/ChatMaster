@@ -72,19 +72,24 @@ async def delete_orphan_embeddings(db) -> int:
     return cur.rowcount
 
 
-async def delete_message_embeddings(db, where_sql: str, args) -> int:
-    """Remove the semantic-search vectors of the llm_messages rows that
-    ``where_sql`` selects (``SELECT id FROM llm_messages WHERE <where_sql>``),
+async def delete_message_embeddings(db, user_id) -> int:
+    """Remove the semantic-search vectors of a member's llm_messages rows,
     before those rows are deleted (ops #182). Without the vector table
     there is nothing to remove."""
     if not await _embeddings_table_exists(db):
         return 0
     cur = await db.execute(
         "DELETE FROM message_embeddings WHERE message_id IN "
-        f"(SELECT id FROM llm_messages WHERE {where_sql})",
-        args,
+        "(SELECT id FROM llm_messages WHERE user_id = ?)",
+        (str(user_id),),
     )
     return cur.rowcount
+
+
+# /privacy delete removes the member's messages from the retrieval index
+# (message_index); the message_index_ad trigger removes them from its FTS5
+# mirror (ops #182).
+MESSAGE_INDEX_DELETE_SQL = "DELETE FROM message_index WHERE author_id = ?"
 
 
 # /privacy delete removes a member's unfinished row-end jobs: each names the

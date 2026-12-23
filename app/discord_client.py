@@ -25972,7 +25972,7 @@ class BBSBot(commands.Bot):
                     # Their search vectors first, while the rows still say
                     # whose they are (ops #182).
                     from app.storage import delete_message_embeddings
-                    await delete_message_embeddings(db, "user_id = ?", (str(user_id),))
+                    await delete_message_embeddings(db, user_id)
                     # Delete LLM messages
                     cur = await db.execute("DELETE FROM llm_messages WHERE user_id = ?", (str(user_id),))
                     deleted_counts['messages'] = cur.rowcount
@@ -25991,6 +25991,11 @@ class BBSBot(commands.Bot):
                     await db.execute(ROW_END_JOBS_DELETE_SQL, row_end_jobs_delete_args(user_id))
                     cur = await db.execute("DELETE FROM llm_sessions WHERE user_id = ?", (str(user_id),))
                     deleted_counts['sessions'] = cur.rowcount
+
+                    # Their messages in the retrieval index, in every
+                    # server, like their saved messages (ops #182).
+                    from app.storage import MESSAGE_INDEX_DELETE_SQL
+                    await db.execute(MESSAGE_INDEX_DELETE_SQL, (str(user_id),))
 
                     # Delete bot interactions
                     cur = await db.execute("DELETE FROM bot_interactions WHERE user_id = ?", (str(user_id),))
