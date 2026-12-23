@@ -16415,6 +16415,18 @@ class BBSBot(commands.Bot):
                             cur = await db.execute("DELETE FROM user_preferences WHERE user_id = ?", (str(user_id),))
                             deleted_counts['preferences'] = cur.rowcount
 
+                            # Report drafts not filed yet hold the member's
+                            # typed words, and their first-message log entries
+                            # too. A filed report stays with its report record
+                            # (PR 119 review).
+                            from app.storage import (
+                                UNFILED_DRAFT_EVENTS_DELETE_SQL,
+                                UNFILED_DRAFTS_DELETE_SQL,
+                            )
+                            await db.execute(UNFILED_DRAFT_EVENTS_DELETE_SQL, (str(user_id),))
+                            cur = await db.execute(UNFILED_DRAFTS_DELETE_SQL, (str(user_id),))
+                            deleted_counts['drafts'] = cur.rowcount
+
                             await db.commit()
                     finally:
                         _privacy_gate.finish_delete(int(user_id))
@@ -16432,6 +16444,7 @@ class BBSBot(commands.Bot):
                     f"• **{deleted_counts['messages']}** messages deleted\n"
                     f"• **{deleted_counts['sessions']}** conversation sessions deleted\n"
                     f"• **{deleted_counts['interactions']}** command logs deleted\n"
+                    f"• **{deleted_counts.get('drafts', 0)}** unfiled report drafts deleted\n"
                     f"• Profile and settings cleared\n"
                     "• Model usage records kept for cost totals no longer name you or your channel\n\n"
                     "⚠️ **Note:** This action cannot be undone. Your conversation history and preferences are now permanently removed.\n\n"
@@ -16456,7 +16469,8 @@ class BBSBot(commands.Bot):
                 "• All session history\n"
                 "• Command usage logs\n"
                 "• Profile information\n"
-                "• Plans and away status\n\n"
+                "• Plans and away status\n"
+                "• Report drafts you have not filed\n\n"
                 "**Important:**\n"
                 "• This action is **permanent** and cannot be undone\n"
                 "• You can continue using Chameleon Labs after deletion\n"

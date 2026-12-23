@@ -40,6 +40,18 @@ SHARED_ROUTE_MARKERS_ANONYMIZE_SQL = (
 # runtime_kv keys of saved-row end jobs not yet done (#100, PR 114 review).
 ROW_END_JOB_PREFIX = "row_end_job:"
 
+# /privacy delete removes a member's report drafts that were not filed, and
+# the first-message log entries of those drafts, in every server: the drafts
+# hold the member's own words. A filed draft stays as the audit record of its
+# report (PR 119 review).
+UNFILED_DRAFT_EVENTS_DELETE_SQL = (
+    "DELETE FROM report_start_events WHERE draft_id IN "
+    "(SELECT id FROM report_drafts WHERE user_id = ? AND status != 'submitted')"
+)
+UNFILED_DRAFTS_DELETE_SQL = (
+    "DELETE FROM report_drafts WHERE user_id = ? AND status != 'submitted'"
+)
+
 # /privacy delete removes a member's unfinished row-end jobs: each names the
 # member (user id, conversation id). A job on a shared thread route (user 0)
 # names no member and is kept (PR 117 review).
@@ -3415,8 +3427,37 @@ class Storage:
         audit record of a report filed from chat). Such a draft is never
         active, so nobody can abandon or claim it before it is filled.
 
-        Returns the draft ID.
+        Returns the draft ID. Raises MemberDataDeleted for a turn whose
+        member ran /privacy delete after it began: checked and written under
+        the member's lock, as session rows are (PR 119 review).
         """
+        async with privacy_gate.turn_write_allowed(user_id) as allowed:
+            if not allowed:
+                raise MemberDataDeleted("member data deleted during this turn")
+            return await self._insert_report_draft(
+                guild_id, user_id, channel_id, thread_id, project, category,
+                title=title, description=description, fields=fields,
+                contributors=contributors, from_thread=from_thread,
+                messages_count=messages_count, closed=closed,
+            )
+
+    async def _insert_report_draft(
+        self,
+        guild_id: int,
+        user_id: int,
+        channel_id: int | None,
+        thread_id: int | None,
+        project: str | None,
+        category: str | None,
+        *,
+        title: str | None,
+        description: str | None,
+        fields: dict | None,
+        contributors: list | None,
+        from_thread: bool,
+        messages_count: int | None,
+        closed: bool,
+    ) -> int:
         import json
         async with self.get_connection() as db:
             now = _draft_stamp()
@@ -3854,7 +3895,11 @@ class Storage:
         relevance: str,
         classification_reason: str | None = None,
     ) -> int:
-        """Create or replace the searchable first-message log for a report draft."""
+        """Create or replace the searchable first-message log for a report draft.
+
+        Written only while the draft exists: /privacy delete removes an
+        unfiled draft and its entry, so an entry a turn writes afterwards
+        finds no draft and stores nothing (PR 119 review)."""
         async with self.get_connection() as db:
             now = now_iso()
             cur = await db.execute(
@@ -3862,7 +3907,8 @@ class Storage:
                 INSERT INTO report_start_events(
                     draft_id, guild_id, user_id, channel_id, thread_id, project, category,
                     first_message, relevance, classification_reason, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                  WHERE EXISTS (SELECT 1 FROM report_drafts WHERE id = ?)
                 ON CONFLICT(draft_id) DO UPDATE SET
                     project=excluded.project,
                     category=excluded.category,
@@ -3884,6 +3930,7 @@ class Storage:
                     classification_reason,
                     now,
                     now,
+                    int(draft_id),
                 ),
             )
             await db.commit()
