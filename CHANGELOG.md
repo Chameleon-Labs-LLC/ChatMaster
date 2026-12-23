@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.35.16] - 2026-12-22
+
+- `/privacy delete` also clears what the bot holds in memory about you, removes your saved preferences and unfiled report drafts, and stops work already in progress from saving anything of yours afterwards.
+- If someone in a conversation deletes their data while ChatMaster is replying there, you may be asked to send your message again.
+- Report and suggestion buttons follow the server's `/report` permission everywhere, and it is checked again just before filing.
+- One-time after this update: shared thread conversations started before it don't yet record who spoke in them. If any member deletes their data in that first window, those conversations start fresh.
+
 ## [0.35.15] - 2026-12-22
 
 - Chat no longer files reports for members a server keeps from `/report`, and it never points them to the command.

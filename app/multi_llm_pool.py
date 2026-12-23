@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from app.config import LLMSettings
 from app.llm_client import LLMClient
 from app.model_config import resolve_model_name, safe_model_override
+from app import privacy_gate
 from app.storage import Storage
 
 log = logging.getLogger("multi_llm")
@@ -372,13 +373,27 @@ class ConversationOrchestrator:
             if self._message_queues.get(channel_id) is not queue:
                 return False
 
+            if privacy_gate.deleted_since_turn(user_id):
+                return False  # their id is not stored (PR 119 review)
+
             # Add user to conversation participants
             await self.storage.add_user_to_conversation(channel_id, user_id)
+
+            if privacy_gate.deleted_since_turn(user_id):
+                # Deleted their data while they were added: not queued. The
+                # lock has been held since the queue check above, so the
+                # registered conversation (closing or not) is the one they
+                # wrote to: it is stopped whatever the row lists.
+                await self._drop_deleted_participant_locked(
+                    channel_id, user_id, instance=self._active_conversations.get(channel_id))
+                return False
 
             # Re-check after the await: the conversation may have ended
             # meanwhile (a start or stop can't run while the lock is held,
             # but a loop's own ending can). Only the queue of the
             # conversation this message was sent to may take it (#91).
+            # Checked with no await before the put, so a later delete stops
+            # this conversation.
             if self._message_queues.get(channel_id) is not queue:
                 return False
 
@@ -467,6 +482,11 @@ class ConversationOrchestrator:
                 log.warning(f"No valid personalities found for channel {channel_id}")
                 return
 
+            if privacy_gate.deleted_since_turn(user_id):
+                # Deleted their data during the setup: their id is not
+                # stored (PR 119 review).
+                return
+
             # Initialize conversation state
             await self.storage.start_multi_llm_conversation(
                 channel_id=channel_id,
@@ -474,6 +494,15 @@ class ConversationOrchestrator:
                 started_by=user_id,
                 max_rounds=max_rounds
             )
+
+            if privacy_gate.deleted_since_turn(user_id):
+                # The starter deleted their data while the row above was
+                # written: nothing starts from their words, and their id
+                # comes off the row. Checked with no await before
+                # registering, so a later delete finds it (PR 119 council).
+                log.info(f"Not starting a conversation in channel {channel_id}: starter's data deleted")
+                await self.storage.forget_conversation_member(channel_id, user_id)
+                return
 
             # Create message queue for this conversation; the loop is bound to
             # this queue object, not to the channel (#91).
@@ -700,6 +729,77 @@ class ConversationOrchestrator:
             f"(total extra: {self._extra_rounds[channel_id]})"
         )
         return True
+
+    async def drop_deleted_participant(
+        self, channel_id: int, user_id: int, instance: Any = None,
+    ) -> None:
+        """A member whose id was written to a channel's conversation while
+        their /privacy delete ran: see _drop_deleted_participant_locked."""
+        async with self._lock(channel_id):
+            await self._drop_deleted_participant_locked(channel_id, user_id, instance=instance)
+
+    async def _drop_deleted_participant_locked(
+        self, channel_id: int, user_id: int, instance: Any = None,
+    ) -> None:
+        """Under the channel lock: the conversation the member wrote to
+        (``instance``, the registered task they saw), or any running one
+        that lists them, is stopped, a closing one included, before their id
+        comes off the row. Otherwise the delete no longer finds it there:
+        the row's list can lose them to a concurrent update. A conversation
+        that replaced theirs and does not list them is left alone (PR 119
+        council)."""
+        current = self._active_conversations.get(channel_id)
+        if current is not None and instance is not None and current is instance:
+            await self._stop_locked(channel_id)
+            log.info("Stopped a multi-model conversation on a data deletion")
+        elif channel_id in self._active_conversations:
+            try:
+                state = await self.storage.get_conversation_state(channel_id)
+            except Exception:
+                state = None
+            users = {str(u) for u in (state or {}).get('active_user_ids') or ()}
+            if state is None or str(int(user_id)) in users or state.get('started_by') == int(user_id):
+                await self._stop_locked(channel_id)
+                log.info("Stopped a multi-model conversation on a data deletion")
+        await self.storage.forget_conversation_member(channel_id, user_id)
+
+    async def forget_member(self, member: int) -> None:
+        """/privacy delete: stop every running conversation the member
+        started or spoke in, so their words leave its transcript and queue
+        (PR 119 council)."""
+        member = int(member)
+        failed = 0
+        for channel_id in list(self._active_conversations):
+            try:
+                # Read and stop under the channel lock, so a replacement
+                # conversation started meanwhile is never stopped for this
+                # member (PR 119 council).
+                async with self._lock(channel_id):
+                    if channel_id not in self._active_conversations:
+                        continue
+                    try:
+                        state = await self.storage.get_conversation_state(channel_id)
+                    except Exception:
+                        state = None
+                    users = {str(u) for u in (state or {}).get('active_user_ids') or ()}
+                    if not (state is None or str(member) in users
+                            or state.get('started_by') == member):
+                        continue
+                    await self._stop_locked(channel_id)
+                log.info("Stopped a multi-model conversation on a data deletion")
+            except Exception:
+                # The task is cancelled before the state write: keep going,
+                # and fail the deletion at the end if one is still running
+                # (PR 119 council).
+                log.warning("Could not stop a multi-model conversation on a data deletion",
+                            exc_info=True)
+                task = self._active_conversations.pop(channel_id, None)
+                self._message_queues.pop(channel_id, None)
+                if task is not None and not task.done():
+                    task.cancel()
+                failed += 1
+        if failed:
+            raise RuntimeError(f"{failed} multi-model conversation(s) could not be stopped cleanly")
 
     async def stop_conversation(
         self, channel_id: int, started_by: Optional[int] = None

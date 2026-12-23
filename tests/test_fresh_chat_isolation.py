@@ -2249,7 +2249,9 @@ def test_a_reset_that_ends_a_row_also_stores_its_reset_marker():
     block = src[i:j]
     # The marker is stored before the row is ended (PR 114 review): with
     # only the end stored, a restart would read it as a /hush.
-    assert block.index('kind="reset"') < block.index("self.storage.end_llm_session(")
+    assert block.index("await _store_reset_marker()") < block.index("self.storage.end_llm_session(")
+    helper = src[src.index("async def _store_reset_marker()"):i]
+    assert 'kind="reset"' in helper
 
 
 def test_admin_restart_and_shutdown_drain_end_writes_before_storage_closes():
@@ -2526,7 +2528,7 @@ def test_privacy_delete_bumps_the_generation_before_deleting():
     src = inspect.getsource(BBSBot)
     at = src.index("async def privacy_delete(")
     lock = src.index("async with _privacy_write_lock(int(user_id)):", at)
-    assert lock < src.index("_PRIVACY_DELETE_GEN[int(user_id)] =", at) < src.index(
+    assert lock < src.index("_privacy_gate.mark_deleted(int(user_id))", at) < src.index(
         '"DELETE FROM llm_messages WHERE user_id = ?"', at)
 
 

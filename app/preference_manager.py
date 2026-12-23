@@ -348,12 +348,16 @@ class PreferenceManager:
             # User explicitly asked to remember - store the preference
             if intent_result.key and intent_result.value:
                 try:
-                    await self.storage.store_preference(
+                    stored = await self.storage.store_preference(
                         user_id=user_id,
                         scope_id=scope_id,
                         preference_key=intent_result.key,
                         preference_value=intent_result.value
                     )
+                    if stored is None:
+                        # The member deleted their data during this turn
+                        # (PR 119 council): nothing was saved.
+                        return None
                     log.info("Stored preference for user %d: %s = %s",
                              user_id, intent_result.key, intent_result.value)
                     # Return context so LLM knows to acknowledge the storage
@@ -418,6 +422,8 @@ class PreferenceManager:
                 preference_key=key,
                 preference_value=value
             )
+            if pref_id is None:
+                return None  # deleted during this turn (PR 119 council)
             log.info("Stored preference for user %d: %s = %s", user_id, key, value)
 
             # Get the full preference to return

@@ -101,6 +101,14 @@ class QueryCache:
         """Create a short hash of the message for cache key."""
         return hashlib.md5(message[:100].encode()).hexdigest()[:16]
 
+    def forget_user(self, user_id: int) -> int:
+        """Drop a member's cached results (/privacy delete, ops #182)."""
+        uid = str(int(user_id))
+        gone = [k for k in self._cache if k.split(":", 2)[1:2] == [uid]]
+        for k in gone:
+            self._cache.pop(k, None)
+        return len(gone)
+
     def get(
         self, user_id: int, message: str, operation: str, context_key: str = ""
     ) -> Optional[Any]:
@@ -118,6 +126,10 @@ class QueryCache:
         self, user_id: int, message: str, operation: str, value: Any, context_key: str = ""
     ) -> None:
         """Cache a result with timestamp."""
+        from app import privacy_gate
+
+        if privacy_gate.deleted_since_turn(user_id):
+            return  # the member ran /privacy delete during this turn (ops #182)
         # Evict oldest if at capacity
         if len(self._cache) >= self._max_size:
             oldest_key = min(self._cache, key=lambda k: self._cache[k][1])

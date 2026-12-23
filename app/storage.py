@@ -8,6 +8,12 @@ from datetime import datetime, timedelta, timezone
 from contextlib import asynccontextmanager
 from app.time_utils import utcnow, now_iso
 from app.cost_audit import stamp as usage_stamp
+from app import privacy_gate
+
+
+class MemberDataDeleted(RuntimeError):
+    """A chat turn's write for a member who ran /privacy delete after the
+    turn began: not stored (ops #182)."""
 
 # llm_sessions rows that only record where a route's conversation ended
 # (``/llm reset`` with no session, an idle or stale session that never got a
@@ -33,6 +39,18 @@ SHARED_ROUTE_MARKERS_ANONYMIZE_SQL = (
 
 # runtime_kv keys of saved-row end jobs not yet done (#100, PR 114 review).
 ROW_END_JOB_PREFIX = "row_end_job:"
+
+# /privacy delete removes a member's report drafts that were not filed, and
+# the first-message log entries of those drafts, in every server: the drafts
+# hold the member's own words. A filed draft stays as the audit record of its
+# report (PR 119 review).
+UNFILED_DRAFT_EVENTS_DELETE_SQL = (
+    "DELETE FROM report_start_events WHERE draft_id IN "
+    "(SELECT id FROM report_drafts WHERE user_id = ? AND status != 'submitted')"
+)
+UNFILED_DRAFTS_DELETE_SQL = (
+    "DELETE FROM report_drafts WHERE user_id = ? AND status != 'submitted'"
+)
 
 # /privacy delete removes a member's unfinished row-end jobs: each names the
 # member (user id, conversation id). A job on a shared thread route (user 0)
@@ -3409,8 +3427,37 @@ class Storage:
         audit record of a report filed from chat). Such a draft is never
         active, so nobody can abandon or claim it before it is filled.
 
-        Returns the draft ID.
+        Returns the draft ID. Raises MemberDataDeleted for a turn whose
+        member ran /privacy delete after it began: checked and written under
+        the member's lock, as session rows are (PR 119 review).
         """
+        async with privacy_gate.turn_write_allowed(user_id) as allowed:
+            if not allowed:
+                raise MemberDataDeleted("member data deleted during this turn")
+            return await self._insert_report_draft(
+                guild_id, user_id, channel_id, thread_id, project, category,
+                title=title, description=description, fields=fields,
+                contributors=contributors, from_thread=from_thread,
+                messages_count=messages_count, closed=closed,
+            )
+
+    async def _insert_report_draft(
+        self,
+        guild_id: int,
+        user_id: int,
+        channel_id: int | None,
+        thread_id: int | None,
+        project: str | None,
+        category: str | None,
+        *,
+        title: str | None,
+        description: str | None,
+        fields: dict | None,
+        contributors: list | None,
+        from_thread: bool,
+        messages_count: int | None,
+        closed: bool,
+    ) -> int:
         import json
         async with self.get_connection() as db:
             now = _draft_stamp()
@@ -3847,8 +3894,13 @@ class Storage:
         first_message: str,
         relevance: str,
         classification_reason: str | None = None,
-    ) -> int:
-        """Create or replace the searchable first-message log for a report draft."""
+    ) -> int | None:
+        """Create or replace the searchable first-message log for a report draft.
+        Returns the entry's id, or None when nothing was stored.
+
+        Written only while the draft exists: /privacy delete removes an
+        unfiled draft and its entry, so an entry a turn writes afterwards
+        finds no draft and stores nothing (PR 119 review)."""
         async with self.get_connection() as db:
             now = now_iso()
             cur = await db.execute(
@@ -3856,7 +3908,8 @@ class Storage:
                 INSERT INTO report_start_events(
                     draft_id, guild_id, user_id, channel_id, thread_id, project, category,
                     first_message, relevance, classification_reason, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                  WHERE EXISTS (SELECT 1 FROM report_drafts WHERE id = ?)
                 ON CONFLICT(draft_id) DO UPDATE SET
                     project=excluded.project,
                     category=excluded.category,
@@ -3878,10 +3931,19 @@ class Storage:
                     classification_reason,
                     now,
                     now,
+                    int(draft_id),
                 ),
             )
             await db.commit()
-            return int(cur.lastrowid or draft_id)
+            if not cur.rowcount:
+                # No draft any more: nothing stored, and a stale
+                # last-insert id must not be handed back (PR 119 council).
+                return None
+            async with db.execute(
+                "SELECT id FROM report_start_events WHERE draft_id = ?", (int(draft_id),)
+            ) as sel:
+                row = await sel.fetchone()
+            return int(row[0]) if row else None
 
     async def get_report_start_event_for_draft(self, draft_id: int) -> dict | None:
         """Get the saved report-start event for a draft, if any."""
@@ -4006,7 +4068,22 @@ class Storage:
         conversation_id: str | None = None, ended_at: str | None = None,
     ) -> int:
         """Store a session row. ``ended_at`` stores an already-ended row in
-        the same write (a route-end marker, #100)."""
+        the same write (a route-end marker, #100).
+
+        Raises MemberDataDeleted for a turn whose member ran /privacy delete
+        after it began: checked and written under the member's lock, so the
+        row lands before a delete (which removes it) or not at all (ops
+        #182, PR 119 council)."""
+        async with privacy_gate.turn_write_allowed(user_id) as allowed:
+            if not allowed:
+                raise MemberDataDeleted("member data deleted during this turn")
+            return await self._insert_llm_session(
+                user_id, scope_id, channel_id, conversation_id, ended_at)
+
+    async def _insert_llm_session(
+        self, user_id: int, scope_id: int, channel_id: int,
+        conversation_id: str | None, ended_at: str | None,
+    ) -> int:
         async with self.get_connection() as db:
             now = now_iso()
             cur = await db.execute(
@@ -4059,6 +4136,26 @@ class Storage:
                 (str(scope_id), lo, hi, after),
             )
             return await cur.fetchone() is not None
+
+    async def llm_session_speakers(self, scope_id: int, session_id: int) -> set[int]:
+        """The members whose messages are stored for this session (ops
+        #182: rebuilds a shared session's speakers from a snapshot saved
+        before they were tracked). Scoped to one server (scope_id)."""
+        async with self.get_connection() as db:
+            cur = await db.execute(
+                "SELECT DISTINCT user_id FROM llm_messages"
+                " WHERE scope_id = ? AND session_id = ? AND role = 'user'",
+                (str(scope_id), int(session_id)),
+            )
+            rows = await cur.fetchall()
+        out: set[int] = set()
+        for (uid,) in rows:
+            try:
+                if int(uid):
+                    out.add(int(uid))
+            except (TypeError, ValueError):
+                continue
+        return out
 
     async def end_llm_session(self, session_id: int, ended_at: str | None = None):
         """Record a session's end. ``ended_at`` (ISO-8601, UTC) defaults to
@@ -4227,6 +4324,38 @@ class Storage:
         is_report_context: bool = False,  # Flag for report context isolation
         conversation_id: str | None = None, # Track which conversation track this belongs to
         restricted_repos: Any = None,  # Marks of restricted repositories read (#42)
+    ) -> int | None:
+        """Store one message. None, and nothing stored, for a chat turn
+        whose member ran /privacy delete after it began (ops #182)."""
+        async with privacy_gate.turn_write_allowed(user_id) as allowed:
+            if not allowed:
+                return None
+            return await self._log_llm_message(
+                session_id, user_id, scope_id, channel_id, role, content,
+                message_id=message_id, is_report_context=is_report_context,
+                conversation_id=conversation_id, restricted_repos=restricted_repos,
+            )
+
+    async def delete_llm_message(self, msg_id: int) -> None:
+        """Remove one stored message by id (a reply written from a
+        conversation a /privacy delete reset while it was stored, PR 119
+        council)."""
+        async with self.get_connection() as db:
+            await db.execute("DELETE FROM llm_messages WHERE id = ?", (int(msg_id),))
+            await db.commit()
+
+    async def _log_llm_message(
+        self,
+        session_id: int | None,
+        user_id: int,
+        scope_id: int,
+        channel_id: int,
+        role: str,
+        content: str,
+        message_id: int | None = None,
+        is_report_context: bool = False,
+        conversation_id: str | None = None,
+        restricted_repos: Any = None,
     ) -> int:
         from app.repo_access import encode_restricted_marks
         async with self.get_connection() as db:
@@ -4792,6 +4921,26 @@ class Storage:
         options_json: str | None,
         success: int | None = None,
         error: str | None = None,
+    ) -> int | None:
+        """None, and nothing stored, for a chat turn whose member ran
+        /privacy delete after it began (ops #182)."""
+        async with privacy_gate.turn_write_allowed(user_id) as allowed:
+            if not allowed:
+                return None
+            return await self._log_bot_interaction(
+                user_id, scope_id, channel_id, command, options_json,
+                success=success, error=error,
+            )
+
+    async def _log_bot_interaction(
+        self,
+        user_id: int,
+        scope_id: int | None,
+        channel_id: int | None,
+        command: str,
+        options_json: str | None,
+        success: int | None = None,
+        error: str | None = None,
     ) -> int:
         async with self.get_connection() as db:
             from datetime import datetime
@@ -4833,7 +4982,16 @@ class Storage:
                     for r in rows
                 ]
 
-    async def set_location(self, user_id: int, guild_id: int, location: str):
+    async def set_location(self, user_id: int, guild_id: int, location: str) -> bool:
+        """Gated: a turn whose member ran /privacy delete meanwhile stores
+        nothing and returns False (PR 119 council)."""
+        async with privacy_gate.turn_write_allowed(user_id) as allowed:
+            if not allowed:
+                return False
+            await self._set_location(user_id, guild_id, location)
+            return True
+
+    async def _set_location(self, user_id: int, guild_id: int, location: str):
         async with self.get_connection() as db:
             await db.execute(
                 "INSERT INTO profiles(user_id, guild_id, location, updated_at) VALUES (?, ?, ?, ?) "
@@ -6185,6 +6343,35 @@ class Storage:
                     )
                     await db.commit()
 
+    async def forget_conversation_member(self, channel_id: int, user_id: int) -> None:
+        """Take a member out of a channel's multi-model conversation row:
+        out of its active users, and, if they started it, off the row, which
+        is ended. For a write that raced their /privacy delete (PR 119
+        review)."""
+        import json
+        uid = str(int(user_id))
+        async with self.get_connection() as db:
+            async with db.execute(
+                "SELECT active_user_ids, started_by FROM multi_llm_conversations WHERE channel_id = ?",
+                (str(channel_id),),
+            ) as cur:
+                row = await cur.fetchone()
+            if not row:
+                return
+            users = [u for u in (json.loads(row[0]) if row[0] else []) if str(u) != uid]
+            if str(row[1]) == uid:
+                await db.execute(
+                    "UPDATE multi_llm_conversations SET active = 0, active_user_ids = ?, "
+                    "started_by = '0' WHERE channel_id = ?",
+                    (json.dumps(users), str(channel_id)),
+                )
+            else:
+                await db.execute(
+                    "UPDATE multi_llm_conversations SET active_user_ids = ? WHERE channel_id = ?",
+                    (json.dumps(users), str(channel_id)),
+                )
+            await db.commit()
+
     async def stop_multi_llm_conversation(self, channel_id: int) -> None:
         """Stop the active conversation in a channel."""
         async with self.get_connection() as db:
@@ -6487,8 +6674,18 @@ class Storage:
             preference_value: The preference value
 
         Returns:
-            Preference ID
+            Preference ID, or None when not stored: a chat turn whose member
+            ran /privacy delete after it began (ops #182).
         """
+        async with privacy_gate.turn_write_allowed(user_id) as allowed:
+            if not allowed:
+                return None
+            return await self._store_preference(
+                user_id, scope_id, preference_key, preference_value)
+
+    async def _store_preference(
+        self, user_id: int, scope_id: int, preference_key: str, preference_value: str,
+    ) -> int:
         async with self.get_connection() as db:
             now = now_iso()
             cur = await db.execute(
@@ -6615,7 +6812,16 @@ class Storage:
         return " ".join(parts)
 
     # ========== BBS Features: User Plans ==========
-    async def set_user_plan(self, user_id: int, guild_id: int, plan_text: str):
+    async def set_user_plan(self, user_id: int, guild_id: int, plan_text: str) -> bool:
+        """Gated: a turn whose member ran /privacy delete meanwhile stores
+        nothing and returns False (PR 119 council)."""
+        async with privacy_gate.turn_write_allowed(user_id) as allowed:
+            if not allowed:
+                return False
+            await self._set_user_plan(user_id, guild_id, plan_text)
+            return True
+
+    async def _set_user_plan(self, user_id: int, guild_id: int, plan_text: str):
         """Set a user's plan (Unix-style .plan file)."""
         async with self.get_connection() as db:
             now = now_iso()
@@ -6659,7 +6865,16 @@ class Storage:
             await db.commit()
 
     # ========== BBS Features: Away Status ==========
-    async def set_away(self, user_id: int, guild_id: int, away_message: str | None):
+    async def set_away(self, user_id: int, guild_id: int, away_message: str | None) -> bool:
+        """Gated: a turn whose member ran /privacy delete meanwhile stores
+        nothing and returns False (PR 119 council)."""
+        async with privacy_gate.turn_write_allowed(user_id) as allowed:
+            if not allowed:
+                return False
+            await self._set_away(user_id, guild_id, away_message)
+            return True
+
+    async def _set_away(self, user_id: int, guild_id: int, away_message: str | None):
         """Set user's away status."""
         async with self.get_connection() as db:
             now = now_iso()
