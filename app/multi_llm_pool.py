@@ -380,8 +380,12 @@ class ConversationOrchestrator:
             await self.storage.add_user_to_conversation(channel_id, user_id)
 
             if privacy_gate.deleted_since_turn(user_id):
-                # Deleted their data while they were added: not queued.
-                await self._drop_deleted_participant_locked(channel_id, user_id)
+                # Deleted their data while they were added: not queued. The
+                # lock has been held since the queue check above, so the
+                # registered conversation (closing or not) is the one they
+                # wrote to: it is stopped whatever the row lists.
+                await self._drop_deleted_participant_locked(
+                    channel_id, user_id, instance=self._active_conversations.get(channel_id))
                 return False
 
             # Re-check after the await: the conversation may have ended
@@ -726,19 +730,29 @@ class ConversationOrchestrator:
         )
         return True
 
-    async def drop_deleted_participant(self, channel_id: int, user_id: int) -> None:
+    async def drop_deleted_participant(
+        self, channel_id: int, user_id: int, instance: Any = None,
+    ) -> None:
         """A member whose id was written to a channel's conversation while
         their /privacy delete ran: see _drop_deleted_participant_locked."""
         async with self._lock(channel_id):
-            await self._drop_deleted_participant_locked(channel_id, user_id)
+            await self._drop_deleted_participant_locked(channel_id, user_id, instance=instance)
 
-    async def _drop_deleted_participant_locked(self, channel_id: int, user_id: int) -> None:
-        """Under the channel lock: a running conversation that lists the
-        member (it may hold their earlier words) is stopped, a closing one
-        included, before their id comes off the row. Otherwise the delete
-        no longer finds it there. A conversation that replaced theirs does
-        not list them and is left alone (PR 119 council)."""
-        if channel_id in self._active_conversations:
+    async def _drop_deleted_participant_locked(
+        self, channel_id: int, user_id: int, instance: Any = None,
+    ) -> None:
+        """Under the channel lock: the conversation the member wrote to
+        (``instance``, the registered task they saw), or any running one
+        that lists them, is stopped, a closing one included, before their id
+        comes off the row. Otherwise the delete no longer finds it there:
+        the row's list can lose them to a concurrent update. A conversation
+        that replaced theirs and does not list them is left alone (PR 119
+        council)."""
+        current = self._active_conversations.get(channel_id)
+        if current is not None and instance is not None and current is instance:
+            await self._stop_locked(channel_id)
+            log.info("Stopped a multi-model conversation on a data deletion")
+        elif channel_id in self._active_conversations:
             try:
                 state = await self.storage.get_conversation_state(channel_id)
             except Exception:

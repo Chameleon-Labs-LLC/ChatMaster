@@ -856,7 +856,7 @@ def test_the_reply_is_checked_again_after_the_waits_and_before_storing():
     sleep = src.index("await asyncio.sleep(thinking_delay)")
     recheck = src.index("if s is not None and s.cleared_by_delete and not reply_discarded:", sleep)
     assert recheck < src.index("formatted_reply = _format_discord_markdown(reply)", sleep)
-    assert src.count("not (s.cleared_by_delete and not reply_discarded)") == 2
+    assert src.count("if not is_excluded_channel and not s.cleared_by_delete:") == 2
     assert "file_requests = []  # generated from it too" in src
     full = inspect.getsource(BBSBot)
     assert "_origin_session.cleared_by_delete" in full
@@ -911,3 +911,31 @@ async def test_a_reply_stored_as_the_reset_lands_is_removed():
         bot, session_id=5, user_id=OTHER, scope_id=1, channel_id=2, reply="quoting m",
         reply_message_id=None, is_report_context=False, conversation_id=None, session=s)
     assert deleted == [77]
+
+
+async def test_the_conversation_they_wrote_to_stops_even_if_the_list_lost_them():
+    from app.multi_llm_pool import ConversationOrchestrator
+
+    orch = object.__new__(ConversationOrchestrator)
+    orch._channel_locks = {}
+    task = object()
+    orch._active_conversations = {5: task}
+    calls = []
+
+    async def get_state(cid):
+        return {"active_user_ids": [str(OTHER)], "started_by": OTHER}  # lost update
+
+    async def forget(cid, uid):
+        calls.append("forget")
+
+    async def stop_locked(cid):
+        calls.append("stop")
+
+    orch.storage = SimpleNamespace(get_conversation_state=get_state,
+                                   forget_conversation_member=forget)
+    orch._stop_locked = stop_locked
+    await orch.drop_deleted_participant(5, MEMBER, instance=task)
+    assert calls == ["stop", "forget"]
+    calls.clear()
+    await orch.drop_deleted_participant(5, MEMBER, instance=object())  # replaced
+    assert calls == ["forget"]

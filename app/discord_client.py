@@ -27137,6 +27137,12 @@ class BBSBot(commands.Bot):
                     if _privacy_gate.deleted_since_turn(message.author.id):
                         return  # deleted their data meanwhile (PR 119 council)
                     if state and state.get('active'):
+                        _orch = self.conversation_orchestrator
+                        # The conversation this member joins, by identity:
+                        # its participant list alone can lose them (PR 119
+                        # council).
+                        _joined = (_orch._active_conversations.get(message.channel.id)
+                                   if _orch is not None else None)
                         await self.storage.add_user_to_conversation(message.channel.id, message.author.id)
                         if _privacy_gate.deleted_since_turn(message.author.id):
                             # The delete landed during the write: the
@@ -27145,7 +27151,7 @@ class BBSBot(commands.Bot):
                             orch = self.conversation_orchestrator
                             if orch is not None:
                                 await orch.drop_deleted_participant(
-                                    message.channel.id, message.author.id)
+                                    message.channel.id, message.author.id, instance=_joined)
                             else:
                                 await self.storage.forget_conversation_member(
                                     message.channel.id, message.author.id)
@@ -29945,7 +29951,7 @@ class BBSBot(commands.Bot):
                     # Skip storage for excluded channels to keep content private,
                     # and a reply from a conversation a /privacy delete reset
                     # while it was sent (PR 119 council).
-                    if not is_excluded_channel and not (s.cleared_by_delete and not reply_discarded):
+                    if not is_excluded_channel and not s.cleared_by_delete:
                         try:
                             await self._log_assistant_reply(
                                 session_id=s.session_id,
@@ -30034,7 +30040,7 @@ class BBSBot(commands.Bot):
 
                             # Skip storage for excluded channels to keep content private
                             # (and see the reset check above).
-                            if not is_excluded_channel and not (s.cleared_by_delete and not reply_discarded):
+                            if not is_excluded_channel and not s.cleared_by_delete:
                                 try:
                                     await self._log_assistant_reply(
                                         session_id=s.session_id,
