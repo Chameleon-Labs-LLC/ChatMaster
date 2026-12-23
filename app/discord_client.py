@@ -21642,14 +21642,30 @@ class BBSBot(commands.Bot):
 
         "limited": the server's settings keep the report command from the
         member here. "unknown": the settings can't be confirmed (not read
-        yet, the last read failed, no registered commands known, or the
-        check raised); like the bridge, chat fails closed then."""
+        yet, the last read failed, no registered commands known, the member
+        isn't in the server's cache, or the check raised); like the bridge,
+        chat fails closed then. None also where the report command isn't
+        registered in this server (guild-scoped commands of another
+        server): no setting of this server's owner applies there."""
         if guild is None:
             return None
         cache = getattr(self, "command_access", None)
         if cache is None:
             return None
         try:
+            registered = cache.registered_in("report", guild.id)
+            if registered is None:
+                return "unknown"  # the bot's command list isn't known yet
+            if not cache.has_command("report"):
+                # Not registered anywhere (a partial list): an unknown
+                # command reads as allowed, so fail closed like the bridge
+                # (PR 118 council).
+                return "unknown"
+            if registered is False:
+                # Guild-scoped commands registered in another server: this
+                # server has no report command, so no setting of its owner
+                # applies, and chat reports work as before (PR 118 review).
+                return None
             # This server's current member object: the settings read below
             # are the member's own server's, and a message's author can
             # carry roles from before a change, or be gone (PR 118
@@ -21660,9 +21676,7 @@ class BBSBot(commands.Bot):
             if member is None:
                 return "unknown"
             usable = self._command_access_check(member, channel)
-            if usable is None or not cache.is_current(guild.id) or not cache.has_command("report"):
-                # Not registered: an unknown command reads as allowed,
-                # so fail closed like the bridge (PR 118 council).
+            if usable is None or not cache.is_current(guild.id):
                 return "unknown"
             return None if usable("report") else "limited"
         except Exception:
@@ -27324,7 +27338,9 @@ class BBSBot(commands.Bot):
                 # server keeps from reporting, so their request doesn't hold
                 # the channel in report mode (the turn stays isolated).
                 report_blocked = None
-                if (is_report_context or s.in_report) and message.guild:
+                # Every server turn: a report request the patterns miss still
+                # meets the same refusal on all three paths (PR 118 review).
+                if message.guild:
                     report_blocked = self._report_block_reason(
                         message.author, message.guild, message.channel)
                 # Asked for a report, or replied inside one, and refused: the

@@ -292,3 +292,59 @@ def test_a_refused_report_turn_tells_the_model_no_report_was_filed():
     # Decided before report mode is left, so a reply inside a report counts.
     at = src.index("report_refused_turn = bool(report_blocked and (is_report_context or s.in_report))")
     assert at < src.index('why="a report chat may not file"', at) < src.index("is_report_context = False", at)
+
+
+def _scoped_bot(*, report_denied=False, home=GUILD):
+    """Commands registered for one server only (command_scope: guild)."""
+    bot = _bot(report_denied=report_denied)
+    bot.command_access.set_commands([
+        SimpleNamespace(name="report", id=71, default_member_permissions=None, guild_id=home),
+        SimpleNamespace(name="roll", id=72, default_member_permissions=None, guild_id=home),
+    ])
+    return bot
+
+
+def test_home_server_with_guild_scoped_commands_follows_its_settings():
+    m = _member()
+    assert _scoped_bot()._report_block_reason(m, m.guild, None) is None
+    assert _scoped_bot(report_denied=True)._report_block_reason(m, m.guild, None) == "limited"
+
+
+def test_a_server_without_the_report_command_keeps_chat_reports():
+    """PR 118 review (Greptile P1): with guild-scoped commands, another
+    server has no /report and no setting for it, so chat reports work there
+    as on main, even with nothing read for that server."""
+    bot = _scoped_bot(report_denied=True)
+    other = SimpleNamespace(id=GUILD + 1, get_member=lambda uid: None)
+    member = SimpleNamespace(id=MEMBER, guild=other, roles=[])
+    assert bot._report_block_reason(member, other, None) is None
+    assert bot._blocked_chat_tools(member, other, None) == frozenset()
+
+
+def test_an_unknown_command_list_refuses():
+    bot = _scoped_bot()
+    bot.command_access.set_commands([])
+    m = _member()
+    assert bot._report_block_reason(m, m.guild, None) == "unknown"
+
+
+def test_registration_scopes():
+    cache = CommandAccessCache()
+    assert cache.registered_in("report", GUILD) is None
+    cache.set_commands([SimpleNamespace(name="report", id=1, default_member_permissions=None)])
+    assert cache.registered_in("report", GUILD) is True  # global
+    cache.set_commands([SimpleNamespace(name="report", id=1, default_member_permissions=None, guild_id=GUILD)])
+    assert cache.registered_in("report", GUILD) is True
+    assert cache.registered_in("report", GUILD + 1) is False
+    assert cache.registered_in("roll", GUILD) is False
+
+
+def test_the_turn_refusal_is_decided_for_every_server_turn():
+    """PR 118 review (Greptile P2): a request the report patterns miss still
+    gets the start-of-turn refusal on the legacy and JSON paths."""
+    import inspect
+    from app.discord_client import BBSBot
+
+    src = inspect.getsource(BBSBot)
+    at = src.index("report_blocked = None")
+    assert src.index("if message.guild:\n                    report_blocked = self._report_block_reason(", at) < at + 400
