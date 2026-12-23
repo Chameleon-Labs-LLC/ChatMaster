@@ -6263,13 +6263,19 @@ class BBSBot(commands.Bot):
         if skip_confirmation:
             log.info(f"Quick report creation (skip_confirmation=True) for {repo_name} by {user}")
 
-        report_id = await self.storage.create_report(
-            guild_id=guild_id,
-            user_id=user.id,
-            category=category,
-            title=title,
-            details=details,
-        )
+        # The save itself runs under the reporter's delete lock, so a delete
+        # cannot land between the check above and the insert (ops #182).
+        async with _privacy_gate.turn_write_allowed(getattr(user, "id", 0)) as allowed:
+            if not allowed:
+                log.info("Not filing a report written from data deleted during the turn")
+                return _REPORT_DATA_DELETED_NOTE
+            report_id = await self.storage.create_report(
+                guild_id=guild_id,
+                user_id=user.id,
+                category=category,
+                title=title,
+                details=details,
+            )
 
         # Store target repo name
         await self.storage.update_report_target_repo(report_id, repo_name)
@@ -24632,6 +24638,10 @@ class BBSBot(commands.Bot):
             draft,
             self.llm_client,
         )
+        # A delete can land during the model call (ops #182).
+        if _privacy_gate.deleted_since_turn(getattr(getattr(message, "author", None), "id", 0)):
+            await self._reply_draft_deleted(message)
+            return
 
         if extracted:
             # Update draft with extracted fields
@@ -24709,6 +24719,10 @@ class BBSBot(commands.Bot):
             draft.get("project"),
             self.llm_client,
         )
+        # Written from the draft: not posted if it was deleted meanwhile.
+        if _privacy_gate.deleted_since_turn(getattr(getattr(message, "author", None), "id", 0)):
+            await self._reply_draft_deleted(message)
+            return
 
         await message.reply(follow_up, mention_author=False)
 
