@@ -383,12 +383,13 @@ def filter_unauthorized_commands(content: str, is_admin: bool = False, is_modera
 
 def _fenced_lines(lines: list) -> list:
     """For each line, whether it is part of a fenced code block, the ```
-    lines included."""
+    lines included. A line with a whole block on it (```x```) opens none,
+    and a fence at the end of a line closes one (PR 128 council)."""
     out, inside = [], False
     for line in lines:
-        fence = line.lstrip().startswith("```")
-        out.append(inside or fence)
-        if fence:
+        fences = line.count("```")
+        out.append(inside or (fences % 2 == 1 and line.lstrip().startswith("```")))
+        if fences % 2 == 1:
             inside = not inside
     return out
 

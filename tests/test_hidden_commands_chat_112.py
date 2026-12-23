@@ -566,3 +566,20 @@ def test_outgoing_filtered_text_is_sanitized():
     assert BBSBot._model_reply_without_hidden_commands(bot, dm, bad) == "ok  there"
     itx = SimpleNamespace(guild=None, user=SimpleNamespace(id=MEMBER), channel=None)
     assert BBSBot._interaction_text(bot, itx, bad) == "ok  there"
+
+
+def test_one_line_code_blocks_do_not_shelter_later_commands():
+    text = "Run ```make``` first.\nThen use /hush."
+    assert strip_hidden_commands(text, ALL_OFF) == "Run ```make``` first."
+    text = "```\ncd /tmp```\nUse /mute now."
+    assert strip_hidden_commands(text, ALL_OFF) == "```\ncd /tmp```"
+
+
+def test_a_removed_surrogate_cannot_join_a_command_back_together():
+    from app.discord_client import BBSBot
+
+    bot = _bot(_cache("report", "hush"))
+    msg = _message(_member(), _channel(app_commands=False))
+    for fn in (BBSBot._model_reply_without_hidden_commands, BBSBot._without_hidden_commands):
+        out = fn(bot, msg, "Use /h\ud800ush.\nOk.")
+        assert "/hush" not in out and out.endswith("Ok."), out
