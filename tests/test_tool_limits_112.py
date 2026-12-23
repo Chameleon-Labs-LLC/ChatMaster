@@ -231,11 +231,13 @@ def test_a_blocked_request_does_not_latch_report_mode():
     src = inspect.getsource(BBSBot)
     at = src.index("is_report_context = detect_new_report_request(content)")
     block = src.index("report_blocked = self._report_block_reason(", at)
+    # The decision itself is tested directly (test_report_turn_decision_181.py);
+    # here, that the turn feeds it the refusal and applies its result.
+    decide = src.index("decision = decide_report_turn(", at)
+    fed = src.index("blocked=report_blocked,", decide)
     leave = src.index('why="a report chat may not file"', at)
-    ordinary = src.index("is_report_context = False", at)
-    gate = src.index("if is_report_context and not report_blocked:", at)
-    latch = src.index("s.in_report = True", at)
-    assert block < leave < ordinary < gate < latch
+    latch = src.index("s.in_report = decision.in_report", at)
+    assert block < decide < fed < leave < latch
     # The refusal holds for the whole turn.
     tools = src.index("chat_blocked_tools = self._blocked_chat_tools(", at)
     assert src.index('chat_blocked_tools = chat_blocked_tools | {"create_report"}', tools) < src.index(
@@ -289,9 +291,11 @@ def test_a_refused_report_turn_tells_the_model_no_report_was_filed():
     assert "try again" in dc._REPORT_REFUSED_NOTES["unknown"]
     src = inspect.getsource(dc.BBSBot)
     assert "extras.append(_REPORT_REFUSED_NOTES[report_blocked])" in src
-    # Decided before report mode is left, so a reply inside a report counts.
-    at = src.index("report_refused_turn = bool(report_blocked and (is_report_context or s.in_report))")
-    assert at < src.index('why="a report chat may not file"', at) < src.index("is_report_context = False", at)
+    # The turn's decision comes from the pure helper (ops #181 item 4,
+    # tested in test_report_turn_decision_181.py).
+    at = src.index("decision = decide_report_turn(")
+    assert at < src.index("report_refused_turn = decision.report_refused_turn", at)
+    assert src.index("if decision.leave_report:", at) < src.index('why="a report chat may not file"', at)
 
 
 def _scoped_bot(*, report_denied=False, home=GUILD):

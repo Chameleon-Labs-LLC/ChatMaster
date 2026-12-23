@@ -124,7 +124,7 @@ def test_on_message_starts_a_turn_and_lock_holders_leave_it():
     src = inspect.getsource(BBSBot._end_saved_row_in_background)
     assert src.count("_privacy_gate.leave_turn()") == 2
     bot_src = inspect.getsource(BBSBot)
-    at = bot_src.index("_privacy_gate.leave_turn()\n                async with _privacy_write_lock(int(user_id)):")
+    at = bot_src.index("_privacy_gate.leave_turn()\n        async with _privacy_write_lock(int(user_id)):")
     assert at > 0
 
 

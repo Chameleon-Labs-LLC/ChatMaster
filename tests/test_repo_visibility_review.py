@@ -2584,8 +2584,12 @@ def _arm_deadlock_watchdog(task, grace: float = DEADLOCK_GRACE_SECONDS, exit_fn=
     hang with no report. Watch it from a daemon thread: if it still has not
     stopped ``grace`` seconds later, say why on stderr and end the process
     with a failure code, so the run fails within a bound (ops #145).
-    Returns the thread."""
-    import sys
+    Returns the thread.
+
+    ``os._exit`` also skips pytest's summary, a JUnit XML report and
+    coverage data. Under pytest-xdist it ends one worker, and xdist reports
+    the crash against whatever test that worker runs then. ``task.done()``
+    is read from the watchdog thread: it only reads one attribute."""
     import threading
     import time
 

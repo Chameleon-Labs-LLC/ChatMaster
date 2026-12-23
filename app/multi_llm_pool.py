@@ -405,6 +405,9 @@ class ConversationOrchestrator:
                 'username': username,
                 'content': message,
                 'marks': set(marks) if marks else None,
+                # Their deletion generation as of this turn: the loop that
+                # reads the message joins them at it (ops #182 item 13).
+                'gen': privacy_gate.turn_gen(user_id),
             })
 
         log.info(f"Queued user message from {username} in channel {channel_id}")
@@ -441,6 +444,11 @@ class ConversationOrchestrator:
                 handed to on_response, which stores it (#91).
         """
         async with self._lock(channel_id):
+            if privacy_gate.deleted_since_turn(user_id):
+                # The starter deleted their data before this start got the
+                # lock: the conversation already running here is left alone,
+                # and nothing starts (ops follow-up to PR 119).
+                return
             # Stop any active conversation in this channel
             await self._stop_locked(channel_id)
 
@@ -553,6 +561,11 @@ class ConversationOrchestrator:
         """
         my_queue = queue if queue is not None else self._message_queues.get(channel_id)
         me = asyncio.current_task()
+        # This loop's turn holds every member whose words it reads: the
+        # starter now, each interjector as their message is taken. A reply
+        # written after any of them deleted their data is not handed on to
+        # be sent or stored (ops #182 item 13).
+        privacy_gate.join_turn(user_id)
 
         def owns() -> bool:
             return self._message_queues.get(channel_id) is my_queue
@@ -573,6 +586,11 @@ class ConversationOrchestrator:
                 # Applied before the reply is stored, which reads the set.
                 marks.update(pending_marks)
                 pending_marks.clear()
+            if (personality_name not in (None, "_system_notice")
+                    and privacy_gate.turn_member_deleted()):
+                log.info(f"Dropping a multi-model reply in channel {channel_id}: "
+                         "a member it read deleted their data")
+                return
             if on_response:
                 await on_response(personality_name, response_text)
 
@@ -586,6 +604,8 @@ class ConversationOrchestrator:
                     user_msg = my_queue.get_nowait()
                 except asyncio.QueueEmpty:
                     break
+                if user_msg.get('user_id'):
+                    privacy_gate.join_turn(user_msg['user_id'], user_msg.get('gen'))
                 if user_msg.get('marks'):
                     pending_marks.update(user_msg['marks'])
                 messages.append({

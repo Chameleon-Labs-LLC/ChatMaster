@@ -100,9 +100,10 @@ def turn_for(*members: Any):
         _TURN.reset(token)
 
 
-def join_turn(member: Any) -> None:
+def join_turn(member: Any, gen: int | None = None) -> None:
     """Add a member to the current task's turn, at their present
-    generation (a bridged command run for a requester)."""
+    generation (a bridged command run for a requester), or at ``gen``, the
+    one recorded when their words were taken (a queued interjection)."""
     try:
         m = int(member or 0)
     except (TypeError, ValueError):
@@ -110,7 +111,7 @@ def join_turn(member: Any) -> None:
     if not m:
         return
     seen = dict(_TURN.get() or {})
-    seen.setdefault(m, DELETE_GEN.get(m, 0))
+    seen.setdefault(m, DELETE_GEN.get(m, 0) if gen is None else int(gen))
     _TURN.set(seen)
 
 

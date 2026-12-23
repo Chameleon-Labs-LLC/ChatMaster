@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.35.17] - 2026-12-23
+
+- `/bbs location`, `/plan` and `/away` now say nothing was saved when your own `/privacy delete` refused the save, instead of confirming it.
+- When chat can't file a report for you, ChatMaster no longer suggests `/report` in its reply.
+- More of what the bot was working on when you ran `/privacy delete` is now dropped instead of kept: multi-model replies, interview messages and quick reports.
+
+https://claude.ai/code/session_01XJ1CDV6U4gHBYdyLnXcEtM
+
 ## [0.35.16] - 2026-12-22
 
 - `/privacy delete` also clears what the bot holds in memory about you, removes your saved preferences and unfiled report drafts, and stops work already in progress from saving anything of yours afterwards.

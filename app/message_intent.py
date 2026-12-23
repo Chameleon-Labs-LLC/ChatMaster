@@ -6,7 +6,7 @@ or want the bot to be quiet, with LLM-based context analysis for ambiguous cases
 """
 import logging
 import re
-from typing import Optional
+from typing import NamedTuple, Optional
 
 import discord
 
@@ -97,6 +97,49 @@ def starts_new_report(content: str, active_start: str | None) -> bool:
     if named is None:
         return False
     return named != (report_request_project(active_start or "") or named)
+
+
+class ReportTurnDecision(NamedTuple):
+    """What a chat turn does about report mode (#112, ops #181 item 4)."""
+    leave_report: bool  # end the refused report this author started, first
+    begin_report: bool  # start a report: this turn becomes its first turn
+    replaces_report: bool  # the report begun replaces an active one
+    in_report: bool  # the session's report mode after this turn's decision
+    is_report_context: bool  # the turn is handled as a report turn
+    report_refused_turn: bool  # the model is told no report was filed
+
+
+def decide_report_turn(*, in_report: bool, starter_id: int | None, author_id: int,
+                       requested: bool, blocked: str | None,
+                       starts_new: bool) -> ReportTurnDecision:
+    """The start-of-turn report decision, without side effects.
+
+    ``requested``: the message asks for a report. ``blocked``: why chat may
+    not file one for this author here ("limited", "unknown"), or None.
+    ``starts_new``: during an active report, this request starts a new one
+    rather than submitting it (``starts_new_report``; True when the active
+    report has no start marker).
+    """
+    refused = bool(blocked and (requested or in_report))
+    leave = bool(blocked and in_report and starter_id == author_id)
+    if leave:
+        in_report = False
+    context = requested
+    if blocked and not in_report:
+        # No report can be filed on this turn, so it is ordinary chat, not a
+        # report turn missing its isolation marker.
+        context = False
+    begin = replaces = False
+    if context and not blocked:
+        continues = in_report and not starts_new
+        replaces = in_report and not continues
+        begin = not continues
+        in_report = True
+    return ReportTurnDecision(
+        leave_report=leave, begin_report=begin, replaces_report=replaces,
+        in_report=in_report, is_report_context=bool(context or in_report),
+        report_refused_turn=refused,
+    )
 
 
 def report_request_names_project(content: str) -> bool:

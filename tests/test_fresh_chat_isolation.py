@@ -2351,7 +2351,7 @@ async def test_privacy_delete_keeps_shared_route_markers_without_the_member(tmp_
 def test_privacy_delete_runs_the_marker_rule_before_deleting_sessions():
     import inspect
     src = inspect.getsource(BBSBot)
-    at = src.index("async def privacy_delete(")
+    at = src.index("async def _delete_member_data(")
     assert src.index("SHARED_ROUTE_MARKERS_ANONYMIZE_SQL, (str(user_id),)", at) < src.index(
         '"DELETE FROM llm_sessions WHERE user_id = ?"', at)
 
@@ -2467,7 +2467,7 @@ async def test_privacy_delete_removes_only_the_members_row_end_jobs(tmp_path):
 def test_privacy_delete_removes_row_end_jobs_in_its_transaction():
     import inspect
     src = inspect.getsource(BBSBot)
-    at = src.index("async def privacy_delete(")
+    at = src.index("async def _delete_member_data(")
     assert src.index("ROW_END_JOBS_DELETE_SQL, row_end_jobs_delete_args(user_id)", at) < src.index(
         "await db.commit()", at)
 
@@ -2526,7 +2526,7 @@ async def _privacy_delete_rows(st, user_id):
 def test_privacy_delete_bumps_the_generation_before_deleting():
     import inspect
     src = inspect.getsource(BBSBot)
-    at = src.index("async def privacy_delete(")
+    at = src.index("async def _delete_member_data(")
     lock = src.index("async with _privacy_write_lock(int(user_id)):", at)
     assert lock < src.index("_privacy_gate.mark_deleted(int(user_id))", at) < src.index(
         '"DELETE FROM llm_messages WHERE user_id = ?"', at)
