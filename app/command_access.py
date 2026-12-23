@@ -149,6 +149,9 @@ class CommandAccessCache:
     def __init__(self) -> None:
         # root command name -> (command id, default member permissions or None)
         self._commands: dict[str, tuple[int, Optional[int]]] = {}
+        # root command name -> where it is registered: None for global, else
+        # the server ids of guild-scoped registrations (PR 118 review).
+        self._command_scopes: dict[str, set[Optional[int]]] = {}
         self._guilds: dict[int, _GuildState] = {}
         self.app_id: Optional[int] = None
         # Per server: a counter that retires reads started before the server
@@ -162,6 +165,7 @@ class CommandAccessCache:
     def set_commands(self, app_commands: Iterable[Any]) -> None:
         """Record commands as Discord returned them from a sync or fetch."""
         commands: dict[str, tuple[int, Optional[int]]] = {}
+        scopes: dict[str, set[Optional[int]]] = {}
         for cmd in app_commands or ():
             name = _root(getattr(cmd, "name", "") or "")
             cid = getattr(cmd, "id", None)
@@ -170,7 +174,10 @@ class CommandAccessCache:
             perms = getattr(cmd, "default_member_permissions", None)
             value = getattr(perms, "value", perms)
             commands[name] = (int(cid), None if value is None else int(value))
+            gid = getattr(cmd, "guild_id", None)
+            scopes.setdefault(name, set()).add(None if gid is None else int(gid))
         self._commands = commands
+        self._command_scopes = scopes
 
     def set_guild_permissions(self, guild_id: int, entries: Iterable[Any]) -> None:
         """Replace a server's settings with a full read from Discord.
@@ -270,6 +277,22 @@ class CommandAccessCache:
         return now - state.failed_at >= RETRY_AFTER_SECONDS
 
     # --- answering --------------------------------------------------------
+
+    def has_command(self, name: str) -> bool:
+        """Whether ``name`` is one of the bot's registered commands."""
+        return name in self._commands
+
+    def registered_in(self, name: str, guild_id: int) -> Optional[bool]:
+        """Whether command ``name`` exists in server ``guild_id``: registered
+        globally, or for that server. None while the bot's command list is
+        not known (PR 118 review: with guild-scoped commands, a server other
+        than the home one has no such command, so no setting applies)."""
+        if not self._commands:
+            return None
+        scopes = self._command_scopes.get(name)
+        if not scopes:
+            return False
+        return None in scopes or int(guild_id) in scopes
 
     def usable_for(self, member: Any, channel: Any) -> Optional[Callable[[str], bool]]:
         """A check ``usable(command name) -> bool`` for this member here.

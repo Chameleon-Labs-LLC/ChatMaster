@@ -46,6 +46,9 @@ class ToolContext:
     discord_channel: Optional[Any] = None
     storage: Optional[Any] = None
     attachment_cache: Optional[dict] = None
+    # Tools this requester may not use here (#112): left out of the model's
+    # tool list, and refused if called anyway.
+    blocked_tools: frozenset = field(default_factory=frozenset)
 
 
 @dataclass
@@ -142,8 +145,9 @@ class ToolRegistry:
 
         return decorator
 
-    def get_openai_schemas(self) -> List[Dict[str, Any]]:
-        """Return tool definitions in OpenAI function-calling format."""
+    def get_openai_schemas(self, exclude=()) -> List[Dict[str, Any]]:
+        """Return tool definitions in OpenAI function-calling format,
+        leaving out the names in ``exclude``."""
         return [
             {
                 "type": "function",
@@ -154,6 +158,7 @@ class ToolRegistry:
                 },
             }
             for td in self.tools.values()
+            if td.name not in exclude
         ]
 
     async def execute(
@@ -178,6 +183,11 @@ class ToolRegistry:
         """
         if tool_name not in self.tools:
             return ToolResult(content=f"Unknown tool: {tool_name}", status="error")
+        if tool_name in (getattr(ctx, "blocked_tools", None) or ()):
+            return ToolResult(
+                content=f"{tool_name} is not available to this user here.",
+                status="error",
+            )
 
         tool_def = self.tools[tool_name]
         try:
@@ -314,7 +324,7 @@ class AgentLoop:
         repeated_tool_rounds = 0
 
         # Inject tool schemas into the LLM request when tools are available
-        schemas = self.registry.get_openai_schemas()
+        schemas = self.registry.get_openai_schemas(exclude=ctx.blocked_tools)
         if schemas:
             llm_kwargs["tools"] = schemas
             llm_kwargs["tool_choice"] = "auto"

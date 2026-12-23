@@ -933,6 +933,37 @@ def _record_synced_commands(bot, synced) -> None:
         log.exception("Could not record synced commands for access checks")
 
 
+# Model tools that do a slash command's job, and that command (#112). The
+# tool is held to the command's server settings. update_thread_status has no
+# matching command, so no server setting applies to it; it keeps its own
+# moderator-or-thread-owner check.
+_TOOL_COMMANDS = {"create_report": "report"}
+
+# The prompt note for a turn that asked for a report chat may not file
+# (PR 118 council). It names no command.
+_REPORT_REFUSED_NOTES = {
+    "limited": (
+        "📝 REPORTS: You cannot file a report for this user here, and no report was "
+        "filed. If they asked for one, say plainly that filing reports isn't "
+        "available to them here. Never say or imply that a report was filed."
+    ),
+    # Temporary: the server's settings can't be confirmed yet.
+    "unknown": (
+        "📝 REPORTS: You cannot file reports from chat right now, and no report was "
+        "filed. If they asked for one, say it can't be filed from chat at the "
+        "moment and to try again in a few minutes. Never say or imply that a "
+        "report was filed."
+    ),
+}
+
+# What chat says when it may not file a report (#112). "limited" doesn't name
+# the command, which the member's server keeps from them.
+_REPORT_BLOCK_REPLIES = {
+    "limited": "⚠️ Filing reports isn't available to you in this server.",
+    "unknown": "⚠️ I can't file reports from chat right now. Please try again in a few minutes.",
+}
+
+
 # Background reads of a server's command settings started from a chat turn
 # (#112); held here so they aren't garbage-collected mid-run.
 _BACKGROUND_TASKS: set = set()
@@ -4797,11 +4828,13 @@ class BBSBot(commands.Bot):
         return f"💻 {text}"
 
     @staticmethod
-    def _leave_report_mode_after_llm_failure(s, user_id: int) -> None:
+    def _leave_report_mode_after_llm_failure(s, user_id: int, why: str = "an LLM failure") -> None:
         """End report mode when a report turn's model call failed for good.
 
         Otherwise every later message stays in report mode and goes to the
         same failing report model (#115). Staged images are kept for a retry.
+        Also used when chat refuses to file a report (#112): ordinary
+        messages after the refusal must not stay in report context.
         """
         if s is not None and getattr(s, "in_report", False):
             keep = getattr(s, "keep_report_images_for_retry", None)
@@ -4812,7 +4845,7 @@ class BBSBot(commands.Bot):
             # not later clear the ordinary chat that follows (its confirm and
             # cancel only tidy the session while the marker matches).
             s.report_start_turn = None
-            log.info("Left report mode after an LLM failure (user %s)", user_id)
+            log.info("Left report mode after %s (user %s)", why, user_id)
 
     def _build_progress_message(
         self,
@@ -5268,6 +5301,7 @@ class BBSBot(commands.Bot):
         origin_session: "_Session | None" = None,
         shared_context: bool = True,
         message_attachments: bool = True,
+        turn_blocked: str | None = None,
     ) -> str:
         """Execute a report creation request with user confirmation.
 
@@ -5302,6 +5336,19 @@ class BBSBot(commands.Bot):
 
         if not guild:
             return "❌ Cannot create report: Not in a server"
+
+        # #112: chat files a report only for a member the server's own
+        # settings let use the report command, here.
+        # ``turn_blocked``: the refusal at the start of the chat turn holds
+        # for the whole turn, even if a settings read finishes meanwhile
+        # (PR 118 council).
+        blocked = turn_blocked or self._report_block_reason(
+            user, guild, getattr(message, "channel", None) if message else None
+        )
+        if blocked is not None:
+            log.info("Report from chat refused for user %s in server %s (%s)",
+                     getattr(user, "id", None), guild.id, blocked)
+            return _REPORT_BLOCK_REPLIES[blocked]
 
         guild_id = guild.id
 
@@ -21590,6 +21637,60 @@ class BBSBot(commands.Bot):
             log.exception("Could not check command settings for the bridge; refusing")
             return True
 
+    def _report_block_reason(self, member, guild, channel) -> str | None:
+        """Why chat may not file a report for this member here (#112), or None.
+
+        "limited": the server's settings keep the report command from the
+        member here. "unknown": the settings can't be confirmed (not read
+        yet, the last read failed, no registered commands known, the member
+        isn't in the server's cache, or the check raised); like the bridge,
+        chat fails closed then. None also where the report command isn't
+        registered in this server (guild-scoped commands of another
+        server): no setting of this server's owner applies there."""
+        if guild is None:
+            return None
+        cache = getattr(self, "command_access", None)
+        if cache is None:
+            return None
+        try:
+            registered = cache.registered_in("report", guild.id)
+            if registered is None:
+                return "unknown"  # the bot's command list isn't known yet
+            if not cache.has_command("report"):
+                # Not registered anywhere (a partial list): an unknown
+                # command reads as allowed, so fail closed like the bridge
+                # (PR 118 council).
+                return "unknown"
+            if registered is False:
+                # Guild-scoped commands registered in another server: this
+                # server has no report command, so no setting of its owner
+                # applies, and chat reports work as before (PR 118 review).
+                return None
+            # This server's current member object: the settings read below
+            # are the member's own server's, and a message's author can
+            # carry roles from before a change, or be gone (PR 118
+            # council). The bot has the members intent, so no cached
+            # member means not a member now: fail closed.
+            get = getattr(guild, "get_member", None)
+            member = get(getattr(member, "id", None)) if get else None
+            if member is None:
+                return "unknown"
+            usable = self._command_access_check(member, channel)
+            if usable is None or not cache.is_current(guild.id):
+                return "unknown"
+            return None if usable("report") else "limited"
+        except Exception:
+            log.exception("Could not check report access for member %s", getattr(member, "id", None))
+            return "unknown"
+
+    def _blocked_chat_tools(self, member, guild, channel) -> frozenset:
+        """Model tools this member may not use here (#112): each tool that
+        does a slash command's job is held to that command's server settings."""
+        blocked = set()
+        if "create_report" in _TOOL_COMMANDS and self._report_block_reason(member, guild, channel):
+            blocked.add("create_report")
+        return frozenset(blocked)
+
     def _hidden_commands(self, member, channel) -> set[str]:
         """Top-level commands this server's settings keep from the member (#112)."""
         usable = self._command_access_check(member, channel)
@@ -27233,7 +27334,27 @@ class BBSBot(commands.Bot):
                 # Detect if this is a new report request (for context isolation)
                 # This flag is used both for context isolation and DB flagging
                 is_report_context = detect_new_report_request(content)
-                if is_report_context:
+                # #112, PR 118 council: chat won't file for a member the
+                # server keeps from reporting, so their request doesn't hold
+                # the channel in report mode (the turn stays isolated).
+                report_blocked = None
+                # Every server turn: a report request the patterns miss still
+                # meets the same refusal on all three paths (PR 118 review).
+                if message.guild:
+                    report_blocked = self._report_block_reason(
+                        message.author, message.guild, message.channel)
+                # Asked for a report, or replied inside one, and refused: the
+                # model is told no report was filed (PR 118 council).
+                report_refused_turn = bool(report_blocked and (is_report_context or s.in_report))
+                if report_blocked and s.in_report and s.report_starter_id == message.author.id:
+                    self._leave_report_mode_after_llm_failure(
+                        s, message.author.id, why="a report chat may not file")
+                if report_blocked and not s.in_report:
+                    # No report can be filed on this turn (create_report
+                    # stays unbound for it, below), so it is ordinary chat,
+                    # not a report turn missing its isolation marker.
+                    is_report_context = False
+                if is_report_context and not report_blocked:
                     # "please file it" during an active report submits that
                     # report; only a request naming a project ("bug for IAI")
                     # starts a new one with fresh, isolated context.
@@ -27684,9 +27805,18 @@ class BBSBot(commands.Bot):
                     # Inject indexed repositories context (tells LLM what repos are available)
                     indexed_repos = []
                     # Issue #116: only advertise tools this turn will actually bind.
+                    # #112: tools that do a command the server keeps from
+                    # this member are neither bound nor advertised.
+                    chat_blocked_tools = self._blocked_chat_tools(
+                        message.author, message.guild, message.channel
+                    )
+                    if report_blocked:
+                        # Refused at the start of the turn: a settings read
+                        # finishing meanwhile doesn't re-enable it here.
+                        chat_blocked_tools = chat_blocked_tools | {"create_report"}
                     bound_tools = bound_tool_names(
                         personality_enable_tools, self._tool_registry, self.llm_client is not None
-                    )
+                    ) - chat_blocked_tools
                     # Ops #166: a report draft never sees indexed repository
                     # names, aliases or URLs (defence in depth; the screening
                     # rule is the control). The cost: a report turn still
@@ -27726,9 +27856,16 @@ class BBSBot(commands.Bot):
                         try:
                             report_repos = await self.storage.list_report_repos(message.guild.id)
                             enabled_repos = [r for r in report_repos if r[4]]  # r[4] is enabled flag
-                            if enabled_repos:
+                            # #112, PR 118 council: a member the server keeps
+                            # from reporting gets no report note; its no-tool
+                            # wording would send them to the command.
+                            if enabled_repos and "create_report" not in chat_blocked_tools:
                                 repo_names = ", ".join(r[1] for r in enabled_repos)  # r[1] is name
                                 extras.append(build_report_context(repo_names, "create_report" in bound_tools))
+                            if report_refused_turn:
+                                # PR 118 council: say so, without naming any
+                                # command, so the reply doesn't claim a report.
+                                extras.append(_REPORT_REFUSED_NOTES[report_blocked])
                                 log.debug(f"Injected report projects context: {len(enabled_repos)} projects available")
                         except Exception:
                             log.exception("Failed to inject report projects context")
@@ -28114,6 +28251,7 @@ class BBSBot(commands.Bot):
                             discord_channel=message.channel,
                             storage=self.storage,
                             attachment_cache=None,  # read_attachment_content reads the module cache (app.tools.get_cached_attachment)
+                            blocked_tools=chat_blocked_tools,
                         )
     
                         tool_settings = await self._get_tool_settings(
@@ -28315,6 +28453,7 @@ class BBSBot(commands.Bot):
                                         guild=message.guild,
                                         user=message.author,
                                         message=message,
+                                        turn_blocked=report_blocked,
                                         **_report_image_args(s, message, content, quick=is_quick_report),
                                         origin_session=s,
                                         skip_confirmation=is_quick_report,
@@ -28326,6 +28465,11 @@ class BBSBot(commands.Bot):
                                         if report_result.startswith("✅"):
                                             s.end_report(message.author.id)
                                             s.history.clear()
+                                        elif (report_result in _REPORT_BLOCK_REPLIES.values()
+                                              and s.report_starter_id == message.author.id):
+                                            # Refused (#112): leave report mode, keep staged images.
+                                            self._leave_report_mode_after_llm_failure(
+                                                s, message.author.id, why="a refused report")
                                         # Otherwise it is an error (e.g. unknown project): stay in
                                         # report mode and keep staged images for the retry.
                                         if reply:
@@ -28556,6 +28700,7 @@ class BBSBot(commands.Bot):
                                             guild=message.guild,
                                             user=message.author,
                                             message=message,
+                                            turn_blocked=report_blocked,
                                             **_report_image_args(s, message, content, quick=is_quick_report),
                                             origin_session=s,
                                             skip_confirmation=is_quick_report,
@@ -28568,6 +28713,11 @@ class BBSBot(commands.Bot):
                                             if report_result.startswith("✅"):
                                                 s.end_report(message.author.id)
                                                 s.history.clear()
+                                            elif (report_result in _REPORT_BLOCK_REPLIES.values()
+                                              and s.report_starter_id == message.author.id):
+                                                # Refused (#112): leave report mode, keep staged images.
+                                                self._leave_report_mode_after_llm_failure(
+                                                    s, message.author.id, why="a refused report")
                                             # Otherwise it is an error (e.g. unknown project): stay in
                                             # report mode and keep staged images for the retry.
                                             if reply:
@@ -28739,6 +28889,7 @@ class BBSBot(commands.Bot):
                                             guild=message.guild,
                                             user=message.author,
                                             message=message,
+                                            turn_blocked=report_blocked,
                                             **_report_image_args(s, message, content),
                                             origin_session=s,
                                             shared_context=not is_report_context or s.report_shared_context,
@@ -28754,6 +28905,11 @@ class BBSBot(commands.Bot):
                                             if report_result.startswith("✅"):
                                                 s.end_report(message.author.id)
                                                 s.history.clear()
+                                            elif (report_result in _REPORT_BLOCK_REPLIES.values()
+                                              and s.report_starter_id == message.author.id):
+                                                # Refused (#112): leave report mode, keep staged images.
+                                                self._leave_report_mode_after_llm_failure(
+                                                    s, message.author.id, why="a refused report")
                                             # Show the result in the reply, as the other paths do
                                             # (the channel's note: link only for a public repo).
                                             reply = f"{reply}\n\n{report_result}" if reply else report_result

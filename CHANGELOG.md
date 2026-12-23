@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.35.15] - 2026-12-22
+
+- Chat no longer files reports for members a server keeps from `/report`, and it never points them to the command.
+- While a server's command settings are still loading, chat asks you to try again in a few minutes instead of filing.
+
 ## [0.35.14] - 2026-12-22
 
 - A `/llm reset` is remembered more reliably across restarts and shutdowns.
