@@ -654,6 +654,21 @@ def test_a_four_backtick_block_holding_a_three_backtick_line():
     assert strip_hidden_commands(text, ALL_OFF) == "````\n```\n````"
 
 
+def test_inline_or_escaped_triple_backticks_open_no_block():
+    # `` ``` `` and \``` show backticks; they don't open a block, so the
+    # blocks after them keep their real edges (PR 130 council).
+    for text in ("Wrap code in `` ``` ``:\n````\n```\nUse /mute\n````",
+                 "Type \\``` to show backticks:\n```\nx\n```not-a-close\nUse /mute\n```"):
+        assert "/mute" not in strip_hidden_commands(text, ALL_OFF), text
+
+
+def test_a_fenced_block_inside_a_list_item_is_code():
+    from app.command_validator import filter_hallucinated_commands
+    text = "1. Build the project:\n\n    ```sh\n    mkdir /build\n    ```"
+    assert filter_hallucinated_commands(text) == text
+    assert strip_hidden_commands(text, ALL_OFF) == text
+
+
 def test_a_colon_inside_a_url_is_not_a_command_boundary():
     # "Help:/report" names the command; a URL's query that holds
     # "path:/report" does not (#129).

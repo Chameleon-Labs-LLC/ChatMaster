@@ -413,14 +413,15 @@ def filter_unauthorized_commands(content: str, is_admin: bool = False, is_modera
 
 
 def _commonmark_code(lines: list) -> list:
-    """Code lines as CommonMark reads them: a fence starts a line (up to
-    three spaces in) with three or more backticks and no backtick after
-    them; the block closes on a line of at least as many backticks with
-    nothing else after them."""
+    """Code lines as CommonMark reads them: a fence starts a line with
+    three or more backticks and no backtick after them; the block closes on
+    a line of at least as many backticks with nothing else after them. Any
+    indent is allowed, for a block inside a list item; the Discord reading
+    still has to agree (PR 130 council)."""
     out, open_len = [], 0
     for line in lines:
-        bare = line.lstrip(" ")
-        run = re.match(r"`{3,}", bare) if len(line) - len(bare) <= 3 else None
+        bare = line.lstrip()
+        run = re.match(r"`{3,}", bare)
         if open_len:
             out.append(True)
             if run and len(run.group()) >= open_len and not bare[run.end():].strip():
@@ -433,11 +434,20 @@ def _commonmark_code(lines: list) -> list:
     return out
 
 
+# A one-line inline code span opened and closed by one or two backticks.
+_INLINE_CODE = re.compile(r"(?<!`)(`{1,2})(?!`)[^\n]*?(?<!`)\1(?!`)")
+
+
 def _discord_code(lines: list) -> list:
     """Code lines as Discord reads them, which closes a block on the next
     ``` wherever it is and whatever its length, and shows an unclosed ```
     as text. A line counts only when all of it is inside a block."""
     text = "\n".join(lines)
+    # An escaped backtick (\`) or an inline code span (`` ``` ``) shows
+    # backticks and opens no block; blank them, keeping their length, so
+    # they can't flip which ``` opens and which closes (PR 130 council).
+    text = re.sub(r"\\`", "  ", text)
+    text = _INLINE_CODE.sub(lambda m: " " * len(m.group()), text)
     spans, opened = [], None
     for fence in re.finditer("```", text):
         if opened is None:
