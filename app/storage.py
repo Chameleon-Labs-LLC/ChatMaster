@@ -6279,6 +6279,35 @@ class Storage:
                     )
                     await db.commit()
 
+    async def forget_conversation_member(self, channel_id: int, user_id: int) -> None:
+        """Take a member out of a channel's multi-model conversation row:
+        out of its active users, and, if they started it, off the row, which
+        is ended. For a write that raced their /privacy delete (PR 119
+        review)."""
+        import json
+        uid = str(int(user_id))
+        async with self.get_connection() as db:
+            async with db.execute(
+                "SELECT active_user_ids, started_by FROM multi_llm_conversations WHERE channel_id = ?",
+                (str(channel_id),),
+            ) as cur:
+                row = await cur.fetchone()
+            if not row:
+                return
+            users = [u for u in (json.loads(row[0]) if row[0] else []) if str(u) != uid]
+            if str(row[1]) == uid:
+                await db.execute(
+                    "UPDATE multi_llm_conversations SET active = 0, active_user_ids = ?, "
+                    "started_by = '0' WHERE channel_id = ?",
+                    (json.dumps(users), str(channel_id)),
+                )
+            else:
+                await db.execute(
+                    "UPDATE multi_llm_conversations SET active_user_ids = ? WHERE channel_id = ?",
+                    (json.dumps(users), str(channel_id)),
+                )
+            await db.commit()
+
     async def stop_multi_llm_conversation(self, channel_id: int) -> None:
         """Stop the active conversation in a channel."""
         async with self.get_connection() as db:

@@ -373,6 +373,9 @@ class ConversationOrchestrator:
             if self._message_queues.get(channel_id) is not queue:
                 return False
 
+            if privacy_gate.deleted_since_turn(user_id):
+                return False  # their id is not stored (PR 119 review)
+
             # Add user to conversation participants
             await self.storage.add_user_to_conversation(channel_id, user_id)
 
@@ -383,10 +386,11 @@ class ConversationOrchestrator:
             if self._message_queues.get(channel_id) is not queue:
                 return False
             if privacy_gate.deleted_since_turn(user_id):
-                # Deleted their data while this waited: not queued. Checked
-                # with no await before the put, after they were added as a
-                # participant, so a later delete stops this conversation
-                # (PR 119 council).
+                # Deleted their data while they were added: not queued, and
+                # their id comes off the row. Checked with no await before
+                # the put, so a later delete stops this conversation (PR 119
+                # council).
+                await self.storage.forget_conversation_member(channel_id, user_id)
                 return False
 
             # Queue the message (non-blocking). Its marks travel with it:
@@ -474,6 +478,11 @@ class ConversationOrchestrator:
                 log.warning(f"No valid personalities found for channel {channel_id}")
                 return
 
+            if privacy_gate.deleted_since_turn(user_id):
+                # Deleted their data during the setup: their id is not
+                # stored (PR 119 review).
+                return
+
             # Initialize conversation state
             await self.storage.start_multi_llm_conversation(
                 channel_id=channel_id,
@@ -483,11 +492,12 @@ class ConversationOrchestrator:
             )
 
             if privacy_gate.deleted_since_turn(user_id):
-                # The starter deleted their data during the setup above:
-                # nothing starts from their words. Checked with no await
-                # before registering, so a later delete finds it (PR 119
-                # council).
+                # The starter deleted their data while the row above was
+                # written: nothing starts from their words, and their id
+                # comes off the row. Checked with no await before
+                # registering, so a later delete finds it (PR 119 council).
                 log.info(f"Not starting a conversation in channel {channel_id}: starter's data deleted")
+                await self.storage.forget_conversation_member(channel_id, user_id)
                 return
 
             # Create message queue for this conversation; the loop is bound to

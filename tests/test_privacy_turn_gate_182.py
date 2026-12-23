@@ -562,13 +562,21 @@ async def test_a_deleted_starter_or_interjection_reaches_no_conversation():
     async def add_user(cid, uid):
         _delete(MEMBER)  # the delete lands while the participant is added
 
-    orch.storage = SimpleNamespace(add_user_to_conversation=add_user)
+    forgot = []
+
+    async def forget(cid, uid):
+        forgot.append((cid, uid))
+
+    orch.storage = SimpleNamespace(add_user_to_conversation=add_user,
+                                   forget_conversation_member=forget)
 
     async def _turn():
         privacy_gate.start_turn(MEMBER)
         return await orch.queue_user_message(5, MEMBER, "m", "secret")
 
     assert await asyncio.create_task(_turn()) is False and q.empty()
+    # Added while the delete ran: their id comes off the row again.
+    assert forgot == [(5, MEMBER)]
 
 
 def test_the_start_and_reply_appends_check_the_deletion():
@@ -577,9 +585,12 @@ def test_the_start_and_reply_appends_check_the_deletion():
     from app.multi_llm_pool import ConversationOrchestrator
 
     start = inspect.getsource(ConversationOrchestrator.start_conversation)
-    gate = start.index("privacy_gate.deleted_since_turn(user_id)")
-    assert gate < start.index("self._message_queues[channel_id] = queue")
-    assert "await " not in start[gate:start.index("self._active_conversations[channel_id] = task")]
+    gate = start.index("privacy_gate.deleted_since_turn(user_id)",
+                       start.index("await self.storage.start_multi_llm_conversation("))
+    refused = start.index("return", gate)
+    assert refused < start.index("self._message_queues[channel_id] = queue")
+    # No await between the check and the registration on the path that goes on.
+    assert "await " not in start[refused:start.index("self._active_conversations[channel_id] = task")]
     src = inspect.getsource(BBSBot)
     at = src.index('s.history.append({"role": "assistant", "content": history_reply})')
     assert "_privacy_gate.deleted_since_turn(message.author.id)" in src[at - 300:at]
@@ -663,3 +674,61 @@ async def test_a_replacement_conversation_is_not_stopped_for_the_member():
     lock.release()
     await run
     assert stopped == []
+
+
+# --- Greptile review on b71942a -----------------------------------------------
+
+async def test_a_multi_model_row_written_during_the_delete_loses_the_member(tmp_path):
+    import json as _json
+
+    from app.storage import Storage
+
+    st = Storage(str(tmp_path / "m.db"))
+    await st.init()
+    try:
+        await st.start_multi_llm_conversation(7, ["a", "b"], MEMBER, max_rounds=3)
+        await st.add_user_to_conversation(7, OTHER)
+        await st.forget_conversation_member(7, MEMBER)
+        state = await st.get_conversation_state(7)
+        assert state["started_by"] == 0 and not state["active"]
+        assert [str(u) for u in state["active_user_ids"]] == [str(OTHER)]
+        await st.start_multi_llm_conversation(8, ["a"], OTHER, max_rounds=3)
+        await st.add_user_to_conversation(8, MEMBER)
+        await st.forget_conversation_member(8, MEMBER)
+        state = await st.get_conversation_state(8)
+        assert state["active"] and state["started_by"] == OTHER
+        assert _json.dumps([str(u) for u in state["active_user_ids"]]) == _json.dumps([str(OTHER)])
+    finally:
+        await st.close_all_connections(checkpoint=False)
+
+
+def test_the_multi_model_start_checks_before_and_after_its_row():
+    import inspect
+
+    from app.multi_llm_pool import ConversationOrchestrator
+
+    start = inspect.getsource(ConversationOrchestrator.start_conversation)
+    write = start.index("await self.storage.start_multi_llm_conversation(")
+    assert "privacy_gate.deleted_since_turn(user_id)" in start[write - 300:write]
+    assert "forget_conversation_member(channel_id, user_id)" in start[write:]
+    queue = inspect.getsource(ConversationOrchestrator.queue_user_message)
+    add = queue.index("await self.storage.add_user_to_conversation(")
+    assert "privacy_gate.deleted_since_turn(user_id)" in queue[add - 200:add]
+
+
+async def test_a_reply_written_from_a_reset_conversation_is_not_kept():
+    """B's turn copied A's lines into its prompt; A's delete reset the
+    session meanwhile. The reply is replaced by a neutral note."""
+    import inspect
+
+    shared = _Session(channel_id=9, speakers={MEMBER, OTHER},
+                      history=[{"role": "user", "content": "[m]: secret"}])
+    fake = _live_bot()
+    fake._sessions = {_key(0, 9): shared}
+    await BBSBot._forget_member_live_state(fake, MEMBER)
+    assert shared.cleared_by_delete and shared.history == []
+    src = inspect.getsource(BBSBot.on_message)
+    at = src.index("reply_discarded = bool(s is not None and s.cleared_by_delete)")
+    assert src.index("reply = PRIVACY_RESET_REPLY", at) < src.index(
+        's.history.append({"role": "assistant", "content": history_reply})', at)
+    assert "someone in it deleted their data" in dc.PRIVACY_RESET_REPLY

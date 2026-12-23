@@ -534,6 +534,13 @@ INTERVIEW_KEPT_OPEN_NOTE = (
     "Nothing was submitted. Your draft is still open: edit it, or press Submit again "
     "when you are ready. " + _RESUBMIT_HINT
 )
+# Sent instead of a reply written from a conversation that a member's
+# /privacy delete reset meanwhile (PR 119 review).
+PRIVACY_RESET_REPLY = (
+    "This conversation was just reset because someone in it deleted their "
+    "data. Please send your message again."
+)
+
 INTERVIEW_DRAFT_CHANGED_NOTE = (
     "Your draft changed while you were deciding, so nothing was submitted. "
     "It is still open: please press Submit again. " + _RESUBMIT_HINT
@@ -1196,6 +1203,10 @@ class _Session:
     # /privacy delete by anyone resets it (ops #182, one time after the
     # upgrade).
     speakers_unknown: bool = False
+    # Set when a /privacy delete reset this session: a turn still holding
+    # it (its prompt copied before the delete) stores and sends nothing
+    # the model wrote from it (PR 119 review). Not saved.
+    cleared_by_delete: bool = False
     instance_id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])  # Unique per session instance
     started_at: float = field(default_factory=time.time)  # Wall-clock session start
     last_active_at: float = field(default_factory=time.time)  # Wall-clock last activity
@@ -25882,8 +25893,10 @@ class BBSBot(commands.Bot):
                 if sessions.get(key) is sess:
                     del sessions[key]
                 # A turn still holding this session reads none of it: the
-                # history and staged images go with it (PR 119 council).
+                # history and staged images go with it, and a reply already
+                # being written from it is not kept (PR 119 council).
                 sess.history.clear()
+                sess.cleared_by_delete = True
                 sess.drop_report_attachments(member)
                 self._mark_route_ended(key, ended_at)
                 pending = sess.row_pending
@@ -29594,6 +29607,14 @@ class BBSBot(commands.Bot):
                     _overload_report_release(*overload_key)
                 return
     
+            reply_discarded = bool(s is not None and s.cleared_by_delete)
+            if reply_discarded:
+                # A member of this conversation deleted their data while the
+                # reply was being written from it: the reply could repeat
+                # their words, so it is neither sent nor stored (PR 119
+                # review).
+                log.info("Discarding a reply written from a conversation reset by a data deletion")
+                reply = PRIVACY_RESET_REPLY
             # Response actions: the LLM may ask to react or stay silent instead
             # of replying with text; the echo guard also converts verbatim
             # echoes. Skipped for structured report/interview flows, where
@@ -29601,7 +29622,7 @@ class BBSBot(commands.Bot):
             # always established by the session setup above; the guard is
             # belt-and-suspenders so a future refactor falls back to a
             # normal text reply instead of crashing.
-            if (reply and s is not None and not is_report_context
+            if (reply and s is not None and not is_report_context and not reply_discarded
                     and getattr(self.cfg.llm, 'enable_response_actions', True)):
                 reply = await self._apply_response_action(
                     message,
