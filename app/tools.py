@@ -127,6 +127,16 @@ ATTACHMENT_CACHE_TTL = 300  # 5 minutes
 ATTACHMENT_READ_MAX_CHARS = 60_000
 
 
+def forget_attachment_owner(owner_id: int) -> int:
+    """Drop the cached files a member brought (/privacy delete, ops #182).
+    Returns how many were dropped."""
+    gone = [k for k, v in _attachment_cache.items()
+            if v[4] is not None and int(v[4]) == int(owner_id)]
+    for k in gone:
+        _attachment_cache.pop(k, None)
+    return len(gone)
+
+
 def get_cache_manager() -> RepoCacheManager:
     """Get or create the global cache manager instance."""
     global _cache_manager

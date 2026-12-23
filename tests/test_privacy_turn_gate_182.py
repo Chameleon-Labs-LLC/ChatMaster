@@ -183,3 +183,72 @@ async def test_unknown_speakers_survive_a_snapshot_and_its_scrub():
     await BBSBot._forget_member_live_state(bot, MEMBER)
     written = json.loads(bot.storage.set_runtime_kv.await_args.args[1])
     assert [i["session_id"] for i in written["sessions"]] == [6]
+
+
+async def test_privacy_delete_settles_the_members_pending_insert_without_deadlock(tmp_path):
+    """The delete holds the member's lock and waits for their own session
+    insert still in flight. The insert takes no lock, so the wait ends: the
+    insert sees the delete and stores nothing."""
+    from types import SimpleNamespace
+
+    from app.storage import Storage
+
+    st = Storage(str(tmp_path / "g.db"))
+    await st.init()
+    try:
+        go = asyncio.Event()
+
+        async def insert():
+            privacy_gate.start_turn(MEMBER)  # the turn began before the delete
+            await go.wait()
+            return await st.create_llm_session(MEMBER, 1, 2, conversation_id="c")
+
+        pending = asyncio.create_task(insert())
+        await asyncio.sleep(0)
+        bot = _live_bot()
+        bot.storage = SimpleNamespace(
+            end_llm_session=AsyncMock(), get_runtime_kv=AsyncMock(return_value=None),
+            set_runtime_kv=AsyncMock())
+        async with dc._privacy_write_lock(MEMBER):
+            _delete(MEMBER)
+            go.set()
+            own = _Session(channel_id=2)
+            own.row_pending = pending
+            bot._sessions = {_key(MEMBER): own}
+            await asyncio.wait_for(BBSBot._forget_member_live_state(bot, MEMBER), 2)
+        assert own.session_id is None and pending.done()
+        async with st.get_connection() as db:
+            cur = await db.execute("SELECT COUNT(*) FROM llm_sessions")
+            assert (await cur.fetchone())[0] == 0
+    finally:
+        await st.close_all_connections(checkpoint=False)
+
+
+async def test_privacy_delete_clears_bot_replies_to_the_member_and_short_caches():
+    from app import tools
+    from app.context_intelligence import QueryCache
+
+    bot = _live_bot()
+    bot._channel_contexts = {5: dc._ChannelContext(messages=[
+        {"user_id": 99, "reply_to_user_id": MEMBER, "content": "reply to them"},
+        {"user_id": 99, "reply_to_user_id": OTHER, "content": "reply to other"},
+    ])}
+    tools.cache_attachment(5, "a.txt", b"mine", "text/plain", owner_id=MEMBER)
+    tools.cache_attachment(5, "b.txt", b"theirs", "text/plain", owner_id=OTHER)
+    cache = QueryCache(max_size=10, ttl_seconds=300)
+    cache.set(MEMBER, "q", "detect", "x")
+    cache.set(OTHER, "q", "detect", "y")
+    bot.context_intelligence = type("CI", (), {"_cache": cache})()
+    preview = type("V", (), {"stopped": False, "stop": lambda self: setattr(self, "stopped", True)})()
+    keep = type("V", (), {"stopped": False, "stop": lambda self: setattr(self, "stopped", True)})()
+    bot._proofread_previews = {(5, MEMBER): preview, (5, OTHER): keep}
+    try:
+        await BBSBot._forget_member_live_state(bot, MEMBER)
+        assert [m["content"] for m in bot._channel_contexts[5].messages] == ["reply to other"]
+        owners = {v[4] for v in tools._attachment_cache.values()}
+        assert MEMBER not in owners and OTHER in owners
+        assert cache.get(MEMBER, "q", "detect") is None and cache.get(OTHER, "q", "detect") == "y"
+        assert preview.stopped and not keep.stopped
+        assert set(bot._proofread_previews) == {(5, OTHER)}
+    finally:
+        tools._attachment_cache.clear()

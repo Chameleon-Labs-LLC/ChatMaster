@@ -126,3 +126,28 @@ def test_a_suggestion_draft_may_go_on_under_suggest(env, monkeypatch):
     assert dc.BBSBot._draft_block_reason(bot, None, None, None, {"category": "bug"}) == "limited"
     answers["suggest"] = "limited"
     assert dc.BBSBot._draft_block_reason(bot, None, None, None, {"category": "suggestion"}) == "limited"
+
+
+def test_the_suggestion_preview_submit_checks_access():
+    """PR 119 council: the /suggest and /report suggest preview's Submit is
+    checked again like the interview's Submit."""
+    import inspect
+
+    src = inspect.getsource(dc.BBSBot)
+    view = src.index("class SuggestSubmitView(discord.ui.View):")
+    submit = src.index("result = await _self._submit_interview_with_consent(itx, self.draft)", view)
+    assert "_self._draft_block_reason(itx.user, itx.guild, itx.channel, self.draft)" in src[view:submit]
+
+
+def test_a_blocked_draft_lets_cancel_through_and_does_not_hold_chat():
+    """PR 119 council: a member kept from /report can still drop their
+    draft by chat, and their other messages go to ordinary chat (which
+    refuses report filing) instead of a refusal on every message."""
+    import inspect
+
+    src = inspect.getsource(dc.BBSBot.on_message)
+    at = src.index("blocked = self._draft_block_reason(")
+    block = src[at:at + 1600]
+    assert '"cancel", "abandon", max_len=25' in block
+    assert "active_draft = None" in block
+    assert "_REPORT_BLOCK_REPLIES[blocked]" not in block

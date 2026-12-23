@@ -1005,6 +1005,21 @@ _ROW_END_FALLBACK_KEY = "row_end_fallback"
 # Serializes rewrites of the saved runtime state (snapshot and fallback jobs)
 # between /privacy delete calls and startup (PR 119 review).
 _SAVED_STATE_LOCK = asyncio.Lock()
+
+
+def _saved_item_names(item: dict, member: int) -> bool:
+    """Whether a saved session or end job belongs to or names the member
+    (ops #182)."""
+    try:
+        if int(item.get("user_id") or 0) == member:
+            return True
+        # A shared session whose speakers are unknown may hold anyone's
+        # turns (restored from an older snapshot).
+        if not item.get("user_id") and item.get("speakers_unknown"):
+            return True
+        return member in {int(u) for u in item.get("speakers") or ()}
+    except Exception:
+        return False
 # How many times each member has run /privacy delete in this process. A
 # row-end job started before a delete must not write the member's id after
 # it, whether or not its runtime_kv record was stored (PR 117 council).
@@ -8095,6 +8110,13 @@ class BBSBot(commands.Bot):
 
                 @discord.ui.button(label="Submit", style=discord.ButtonStyle.green, emoji="✅")
                 async def submit_btn(self, itx: discord.Interaction, button: discord.ui.Button):
+                    # Checked again at Submit, like the interview's Submit:
+                    # access may have changed while the preview was open
+                    # (PR 119 council).
+                    blocked = _self._draft_block_reason(itx.user, itx.guild, itx.channel, self.draft)
+                    if blocked is not None:
+                        await itx.response.send_message(_REPORT_BLOCK_REPLIES[blocked], ephemeral=True)
+                        return
                     await itx.response.defer(ephemeral=True)
                     result = await _self._submit_interview_with_consent(itx, self.draft)
                     await itx.followup.send(result.message, ephemeral=True)
@@ -25755,16 +25777,36 @@ class BBSBot(commands.Bot):
                         )
                 continue
             sess.hushed_users.discard(member)
-            sess.report_attachments = [
-                a for a in sess.report_attachments if a[1] is None or int(a[1]) != member
-            ]
+            sess.drop_report_attachments(member)
             sess.report_excluded.discard(member)
         for ctx in list(getattr(self, "_channel_contexts", {}).values()):
+            # Their own lines, and the bot's replies to them, which carry
+            # their id and name (PR 119 council).
             ctx.messages = [
                 m for m in ctx.messages
                 if str(m.get("user_id")) != str(member)
+                and str(m.get("reply_to_user_id")) != str(member)
             ]
         (getattr(self, "_reaction_profiles", None) or {}).pop(member, None)
+        # Short-lived caches that hold their files, query summaries and
+        # open report previews (PR 119 council).
+        try:
+            from app.tools import forget_attachment_owner
+
+            forget_attachment_owner(member)
+        except Exception:
+            log.warning("Could not clear cached files on a data deletion", exc_info=True)
+        ci = getattr(self, "context_intelligence", None)
+        cache = getattr(ci, "_cache", None)
+        if cache is not None and hasattr(cache, "forget_user"):
+            cache.forget_user(member)
+        for pkey, view in list((getattr(self, "_proofread_previews", None) or {}).items()):
+            if int(pkey[1]) == member:
+                try:
+                    view.stop()  # no Confirm after the delete
+                except Exception:
+                    log.warning("Could not close a report preview", exc_info=True)
+                self._proofread_previews.pop(pkey, None)
         await self._forget_member_in_saved_state(member)
 
     async def _forget_member_in_saved_state(self, member: int) -> None:
@@ -25775,6 +25817,12 @@ class BBSBot(commands.Bot):
         never write back each other's entries; a read or write failure
         raises, so /privacy delete reports an error instead of success."""
         async with _SAVED_STATE_LOCK:
+            unsaved = getattr(self, "_row_end_fallback_unsaved", None)
+            if unsaved:
+                self._row_end_fallback_unsaved = [
+                    j for j in unsaved
+                    if isinstance(j, dict) and not _saved_item_names(j, member)
+                ] or None
             for kv_key in ("bot_state", _ROW_END_FALLBACK_KEY):
                 await self._forget_member_in_saved_key(member, kv_key)
 
@@ -25788,21 +25836,12 @@ class BBSBot(commands.Bot):
             return
         if not isinstance(data, dict):
             return
-        def _names(item) -> bool:
-            try:
-                if int(item.get("user_id") or 0) == member:
-                    return True
-                if not item.get("user_id") and item.get("speakers_unknown"):
-                    return True
-                return member in {int(u) for u in item.get("speakers") or ()}
-            except Exception:
-                return False
         for field_name in ("sessions", "jobs"):
             items = data.get(field_name)
             if isinstance(items, list):
                 kept = []
                 for item in items:
-                    if not isinstance(item, dict) or _names(item):
+                    if not isinstance(item, dict) or _saved_item_names(item, member):
                         continue
                     if isinstance(item.get("hushed_users"), list):
                         item["hushed_users"] = [
@@ -27085,14 +27124,26 @@ class BBSBot(commands.Bot):
                             message.author, message.guild, message.channel, active_draft
                         )
                         if blocked is not None:
-                            await message.reply(
-                                _sanitize(_REPORT_BLOCK_REPLIES[blocked]), mention_author=False,
-                            )
+                            from app.report_interview import is_interview_command
+
+                            if is_interview_command(
+                                (message.content or "").strip().lower(),
+                                "cancel", "abandon", max_len=25,
+                            ):
+                                # Dropping the draft files nothing, and a
+                                # member kept from /report cannot run
+                                # /report abandon (PR 119 council).
+                                await self._handle_interview_message(message, active_draft)
+                                return
+                            # Not captured: ordinary chat, where a report
+                            # request meets the same refusal, so the draft
+                            # does not hold their chat here (PR 119 council).
+                            active_draft = None
+                        if active_draft is not None:
+                            await self._adopt_interview_thread(message, active_draft)
+                            cost_audit.set_usage_feature("report")
+                            await self._handle_interview_message(message, active_draft)
                             return
-                        await self._adopt_interview_thread(message, active_draft)
-                        cost_audit.set_usage_feature("report")
-                        await self._handle_interview_message(message, active_draft)
-                        return
             except Exception:
                 log.exception("Interview draft check failed")
 
@@ -30412,9 +30463,26 @@ class BBSBot(commands.Bot):
                 "saved_at": time.time(),
             }
             async with _SAVED_STATE_LOCK:
+                await BBSBot._flush_unsaved_fallback_jobs(self)
                 await self.storage.set_runtime_kv("bot_state", json.dumps(state))
         except Exception:
             pass
+
+    async def _flush_unsaved_fallback_jobs(self) -> None:
+        """Write the fallback end jobs a start could not save (PR 119
+        review). The caller holds ``_SAVED_STATE_LOCK``. A failure is
+        logged and the jobs stay in memory for the next save."""
+        import json
+
+        unsaved = getattr(self, "_row_end_fallback_unsaved", None)
+        if not unsaved:
+            return
+        try:
+            await self.storage.set_runtime_kv(
+                _ROW_END_FALLBACK_KEY, json.dumps({"jobs": unsaved}))
+            self._row_end_fallback_unsaved = None
+        except Exception:
+            log.warning("Could not save the fallback end jobs", exc_info=True)
 
     @staticmethod
     async def _saved_session_row(
@@ -30769,15 +30837,28 @@ class BBSBot(commands.Bot):
         self._row_end_job_records = None
         failed = getattr(self, "_row_end_job_failed", None) or []
         self._row_end_job_failed = None
-        try:
-            async with _SAVED_STATE_LOCK:
-                if failed:
-                    await self.storage.set_runtime_kv(
-                        _ROW_END_FALLBACK_KEY, json.dumps({"jobs": failed}))
-                elif had_fallback:
-                    await self.storage.del_runtime_kv(_ROW_END_FALLBACK_KEY)
-        except Exception:
-            log.warning("Could not save the fallback end jobs", exc_info=True)
+        # The snapshot is dropped below even if this write fails: keeping
+        # it would replay sessions already restored (PR 117 review). So try
+        # a few times, then keep the jobs in memory: every later snapshot
+        # save writes them first, a shutdown's included (PR 119 review).
+        for attempt in range(3):
+            try:
+                async with _SAVED_STATE_LOCK:
+                    if failed:
+                        await self.storage.set_runtime_kv(
+                            _ROW_END_FALLBACK_KEY, json.dumps({"jobs": failed}))
+                    elif had_fallback:
+                        await self.storage.del_runtime_kv(_ROW_END_FALLBACK_KEY)
+                self._row_end_fallback_unsaved = None
+                break
+            except Exception:
+                if attempt == 2:
+                    log.warning(
+                        "Could not save the fallback end jobs; keeping them "
+                        "for the next snapshot save", exc_info=True)
+                    self._row_end_fallback_unsaved = list(failed) if failed else None
+                else:
+                    await asyncio.sleep(0.5 * (attempt + 1))
         if drop_snapshot:
             try:
                 await self.storage.del_runtime_kv("bot_state")

@@ -219,3 +219,45 @@ def test_reset_retries_a_failed_marker():
     helper = helper[:helper.index("old = self._sessions.pop(key, None)")]
     assert "if marker is None:" in helper
     assert 'marker_kind="reset", marker_only=True' in helper
+
+async def test_unsaved_fallback_jobs_wait_for_the_next_snapshot_save(monkeypatch):
+    """PR 119 review: when the fallback write fails at start, the snapshot
+    is still dropped (keeping it would replay restored sessions), and the
+    jobs are written by the next snapshot save instead of lost."""
+    async def no_sleep(_s):
+        return None
+
+    monkeypatch.setattr(dc.asyncio, "sleep", no_sleep)
+    job = {"route": "1:2:0:3", "ended_at": 5.0, "user_id": MEMBER}
+    other = {"route": "1:2:0:7", "ended_at": 5.0, "user_id": OTHER}
+    writes: list[tuple[str, str]] = []
+    fail = {"on": True}
+
+    async def set_kv(k, v):
+        if fail["on"]:
+            raise RuntimeError("disk")
+        writes.append((k, v))
+
+    bot = SimpleNamespace(
+        _row_end_job_records=None, _row_end_job_failed=[job, other],
+        _sessions={}, _reaction_profiles={},
+        storage=SimpleNamespace(set_runtime_kv=AsyncMock(side_effect=set_kv),
+                                del_runtime_kv=AsyncMock()),
+    )
+    await BBSBot._finish_runtime_restore(bot, drop_snapshot=True)
+    assert bot.storage.set_runtime_kv.await_count == 3
+    bot.storage.del_runtime_kv.assert_awaited_once_with("bot_state")
+    assert bot._row_end_fallback_unsaved == [job, other]
+
+    # A /privacy delete before the save drops the member's job.
+    bot.storage.get_runtime_kv = AsyncMock(return_value=None)
+    bot._forget_member_in_saved_key = (
+        lambda m, k: BBSBot._forget_member_in_saved_key(bot, m, k))
+    fail["on"] = False
+    await BBSBot._forget_member_in_saved_state(bot, MEMBER)
+    assert bot._row_end_fallback_unsaved == [other]
+
+    await BBSBot._save_runtime_state(bot)
+    assert [k for k, _ in writes] == [dc._ROW_END_FALLBACK_KEY, "bot_state"]
+    assert json.loads(writes[0][1]) == {"jobs": [other]}
+    assert bot._row_end_fallback_unsaved is None
