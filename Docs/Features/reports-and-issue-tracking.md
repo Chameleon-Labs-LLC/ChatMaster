@@ -414,7 +414,7 @@ Admins and moderators can review and resolve user behavior reports.
 A: For quick, clear-cut issues, use `/report project` -- it is fast and you control the exact wording. For complex issues where you are not sure how to describe the problem, use `/report start` to have the AI guide you through an interview. You can also just mention the bot naturally if you prefer a conversational approach.
 
 **Q: Can I attach screenshots to my report?**
-A: Yes. With `/report project`, use the `screenshot` parameter to attach an image directly. During an interview (`/report start`), attach files to any message at any point. The AI will describe your screenshots automatically.
+A: Yes. With `/report project`, use the `screenshot` parameter to attach an image directly. During an interview (`/report start`), attach files to any message at any point; they are attached to the filed issue. `/report project` also adds an AI description of the screenshot.
 
 **Q: What happens after I submit a report?**
 A: A GitHub issue is created in the project's repository. Server admins and moderators receive a DM notification. You get a confirmation message. Developers can then see and work on your report.

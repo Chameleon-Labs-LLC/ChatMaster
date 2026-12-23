@@ -24748,6 +24748,12 @@ class BBSBot(commands.Bot):
                 await self._reply_draft_deleted(message)
                 return
 
+        # The draft writes and re-read await: after a delete, the draft is
+        # not sent to the model for a follow-up question (ops #182).
+        if _privacy_gate.deleted_since_turn(getattr(getattr(message, "author", None), "id", 0)):
+            await self._reply_draft_deleted(message)
+            return
+
         # Generate follow-up question
         follow_up = await generate_follow_up(
             draft,
