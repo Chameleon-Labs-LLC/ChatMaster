@@ -52,12 +52,15 @@ async def _vector_ids(st):
             return {int(r[0]) for r in await c.fetchall()}
 
 
-async def _drain(svc):
-    for _ in range(100):
-        if svc._queue.empty():
-            break
-        await asyncio.sleep(0.01)
-    await asyncio.sleep(0.05)
+async def _wait_for_vectors(st, expected, timeout=5.0):
+    """Wait, within a bound, until the stored vectors are ``expected``: an
+    empty queue only means the worker took the batch, not that it stored it."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while loop.time() < deadline:
+        if await _vector_ids(st) == expected:
+            return
+        await asyncio.sleep(0.02)
 
 
 async def test_a_queued_message_deleted_before_indexing_is_not_embedded(env):
@@ -71,7 +74,7 @@ async def test_a_queued_message_deleted_before_indexing_is_not_embedded(env):
         await db.commit()
 
     await svc.start_worker()
-    await _drain(svc)
+    await _wait_for_vectors(st, {kept})
 
     assert TEXT not in sent
     assert await _vector_ids(st) == {kept}
@@ -128,3 +131,30 @@ async def test_without_semantic_search_the_delete_has_nothing_to_remove(tmp_path
         await st.delete_llm_message(mid)
     finally:
         await st.close_all_connections()
+
+
+async def test_the_purge_sweeps_vectors_whose_message_is_gone(env):
+    st, svc, _ = env
+    old = await st.log_llm_message(1, MEMBER, GUILD, 5, "user", TEXT)
+    assert await svc.index_message(old, GUILD, 5, TEXT, "2026-01-01")
+    async with st.get_connection() as db:
+        await db.execute("UPDATE llm_messages SET created_at = '2000-01-01' WHERE id = ?", (old,))
+        await db.commit()
+    assert await st.purge_old_messages(retention_days=30) == 1
+    assert await _vector_ids(st) == set()
+
+
+async def test_a_failed_vector_cleanup_still_deletes_the_message(env, monkeypatch):
+    import app.storage as storage_mod
+
+    st, svc, _ = env
+    mid = await st.log_llm_message(1, MEMBER, GUILD, 5, "assistant", TEXT)
+
+    async def broken(db):
+        raise RuntimeError("vector table unavailable")
+
+    monkeypatch.setattr(storage_mod, "_embeddings_table_exists", broken)
+    await st.delete_llm_message(mid)
+    async with st.get_connection() as db:
+        async with db.execute("SELECT 1 FROM llm_messages WHERE id = ?", (mid,)) as c:
+            assert await c.fetchone() is None

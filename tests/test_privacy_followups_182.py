@@ -364,3 +364,40 @@ async def test_a_quick_report_waits_out_a_delete_and_is_not_filed():
     lock.release()
     assert await task == _REPORT_DATA_DELETED_NOTE
     create.assert_not_awaited()
+
+
+async def test_a_quick_report_whose_source_resets_during_the_wait_is_not_filed():
+    """Another member's delete resets the source conversation while the save
+    waits for the reporter's lock (ops #182)."""
+    from unittest.mock import AsyncMock
+
+    from app.discord_client import _REPORT_DATA_DELETED_NOTE
+
+    create = AsyncMock(side_effect=AssertionError("nothing is filed"))
+    bot = SimpleNamespace(
+        _report_block_reason=lambda *a, **k: None,
+        storage=SimpleNamespace(
+            get_report_repo=AsyncMock(return_value=(1, "ChatMaster", "u", "bug", 1)),
+            create_report=create,
+        ),
+    )
+    req = SimpleNamespace(project="ChatMaster", category="bug", title="t",
+                          details="d", extra_labels=None)
+    user = SimpleNamespace(id=OTHER, name="o", display_name="o", discriminator="0")
+    source = _Session(channel_id=9)
+    lock = privacy_gate.write_lock(OTHER)
+    await lock.acquire()  # unrelated work holds the reporter's lock
+
+    async def _turn():
+        privacy_gate.start_turn(OTHER)
+        return await BBSBot._execute_report_creation(
+            bot, req, SimpleNamespace(id=1), user, message=None,
+            skip_confirmation=True, origin_session=source)
+
+    task = asyncio.create_task(_turn())
+    for _ in range(20):
+        await asyncio.sleep(0)
+    source.cleared_by_delete = True  # MEMBER's delete reset it meanwhile
+    lock.release()
+    assert await task == _REPORT_DATA_DELETED_NOTE
+    create.assert_not_awaited()

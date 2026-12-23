@@ -6266,7 +6266,9 @@ class BBSBot(commands.Bot):
         # The save itself runs under the reporter's delete lock, so a delete
         # cannot land between the check above and the insert (ops #182).
         async with _privacy_gate.turn_write_allowed(getattr(user, "id", 0)) as allowed:
-            if not allowed:
+            # The wait for the lock can outlast another member's delete
+            # that reset the source conversation: check that again too.
+            if not allowed or (origin_session is not None and origin_session.cleared_by_delete):
                 log.info("Not filing a report written from data deleted during the turn")
                 return _REPORT_DATA_DELETED_NOTE
             report_id = await self.storage.create_report(

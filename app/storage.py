@@ -53,16 +53,32 @@ UNFILED_DRAFTS_DELETE_SQL = (
 )
 
 
-async def delete_message_embeddings(db, where_sql: str, args) -> int:
-    """Remove the semantic-search vectors of the llm_messages rows that
-    ``where_sql`` selects (``SELECT id FROM llm_messages WHERE <where_sql>``),
-    before those rows are deleted (ops #182). The table exists only where
-    semantic search was turned on; without it there is nothing to remove."""
+async def _embeddings_table_exists(db) -> bool:
+    """The vector table exists only where semantic search was turned on."""
     async with db.execute(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'message_embeddings'"
     ) as cur:
-        if await cur.fetchone() is None:
-            return 0
+        return await cur.fetchone() is not None
+
+
+async def delete_orphan_embeddings(db) -> int:
+    """Remove vectors whose message is gone, whatever removed it (ops #182)."""
+    if not await _embeddings_table_exists(db):
+        return 0
+    cur = await db.execute(
+        "DELETE FROM message_embeddings "
+        "WHERE message_id NOT IN (SELECT id FROM llm_messages)"
+    )
+    return cur.rowcount
+
+
+async def delete_message_embeddings(db, where_sql: str, args) -> int:
+    """Remove the semantic-search vectors of the llm_messages rows that
+    ``where_sql`` selects (``SELECT id FROM llm_messages WHERE <where_sql>``),
+    before those rows are deleted (ops #182). Without the vector table
+    there is nothing to remove."""
+    if not await _embeddings_table_exists(db):
+        return 0
     cur = await db.execute(
         "DELETE FROM message_embeddings WHERE message_id IN "
         f"(SELECT id FROM llm_messages WHERE {where_sql})",
@@ -4360,9 +4376,20 @@ class Storage:
         conversation a /privacy delete reset while it was stored, PR 119
         council)."""
         async with self.get_connection() as db:
-            await delete_message_embeddings(db, "id = ?", (int(msg_id),))
             await db.execute("DELETE FROM llm_messages WHERE id = ?", (int(msg_id),))
             await db.commit()
+            # Then its search vector. The message is gone whatever happens
+            # here; a vector left by a failure goes with the next purge's
+            # orphan sweep (ops #182).
+            try:
+                if await _embeddings_table_exists(db):
+                    await db.execute(
+                        "DELETE FROM message_embeddings WHERE message_id = ?", (int(msg_id),)
+                    )
+                    await db.commit()
+            except Exception:
+                log.warning("Could not remove the search vector of message %s", msg_id,
+                            exc_info=True)
 
     async def _log_llm_message(
         self,
@@ -8792,6 +8819,12 @@ class Storage:
             )
             await db.commit()
             deleted_count = cur.rowcount
+            # Vectors of purged (or otherwise removed) messages (ops #182).
+            try:
+                if await delete_orphan_embeddings(db):
+                    await db.commit()
+            except Exception:
+                log.warning("Could not remove orphaned search vectors", exc_info=True)
 
             # Log purge operation for compliance
             if deleted_count > 0:
