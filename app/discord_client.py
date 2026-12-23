@@ -24501,6 +24501,11 @@ class BBSBot(commands.Bot):
         claimed it, or it was filed or abandoned. The write was refused, so
         say so instead of acting as if the detail was added.
         """
+        if _privacy_gate.deleted_since_turn(getattr(getattr(message, "author", None), "id", 0)):
+            # The member's own delete removed the draft: say that, not that
+            # it is being submitted or was closed (ops #182).
+            await self._reply_draft_deleted(message)
+            return
         lost = (
             f"so only {attachments_saved} attachment(s) of this message "
             "reached it; the rest of the message was **not** added."
