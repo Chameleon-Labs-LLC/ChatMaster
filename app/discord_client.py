@@ -3132,7 +3132,8 @@ class BBSBot(commands.Bot):
                 )
         # Keep the protocol visible to the model in history so follow-up
         # turns know the message was handled.
-        s.history.append({"role": "assistant", "content": action_token})
+        if not _privacy_gate.deleted_since_turn(getattr(message.author, "id", 0)):
+            s.history.append({"role": "assistant", "content": action_token})
         if len(s.history) > SESSION_HISTORY_MAX:
             s.history = s.history[-SESSION_HISTORY_MAX:]
         if not is_excluded_channel:
@@ -27786,6 +27787,11 @@ class BBSBot(commands.Bot):
                 current_history_turn = {"role": "user", "content": f"[{username}]: {history_content}"}
             else:
                 current_history_turn = {"role": "user", "content": history_content}
+            if _privacy_gate.deleted_since_turn(message.author.id):
+                # Deleted their data during the checks above (PR 119
+                # council): their turn goes into no session.
+                log.info("Dropping a turn whose author deleted their data meanwhile")
+                return
             s.history.append(current_history_turn)
             s.speakers.add(int(message.author.id))
             if s.in_report:
@@ -29669,7 +29675,10 @@ class BBSBot(commands.Bot):
                             min(len(stored_reply) + 1, petscii.PICTURE_HISTORY_LIMIT),
                         )
                     history_reply = (stored_reply[:max_history_len-1] + "…") if len(stored_reply) > max_history_len else stored_reply
-                    s.history.append({"role": "assistant", "content": history_reply})
+                    if not _privacy_gate.deleted_since_turn(message.author.id):
+                        # Not into a session the author's /privacy delete
+                        # emptied meanwhile (PR 119 council).
+                        s.history.append({"role": "assistant", "content": history_reply})
                     if len(s.history) > SESSION_HISTORY_MAX:
                         s.history = s.history[-SESSION_HISTORY_MAX:]
     

@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from app.config import LLMSettings
 from app.llm_client import LLMClient
 from app.model_config import resolve_model_name, safe_model_override
+from app import privacy_gate
 from app.storage import Storage
 
 log = logging.getLogger("multi_llm")
@@ -381,6 +382,12 @@ class ConversationOrchestrator:
             # conversation this message was sent to may take it (#91).
             if self._message_queues.get(channel_id) is not queue:
                 return False
+            if privacy_gate.deleted_since_turn(user_id):
+                # Deleted their data while this waited: not queued. Checked
+                # with no await before the put, after they were added as a
+                # participant, so a later delete stops this conversation
+                # (PR 119 council).
+                return False
 
             # Queue the message (non-blocking). Its marks travel with it:
             # the loop that reads it applies them to its starter session's
@@ -474,6 +481,14 @@ class ConversationOrchestrator:
                 started_by=user_id,
                 max_rounds=max_rounds
             )
+
+            if privacy_gate.deleted_since_turn(user_id):
+                # The starter deleted their data during the setup above:
+                # nothing starts from their words. Checked with no await
+                # before registering, so a later delete finds it (PR 119
+                # council).
+                log.info(f"Not starting a conversation in channel {channel_id}: starter's data deleted")
+                return
 
             # Create message queue for this conversation; the loop is bound to
             # this queue object, not to the channel (#91).

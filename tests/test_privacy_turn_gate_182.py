@@ -308,7 +308,7 @@ def test_on_message_drops_the_turn_at_the_lock_and_gates_group_context():
     src = inspect.getsource(BBSBot.on_message)
     at = src.index("async with self._conversation_turn(conversation_lock, key, s):")
     assert "self._drop_turn_after_delete(message.author.id, key, s)" in src[at:at + 200]
-    assert src.count("_privacy_gate.deleted_since_turn(message.author.id)") == 4
+    assert src.count("_privacy_gate.deleted_since_turn(message.author.id)") == 6
 
 
 async def test_short_caches_take_nothing_for_a_deleted_member_in_a_turn():
@@ -541,3 +541,41 @@ async def test_multi_model_conversations_with_the_member_stop():
     orch.stop_conversation = stop
     await orch.forget_member(MEMBER)
     assert stopped == [1, 2]
+
+
+# --- fifth council round -------------------------------------------------------
+
+async def test_a_deleted_starter_or_interjection_reaches_no_conversation():
+    from app.multi_llm_pool import ConversationOrchestrator
+
+    orch = object.__new__(ConversationOrchestrator)
+    orch._message_queues = {}
+    orch._active_conversations = {}
+    orch._channel_locks = {}
+    q = asyncio.Queue()
+    orch._message_queues[5] = q
+
+    async def add_user(cid, uid):
+        _delete(MEMBER)  # the delete lands while the participant is added
+
+    orch.storage = SimpleNamespace(add_user_to_conversation=add_user)
+
+    async def _turn():
+        privacy_gate.start_turn(MEMBER)
+        return await orch.queue_user_message(5, MEMBER, "m", "secret")
+
+    assert await asyncio.create_task(_turn()) is False and q.empty()
+
+
+def test_the_start_and_reply_appends_check_the_deletion():
+    import inspect
+
+    from app.multi_llm_pool import ConversationOrchestrator
+
+    start = inspect.getsource(ConversationOrchestrator.start_conversation)
+    gate = start.index("privacy_gate.deleted_since_turn(user_id)")
+    assert gate < start.index("self._message_queues[channel_id] = queue")
+    assert "await " not in start[gate:start.index("self._active_conversations[channel_id] = task")]
+    src = inspect.getsource(BBSBot)
+    at = src.index('s.history.append({"role": "assistant", "content": history_reply})')
+    assert "_privacy_gate.deleted_since_turn(message.author.id)" in src[at - 300:at]
