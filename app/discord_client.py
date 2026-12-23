@@ -47,7 +47,7 @@ from app.llm_client import LLMClient, LLMBlockedError
 import litellm.exceptions
 from app.llm_classifier import LLMClassifier
 from app import channel_guide as channel_guide_mod
-from app.message_intent import detect_invite_intent, detect_hush_intent, detect_new_report_request, starts_new_report, detect_complete_report, PROJECT_ALIASES, detect_interview_offer_opportunity, classify_report_topic
+from app.message_intent import detect_invite_intent, detect_hush_intent, detect_new_report_request, starts_new_report, decide_report_turn, detect_complete_report, PROJECT_ALIASES, detect_interview_offer_opportunity, classify_report_topic
 from app.command_validator import filter_hallucinated_commands, filter_unauthorized_commands, get_command_awareness_prompt, build_command_context
 from app.response_actions import RESPONSE_ACTION_GUIDANCE, parse_response_action
 from app.conversation_context import compress_conversation_context, should_include_full_history
@@ -27963,43 +27963,45 @@ class BBSBot(commands.Bot):
                 if message.guild:
                     report_blocked = self._report_block_reason(
                         message.author, message.guild, message.channel)
-                # Asked for a report, or replied inside one, and refused: the
-                # model is told no report was filed (PR 118 council).
-                report_refused_turn = bool(report_blocked and (is_report_context or s.in_report))
-                if report_blocked and s.in_report and s.report_starter_id == message.author.id:
-                    self._leave_report_mode_after_llm_failure(
-                        s, message.author.id, why="a report chat may not file")
-                if report_blocked and not s.in_report:
-                    # No report can be filed on this turn (create_report
-                    # stays unbound for it, below), so it is ordinary chat,
-                    # not a report turn missing its isolation marker.
-                    is_report_context = False
-                if is_report_context and not report_blocked:
+                # The decision itself is a pure helper, tested directly
+                # (ops #181 item 4); its effects are applied here.
+                decision = decide_report_turn(
+                    in_report=s.in_report,
+                    starter_id=s.report_starter_id,
+                    author_id=message.author.id,
+                    requested=is_report_context,
+                    blocked=report_blocked,
                     # "please file it" during an active report submits that
                     # report; only a request naming a project ("bug for IAI")
                     # starts a new one with fresh, isolated context.
-                    continues_active_report = (
-                        s.in_report
-                        and s.report_start_turn is not None
-                        and not starts_new_report(
-                            content,
-                            str(s.report_start_turn.get("content") or ""),
+                    starts_new=bool(
+                        s.in_report and (
+                            s.report_start_turn is None
+                            or starts_new_report(
+                                content, str(s.report_start_turn.get("content") or ""))
                         )
-                    )
-                    replaces_active_report = s.in_report and not continues_active_report
-                    s.in_report = True
-                    if replaces_active_report:
-                        # Images offered for the report this one replaces
-                        # do not carry over to it.
-                        s.clear_report_offers(message.author.id)
-                    if not continues_active_report:
-                        s.report_start_turn = current_history_turn
-                        s.report_shared_context = False
-                        s.report_starter_id = message.author.id
-                        # Images staged from now on belong to this report;
-                        # earlier ones only as report_images() decides.
-                        s.report_started_at = time.time()
-                        s.report_excluded.discard(message.author.id)
+                    ),
+                )
+                # Asked for a report, or replied inside one, and refused: the
+                # model is told no report was filed (PR 118 council).
+                report_refused_turn = decision.report_refused_turn
+                if decision.leave_report:
+                    self._leave_report_mode_after_llm_failure(
+                        s, message.author.id, why="a report chat may not file")
+                is_report_context = decision.is_report_context
+                s.in_report = decision.in_report
+                if decision.replaces_report:
+                    # Images offered for the report this one replaces
+                    # do not carry over to it.
+                    s.clear_report_offers(message.author.id)
+                if decision.begin_report:
+                    s.report_start_turn = current_history_turn
+                    s.report_shared_context = False
+                    s.report_starter_id = message.author.id
+                    # Images staged from now on belong to this report;
+                    # earlier ones only as report_images() decides.
+                    s.report_started_at = time.time()
+                    s.report_excluded.discard(message.author.id)
                 # If session is already in report mode, flag all messages as report context
                 if s.in_report:
                     is_report_context = True
@@ -28182,6 +28184,13 @@ class BBSBot(commands.Bot):
                                 # Use effective (possibly emulated) permissions
                                 is_admin, is_mod = self.get_effective_permissions(message.author.id, None)
     
+                    if report_blocked:
+                        # Chat refuses reports on this turn ("limited", or
+                        # "unknown": settings not confirmed, member not
+                        # cached), so the reply may not point to /report
+                        # either (ops #181 item 3).
+                        hidden_commands = set(hidden_commands) | {"report"}
+
                     # Add visual indicator if emulating (and no override)
                     if message.author.id in self.emulation_state and not has_admin_override:
                         mode = self.emulation_state[message.author.id]['mode']
