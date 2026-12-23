@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.35.19] - 2026-12-23
+
+- `/privacy delete` removes more of a member's data, and more report steps stop once it runs. Some cleanup still runs later.
+
 ## [0.35.18] - 2026-12-23
 
 - `/privacy delete` now also removes the semantic-search data made from your messages, and a message deleted before it was indexed is no longer sent for indexing.
