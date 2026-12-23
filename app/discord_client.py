@@ -24568,6 +24568,11 @@ class BBSBot(commands.Bot):
         # A message on a draft that is being filed does not start an interview.
         if draft.get("status") != "submitting":
             await self._maybe_log_and_notify_report_start(message, draft)
+            # That write awaits, so a delete can land during it: check again
+            # before the held copy is shown or written to (ops #182).
+            if _privacy_gate.deleted_since_turn(getattr(getattr(message, "author", None), "id", 0)):
+                await self._reply_draft_deleted(message)
+                return
 
         if is_interview_command(content_lower, "done", "submit", "file it", "that's all", "thats all"):
             # Show submission preview with buttons

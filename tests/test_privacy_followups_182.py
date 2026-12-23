@@ -146,6 +146,36 @@ async def test_a_draft_removed_during_the_turn_ends_it(monkeypatch):
     assert replies == [_PRIVACY_DRAFT_GONE_NOTE]
 
 
+async def test_a_delete_during_the_report_start_write_shows_no_preview():
+    """Done/submit: the delete lands while the report-start entry is written,
+    so the held draft is not previewed (ops #182)."""
+    from app.discord_client import _PRIVACY_DRAFT_GONE_NOTE
+
+    async def get_draft(_id):
+        raise AssertionError("the draft is not read again")
+
+    bot, msg, replies = _interview_bot(get_draft)
+    msg.content = "done"
+
+    async def start_written(*a, **k):
+        _delete(MEMBER)
+
+    async def preview(*a, **k):
+        raise AssertionError("no preview of a deleted draft")
+
+    bot._maybe_log_and_notify_report_start = start_written
+    bot._show_interview_submit_preview = preview
+
+    async def _turn():
+        privacy_gate.start_turn(MEMBER)
+        await BBSBot._handle_interview_message(
+            bot, msg, {"id": 4, "status": "active", "title": "t", "description": "d"},
+        )
+
+    await asyncio.create_task(_turn())
+    assert replies == [_PRIVACY_DRAFT_GONE_NOTE]
+
+
 async def test_a_quick_report_from_a_reset_conversation_is_not_filed():
     from unittest.mock import AsyncMock
 
