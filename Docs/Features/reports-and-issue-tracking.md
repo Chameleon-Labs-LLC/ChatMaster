@@ -144,7 +144,7 @@ Bot: Got it! I see a search box with "testuser" entered showing "No results foun
 - **Images:** PNG, JPEG, GIF, WebP (up to 20MB)
 - **Documents:** PDF, text files, code files (up to 10MB)
 
-The AI automatically describes images so the content is captured in the report.
+Files you attach are added to the filed issue as they are. (`/report project` also adds an AI description of a screenshot.)
 
 #### Pausing and Resuming
 
