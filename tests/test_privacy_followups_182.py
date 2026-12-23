@@ -637,3 +637,111 @@ async def test_the_report_start_relay_sends_under_the_members_lock():
 
     await asyncio.create_task(_turn())
     assert held == [True]
+
+
+async def test_a_delete_during_the_attachment_reaction_sends_nothing_to_the_model(monkeypatch):
+    import app.report_interview as ri
+    from app.discord_client import _PRIVACY_DRAFT_GONE_NOTE
+
+    async def extract(*a, **k):
+        raise AssertionError("nothing is extracted after the delete")
+
+    monkeypatch.setattr(ri, "extract_from_message", extract)
+
+    async def react(_emoji):
+        _delete(MEMBER)
+
+    bot, msg, replies = _interview_bot(None)
+    bot.storage.add_draft_attachment = lambda *a, **k: _noop()
+    msg.attachments = [SimpleNamespace(size=10, filename="notes.txt", content_type="text/plain",
+                                       url="u")]
+    msg.add_reaction = react
+
+    async def _turn():
+        privacy_gate.start_turn(MEMBER)
+        await BBSBot._handle_interview_message(bot, msg, {"id": 4, "status": "active"})
+
+    await asyncio.create_task(_turn())
+    assert replies == [_PRIVACY_DRAFT_GONE_NOTE]
+
+
+async def test_an_interview_screenshot_is_saved_without_being_sent_to_a_model(monkeypatch):
+    """Nothing in the interview preview or the filed issue reads an AI
+    description, so the screenshot is saved as is and never sent to a model
+    (PR 124 review)."""
+    import app.report_interview as ri
+    import app.screenshot_describer as sd
+
+    describer = []
+    monkeypatch.setattr(sd, "get_screenshot_describer", lambda *a: describer.append(a))
+
+    async def extract(*a, **k):
+        return {}
+
+    monkeypatch.setattr(ri, "extract_from_message", extract)
+
+    reads = []
+
+    async def read():
+        reads.append(1)
+        return b"png"
+
+    saved = []
+
+    async def add_draft_attachment(*a, **k):
+        saved.append(k)
+        return True
+
+    async def run_write(_draft_id, write, **k):
+        return await write()  # the fixture's default never runs the write
+
+    bot, msg, _replies = _interview_bot(None)
+    bot.storage.add_draft_attachment = add_draft_attachment
+    bot._draft_write_after_submit = run_write
+    msg.attachments = [SimpleNamespace(size=10, filename="shot.png", content_type="image/png",
+                                       url="u", read=read)]
+
+    async def _turn():
+        privacy_gate.start_turn(MEMBER)
+        try:
+            await BBSBot._handle_interview_message(bot, msg, {"id": 4, "status": "active"})
+        except Exception:
+            pass  # only what happened before extraction matters here
+
+    await asyncio.create_task(_turn())
+    assert describer == [] and reads == []
+    assert len(saved) == 1 and "ai_description" not in saved[0]
+
+
+async def test_a_draft_reread_just_before_the_delete_is_not_sent_for_a_follow_up(monkeypatch):
+    """The re-read returns the row, then the delete lands before the
+    follow-up question is written: the draft is not sent to the model
+    (PR 124 council)."""
+    import app.report_interview as ri
+    from app.discord_client import _PRIVACY_DRAFT_GONE_NOTE
+
+    async def extract(content, draft, client):
+        return {"description": "it crashes"}
+
+    asked = []
+
+    async def follow_up(*a, **k):
+        asked.append(a)  # recorded: the handler catches what is raised here
+        return "what happens next?"
+
+    monkeypatch.setattr(ri, "extract_from_message", extract)
+    monkeypatch.setattr(ri, "generate_follow_up", follow_up)
+
+    async def get_draft(_id):
+        _delete(MEMBER)  # lands as the read returns its row
+        return {"id": 4, "status": "active", "title": "t", "description": "d", "fields": {}}
+
+    bot, msg, replies = _interview_bot(get_draft)
+
+    async def _turn():
+        privacy_gate.start_turn(MEMBER)
+        await BBSBot._handle_interview_message(bot, msg, {"id": 4, "status": "active"})
+
+    await asyncio.create_task(_turn())
+    assert asked == []
+    assert replies == [_PRIVACY_DRAFT_GONE_NOTE]
