@@ -6278,6 +6278,13 @@ class BBSBot(commands.Bot):
                 title=title,
                 details=details,
             )
+        if origin_session is not None and origin_session.cleared_by_delete:
+            # Another member's delete (their own lock, not this one) reset
+            # the source conversation while the row was saved: the row goes
+            # again before anything is filed from it (PR 122 council).
+            await self.storage.delete_new_report(report_id)
+            log.info("Not filing a report written from data deleted during the turn")
+            return _REPORT_DATA_DELETED_NOTE
 
         # Store target repo name
         await self.storage.update_report_target_repo(report_id, repo_name)

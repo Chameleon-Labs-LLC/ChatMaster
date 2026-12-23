@@ -401,3 +401,61 @@ async def test_a_quick_report_whose_source_resets_during_the_wait_is_not_filed()
     lock.release()
     assert await task == _REPORT_DATA_DELETED_NOTE
     create.assert_not_awaited()
+
+
+async def test_a_quick_report_whose_source_resets_during_the_save_is_removed():
+    """Another member's delete takes their own lock, so it can reset the
+    source while the report row is saved: the row goes again and nothing is
+    filed (PR 122 council)."""
+    from unittest.mock import AsyncMock
+
+    from app.discord_client import _REPORT_DATA_DELETED_NOTE
+
+    source = _Session(channel_id=9)
+
+    async def create_report(**k):
+        source.cleared_by_delete = True  # MEMBER's delete lands mid-save
+        return 41
+
+    removed = AsyncMock(return_value=True)
+    filed = AsyncMock(side_effect=AssertionError("nothing is filed"))
+    bot = SimpleNamespace(
+        _report_block_reason=lambda *a, **k: None,
+        storage=SimpleNamespace(
+            get_report_repo=AsyncMock(return_value=(1, "ChatMaster", "u", "bug", 1)),
+            create_report=create_report,
+            delete_new_report=removed,
+            update_report_target_repo=filed,
+        ),
+    )
+    req = SimpleNamespace(project="ChatMaster", category="bug", title="t",
+                          details="d", extra_labels=None)
+    user = SimpleNamespace(id=OTHER, name="o", display_name="o", discriminator="0")
+
+    async def _turn():
+        privacy_gate.start_turn(OTHER)
+        return await BBSBot._execute_report_creation(
+            bot, req, SimpleNamespace(id=1), user, message=None,
+            skip_confirmation=True, origin_session=source)
+
+    assert await asyncio.create_task(_turn()) == _REPORT_DATA_DELETED_NOTE
+    removed.assert_awaited_once_with(41)
+    filed.assert_not_awaited()
+
+
+async def test_delete_new_report_removes_only_a_bare_new_row(tmp_path, monkeypatch):
+    from app.storage import Storage
+
+    path = str(tmp_path / "r.sqlite3")
+    monkeypatch.setenv("DB_PATH", path)
+    st = Storage(path)
+    await st.init()
+    try:
+        bare = await st.create_report(guild_id=1, user_id=OTHER, category="error", title="t", details="d")
+        filed = await st.create_report(guild_id=1, user_id=OTHER, category="error", title="t2", details="d")
+        await st.update_report_github_url(filed, "https://example.invalid/1")
+        assert await st.delete_new_report(bare) is True
+        assert await st.delete_new_report(filed) is False
+        assert await st.get_report(filed) is not None
+    finally:
+        await st.close_all_connections()

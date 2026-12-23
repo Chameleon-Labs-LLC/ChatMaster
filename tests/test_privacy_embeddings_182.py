@@ -137,11 +137,13 @@ async def test_the_purge_sweeps_vectors_whose_message_is_gone(env):
     st, svc, _ = env
     old = await st.log_llm_message(1, MEMBER, GUILD, 5, "user", TEXT)
     assert await svc.index_message(old, GUILD, 5, TEXT, "2026-01-01")
+    live = await st.log_llm_message(2, OTHER, GUILD, 5, "user", "someone else's long message here")
+    assert await svc.index_message(live, GUILD, 5, "someone else's long message here", "2026-01-01")
     async with st.get_connection() as db:
         await db.execute("UPDATE llm_messages SET created_at = '2000-01-01' WHERE id = ?", (old,))
         await db.commit()
     assert await st.purge_old_messages(retention_days=30) == 1
-    assert await _vector_ids(st) == set()
+    assert await _vector_ids(st) == {live}  # a live message keeps its vector
 
 
 async def test_a_failed_vector_cleanup_still_deletes_the_message(env, monkeypatch):

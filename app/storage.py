@@ -2532,6 +2532,23 @@ class Storage:
             await db.commit()
             return cur.rowcount > 0
 
+    async def delete_new_report(self, report_id: int) -> bool:
+        """Remove a report row just saved, before anything was filed or
+        attached to it: its source was deleted while it was saved (ops
+        #182). Nothing goes if it has an issue link, a comment, support or
+        an attachment. Returns True if a row was deleted."""
+        async with self.get_connection() as db:
+            cur = await db.execute(
+                """DELETE FROM reports
+                   WHERE id = ? AND github_issue_url IS NULL
+                     AND NOT EXISTS (SELECT 1 FROM report_supports s WHERE s.report_id = reports.id)
+                     AND NOT EXISTS (SELECT 1 FROM report_comments c WHERE c.report_id = reports.id)
+                     AND NOT EXISTS (SELECT 1 FROM report_attachments a WHERE a.report_id = reports.id)""",
+                (int(report_id),),
+            )
+            await db.commit()
+            return cur.rowcount > 0
+
     async def update_report_github_url(self, report_id: int, github_url: str) -> None:
         """Update the GitHub issue URL for a report."""
         async with self.get_connection() as db:
