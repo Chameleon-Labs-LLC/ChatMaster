@@ -26,10 +26,12 @@ on:
 permissions:
   contents: read
 
-# Keyed on the ref, so PRs and main never cancel each other.
+# Keyed on the ref, so PRs and main never cancel each other. A new push to a
+# PR cancels its older run; a run on main always finishes, so every merge
+# keeps its own result.
 concurrency:
   group: tests-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   command-sync:
@@ -84,6 +86,7 @@ jobs:
       - name: Install ripgrep
         run: sudo apt-get update -qq && sudo apt-get install -y -qq ripgrep
 
-      # --durations lists the slowest tests, to spot timing-sensitive ones.
+      # --durations lists the slowest tests, to spot timing-sensitive ones;
+      # -rs names every skipped test and why, so a new skip is visible.
       - name: Run the full suite
-        run: python -m pytest -q -p no:cacheprovider --durations=15
+        run: python -m pytest -q -p no:cacheprovider -rs --durations=15
