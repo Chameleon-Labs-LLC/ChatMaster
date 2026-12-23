@@ -24632,36 +24632,22 @@ class BBSBot(commands.Bot):
         attachments_saved = 0
         # Handle file attachments
         if message.attachments:
-            from app.image_utils import is_supported_image, MAX_IMAGE_SIZE
-            from app.screenshot_describer import get_screenshot_describer, SUPPORTED_IMAGE_TYPES
+            from app.image_utils import MAX_IMAGE_SIZE
 
             for att in message.attachments:
                 if att.size > MAX_IMAGE_SIZE:
                     continue
 
-                # Get AI description for images
-                ai_desc = None
-                if is_supported_image(att.filename) or any(att.filename.lower().endswith(ext) for ext in SUPPORTED_IMAGE_TYPES):
-                    try:
-                        att_bytes = await att.read()
-                        describer = get_screenshot_describer(self.llm_client)
-                        ai_desc, _ = await describer.describe_screenshot(
-                            att_bytes,
-                            att.content_type or "image/png",
-                            message.author.id,
-                            skip_rate_limit=True,
-                        )
-                    except Exception as e:
-                        log.warning(f"Failed to describe attachment: {e}")
-
+                # Saved without an AI description: nothing in the interview
+                # preview or the filed issue reads one, so the image is not
+                # sent to a model (PR 124 review).
                 if not await self._draft_write_after_submit(
                     draft["id"],
-                    lambda att=att, ai_desc=ai_desc: self.storage.add_draft_attachment(
+                    lambda att=att: self.storage.add_draft_attachment(
                         draft["id"],
                         filename=att.filename,
                         url=att.url,
                         discord_url=att.url,
-                        ai_description=ai_desc,
                     ),
                 ):
                     await self._reply_draft_edit_not_saved(
@@ -24676,6 +24662,11 @@ class BBSBot(commands.Bot):
             except Exception:
                 pass
 
+        # The attachment work and the reaction await: a delete meanwhile
+        # sends nothing to the model (ops #182).
+        if _privacy_gate.deleted_since_turn(getattr(getattr(message, "author", None), "id", 0)):
+            await self._reply_draft_deleted(message)
+            return
         # Extract information from message using LLM
         extracted = await extract_from_message(
             content,
@@ -24756,6 +24747,12 @@ class BBSBot(commands.Bot):
             if draft is None:
                 await self._reply_draft_deleted(message)
                 return
+
+        # The draft writes and re-read await: after a delete, the draft is
+        # not sent to the model for a follow-up question (ops #182).
+        if _privacy_gate.deleted_since_turn(getattr(getattr(message, "author", None), "id", 0)):
+            await self._reply_draft_deleted(message)
+            return
 
         # Generate follow-up question
         follow_up = await generate_follow_up(

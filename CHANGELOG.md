@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.35.20] - 2026-12-23
+
+- More report interview steps stop once you run `/privacy delete`.
+
 ## [0.35.19] - 2026-12-23
 
 - `/privacy delete` removes more of a member's data, and more report steps stop once it runs. Some cleanup still runs later.
