@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.35.21] - 2026-12-23
+
+- The report guides no longer say interview screenshots get an AI description.
+
 ## [0.35.20] - 2026-12-23
 
 - More report interview steps stop once you run `/privacy delete`.
