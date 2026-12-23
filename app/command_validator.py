@@ -269,7 +269,12 @@ def command_hidden(name: str, hidden) -> bool:
 
 # The first word of every command the bot has, such as "report" for
 # "report start".
-_URL_TOKEN = re.compile(r"[^\s<>()\[\]]*://[^\s<>()\[\]]*")
+# A URL: a real scheme, not part of a word or path, up to the first space,
+# bracket, quote, backtick, pipe or comma, so a command glued to a URL in a
+# table cell, list or JSON is still seen (PR 130 council).
+_URL_TOKEN = re.compile(
+    r"(?<![\w/])[a-z][a-z0-9+.-]*://"
+    r"[^\s<>()\[\]{}\"'`|,\u2018\u2019\u201c\u201d\u00ab\u00bb]*")
 _ROOT_START = r"(?:" + _COMMAND_START + r"|(?<=\|))"
 _REGISTERED_ROOTS = frozenset(name.split()[0] for name in AVAILABLE_COMMANDS)
 # Top-level folders and URL roots that a reply names as paths, not commands:

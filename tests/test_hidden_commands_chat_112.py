@@ -625,6 +625,18 @@ def test_a_colon_inside_a_url_is_not_a_command_boundary():
         assert strip_hidden_commands(text, ["report"]) == "", text
 
 
+def test_a_url_next_to_a_command_does_not_hide_the_command():
+    # Only the URL itself is blanked, so a command glued to one by a table
+    # pipe, comma, quote or backtick is still caught (PR 130 council).
+    for text in ("|/report|https://example.com|", "|https://example.com|/report|",
+                 "| /report|https://example.com |", "Use `/report`:https://example.com",
+                 "Use /report,https://example.com", "Use `/report`,https://example.com",
+                 '{"url":"https://example.com","cmd":"/report"}',
+                 "See https://example.com||/report||"):
+        assert strip_hidden_commands(text, ["report"]) == "", text
+        assert strip_hidden_commands(text, ALL_OFF) == "", text
+
+
 def test_an_underscore_inside_a_name_is_not_an_italic_mark():
     assert strip_hidden_commands("/foo_/bar", ALL_OFF) == "/foo_/bar"
     for text in ("_/report_", "__/report__", "x __/report"):
