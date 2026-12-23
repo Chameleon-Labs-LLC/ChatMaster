@@ -178,6 +178,8 @@ def filter_hallucinated_commands(content: str) -> str:
     pattern = (
         r'(?<![:/])(?:^|(?<=\s))(?P<prefix>[/!`])'
         r'(?P<cmd>[a-zA-Z_][a-zA-Z0-9_]*)'
+        # Not a path such as /usr/bin or /notes.txt (PR 128 council).
+        r'(?![\w/\\-]|\.\w)'
         r'(?: (?P<sub>[a-zA-Z_][a-zA-Z0-9_-]*))?'
     )
 
@@ -212,10 +214,13 @@ COST_COMMANDS = ("llm cost", "llm cost_export")
 # Then no slash command may be named, registered or not (PR 128 council).
 ALL_COMMANDS_HIDDEN = "*"
 
-# A slash command as a reply would name one: "/name" or "`/name`", not part of
-# a word, a path or a URL ("a/b", "and/or", "https://x/y", "/usr/bin",
-# "/notes.txt"). A sentence's full stop after it still counts.
-_ANY_SLASH_COMMAND = re.compile(r"(?<![\w/:.\\])/[a-z_][a-z0-9_-]*(?![\w/\\-]|\.\w)")
+# A slash command as a reply would name one: "/name" or "`/name`", at the start
+# of a line or after a space, bracket, quote or markdown mark. Not part of a
+# word, a path, a URL or code ("a/b", "and/or", "https://x/y", "/usr/bin",
+# "/notes.txt", "~/projects", "</div>", "C++/Python", "#/settings"). A
+# sentence's full stop after it still counts.
+_ANY_SLASH_COMMAND = re.compile(
+    r"(?:^|(?<=[\s(\[{\"'`*_]))/[a-z_][a-z0-9_-]*(?![\w/\\-]|\.\w)")
 
 
 def _hidden_roots(hidden) -> set:

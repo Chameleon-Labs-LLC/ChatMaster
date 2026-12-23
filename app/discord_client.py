@@ -8289,15 +8289,17 @@ class BBSBot(commands.Bot):
                         return
                     await itx.response.defer(ephemeral=True)
                     result = await _self._submit_interview_with_consent(itx, self.draft)
-                    await itx.followup.send(result.message, ephemeral=True)
+                    await itx.followup.send(_self._interaction_text(itx, result.message), ephemeral=True)
                     if not result.draft_open:
                         self.stop()
 
                 @discord.ui.button(label="Keep editing (interview)", style=discord.ButtonStyle.blurple, emoji="✏️")
                 async def edit_btn(self, itx: discord.Interaction, button: discord.ui.Button):
                     await itx.response.send_message(
-                        "OK — @mention me in a channel with more details and I'll keep building the draft. "
-                        "Say `done` when you're finished, or use `/report preview`.",
+                        _self._interaction_text(
+                            itx,
+                            "OK — @mention me in a channel with more details and I'll keep building the draft. "
+                            "Say `done` when you're finished.\nOr use `/report preview`."),
                         ephemeral=True,
                     )
                     self.stop()
@@ -21971,7 +21973,16 @@ class BBSBot(commands.Bot):
         that had text and loses all of it becomes ``empty``."""
         if not text or not text.strip():
             return text
-        out = self._without_hidden_commands(message, filter_hallucinated_commands(text))
+        try:
+            hidden = self._hidden_commands_for_message(message)
+        except Exception:
+            log.exception("Could not check hidden commands for message %s", getattr(message, "id", None))
+            return text
+        if not hidden:
+            return text
+        # Hidden lines go first: an invented command loses its slash after,
+        # so it can't slip past as a bare word (PR 128 council).
+        out = filter_hallucinated_commands(strip_hidden_commands(text, hidden))
         return out if out.strip() else empty
 
     def _hidden_command_extras(self, message) -> list[str]:
@@ -26601,8 +26612,8 @@ class BBSBot(commands.Bot):
                         # Send response with visual separator
                         emb = discord.Embed(
                             title=f"🎭 {name}",
-                            description=self._model_reply_without_hidden_commands(message, response)[:1000]
-                            or "That command isn't available here.",
+                            description=self._model_reply_without_hidden_commands(
+                                message, response, empty="That command isn't available here.")[:1000],
                             color=discord.Color.purple()
                         )
                         emb.set_footer(text=f"Response {idx} of {len(profiles)}")
@@ -29793,9 +29804,6 @@ class BBSBot(commands.Bot):
                                 log.error(f"Unexpected error parsing create_report tool JSON: {e}", exc_info=True)
                                 continue
     
-                    # Filter out hallucinated commands from response
-                    reply = filter_hallucinated_commands(reply)
-    
                     # Filter out unauthorized admin/moderator commands based on effective permissions
                     # Note: We use effective (emulated) permissions for filtering UNLESS user included ADMIN_OVERRIDE
                     # ADMIN_OVERRIDE allows seeing admin commands in responses, but execution still uses emulated perms
@@ -29814,6 +29822,12 @@ class BBSBot(commands.Bot):
                             reply, is_admin=True, is_moderator=True,
                             can_view_costs=True, hidden=hidden_commands)
                     # else: ADMIN_OVERRIDE present - don't filter bot response, but execution will still use emulated perms
+
+                    # Filter out hallucinated commands from response. After the
+                    # filters above: an invented command that loses its slash
+                    # first would slip past a hidden-command check as a bare
+                    # word (PR 128 council).
+                    reply = filter_hallucinated_commands(reply)
             except TurnStopped:
                 # A recalled file the model already read went out of reach
                 # mid-turn: no further model call, a short reply (ops #180).

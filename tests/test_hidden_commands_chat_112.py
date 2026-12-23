@@ -360,3 +360,87 @@ async def test_interview_follow_ups_get_the_command_note(monkeypatch):
     await ri.generate_follow_up({"category": "bug", "title": None}, "Proj", client,
                                 command_note="NO COMMANDS HERE")
     assert client.chat_simple.await_args.kwargs["system_prompt"].endswith("NO COMMANDS HERE")
+
+
+# --- second council round ------------------------------------------------------
+
+def test_with_every_command_off_code_tags_and_paths_stay():
+    for line in ("Close it with `</div>`.", "</p>", "C++/Python", "C#/Java", "~/projects",
+                 "https://app.example.com/#/settings", "x=/y"):
+        assert strip_hidden_commands(line, ALL_OFF) == line, line
+
+
+def test_with_every_command_off_marked_up_commands_go():
+    for line in ('"/mute" it', "**/hush** now", "[/ban](x)", "{/clear}", "_/settings_"):
+        assert strip_hidden_commands(line, ALL_OFF) == "", line
+
+
+def test_the_hallucination_filter_leaves_paths_alone():
+    from app.command_validator import filter_hallucinated_commands
+
+    for text in ("The file is /usr/bin/python", "Open /notes.txt", "see /foo-bar"):
+        assert filter_hallucinated_commands(text) == text, text
+    assert filter_hallucinated_commands("Use /settings now") == "Use settings now"
+
+
+def _helper_bot(*names, app_commands=False, per_command=None):
+    bot = _bot(_cache(*names))
+    if per_command:
+        bot.command_access.set_guild_permissions(GUILD, per_command)
+    return bot, _message(_member(), _channel(app_commands))
+
+
+def test_model_replies_lose_invented_commands_before_they_lose_a_slash():
+    bot, msg = _helper_bot("hush", "personality")
+    helper = bot._model_reply_without_hidden_commands
+    assert helper(msg, "Use /ban on them.\nI agree.") == "I agree."
+    assert helper(msg, "Run /clear now") == ""
+    assert helper(msg, "Run /clear now", empty="gone") == "gone"
+
+
+def test_model_replies_lose_a_bare_group_command_that_is_hidden():
+    from app.command_access import PERM_CHANNEL
+
+    bot, msg = _helper_bot("hush", "personality", app_commands=True, per_command=[
+        {"id": 71, "permissions": [{"id": CHAN, "type": PERM_CHANNEL, "permission": False}]},
+    ])
+    helper = bot._model_reply_without_hidden_commands
+    assert helper(msg, "Use /personality <name> to switch!\nOk.") == "Ok."
+    assert helper(msg, "The file is /usr/bin/python") == "The file is /usr/bin/python"
+
+
+def test_model_replies_are_untouched_where_nothing_is_hidden():
+    bot, msg = _helper_bot("hush", app_commands=True)
+    helper = bot._model_reply_without_hidden_commands
+    for text in ("Use /hush.", "Open /notes.txt", "", "  "):
+        assert helper(msg, text, empty="gone") == text
+
+
+@pytest.mark.asyncio
+async def test_an_empty_comparison_reply_where_commands_work_is_not_called_hidden():
+    from app.discord_client import BBSBot
+
+    bot = _comparison_bot(_cache("hush"), "")
+    channel, sent = _comparison_channel(app_commands=True)
+    await BBSBot._handle_personality_comparison(bot, _message(_member(), channel), "hi")
+    assert "That command isn't available here." not in sent
+
+
+def test_the_main_reply_filters_hidden_commands_before_invented_ones():
+    import inspect
+    from app.discord_client import BBSBot
+
+    src = inspect.getsource(BBSBot)
+    hidden_at = src.index("reply = filter_unauthorized_commands(")
+    invented_at = src.index("reply = filter_hallucinated_commands(reply)")
+    assert hidden_at < invented_at
+
+
+def test_the_suggestion_preview_buttons_filter_hidden_commands():
+    import inspect
+    from app.discord_client import BBSBot
+
+    src = inspect.getsource(BBSBot)
+    view = src[src.index("class SuggestSubmitView"):src.index('label="Cancel"', src.index("class SuggestSubmitView"))]
+    assert "_self._interaction_text(itx, result.message)" in view
+    assert "\\nOr use `/report preview`." in view and "_self._interaction_text(" in view.split("edit_btn", 1)[1]
