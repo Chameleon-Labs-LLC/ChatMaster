@@ -31,14 +31,29 @@ runs ChatMaster, or when its owner asks.
 ## How to add your server
 
 1. Copy the template below.
-2. Fill in every field. Keep **Focus** to a few sentences about what your
-   community does and who it is for.
+2. Fill in every field, and write `—` in one that does not apply. Keep
+   **Focus** to a few sentences about what your community does and who it is
+   for.
 3. Open a pull request that adds your entry to the end of
-   [Servers](#servers), or open an issue titled
-   `Server registry: <your server name>` with the filled-in template.
+   [Servers](#servers), or open an issue with the
+   [Server registry form](https://github.com/Chameleon-Labs-LLC/ChatMaster/issues/new?template=server-registry.yml).
 
 To change or remove your listing, open a pull request or an issue the same
 way.
+
+### Before a listing is merged
+
+A maintainer checks every new or changed listing before it goes in:
+
+1. Open the invite and confirm it works, never expires and has no use limit.
+2. Confirm ChatMaster is in the server's member list.
+3. Confirm the person who sent the listing holds an owner or admin role
+   there, for example by messaging them on Discord.
+4. Read the Focus and other fields for anything that breaks the
+   requirements above.
+
+A listing that fails a check is not merged, and the maintainer says why on the
+pull request or issue.
 
 ### Template
 
@@ -53,7 +68,7 @@ way.
 | Personalities | <ChatMaster personalities members can talk to, default first> |
 | Features | <ChatMaster features you use, e.g. AI chat, BBS boards, games, private channels> |
 | Language | <main language(s) of the server> |
-| Age rating | <13+ (Discord's minimum) or 18+> |
+| Age rating | <13+ (or your region's minimum age for Discord) or 18+> |
 | Contact | <public Discord username or website> |
 ```
 
