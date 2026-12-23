@@ -16422,85 +16422,7 @@ class BBSBot(commands.Bot):
 
             try:
                 user_id = interaction.user.id
-                # The member's lock covers the generation bump and the
-                # delete: a row-end job's write lands wholly before it, or
-                # the job sees the bump and writes nothing (PR 117 council).
-                # Delete user data from various tables
-                deleted_counts = {
-                    'messages': 0,
-                    'sessions': 0,
-                    'interactions': 0,
-                    'profile': 0
-                }
-
-                # Run from a bridged chat turn, the delete takes the lock
-                # itself; its own writes are not a turn's (ops #182).
-                _privacy_gate.leave_turn()
-                async with _privacy_write_lock(int(user_id)):
-                    _privacy_gate.mark_deleted(int(user_id))
-                    try:
-                        # Live sessions and the snapshot first, so neither stores
-                        # the member again after the delete (ops #182).
-                        # A failure here fails the deletion: the member is told
-                        # to try again rather than that everything is gone.
-                        await self._forget_member_live_state(int(user_id))
-                        async with self.storage.get_connection() as db:
-                            # Delete LLM messages
-                            cur = await db.execute("DELETE FROM llm_messages WHERE user_id = ?", (str(user_id),))
-                            deleted_counts['messages'] = cur.rowcount
-
-                            # Delete LLM sessions. End markers on shared (thread)
-                            # routes are kept without the member's id: other
-                            # members' saved conversations rely on them (#100).
-                            from app.storage import (
-                                ROW_END_JOBS_DELETE_SQL,
-                                SHARED_ROUTE_MARKERS_ANONYMIZE_SQL,
-                                row_end_jobs_delete_args,
-                            )
-                            await db.execute(SHARED_ROUTE_MARKERS_ANONYMIZE_SQL, (str(user_id),))
-                            # Unfinished row-end jobs name the member; a running one
-                            # stops once its entry is gone (PR 117 review).
-                            await db.execute(ROW_END_JOBS_DELETE_SQL, row_end_jobs_delete_args(user_id))
-                            cur = await db.execute("DELETE FROM llm_sessions WHERE user_id = ?", (str(user_id),))
-                            deleted_counts['sessions'] = cur.rowcount
-
-                            # Delete bot interactions
-                            cur = await db.execute("DELETE FROM bot_interactions WHERE user_id = ?", (str(user_id),))
-                            deleted_counts['interactions'] = cur.rowcount
-
-                            # Delete profile
-                            cur = await db.execute("DELETE FROM profiles WHERE user_id = ?", (str(user_id),))
-                            deleted_counts['profile'] = cur.rowcount
-
-                            # Delete user plans
-                            cur = await db.execute("DELETE FROM user_plans WHERE user_id = ?", (str(user_id),))
-
-                            # Delete away status
-                            cur = await db.execute("DELETE FROM user_away WHERE user_id = ?", (str(user_id),))
-                            # Preferences (a name to be called, pronouns): the
-                            # reply below says they are removed (PR 119 council).
-                            cur = await db.execute("DELETE FROM user_preferences WHERE user_id = ?", (str(user_id),))
-                            deleted_counts['preferences'] = cur.rowcount
-
-                            # Report drafts not filed yet hold the member's
-                            # typed words, and their first-message log entries
-                            # too. A filed report stays with its report record
-                            # (PR 119 review).
-                            from app.storage import (
-                                UNFILED_DRAFT_EVENTS_DELETE_SQL,
-                                UNFILED_DRAFTS_DELETE_SQL,
-                            )
-                            await db.execute(UNFILED_DRAFT_EVENTS_DELETE_SQL, (str(user_id),))
-                            cur = await db.execute(UNFILED_DRAFTS_DELETE_SQL, (str(user_id),))
-                            deleted_counts['drafts'] = cur.rowcount
-
-                            await db.commit()
-                    finally:
-                        _privacy_gate.finish_delete(int(user_id))
-
-                # Usage rows keep their totals but no longer point at the person,
-                # including a call still in flight now (forgotten first).
-                await cost_audit.forget_and_anonymize(self.storage, user_id)
+                deleted_counts = await self._delete_member_data(int(user_id))
 
                 # Log deletion for compliance
                 log.info(f"Data deletion request processed for user {user_id}: {deleted_counts}")
@@ -25986,6 +25908,91 @@ class BBSBot(commands.Bot):
         has_turns = any(h.get("role") == "user" for h in s.history)
         s.speakers = set(found)
         s.speakers_unknown = has_turns
+
+    async def _delete_member_data(self, user_id: int) -> dict:
+        """/privacy delete's work for one member; returns the counts its
+        reply shows. A method of its own so tests can run the real delete
+        alongside a chat turn (ops #182 item 4)."""
+        # The member's lock covers the generation bump and the
+        # delete: a row-end job's write lands wholly before it, or
+        # the job sees the bump and writes nothing (PR 117 council).
+        # Delete user data from various tables
+        deleted_counts = {
+            'messages': 0,
+            'sessions': 0,
+            'interactions': 0,
+            'profile': 0
+        }
+
+        # Run from a bridged chat turn, the delete takes the lock
+        # itself; its own writes are not a turn's (ops #182).
+        _privacy_gate.leave_turn()
+        async with _privacy_write_lock(int(user_id)):
+            _privacy_gate.mark_deleted(int(user_id))
+            try:
+                # Live sessions and the snapshot first, so neither stores
+                # the member again after the delete (ops #182).
+                # A failure here fails the deletion: the member is told
+                # to try again rather than that everything is gone.
+                await self._forget_member_live_state(int(user_id))
+                async with self.storage.get_connection() as db:
+                    # Delete LLM messages
+                    cur = await db.execute("DELETE FROM llm_messages WHERE user_id = ?", (str(user_id),))
+                    deleted_counts['messages'] = cur.rowcount
+
+                    # Delete LLM sessions. End markers on shared (thread)
+                    # routes are kept without the member's id: other
+                    # members' saved conversations rely on them (#100).
+                    from app.storage import (
+                        ROW_END_JOBS_DELETE_SQL,
+                        SHARED_ROUTE_MARKERS_ANONYMIZE_SQL,
+                        row_end_jobs_delete_args,
+                    )
+                    await db.execute(SHARED_ROUTE_MARKERS_ANONYMIZE_SQL, (str(user_id),))
+                    # Unfinished row-end jobs name the member; a running one
+                    # stops once its entry is gone (PR 117 review).
+                    await db.execute(ROW_END_JOBS_DELETE_SQL, row_end_jobs_delete_args(user_id))
+                    cur = await db.execute("DELETE FROM llm_sessions WHERE user_id = ?", (str(user_id),))
+                    deleted_counts['sessions'] = cur.rowcount
+
+                    # Delete bot interactions
+                    cur = await db.execute("DELETE FROM bot_interactions WHERE user_id = ?", (str(user_id),))
+                    deleted_counts['interactions'] = cur.rowcount
+
+                    # Delete profile
+                    cur = await db.execute("DELETE FROM profiles WHERE user_id = ?", (str(user_id),))
+                    deleted_counts['profile'] = cur.rowcount
+
+                    # Delete user plans
+                    cur = await db.execute("DELETE FROM user_plans WHERE user_id = ?", (str(user_id),))
+
+                    # Delete away status
+                    cur = await db.execute("DELETE FROM user_away WHERE user_id = ?", (str(user_id),))
+                    # Preferences (a name to be called, pronouns): the
+                    # reply below says they are removed (PR 119 council).
+                    cur = await db.execute("DELETE FROM user_preferences WHERE user_id = ?", (str(user_id),))
+                    deleted_counts['preferences'] = cur.rowcount
+
+                    # Report drafts not filed yet hold the member's
+                    # typed words, and their first-message log entries
+                    # too. A filed report stays with its report record
+                    # (PR 119 review).
+                    from app.storage import (
+                        UNFILED_DRAFT_EVENTS_DELETE_SQL,
+                        UNFILED_DRAFTS_DELETE_SQL,
+                    )
+                    await db.execute(UNFILED_DRAFT_EVENTS_DELETE_SQL, (str(user_id),))
+                    cur = await db.execute(UNFILED_DRAFTS_DELETE_SQL, (str(user_id),))
+                    deleted_counts['drafts'] = cur.rowcount
+
+                    await db.commit()
+            finally:
+                _privacy_gate.finish_delete(int(user_id))
+
+        # Usage rows keep their totals but no longer point at the person,
+        # including a call still in flight now (forgotten first).
+        await cost_audit.forget_and_anonymize(self.storage, user_id)
+        return deleted_counts
 
     async def _forget_member_live_state(self, member: int) -> None:
         """/privacy delete: drop what this process holds in memory about the
