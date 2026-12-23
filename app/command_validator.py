@@ -191,6 +191,10 @@ def filter_hallucinated_commands(content: str) -> str:
         # Skip if in code block (backtick)
         if prefix == '`':
             return match.group(0)
+        # A path word ("logs go to /tmp") or a tone tag ("/s") is not a
+        # command (#129).
+        if prefix == '/' and (len(cmd) == 1 or cmd.lower() in _PATH_WORDS):
+            return match.group(0)
 
         # Check grouped command first ("llm stats"), then the root alone
         if sub and f"{cmd} {sub}".lower() in AVAILABLE_COMMANDS:
@@ -201,7 +205,13 @@ def filter_hallucinated_commands(content: str) -> str:
         # Invalid command - remove the slash/exclamation prefix to neutralize it
         return f"{cmd} {sub}" if sub else cmd
 
-    return re.sub(pattern, replace_invalid, content, flags=re.MULTILINE)
+    if not content:
+        return content
+    # Fenced code is left alone: "cd /tmp" there is a path (#129).
+    lines = content.split("\n")
+    in_code = _fenced_lines(lines)
+    return "\n".join(line if in_code[i] else re.sub(pattern, replace_invalid, line)
+                     for i, line in enumerate(lines))
 
 
 # Admin commands that server administrators and configured cost viewers may
@@ -216,11 +226,18 @@ ALL_COMMANDS_HIDDEN = "*"
 
 # A slash command as a reply would name one: "/name" or "`/name`", at the start
 # of a line or after a space, bracket, quote (straight or curly) or Discord
-# markdown mark (*, _, `, ||, ~~). Not part of a word, a path, a URL or code
+# markdown mark (*, _, `, ||, ~~), or a colon after a word. Not part of a word, a path, a URL or code
 # ("a/b", "and/or", "https://x/y", "/usr/bin", "/notes.txt", "~/projects",
 # "</div>", "C++/Python", "#/settings"). A sentence's full stop after it
 # still counts.
-_COMMAND_START = r"(?:^|(?<=[\s(\[{\"'`*_|\u2018\u2019\u201c\u201d\u00ab\u00bb])|(?<=~~))"
+# A Discord spoiler is two pipes, as strikethrough is two tildes: one pipe is
+# a table cell or a sed separator (|Route|/health|, s|old|/new|), and an
+# underscore after a letter or slash is part of a name (/foo_/bar), not an
+# italic mark (#129). A command right after a colon counts when at least two
+# letters come before it ("Try this:/report"), so a drive path (C:/x) and a
+# URL (https://x) stay.
+_COMMAND_START = (r"(?:^|(?<=[\s(\[{\"'`*\u2018\u2019\u201c\u201d\u00ab\u00bb])|(?<=~~)|(?<=\|\|)"
+                  r"|(?<=_)(?<![^\W_]_)(?<![/\\]_)|(?<=[^\W\d_]{2}:))")
 # An underscore ends the name only when markdown closes on it (_/report_,
 # __/report__); /report_admin, /foo_/bar and /foo_.txt go on (PR 128).
 _COMMAND_END = r"(?![^\W_]|[/\\-]|\.\w|_+(?=[^\W_]|[/\\-]|\.\w))"
@@ -250,6 +267,15 @@ def command_hidden(name: str, hidden) -> bool:
     return _in_hidden(name, _hidden_roots(hidden))
 
 
+# A URL: a real scheme, not part of a word or path, up to the first space,
+# bracket, quote, backtick, pipe or comma, so a command glued to a URL in a
+# table cell, list or JSON is still seen (PR 130 council).
+_URL_TOKEN = re.compile(
+    r"(?<![\w/])[a-z][a-z0-9+.-]*://"
+    r"[^\s<>()\[\]{}\"'`|,\u2018\u2019\u201c\u201d\u00ab\u00bb]*")
+# Where one of the bot's own command names can start: one pipe counts too,
+# for a compact table cell such as |/report| (#129).
+_ROOT_START = r"(?:" + _COMMAND_START + r"|(?<=\|))"
 # The first word of every command the bot has, such as "report" for
 # "report start".
 _REGISTERED_ROOTS = frozenset(name.split()[0] for name in AVAILABLE_COMMANDS)
@@ -280,6 +306,9 @@ def _mentions_hidden(line_lower: str, roots: set, in_code: bool = False) -> bool
     command, such as an invented ``/mute``. In a fenced code block
     (``in_code``) only the bot's own commands count, so ``cd /tmp`` and
     ``fetch("/api")`` stay (PR 128 review)."""
+    # A URL is never a command, even where its query holds "path:/report"
+    # after a colon (#129).
+    line_lower = _URL_TOKEN.sub(" ", line_lower)
     if ALL_COMMANDS_HIDDEN in roots:
         if _ANY_COMMAND_MENTION.search(line_lower):
             return True
@@ -291,7 +320,9 @@ def _mentions_hidden(line_lower: str, roots: set, in_code: bool = False) -> bool
             continue
         # The same edges as _ANY_SLASH_COMMAND: a path, URL, tag or file
         # name that happens to contain the name is not the command (PR 128).
-        if re.search(_COMMAND_START + "/" + re.escape(root) + _COMMAND_END, line_lower) or \
+        # One pipe also starts the bot's own names, so a compact table cell
+        # "|/report|" still counts while "|Route|/health|" stays (#129).
+        if re.search(_ROOT_START + "/" + re.escape(root) + _COMMAND_END, line_lower) or \
                 re.search("`/?" + re.escape(root) + _COMMAND_END, line_lower) or \
                 re.search(_COMMAND_MENTION.format(name=re.escape(root)), line_lower):
             return True
@@ -381,17 +412,65 @@ def filter_unauthorized_commands(content: str, is_admin: bool = False, is_modera
     return filtered_content
 
 
-def _fenced_lines(lines: list) -> list:
-    """For each line, whether it is part of a fenced code block, the ```
-    lines included. A line with a whole block on it (```x```) opens none,
-    and a fence at the end of a line closes one (PR 128 council)."""
-    out, inside = [], False
+def _commonmark_code(lines: list) -> list:
+    """Code lines as CommonMark reads them: a fence starts a line with
+    three or more backticks and no backtick after them; the block closes on
+    a line of at least as many backticks with nothing else after them. Any
+    indent is allowed, for a block inside a list item; the Discord reading
+    still has to agree (PR 130 council)."""
+    out, open_len = [], 0
     for line in lines:
-        fences = line.count("```")
-        out.append(inside or (fences % 2 == 1 and line.lstrip().startswith("```")))
-        if fences % 2 == 1:
-            inside = not inside
+        bare = line.lstrip()
+        run = re.match(r"`{3,}", bare)
+        if open_len:
+            out.append(True)
+            if run and len(run.group()) >= open_len and not bare[run.end():].strip():
+                open_len = 0
+        elif run and "`" not in bare[run.end():]:
+            open_len = len(run.group())
+            out.append(True)
+        else:
+            out.append(False)
     return out
+
+
+# A one-line inline code span opened and closed by one or two backticks.
+_INLINE_CODE = re.compile(r"(?<!`)(`{1,2})(?!`)[^\n]*?(?<!`)\1(?!`)")
+
+
+def _discord_code(lines: list) -> list:
+    """Code lines as Discord reads them, which closes a block on the next
+    ``` wherever it is and whatever its length, and shows an unclosed ```
+    as text. A line counts only when all of it is inside a block."""
+    text = "\n".join(lines)
+    # An escaped backtick (\`) or an inline code span (`` ``` ``) shows
+    # backticks and opens no block; blank them, keeping their length, so
+    # they can't flip which ``` opens and which closes (PR 130 council).
+    text = re.sub(r"\\`", "  ", text)
+    text = _INLINE_CODE.sub(lambda m: " " * len(m.group()), text)
+    spans, opened = [], None
+    for fence in re.finditer("```", text):
+        if opened is None:
+            opened = fence.start()
+        else:
+            spans.append((opened, fence.end()))
+            opened = None
+    out, pos = [], 0
+    for line in lines:
+        end = pos + len(line)
+        out.append(any(a <= pos and end <= b for a, b in spans))
+        pos = end + 1
+    return out
+
+
+def _fenced_lines(lines: list) -> list:
+    """For each line, whether it is part of a fenced code block, the fence
+    lines included. CommonMark and Discord draw blocks differently (Discord
+    closes on the first ```), and a reply is filtered for what a member
+    sees, so a line counts as code only where both agree. Anywhere they
+    differ it is treated as prose, so no command stays visible (PR 130
+    review)."""
+    return [a and b for a, b in zip(_commonmark_code(lines), _discord_code(lines))]
 
 
 def _is_lead_in(line: str) -> bool:

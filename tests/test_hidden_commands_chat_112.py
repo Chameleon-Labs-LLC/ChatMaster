@@ -583,3 +583,154 @@ def test_a_removed_surrogate_cannot_join_a_command_back_together():
     for fn in (BBSBot._model_reply_without_hidden_commands, BBSBot._without_hidden_commands):
         out = fn(bot, msg, "Use /h\ud800ush.\nOk.")
         assert "/hush" not in out and out.endswith("Ok."), out
+
+
+# --- #129: edge cases left from the PR 128 review ---------------------------
+
+def test_a_single_pipe_is_a_table_cell_not_a_spoiler():
+    for text in ("|Route|/health|", "sed 's|old|/new|'", "foo|/bar"):
+        assert strip_hidden_commands(text, ALL_OFF) == text, text
+    assert strip_hidden_commands("||/report||", ALL_OFF) == ""
+    assert strip_hidden_commands("||/report||", ["report"]) == ""
+
+
+def test_a_compact_table_cell_still_names_the_bots_own_commands():
+    # One pipe is a boundary for the bot's own command names only: the
+    # compact cell "|/report|" is a command, "|Route|/health|" is a path.
+    for text in ("|/report|", "|Run|/hush|", "a|/report b"):
+        assert strip_hidden_commands(text, ["report", "hush"]) == "", text
+        assert strip_hidden_commands(text, ALL_OFF) == "", text
+    assert strip_hidden_commands("|/report|", ["hush"]) == "|/report|"
+    assert strip_hidden_commands("|Route|/health|", ALL_OFF) == "|Route|/health|"
+
+
+def test_a_shorter_fence_inside_a_longer_block_does_not_close_it():
+    # A ``` line inside a ```` block is content; the block ends on ```` (#129).
+    from app.command_validator import filter_hallucinated_commands
+    text = "````\n```\nx\n````\nUse /mute"
+    assert filter_hallucinated_commands(text).endswith("\nUse mute")
+    assert strip_hidden_commands(text, ALL_OFF) == "````\n```\nx\n````"
+    inner = "````\n```\ncd /tmp\n```\n````"
+    assert filter_hallucinated_commands(inner) == inner
+
+
+# A line counts as code only where both CommonMark and Discord (which
+# closes a block on the first ```, whatever its length or place) would show
+# it as code. Anywhere they disagree it is filtered as prose (PR 130 review).
+
+def test_six_backticks_quoted_inside_a_block_do_not_close_it():
+    from app.command_validator import filter_hallucinated_commands
+    text = '```sh\necho "``````"\nmkdir /build\n```'
+    assert filter_hallucinated_commands(text) == text
+    assert strip_hidden_commands(text, ALL_OFF) == text
+
+
+def test_a_backtick_run_followed_by_text_does_not_close_a_block():
+    from app.command_validator import filter_hallucinated_commands
+    # Inside a block, ```not-a-close is content for CommonMark but closes
+    # the block for Discord, so what follows is prose under one of them.
+    text = "```\nx\n```not-a-close\nUse /mute\n```"
+    assert "Use mute" in filter_hallucinated_commands(text)
+    assert "/mute" not in strip_hidden_commands(text, ALL_OFF)
+
+
+def test_a_backtick_run_mid_line_in_prose_opens_no_block():
+    from app.command_validator import filter_hallucinated_commands
+    text = "Type ``` to start code.\nThen use /mute"
+    assert filter_hallucinated_commands(text).endswith("Then use mute")
+    assert strip_hidden_commands(text, ALL_OFF) == "Type ``` to start code."
+
+
+def test_an_unclosed_block_is_prose():
+    # Discord shows an unclosed ``` as text, so its lines are filtered.
+    assert strip_hidden_commands("```\nUse /mute", ALL_OFF) == "```"
+
+
+def test_a_four_backtick_block_holding_a_three_backtick_line():
+    # Discord ends the block at the ``` line, so "x /mute" after it is prose.
+    from app.command_validator import filter_hallucinated_commands
+    text = "````\n```\nx /mute\n````"
+    assert "x mute" in filter_hallucinated_commands(text)
+    assert strip_hidden_commands(text, ALL_OFF) == "````\n```\n````"
+
+
+def test_inline_or_escaped_triple_backticks_open_no_block():
+    # `` ``` `` and \``` show backticks; they don't open a block, so the
+    # blocks after them keep their real edges (PR 130 council).
+    for text in ("Wrap code in `` ``` ``:\n````\n```\nUse /mute\n````",
+                 "Type \\``` to show backticks:\n```\nx\n```not-a-close\nUse /mute\n```"):
+        assert "/mute" not in strip_hidden_commands(text, ALL_OFF), text
+
+
+def test_a_fenced_block_inside_a_list_item_is_code():
+    from app.command_validator import filter_hallucinated_commands
+    text = "1. Build the project:\n\n    ```sh\n    mkdir /build\n    ```"
+    assert filter_hallucinated_commands(text) == text
+    assert strip_hidden_commands(text, ALL_OFF) == text
+
+
+def test_a_colon_inside_a_url_is_not_a_command_boundary():
+    # "Help:/report" names the command; a URL's query that holds
+    # "path:/report" does not (#129).
+    for text in ("See https://example.com/search?q=path:/report",
+                 "<https://example.com/a:/report>"):
+        assert strip_hidden_commands(text, ["report"]) == text, text
+        assert strip_hidden_commands(text, ALL_OFF) == text, text
+    for text in ("Help:/report", "Try this:/report resume", "Go to https://x.com then Help:/report"):
+        assert strip_hidden_commands(text, ["report"]) == "", text
+
+
+def test_a_url_next_to_a_command_does_not_hide_the_command():
+    # Only the URL itself is blanked, so a command glued to one by a table
+    # pipe, comma, quote or backtick is still caught (PR 130 council).
+    for text in ("|/report|https://example.com|", "|https://example.com|/report|",
+                 "| /report|https://example.com |", "Use `/report`:https://example.com",
+                 "Use /report,https://example.com", "Use `/report`,https://example.com",
+                 '{"url":"https://example.com","cmd":"/report"}',
+                 "See https://example.com||/report||"):
+        assert strip_hidden_commands(text, ["report"]) == "", text
+        assert strip_hidden_commands(text, ALL_OFF) == "", text
+
+
+def test_an_underscore_inside_a_name_is_not_an_italic_mark():
+    assert strip_hidden_commands("/foo_/bar", ALL_OFF) == "/foo_/bar"
+    for text in ("_/report_", "__/report__", "x __/report"):
+        assert strip_hidden_commands(text, ["report"]) == "", text
+
+
+def test_a_command_right_after_a_colon_goes_but_drive_paths_and_urls_stay():
+    assert strip_hidden_commands("Try this:/report resume", ["report"]) == ""
+    assert strip_hidden_commands("Try this:/report resume", ALL_OFF) == ""
+    for text in ("C:/x", "copy to D:/report", "https://example.com/report"):
+        assert strip_hidden_commands(text, ["report"]) == text, text
+
+
+def test_the_hallucination_filter_leaves_code_path_words_and_tone_tags():
+    from app.command_validator import filter_hallucinated_commands
+
+    text = "cd /tmp && make\n```\ncd /mute\n```\nthat was a joke /j\nLogs go to /var"
+    assert filter_hallucinated_commands(text) == text
+    assert filter_hallucinated_commands("```\nx\n```\nuse /mute") == "```\nx\n```\nuse mute"
+
+
+def test_a_button_reply_that_loses_every_line_says_why():
+    bot = _bot(_cache("report"))
+    itx = SimpleNamespace(guild=SimpleNamespace(id=GUILD), user=SimpleNamespace(id=MEMBER),
+                          channel=None)
+    bot._interaction_hidden = lambda _itx: {"report"}
+    out = bot._interaction_text(itx, "Use /report.")
+    assert "/report" not in out and "aren't available to you in this channel" in out
+    assert not out.startswith("Done")  # the text may have reported a failure
+
+
+def test_slash_help_says_commands_are_off_instead_of_refresh():
+    bot, msg = _helper_bot("hush", "admin_resync_commands")
+    text = bot._slash_help_text(msg)
+    # Only this member's access is known, not the server's setting (#129).
+    assert "aren't available to you" in text and "server" not in text.lower()
+    assert "Ctrl+R" not in text and not re.search(r"/[a-z]", text)
+
+
+def test_slash_help_still_offers_refresh_where_commands_work():
+    bot, msg = _helper_bot("hush", app_commands=True)
+    assert "Ctrl+R" in bot._slash_help_text(msg)

@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.35.23] - 2026-12-23
+
+- In channels where you can't use the bot's commands, replies no longer name them in table cells, after a colon, or next to a link, and links, file paths and code in replies are left intact.
+- Asking why slash commands aren't working, in a channel where none are available to you, now says so instead of suggesting a refresh.
+
 ## [0.35.22] - 2026-12-23
 
 - In channels where a server has turned off the bot's slash commands, the bot no longer suggests slash commands anywhere: chat replies, the "be quiet" reply, personality comparisons, multi-model conversations, report interviews and the first-time AI notice.
