@@ -22015,9 +22015,10 @@ class BBSBot(commands.Bot):
         naming a command the presser can't use in that channel (PR 128)."""
         if not text:
             return text
-        # A reply that loses every line says so rather than look complete (#129).
+        # A reply that loses every line says so rather than look complete
+        # (#129), without claiming success: the text may report a failure.
         return (strip_hidden_commands(_sanitize(text), self._interaction_hidden(interaction))
-                or "Done. The rest of this reply named commands that aren't available in this channel.")
+                or "Part of this reply named commands that aren't available to you in this channel.")
 
     def _model_reply_without_hidden_commands(self, message, text: str, empty: str = "") -> str:
         """_without_hidden_commands() for text a model wrote: an invented

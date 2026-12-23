@@ -267,15 +267,17 @@ def command_hidden(name: str, hidden) -> bool:
     return _in_hidden(name, _hidden_roots(hidden))
 
 
-# The first word of every command the bot has, such as "report" for
-# "report start".
 # A URL: a real scheme, not part of a word or path, up to the first space,
 # bracket, quote, backtick, pipe or comma, so a command glued to a URL in a
 # table cell, list or JSON is still seen (PR 130 council).
 _URL_TOKEN = re.compile(
     r"(?<![\w/])[a-z][a-z0-9+.-]*://"
     r"[^\s<>()\[\]{}\"'`|,\u2018\u2019\u201c\u201d\u00ab\u00bb]*")
+# Where one of the bot's own command names can start: one pipe counts too,
+# for a compact table cell such as |/report| (#129).
 _ROOT_START = r"(?:" + _COMMAND_START + r"|(?<=\|))"
+# The first word of every command the bot has, such as "report" for
+# "report start".
 _REGISTERED_ROOTS = frozenset(name.split()[0] for name in AVAILABLE_COMMANDS)
 # Top-level folders and URL roots that a reply names as paths, not commands:
 # "logs go to /tmp", "call /api" (PR 128 review). A command the bot has is
@@ -410,22 +412,55 @@ def filter_unauthorized_commands(content: str, is_admin: bool = False, is_modera
     return filtered_content
 
 
-def _fenced_lines(lines: list) -> list:
-    """For each line, whether it is part of a fenced code block, the ```
-    lines included. A line with a whole block on it (```x```) opens none,
-    and a fence at the end of a line closes one (PR 128 council). A block
-    closes only on a fence at least as long as the one that opened it, so
-    a ``` line inside a ```` block is content (#129)."""
+def _commonmark_code(lines: list) -> list:
+    """Code lines as CommonMark reads them: a fence starts a line (up to
+    three spaces in) with three or more backticks and no backtick after
+    them; the block closes on a line of at least as many backticks with
+    nothing else after them."""
     out, open_len = [], 0
     for line in lines:
-        was_inside = open_len > 0
-        for run in re.findall(r"`{3,}", line):
-            if not open_len:
-                open_len = len(run)
-            elif len(run) >= open_len:
+        bare = line.lstrip(" ")
+        run = re.match(r"`{3,}", bare) if len(line) - len(bare) <= 3 else None
+        if open_len:
+            out.append(True)
+            if run and len(run.group()) >= open_len and not bare[run.end():].strip():
                 open_len = 0
-        out.append(was_inside or (open_len > 0 and line.lstrip().startswith("```")))
+        elif run and "`" not in bare[run.end():]:
+            open_len = len(run.group())
+            out.append(True)
+        else:
+            out.append(False)
     return out
+
+
+def _discord_code(lines: list) -> list:
+    """Code lines as Discord reads them, which closes a block on the next
+    ``` wherever it is and whatever its length, and shows an unclosed ```
+    as text. A line counts only when all of it is inside a block."""
+    text = "\n".join(lines)
+    spans, opened = [], None
+    for fence in re.finditer("```", text):
+        if opened is None:
+            opened = fence.start()
+        else:
+            spans.append((opened, fence.end()))
+            opened = None
+    out, pos = [], 0
+    for line in lines:
+        end = pos + len(line)
+        out.append(any(a <= pos and end <= b for a, b in spans))
+        pos = end + 1
+    return out
+
+
+def _fenced_lines(lines: list) -> list:
+    """For each line, whether it is part of a fenced code block, the fence
+    lines included. CommonMark and Discord draw blocks differently (Discord
+    closes on the first ```), and a reply is filtered for what a member
+    sees, so a line counts as code only where both agree. Anywhere they
+    differ it is treated as prose, so no command stays visible (PR 130
+    review)."""
+    return [a and b for a, b in zip(_commonmark_code(lines), _discord_code(lines))]
 
 
 def _is_lead_in(line: str) -> bool:

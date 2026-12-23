@@ -614,6 +614,46 @@ def test_a_shorter_fence_inside_a_longer_block_does_not_close_it():
     assert filter_hallucinated_commands(inner) == inner
 
 
+# A line counts as code only where both CommonMark and Discord (which
+# closes a block on the first ```, whatever its length or place) would show
+# it as code. Anywhere they disagree it is filtered as prose (PR 130 review).
+
+def test_six_backticks_quoted_inside_a_block_do_not_close_it():
+    from app.command_validator import filter_hallucinated_commands
+    text = '```sh\necho "``````"\nmkdir /build\n```'
+    assert filter_hallucinated_commands(text) == text
+    assert strip_hidden_commands(text, ALL_OFF) == text
+
+
+def test_a_backtick_run_followed_by_text_does_not_close_a_block():
+    from app.command_validator import filter_hallucinated_commands
+    # Inside a block, ```not-a-close is content for CommonMark but closes
+    # the block for Discord, so what follows is prose under one of them.
+    text = "```\nx\n```not-a-close\nUse /mute\n```"
+    assert "Use mute" in filter_hallucinated_commands(text)
+    assert "/mute" not in strip_hidden_commands(text, ALL_OFF)
+
+
+def test_a_backtick_run_mid_line_in_prose_opens_no_block():
+    from app.command_validator import filter_hallucinated_commands
+    text = "Type ``` to start code.\nThen use /mute"
+    assert filter_hallucinated_commands(text).endswith("Then use mute")
+    assert strip_hidden_commands(text, ALL_OFF) == "Type ``` to start code."
+
+
+def test_an_unclosed_block_is_prose():
+    # Discord shows an unclosed ``` as text, so its lines are filtered.
+    assert strip_hidden_commands("```\nUse /mute", ALL_OFF) == "```"
+
+
+def test_a_four_backtick_block_holding_a_three_backtick_line():
+    # Discord ends the block at the ``` line, so "x /mute" after it is prose.
+    from app.command_validator import filter_hallucinated_commands
+    text = "````\n```\nx /mute\n````"
+    assert "x mute" in filter_hallucinated_commands(text)
+    assert strip_hidden_commands(text, ALL_OFF) == "````\n```\n````"
+
+
 def test_a_colon_inside_a_url_is_not_a_command_boundary():
     # "Help:/report" names the command; a URL's query that holds
     # "path:/report" does not (#129).
@@ -664,7 +704,8 @@ def test_a_button_reply_that_loses_every_line_says_why():
                           channel=None)
     bot._interaction_hidden = lambda _itx: {"report"}
     out = bot._interaction_text(itx, "Use /report.")
-    assert "/report" not in out and "aren't available in this channel" in out
+    assert "/report" not in out and "aren't available to you in this channel" in out
+    assert not out.startswith("Done")  # the text may have reported a failure
 
 
 def test_slash_help_says_commands_are_off_instead_of_refresh():
