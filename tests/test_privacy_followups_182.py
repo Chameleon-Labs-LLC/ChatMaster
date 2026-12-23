@@ -703,10 +703,7 @@ async def test_an_interview_screenshot_is_saved_without_being_sent_to_a_model(mo
 
     async def _turn():
         privacy_gate.start_turn(MEMBER)
-        try:
-            await BBSBot._handle_interview_message(bot, msg, {"id": 4, "status": "active"})
-        except Exception:
-            pass  # only what happened before extraction matters here
+        await BBSBot._handle_interview_message(bot, msg, {"id": 4, "status": "active"})
 
     await asyncio.create_task(_turn())
     assert describer == [] and reads == []

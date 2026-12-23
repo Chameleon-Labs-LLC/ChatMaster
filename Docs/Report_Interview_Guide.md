@@ -67,7 +67,7 @@ Bot: Got it! Can you tell me:
 You can also attach files at any time:
 ```
 You: Here's a screenshot [attach image]
-Bot: 📎 Got it! I see a search box with "testuser" entered showing "No results found"
+Bot: (reacts with 📎 and saves the file to your draft)
 ```
 
 ### Step 4: Preview
@@ -164,14 +164,14 @@ Attach images or files at any point during the interview:
 
 ```
 You: Here's what I see [attach screenshot.png]
-Bot: 📎 Got it! [AI-generated description of the image]
+Bot: (reacts with 📎 and saves the file to your draft)
 ```
 
 **Supported formats:**
 - Images: PNG, JPEG, GIF, WebP (max 20MB)
 - Documents: PDF, text files, code files (max 10MB)
 
-The AI automatically describes images for the GitHub issue.
+Files you attach are added to the filed issue as they are. (`/report project` also adds an AI description of a screenshot.)
 
 ## Interview Commands Reference
 
