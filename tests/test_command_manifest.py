@@ -170,20 +170,37 @@ def test_every_command_has_coverage_or_a_deliberate_gap(by_name, coverage):
 
 def test_covered_entries_point_at_real_tests(coverage):
     for name, entry in coverage["covered"].items():
-        assert set(entry) <= {"live", "mocked"}, name
-        live, mocked = entry.get("live", []), entry.get("mocked", [])
-        assert live or mocked, f"{name} is listed as covered with nothing covering it"
-        assert all(isinstance(s, str) and s for s in live), name
-        for ref in mocked:
+        assert _entry_problem(entry) is None, f"{name}: {_entry_problem(entry)}"
+        for ref in entry.get("mocked", []):
             assert _test_exists(ref), f"{name}: {ref} is not a test in this repo"
+
+
+def _entry_problem(entry) -> str | None:
+    """Why a ``covered`` entry is malformed, or None. ``live`` and ``mocked``
+    must be lists of names: a bare "smoke" would read as five one-letter
+    scenarios (PR 131 council)."""
+    if not isinstance(entry, dict) or not set(entry) <= {"live", "mocked"}:
+        return "an entry is an object with only live and mocked"
+    lists = [entry.get("live", []), entry.get("mocked", [])]
+    if not all(isinstance(v, list) and all(isinstance(x, str) and x for x in v) for v in lists):
+        return "live and mocked must be lists of non-empty strings"
+    if not any(lists):
+        return "listed as covered with nothing covering it"
+    return None
 
 
 def _test_exists(ref: str) -> bool:
     """``tests/x.py::test_y`` or ``tests/x.py::TestClass::test_y`` names a real
     test function (read with ast, so a commented-out or empty name fails)."""
     path, *names = ref.split("::")
-    file = ROOT / path
-    if not names or not all(names) or not names[-1].startswith("test") or not file.is_file():
+    file = (ROOT / path).resolve()
+    tests_dir = (ROOT / "tests").resolve()
+    # Only what pytest collects: a test_*.py or *_test.py module under
+    # tests/, Test* classes, test* functions (PR 131 council).
+    if (not names or not all(names) or not names[-1].startswith("test")
+            or not file.is_file() or not file.is_relative_to(tests_dir)
+            or not (file.name.startswith("test_") or file.name.endswith("_test.py"))
+            or not all(part.startswith("Test") for part in names[:-1])):
         return False
     scope: list[ast.stmt] = ast.parse(file.read_text(encoding="utf-8")).body
     for part in names[:-1]:
@@ -195,6 +212,20 @@ def _test_exists(ref: str) -> bool:
                for n in scope)
 
 
+@pytest.mark.parametrize("entry, ok", [
+    ({"live": ["smoke"]}, True),
+    ({"mocked": ["tests/test_command_manifest.py::test_summary_counts"]}, True),
+    ({"live": "smoke"}, False),
+    ({"live": {"smoke": True}}, False),
+    ({"live": [""]}, False),
+    ({"live": [], "mocked": []}, False),
+    ({"live": ["smoke"], "extra": []}, False),
+    ("smoke", False),
+])
+def test_covered_entries_must_be_lists_of_names(entry, ok):
+    assert (_entry_problem(entry) is None) is ok
+
+
 @pytest.mark.parametrize("ref, expected", [
     ("tests/test_command_manifest.py::test_summary_counts", True),
     ("tests/test_command_manifest.py::", False),
@@ -203,6 +234,10 @@ def _test_exists(ref: str) -> bool:
     ("tests/test_command_manifest.py::test_no_such_test", False),
     ("tests/test_command_manifest.py::NoClass::test_summary_counts", False),
     ("tests/no_such_file.py::test_x", False),
+    ("tests/conftest.py::test_x", False),
+    ("Scripts/generate_command_manifest.py::test_x", False),
+    (str(Path(__file__).resolve()) + "::test_summary_counts", True),
+    ("tests/../Scripts/generate_command_manifest.py::main", False),
 ])
 def test_mocked_references_must_name_a_real_test(ref, expected):
     assert _test_exists(ref) is expected
