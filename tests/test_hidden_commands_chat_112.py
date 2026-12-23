@@ -583,3 +583,53 @@ def test_a_removed_surrogate_cannot_join_a_command_back_together():
     for fn in (BBSBot._model_reply_without_hidden_commands, BBSBot._without_hidden_commands):
         out = fn(bot, msg, "Use /h\ud800ush.\nOk.")
         assert "/hush" not in out and out.endswith("Ok."), out
+
+
+# --- #129: edge cases left from the PR 128 review ---------------------------
+
+def test_a_single_pipe_is_a_table_cell_not_a_spoiler():
+    for text in ("|Route|/health|", "sed 's|old|/new|'", "foo|/bar"):
+        assert strip_hidden_commands(text, ALL_OFF) == text, text
+    assert strip_hidden_commands("||/report||", ALL_OFF) == ""
+    assert strip_hidden_commands("||/report||", ["report"]) == ""
+
+
+def test_an_underscore_inside_a_name_is_not_an_italic_mark():
+    assert strip_hidden_commands("/foo_/bar", ALL_OFF) == "/foo_/bar"
+    for text in ("_/report_", "__/report__", "x __/report"):
+        assert strip_hidden_commands(text, ["report"]) == "", text
+
+
+def test_a_command_right_after_a_colon_goes_but_drive_paths_and_urls_stay():
+    assert strip_hidden_commands("Try this:/report resume", ["report"]) == ""
+    assert strip_hidden_commands("Try this:/report resume", ALL_OFF) == ""
+    for text in ("C:/x", "copy to D:/report", "https://example.com/report"):
+        assert strip_hidden_commands(text, ["report"]) == text, text
+
+
+def test_the_hallucination_filter_leaves_code_path_words_and_tone_tags():
+    from app.command_validator import filter_hallucinated_commands
+
+    text = "cd /tmp && make\n```\ncd /mute\n```\nthat was a joke /j\nLogs go to /var"
+    assert filter_hallucinated_commands(text) == text
+    assert filter_hallucinated_commands("```\nx\n```\nuse /mute") == "```\nx\n```\nuse mute"
+
+
+def test_a_button_reply_that_loses_every_line_says_why():
+    bot = _bot(_cache("report"))
+    itx = SimpleNamespace(guild=SimpleNamespace(id=GUILD), user=SimpleNamespace(id=MEMBER),
+                          channel=None)
+    bot._interaction_hidden = lambda _itx: {"report"}
+    out = bot._interaction_text(itx, "Use /report.")
+    assert "/report" not in out and "aren't available in this channel" in out
+
+
+def test_slash_help_says_commands_are_off_instead_of_refresh():
+    bot, msg = _helper_bot("hush", "admin_resync_commands")
+    text = bot._slash_help_text(msg)
+    assert "turned off" in text and "Ctrl+R" not in text and not re.search(r"/[a-z]", text)
+
+
+def test_slash_help_still_offers_refresh_where_commands_work():
+    bot, msg = _helper_bot("hush", app_commands=True)
+    assert "Ctrl+R" in bot._slash_help_text(msg)

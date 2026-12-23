@@ -191,6 +191,10 @@ def filter_hallucinated_commands(content: str) -> str:
         # Skip if in code block (backtick)
         if prefix == '`':
             return match.group(0)
+        # A path word ("logs go to /tmp") or a tone tag ("/s") is not a
+        # command (#129).
+        if prefix == '/' and (len(cmd) == 1 or cmd.lower() in _PATH_WORDS):
+            return match.group(0)
 
         # Check grouped command first ("llm stats"), then the root alone
         if sub and f"{cmd} {sub}".lower() in AVAILABLE_COMMANDS:
@@ -201,7 +205,13 @@ def filter_hallucinated_commands(content: str) -> str:
         # Invalid command - remove the slash/exclamation prefix to neutralize it
         return f"{cmd} {sub}" if sub else cmd
 
-    return re.sub(pattern, replace_invalid, content, flags=re.MULTILINE)
+    if not content:
+        return content
+    # Fenced code is left alone: "cd /tmp" there is a path (#129).
+    lines = content.split("\n")
+    in_code = _fenced_lines(lines)
+    return "\n".join(line if in_code[i] else re.sub(pattern, replace_invalid, line)
+                     for i, line in enumerate(lines))
 
 
 # Admin commands that server administrators and configured cost viewers may
@@ -216,11 +226,18 @@ ALL_COMMANDS_HIDDEN = "*"
 
 # A slash command as a reply would name one: "/name" or "`/name`", at the start
 # of a line or after a space, bracket, quote (straight or curly) or Discord
-# markdown mark (*, _, `, ||, ~~). Not part of a word, a path, a URL or code
+# markdown mark (*, _, `, ||, ~~), or a colon after a word. Not part of a word, a path, a URL or code
 # ("a/b", "and/or", "https://x/y", "/usr/bin", "/notes.txt", "~/projects",
 # "</div>", "C++/Python", "#/settings"). A sentence's full stop after it
 # still counts.
-_COMMAND_START = r"(?:^|(?<=[\s(\[{\"'`*_|\u2018\u2019\u201c\u201d\u00ab\u00bb])|(?<=~~))"
+# A Discord spoiler is two pipes, as strikethrough is two tildes: one pipe is
+# a table cell or a sed separator (|Route|/health|, s|old|/new|), and an
+# underscore after a letter or slash is part of a name (/foo_/bar), not an
+# italic mark (#129). A command right after a colon counts when at least two
+# letters come before it ("Try this:/report"), so a drive path (C:/x) and a
+# URL (https://x) stay.
+_COMMAND_START = (r"(?:^|(?<=[\s(\[{\"'`*\u2018\u2019\u201c\u201d\u00ab\u00bb])|(?<=~~)|(?<=\|\|)"
+                  r"|(?<=_)(?<![^\W_]_)(?<![/\\]_)|(?<=[^\W\d_]{2}:))")
 # An underscore ends the name only when markdown closes on it (_/report_,
 # __/report__); /report_admin, /foo_/bar and /foo_.txt go on (PR 128).
 _COMMAND_END = r"(?![^\W_]|[/\\-]|\.\w|_+(?=[^\W_]|[/\\-]|\.\w))"

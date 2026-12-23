@@ -48,7 +48,7 @@ import litellm.exceptions
 from app.llm_classifier import LLMClassifier
 from app import channel_guide as channel_guide_mod
 from app.message_intent import detect_invite_intent, detect_hush_intent, detect_new_report_request, starts_new_report, decide_report_turn, detect_complete_report, PROJECT_ALIASES, detect_interview_offer_opportunity, classify_report_topic
-from app.command_validator import filter_hallucinated_commands, filter_unauthorized_commands, get_command_awareness_prompt, build_command_context, strip_hidden_commands, command_hidden
+from app.command_validator import filter_hallucinated_commands, filter_unauthorized_commands, get_command_awareness_prompt, build_command_context, strip_hidden_commands, command_hidden, ALL_COMMANDS_HIDDEN
 from app.response_actions import RESPONSE_ACTION_GUIDANCE, parse_response_action
 from app.conversation_context import compress_conversation_context, should_include_full_history
 from app.multi_llm_pool import MultiLLMPool, ConversationOrchestrator
@@ -21938,6 +21938,34 @@ class BBSBot(commands.Bot):
             log.exception("Could not list hidden commands for member %s", getattr(member, "id", None))
             return set()
 
+    def _slash_help_text(self, message) -> str:
+        """The answer to "slash commands not working?". Where the server
+        turned the bot's commands off in the channel, refreshing won't bring
+        them back, so it says that instead (#129)."""
+        try:
+            all_off = ALL_COMMANDS_HIDDEN in self._hidden_commands_for_message(message)
+        except Exception:
+            log.exception("Could not check hidden commands for message %s", getattr(message, "id", None))
+            all_off = False
+        if all_off:
+            return ("This server has turned off the bot's commands in this channel, so they "
+                    "won't appear here. A moderator can tell you where they're available.")
+        refresh_msg = (
+            "## 🔄 Slash Commands Not Working?\n\n"
+            "Try refreshing Discord to reload the command list:\n\n"
+            "```\n"
+            "Platform        Method\n"
+            "--------        ------------------------------------------\n"
+            "Windows/Linux   Ctrl+R\n"
+            "Mac             Cmd+R\n"
+            "iOS             Swipe up, swipe Discord away, reopen\n"
+            "Android         Recent apps → swipe Discord away, reopen\n"
+            "Browser         Ctrl+R, Cmd+R, or F5\n"
+            "```\n"
+            "If commands still don't appear, an admin can run `/admin_resync_commands`."
+        )
+        return self._without_hidden_commands(message, refresh_msg)
+
     def _hidden_commands_for_message(self, message) -> set[str]:
         """_hidden_commands() for a message's author in its channel. A
         direct message, or an author the server's member list doesn't
@@ -21986,7 +22014,9 @@ class BBSBot(commands.Bot):
         naming a command the presser can't use in that channel (PR 128)."""
         if not text:
             return text
-        return strip_hidden_commands(_sanitize(text), self._interaction_hidden(interaction)) or "Done."
+        # A reply that loses every line says so rather than look complete (#129).
+        return (strip_hidden_commands(_sanitize(text), self._interaction_hidden(interaction))
+                or "Done. The rest of this reply named commands that aren't available in this channel.")
 
     def _model_reply_without_hidden_commands(self, message, text: str, empty: str = "") -> str:
         """_without_hidden_commands() for text a model wrote: an invented
@@ -26887,7 +26917,11 @@ class BBSBot(commands.Bot):
                 marks=session.restricted_repos if session is not None else None,
                 # Commands the starter can't use here stay out of the
                 # prompts and of every reply, before the next speaker
-                # reads it (PR 128 council).
+                # reads it (PR 128 council). The replies are posted to the
+                # whole channel, so one member's set is used for all of
+                # them; where a channel turns commands off it is everyone's
+                # set. A member allowed fewer commands by role than the
+                # starter may see one named (#129).
                 system_extras=self._hidden_command_extras(message),
                 reply_filter=lambda text: self._model_reply_without_hidden_commands(
                     message, text, empty="That command isn't available here."),
@@ -27195,23 +27229,8 @@ class BBSBot(commands.Bot):
         )
 
         if is_slash_issue:
-            refresh_msg = (
-                "## 🔄 Slash Commands Not Working?\n\n"
-                "Try refreshing Discord to reload the command list:\n\n"
-                "```\n"
-                "Platform        Method\n"
-                "--------        ------------------------------------------\n"
-                "Windows/Linux   Ctrl+R\n"
-                "Mac             Cmd+R\n"
-                "iOS             Swipe up, swipe Discord away, reopen\n"
-                "Android         Recent apps → swipe Discord away, reopen\n"
-                "Browser         Ctrl+R, Cmd+R, or F5\n"
-                "```\n"
-                "If commands still don't appear, an admin can run `/admin_resync_commands`."
-            )
             try:
-                await message.reply(self._without_hidden_commands(message, refresh_msg),
-                                    mention_author=False)
+                await message.reply(self._slash_help_text(message), mention_author=False)
             except Exception:
                 log.exception("Failed to send slash command help")
             # Don't return - allow other processing to continue
