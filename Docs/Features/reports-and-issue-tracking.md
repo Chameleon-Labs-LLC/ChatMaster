@@ -137,7 +137,7 @@ You can attach images or files at any point in the conversation. Just include th
 
 ```
 You: Here's what I see [attach screenshot.png]
-Bot: Got it! I see a search box with "testuser" entered showing "No results found."
+Bot: (reacts with 📎, saves the file to your draft, and asks its next question)
 ```
 
 **Supported file types:**
