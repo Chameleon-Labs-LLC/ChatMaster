@@ -26,12 +26,14 @@ on:
 permissions:
   contents: read
 
-# Keyed on the ref, so PRs and main never cancel each other. A new push to a
-# PR cancels its older run; a run on main always finishes, so every merge
-# keeps its own result.
+# A pull request's runs share a group, so a new push cancels its older run.
+# Every other run (a push to main, a manual run) gets a group of its own:
+# GitHub keeps only one pending run per group and cancels it when a third
+# arrives, so a shared group could leave a merge with no result (PR 133
+# council).
 concurrency:
-  group: tests-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: tests-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
 
 jobs:
   command-sync:
