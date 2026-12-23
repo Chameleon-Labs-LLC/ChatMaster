@@ -24633,58 +24633,21 @@ class BBSBot(commands.Bot):
         # Handle file attachments
         if message.attachments:
             from app.image_utils import MAX_IMAGE_SIZE
-            from app.screenshot_describer import get_screenshot_describer
 
             for att in message.attachments:
                 if att.size > MAX_IMAGE_SIZE:
                     continue
 
-                # Get AI description for images
-                ai_desc = None
-                # By MIME type (issue #39): the old filename test never matched.
-                if _is_reportable_image(att):
-                    try:
-                        att_bytes = await att.read()
-                        # The download awaits: a delete meanwhile sends
-                        # nothing more to a model (ops #182).
-                        if _privacy_gate.deleted_since_turn(message.author.id):
-                            await self._reply_draft_deleted(message)
-                            return
-                        from app.image_utils import get_mime_type
-                        mime_type = ((att.content_type or "").split(";")[0].strip()
-                                     or get_mime_type(att.filename or ""))
-                        describer = get_screenshot_describer(self.llm_client)
-                        # Within the describer's per-member rate limit, as
-                        # on /report project; over it, the screenshot is
-                        # saved without a description.
-                        def _not_deleted(author_id=message.author.id):
-                            # Right before the image is sent, after every
-                            # await in the model call (ops #182).
-                            if _privacy_gate.deleted_since_turn(author_id):
-                                raise RuntimeError("member data deleted during the turn")
-
-                        ai_desc, _ = await describer.describe_screenshot(
-                            att_bytes,
-                            mime_type,
-                            message.author.id,
-                            before_send=_not_deleted,
-                        )
-                    except Exception as e:
-                        log.warning(f"Failed to describe attachment: {e}")
-                    # The description awaited: after a delete, nothing of it
-                    # is written to the draft (ops #182).
-                    if _privacy_gate.deleted_since_turn(message.author.id):
-                        await self._reply_draft_deleted(message)
-                        return
-
+                # Saved without an AI description: nothing in the interview
+                # preview or the filed issue reads one, so the image is not
+                # sent to a model (PR 124 review).
                 if not await self._draft_write_after_submit(
                     draft["id"],
-                    lambda att=att, ai_desc=ai_desc: self.storage.add_draft_attachment(
+                    lambda att=att: self.storage.add_draft_attachment(
                         draft["id"],
                         filename=att.filename,
                         url=att.url,
                         discord_url=att.url,
-                        ai_description=ai_desc,
                     ),
                 ):
                     await self._reply_draft_edit_not_saved(
