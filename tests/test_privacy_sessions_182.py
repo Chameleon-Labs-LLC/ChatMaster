@@ -14,16 +14,19 @@ from tests.test_fresh_chat_isolation import _restore_fake, _saved_item
 MEMBER, OTHER = 3, 7
 
 
-def _live_bot(blob: str | None = None):
+def _live_bot(blob: str | None = None, fallback: str | None = None):
+    stored = {"bot_state": blob, dc._ROW_END_FALLBACK_KEY: fallback}
     bot = SimpleNamespace(
         _sessions={}, _reaction_profiles={MEMBER: {"👍": 2}, OTHER: {"🎉": 1}},
-        _route_ended_at={},
+        _route_ended_at={}, _channel_contexts={},
         storage=SimpleNamespace(
             end_llm_session=AsyncMock(),
-            get_runtime_kv=AsyncMock(return_value=blob),
+            get_runtime_kv=AsyncMock(side_effect=lambda k: stored.get(k)),
             set_runtime_kv=AsyncMock(),
         ),
     )
+    bot._forget_member_in_saved_key = (
+        lambda m, k: BBSBot._forget_member_in_saved_key(bot, m, k))
     bot._mark_route_ended = lambda *a, **k: BBSBot._mark_route_ended(bot, *a, **k)
     bot._settle_pending_row = BBSBot._settle_pending_row
     bot._forget_member_in_saved_state = (
@@ -57,6 +60,33 @@ async def test_privacy_delete_drops_live_sessions_that_hold_the_member():
     assert MEMBER not in bot._reaction_profiles and OTHER in bot._reaction_profiles
 
 
+async def test_privacy_delete_clears_the_members_group_context_entries():
+    bot = _live_bot()
+    bot._channel_contexts = {5: dc._ChannelContext(messages=[
+        {"user_id": MEMBER, "content": "mine"}, {"user_id": OTHER, "content": "theirs"}])}
+    await BBSBot._forget_member_live_state(bot, MEMBER)
+    assert [m["content"] for m in bot._channel_contexts[5].messages] == ["theirs"]
+
+
+async def test_privacy_delete_fails_when_the_snapshot_cannot_be_scrubbed():
+    import pytest
+
+    bot = _live_bot()
+    bot.storage.get_runtime_kv = AsyncMock(side_effect=RuntimeError("db"))
+    with pytest.raises(RuntimeError):
+        await BBSBot._forget_member_live_state(bot, MEMBER)
+
+
+async def test_privacy_delete_scrubs_saved_fallback_jobs():
+    job = lambda uid: {"guild_id": 1, "channel_id": 2, "thread_id": None, "user_id": uid,
+                       "conversation_id": f"1:2:0:{uid}#a", "ended_at": 1.0, "session_id": 9}
+    bot = _live_bot(fallback=json.dumps({"jobs": [job(MEMBER), job(OTHER)]}))
+    await BBSBot._forget_member_live_state(bot, MEMBER)
+    key, value = bot.storage.set_runtime_kv.await_args.args
+    assert key == dc._ROW_END_FALLBACK_KEY
+    assert [j["user_id"] for j in json.loads(value)["jobs"]] == [OTHER]
+
+
 async def test_privacy_delete_scrubs_a_stored_snapshot():
     now = time.time()
     blob = json.dumps({
@@ -71,6 +101,7 @@ async def test_privacy_delete_scrubs_a_stored_snapshot():
     })
     bot = _live_bot(blob)
     await BBSBot._forget_member_live_state(bot, MEMBER)
+    assert bot.storage.set_runtime_kv.await_args.args[0] == "bot_state"
     saved = json.loads(bot.storage.set_runtime_kv.await_args.args[1])
     assert [s["session_id"] for s in saved["sessions"]] == [3]
     assert saved["sessions"][0]["hushed_users"] == [OTHER]
@@ -100,9 +131,10 @@ async def test_restore_keeps_speakers():
     assert fake._sessions[_key(0, 9)].speakers == {MEMBER}
 
 
-async def test_a_failed_end_job_record_keeps_an_end_only_snapshot():
-    """Item 1: an end job that could not be recorded stays in the snapshot,
-    and nothing is restored from it at the next start."""
+async def test_a_failed_end_job_record_is_kept_apart_from_the_snapshot():
+    """Item 1: an end job that could not be recorded is kept under its own
+    key (a restart's snapshot does not overwrite it), and the next start
+    ends its row and clears the key."""
     now = time.time()
     fake = _restore_fake(json.dumps({"saved_at": now, "sessions": [_saved_item(now, 12)],
                                      "reactions": {}}))
@@ -114,21 +146,21 @@ async def test_a_failed_end_job_record_keeps_an_end_only_snapshot():
     fake._end_saved_row_in_background = (
         lambda *a, **k: BBSBot._end_saved_row_in_background(fake, *a, **k))
     await BBSBot._restore_runtime_state(fake)
-    assert all(c.args[0] != "bot_state" for c in fake.storage.del_runtime_kv.await_args_list)
-    key, value = fake.storage.set_runtime_kv.await_args_list[-1].args
-    assert key == "bot_state"
-    kept = json.loads(value)
-    assert kept["end_only"] is True
-    assert [j["session_id"] for j in kept["jobs"]] == [12]
+    key, value = [c.args for c in fake.storage.set_runtime_kv.await_args_list
+                  if c.args[0] == dc._ROW_END_FALLBACK_KEY][-1]
+    assert [j["session_id"] for j in json.loads(value)["jobs"]] == [12]
+    fake.storage.del_runtime_kv.assert_any_await("bot_state")
     assert await dc._drain_pending_end_writes(timeout=5) == 0
 
-    # The next start ends that row and restores nothing.
-    nxt = _restore_fake(value)
+    # The next start (after any snapshot) ends that row and clears the key.
+    nxt = _restore_fake("")
+    nxt.storage.get_runtime_kv = AsyncMock(
+        side_effect=lambda k: value if k == dc._ROW_END_FALLBACK_KEY else None)
     nxt.storage.list_runtime_kv = AsyncMock(return_value=[])
     await BBSBot._restore_runtime_state(nxt)
     assert nxt._sessions == {}
     assert len(nxt.background_ends) == 1 and nxt.background_ends[0][1]["session_id"] == 12
-    nxt.storage.del_runtime_kv.assert_awaited_once_with("bot_state")
+    nxt.storage.del_runtime_kv.assert_awaited_once_with(dc._ROW_END_FALLBACK_KEY)
 
 
 async def test_a_pending_reset_marker_job_blocks_restore():

@@ -110,6 +110,19 @@ def test_chat_entry_points_check_report_access():
 
     src = inspect.getsource(dc.BBSBot.on_message)
     route = src.index("await self._handle_interview_message(message, active_draft)")
-    assert "_report_block_reason" in src[route - 900:route]
+    assert "_draft_block_reason" in src[route - 900:route]
     offer = src.index("await self._offer_interview_mode(message)")
     assert "_report_block_reason" in src[offer - 600:offer]
+
+
+def test_a_suggestion_draft_may_go_on_under_suggest(env, monkeypatch):
+    """PR 119 review: /suggest has its own settings and can start a draft;
+    its draft is not refused for lacking /report."""
+    answers = {"report": "limited", "suggest": None}
+    monkeypatch.setattr(env.bot, "_report_block_reason",
+                        lambda m, g, c, command="report": answers[command], raising=False)
+    bot = env.bot
+    assert dc.BBSBot._draft_block_reason(bot, None, None, None, {"category": "suggestion"}) is None
+    assert dc.BBSBot._draft_block_reason(bot, None, None, None, {"category": "bug"}) == "limited"
+    answers["suggest"] = "limited"
+    assert dc.BBSBot._draft_block_reason(bot, None, None, None, {"category": "suggestion"}) == "limited"

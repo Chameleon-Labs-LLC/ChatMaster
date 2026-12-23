@@ -997,6 +997,13 @@ def _overload_report_release(guild_id: int, error_type: str) -> None:
 _SAVED_ROW_RETRY_DELAY = 2.0
 # runtime_kv keys of saved-row end jobs not yet done (#100, PR 114 review).
 from app.storage import ROW_END_JOB_PREFIX as _ROW_END_JOB_PREFIX  # noqa: E402
+# runtime_kv key of end jobs a start could not record as row_end_job:
+# entries; the next start runs them (ops #182). Kept apart from the bot_state
+# snapshot, which a restart rewrites (PR 119 review).
+_ROW_END_FALLBACK_KEY = "row_end_fallback"
+# Serializes rewrites of the saved runtime state (snapshot and fallback jobs)
+# between /privacy delete calls and startup (PR 119 review).
+_SAVED_STATE_LOCK = asyncio.Lock()
 # How many times each member has run /privacy delete in this process. A
 # row-end job started before a delete must not write the member's id after
 # it, whether or not its runtime_kv record was stored (PR 117 council).
@@ -16263,10 +16270,9 @@ class BBSBot(commands.Bot):
                     _PRIVACY_DELETE_GEN[int(user_id)] = _PRIVACY_DELETE_GEN.get(int(user_id), 0) + 1
                     # Live sessions and the snapshot first, so neither stores
                     # the member again after the delete (ops #182).
-                    try:
-                        await self._forget_member_live_state(int(user_id))
-                    except Exception:
-                        log.exception("Could not clear live sessions on a data deletion")
+                    # A failure here fails the deletion: the member is told
+                    # to try again rather than that everything is gone.
+                    await self._forget_member_live_state(int(user_id))
                     async with self.storage.get_connection() as db:
                         # Delete LLM messages
                         cur = await db.execute("DELETE FROM llm_messages WHERE user_id = ?", (str(user_id),))
@@ -21690,7 +21696,7 @@ class BBSBot(commands.Bot):
             log.exception("Could not check command settings for the bridge; refusing")
             return True
 
-    def _report_block_reason(self, member, guild, channel) -> str | None:
+    def _report_block_reason(self, member, guild, channel, command: str = "report") -> str | None:
         """Why chat may not file a report for this member here (#112), or None.
 
         "limited": the server's settings keep the report command from the
@@ -21706,10 +21712,10 @@ class BBSBot(commands.Bot):
         if cache is None:
             return None
         try:
-            registered = cache.registered_in("report", guild.id)
+            registered = cache.registered_in(command, guild.id)
             if registered is None:
                 return "unknown"  # the bot's command list isn't known yet
-            if not cache.has_command("report"):
+            if not cache.has_command(command):
                 # Not registered anywhere (a partial list): an unknown
                 # command reads as allowed, so fail closed like the bridge
                 # (PR 118 council).
@@ -21731,10 +21737,20 @@ class BBSBot(commands.Bot):
             usable = self._command_access_check(member, channel)
             if usable is None or not cache.is_current(guild.id):
                 return "unknown"
-            return None if usable("report") else "limited"
+            return None if usable(command) else "limited"
         except Exception:
             log.exception("Could not check report access for member %s", getattr(member, "id", None))
             return "unknown"
+
+    def _draft_block_reason(self, member, guild, channel, draft) -> str | None:
+        """``_report_block_reason`` for continuing a report draft. A
+        suggestion draft may also go on under /suggest, a command with its
+        own server settings that can start one (ops #181, PR 119 review)."""
+        blocked = self._report_block_reason(member, guild, channel)
+        if blocked is not None and (draft or {}).get("category") == "suggestion":
+            if self._report_block_reason(member, guild, channel, command="suggest") is None:
+                return None
+        return blocked
 
     def _blocked_chat_tools(self, member, guild, channel) -> frozenset:
         """Model tools this member may not use here (#112): each tool that
@@ -24574,8 +24590,8 @@ class BBSBot(commands.Bot):
             async def submit_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
                 # Ops #181: checked again at Submit; access may have changed
                 # since the interview started.
-                blocked = _self._report_block_reason(
-                    interaction.user, interaction.guild, interaction.channel
+                blocked = _self._draft_block_reason(
+                    interaction.user, interaction.guild, interaction.channel, _draft
                 )
                 if blocked is not None:
                     await interaction.response.send_message(
@@ -25682,11 +25698,12 @@ class BBSBot(commands.Bot):
         still in flight lands first and is deleted with the rest."""
         member = int(member)
         ended_at = time.time()
-        for key, sess in list(self._sessions.items()):
+        sessions = getattr(self, "_sessions", None) or {}
+        for key, sess in list(sessions.items()):
             own = int(key.user_id or 0) == member
             if own or (not key.user_id and member in sess.speakers):
-                if self._sessions.get(key) is sess:
-                    del self._sessions[key]
+                if sessions.get(key) is sess:
+                    del sessions[key]
                 self._mark_route_ended(key, ended_at)
                 await self._settle_pending_row(sess, self.storage, ended_at)
                 if not own and sess.session_id is not None:
@@ -25705,18 +25722,27 @@ class BBSBot(commands.Bot):
                 a for a in sess.report_attachments if a[1] is None or int(a[1]) != member
             ]
             sess.report_excluded.discard(member)
-        self._reaction_profiles.pop(member, None)
+        for ctx in list(getattr(self, "_channel_contexts", {}).values()):
+            ctx.messages = [
+                m for m in ctx.messages
+                if str(m.get("user_id")) != str(member)
+            ]
+        (getattr(self, "_reaction_profiles", None) or {}).pop(member, None)
         await self._forget_member_in_saved_state(member)
 
     async def _forget_member_in_saved_state(self, member: int) -> None:
-        """Remove the member from a stored runtime snapshot, if one exists
-        (it does only between a shutdown and the next start, or as a
-        start's end-only jobs). Ops #182."""
-        try:
-            txt = await self.storage.get_runtime_kv("bot_state")
-        except Exception:
-            log.warning("Could not read the saved runtime state", exc_info=True)
-            return
+        """Remove the member from a stored runtime snapshot and the saved
+        fallback end jobs, if any (they exist only between a shutdown and
+        the next start, or after a start that could not record its end
+        jobs). Ops #182. One deletion at a time, so two members' deletions
+        never write back each other's entries; a read or write failure
+        raises, so /privacy delete reports an error instead of success."""
+        async with _SAVED_STATE_LOCK:
+            for kv_key in ("bot_state", _ROW_END_FALLBACK_KEY):
+                await self._forget_member_in_saved_key(member, kv_key)
+
+    async def _forget_member_in_saved_key(self, member: int, kv_key: str) -> None:
+        txt = await self.storage.get_runtime_kv(kv_key)
         if not txt:
             return
         try:
@@ -25749,12 +25775,8 @@ class BBSBot(commands.Bot):
             data["reactions"].pop(str(member), None)
             data["reactions"].pop(member, None)
         new = json.dumps(data)
-        if new == txt:
-            return
-        try:
-            await self.storage.set_runtime_kv("bot_state", new)
-        except Exception:
-            log.warning("Could not update the saved runtime state", exc_info=True)
+        if new != txt:
+            await self.storage.set_runtime_kv(kv_key, new)
 
     async def _store_route_end_marker(
         self, key, user_id: int, scope_id: int, channel_id: int,
@@ -27017,8 +27039,8 @@ class BBSBot(commands.Bot):
                     ):
                         # Ops #181: the interview files a report, so it is
                         # held to the server's /report settings here.
-                        blocked = self._report_block_reason(
-                            message.author, message.guild, message.channel
+                        blocked = self._draft_block_reason(
+                            message.author, message.guild, message.channel, active_draft
                         )
                         if blocked is not None:
                             await message.reply(
@@ -30346,7 +30368,8 @@ class BBSBot(commands.Bot):
                 "reactions": self._reaction_profiles,
                 "saved_at": time.time(),
             }
-            await self.storage.set_runtime_kv("bot_state", json.dumps(state))
+            async with _SAVED_STATE_LOCK:
+                await self.storage.set_runtime_kv("bot_state", json.dumps(state))
         except Exception:
             pass
 
@@ -30438,41 +30461,58 @@ class BBSBot(commands.Bot):
         self._row_end_job_records = []
         self._row_end_job_failed = []
         pending_resets = await BBSBot._resume_row_end_jobs(self) or {}
-        txt = await self.storage.get_runtime_kv("bot_state")
-        if not txt:
-            self._row_end_job_records = None
-            self._row_end_job_failed = None
-            return
+        # End jobs an earlier start could not record (ops #182).
         try:
-            data = json.loads(txt)
+            fallback = await self.storage.get_runtime_kv(_ROW_END_FALLBACK_KEY)
         except Exception:
-            self._row_end_job_records = None
-            self._row_end_job_failed = None
-            await self.storage.del_runtime_kv("bot_state")
-            return
-        if data.get("end_only"):
-            # A start whose end jobs could not be recorded kept only them
-            # (ops #182): end those rows, restore nothing.
-            from app.conversation_router import ConversationKey
-            for job in data.get("jobs") or []:
-                try:
-                    sid = job.get("session_id")
-                    self._end_saved_row_in_background(
-                        ConversationKey(
-                            guild_id=int(job["guild_id"]),
-                            channel_id=int(job["channel_id"]),
-                            thread_id=int(job["thread_id"]) if job.get("thread_id") else None,
-                            user_id=int(job["user_id"]),
-                        ),
-                        str(job["conversation_id"]), float(job["ended_at"]),
-                        session_id=int(sid) if sid is not None else None,
-                        marker_kind=str(job.get("marker_kind") or "end"),
-                        marker_only=bool(job.get("marker_only")),
-                    )
-                except Exception:
-                    log.warning("Dropping an unreadable saved end job", exc_info=True)
-            await BBSBot._finish_runtime_restore(self)
-            return
+            log.warning("Could not read the saved fallback end jobs", exc_info=True)
+            fallback = None
+        if fallback:
+            try:
+                jobs = json.loads(fallback).get("jobs") or []
+            except Exception:
+                jobs = []
+            BBSBot._start_fallback_end_jobs(self, jobs, pending_resets)
+        txt = await self.storage.get_runtime_kv("bot_state")
+        data = None
+        if txt:
+            try:
+                data = json.loads(txt)
+            except Exception:
+                data = None
+        if isinstance(data, dict):
+            await BBSBot._restore_runtime_sessions(self, data, pending_resets)
+        await BBSBot._finish_runtime_restore(
+            self, drop_snapshot=bool(txt), had_fallback=bool(fallback))
+
+    def _start_fallback_end_jobs(self, jobs, pending_resets: dict | None = None) -> None:
+        """End the rows of jobs an earlier start could not record (ops #182).
+        A pending reset among them holds at restore like a recorded one."""
+        from app.conversation_router import ConversationKey
+        for job in jobs or []:
+            try:
+                key = ConversationKey(
+                    guild_id=int(job["guild_id"]),
+                    channel_id=int(job["channel_id"]),
+                    thread_id=int(job["thread_id"]) if job.get("thread_id") else None,
+                    user_id=int(job["user_id"]),
+                )
+                sid = job.get("session_id")
+                kind = str(job.get("marker_kind") or "end")
+                marker_only = bool(job.get("marker_only"))
+                extra = {"marker_kind": kind, "marker_only": True} if marker_only else {}
+                self._end_saved_row_in_background(
+                    key, str(job["conversation_id"]), float(job["ended_at"]),
+                    session_id=int(sid) if sid is not None else None, **extra,
+                )
+                if marker_only and kind == "reset" and pending_resets is not None:
+                    route = key.to_db_string()
+                    pending_resets[route] = max(
+                        pending_resets.get(route, 0.0), float(job["ended_at"]))
+            except Exception:
+                log.warning("Dropping an unreadable saved end job", exc_info=True)
+
+    async def _restore_runtime_sessions(self, data, pending_resets) -> None:
         # Restore sessions, rejecting any that are stale per the configured timeout
         try:
             sessions = data.get("sessions") or []
@@ -30663,13 +30703,15 @@ class BBSBot(commands.Bot):
             self._reaction_profiles = prof
         except Exception:
             pass
-        await BBSBot._finish_runtime_restore(self)
 
-    async def _finish_runtime_restore(self) -> None:
+    async def _finish_runtime_restore(
+        self, drop_snapshot: bool = True, had_fallback: bool = False,
+    ) -> None:
         """Drop the snapshot once the end jobs of the sessions not restored
-        are recorded (#100, PR 114 review). A job whose record failed stays
-        in the snapshot as an end-only entry, so the next start ends its row
-        (ops #182)."""
+        are recorded (#100, PR 114 review). A job whose record failed is
+        kept under its own key, which a restart's snapshot does not
+        overwrite, so the next start ends its row (ops #182, PR 119
+        review)."""
         import json
 
         records = getattr(self, "_row_end_job_records", None) or []
@@ -30679,14 +30721,19 @@ class BBSBot(commands.Bot):
         failed = getattr(self, "_row_end_job_failed", None) or []
         self._row_end_job_failed = None
         try:
-            if failed:
-                await self.storage.set_runtime_kv("bot_state", json.dumps({
-                    "saved_at": time.time(), "end_only": True, "jobs": failed,
-                }))
-            else:
-                await self.storage.del_runtime_kv("bot_state")
+            async with _SAVED_STATE_LOCK:
+                if failed:
+                    await self.storage.set_runtime_kv(
+                        _ROW_END_FALLBACK_KEY, json.dumps({"jobs": failed}))
+                elif had_fallback:
+                    await self.storage.del_runtime_kv(_ROW_END_FALLBACK_KEY)
         except Exception:
-            log.warning("Could not update the saved runtime state", exc_info=True)
+            log.warning("Could not save the fallback end jobs", exc_info=True)
+        if drop_snapshot:
+            try:
+                await self.storage.del_runtime_kv("bot_state")
+            except Exception:
+                pass
 
     # --------------- Reactions learning ---------------
     def _choose_reaction_for_user(self, user_id: int) -> str | None:
