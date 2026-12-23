@@ -739,6 +739,11 @@ def _ephemeral_msg(content: str) -> str:
     """
     return f"💨 {content}"
 
+
+# Answer for a command whose save was refused because the member ran
+# /privacy delete while it ran (ops follow-up to PR 119).
+_PRIVACY_SKIPPED_NOTE = "Your data was deleted while this ran, so nothing was saved."
+
 SESSION_HISTORY_MAX = 30  # max in-memory messages kept per chat session
 REPORT_CONTEXT_MAX_TURNS = 12  # earlier report-conversation turns sent with a report follow-up
 
@@ -10534,7 +10539,10 @@ class BBSBot(commands.Bot):
         async def bbs_location(interaction: discord.Interaction, text: str):
             clean = _sanitize(text.strip()[:80])
             guild_id = interaction.guild.id if interaction.guild else 0
-            await self.storage.set_location(interaction.user.id, guild_id, clean)
+            saved = await self.storage.set_location(interaction.user.id, guild_id, clean)
+            if saved is False:
+                await interaction.response.send_message(_ephemeral_msg(_PRIVACY_SKIPPED_NOTE), ephemeral=True)
+                return
             await interaction.response.send_message(_ephemeral_msg("Location updated."), ephemeral=True)
 
         # /bbs where - Show location
@@ -12276,7 +12284,10 @@ class BBSBot(commands.Bot):
             if not clean_status:
                 await interaction.response.send_message(_ephemeral_msg("Plan cannot be empty."), ephemeral=True)
                 return
-            await self.storage.set_user_plan(interaction.user.id, interaction.guild.id, clean_status)
+            saved = await self.storage.set_user_plan(interaction.user.id, interaction.guild.id, clean_status)
+            if saved is False:
+                await interaction.response.send_message(_ephemeral_msg(_PRIVACY_SKIPPED_NOTE), ephemeral=True)
+                return
             await interaction.response.send_message(_ephemeral_msg(f"Plan updated: {clean_status}"), ephemeral=True)
         _add_help(
             name="plan",
@@ -12539,7 +12550,10 @@ class BBSBot(commands.Bot):
             else:
                 # Set away status
                 clean_msg = _sanitize(message.strip()[:200])
-                await self.storage.set_away(interaction.user.id, interaction.guild.id, clean_msg)
+                saved = await self.storage.set_away(interaction.user.id, interaction.guild.id, clean_msg)
+                if saved is False:
+                    await interaction.response.send_message(_ephemeral_msg(_PRIVACY_SKIPPED_NOTE), ephemeral=True)
+                    return
                 await interaction.response.send_message(_ephemeral_msg(f"Away status set: {clean_msg}"), ephemeral=True)
         _add_help(
             name="away",
@@ -22804,7 +22818,7 @@ class BBSBot(commands.Bot):
             # was saved, and nothing about them is logged or reported (PR
             # 119 council).
             try:
-                msg = "Your data was deleted while this ran, so nothing was saved."
+                msg = _PRIVACY_SKIPPED_NOTE
                 if interaction.response.is_done():
                     await interaction.followup.send(msg, ephemeral=True)
                 else:
@@ -25958,6 +25972,12 @@ class BBSBot(commands.Bot):
             if own or (not key.user_id and (member in sess.speakers or sess.speakers_unknown)):
                 sess.cleared_by_delete = True
                 sess.history.clear()
+                # The report under way pointed into that history, and may be
+                # the member's: it ends with it (ops follow-up to PR 119).
+                sess.in_report = False
+                sess.report_start_turn = None
+                sess.report_starter_id = None
+                sess.report_shared_context = False
         for key, sess in list(sessions.items()):
             own = int(key.user_id or 0) == member
             unknown = (not own and not key.user_id and sess.speakers_unknown

@@ -441,6 +441,11 @@ class ConversationOrchestrator:
                 handed to on_response, which stores it (#91).
         """
         async with self._lock(channel_id):
+            if privacy_gate.deleted_since_turn(user_id):
+                # The starter deleted their data before this start got the
+                # lock: the conversation already running here is left alone,
+                # and nothing starts (ops follow-up to PR 119).
+                return
             # Stop any active conversation in this channel
             await self._stop_locked(channel_id)
 
