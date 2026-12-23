@@ -26614,14 +26614,21 @@ class BBSBot(commands.Bot):
 
                 # Log to database
                 scope_id = message.guild.id if message.guild else 0
-                if session and session.session_id:
+                def _reply_tainted() -> bool:
+                    # A member this conversation read deleted their data, or
+                    # a delete reset the starter's session: the reply may
+                    # quote them, so nothing of it is stored (ops #182 item 13).
+                    return bool(_privacy_gate.turn_member_deleted()
+                                or getattr(session, "cleared_by_delete", False))
+
+                if session and session.session_id and not _reply_tainted():
                     try:
                         await self.storage.incr_llm_bot_reply(session.session_id)
                         max_len = int(getattr(self.cfg.llm, 'max_log_chars', 600))
                         to_store = response_text if max_len == 0 else (
                             (response_text[:max_len-1] + "…") if len(response_text) > max_len else response_text
                         )
-                        await self.storage.log_llm_message(
+                        stored_id = await self.storage.log_llm_message(
                             session.session_id,
                             message.author.id,
                             scope_id,
@@ -26635,6 +26642,10 @@ class BBSBot(commands.Bot):
                             # so this can over-mark, the safe direction.
                             restricted_repos=getattr(session, "restricted_repos", None),
                         )
+                        if stored_id and _reply_tainted():
+                            # The delete landed while it was stored. It never
+                            # removes the starter's rows, so this can't race it.
+                            await self.storage.delete_llm_message(stored_id)
                     except Exception as e:
                         log.exception("Failed to log personality response")
 

@@ -183,3 +183,61 @@ async def test_a_quick_report_from_a_reset_conversation_is_not_filed():
 
     assert await asyncio.create_task(_own_delete()) == _REPORT_DATA_DELETED_NOTE
     create.assert_not_awaited()
+
+
+async def test_a_multi_model_reply_after_an_interjectors_delete_is_dropped():
+    """Ops #182 item 13: MEMBER interjects, then deletes their data while
+    the round runs: the replies written after it are not sent or stored."""
+    from unittest.mock import AsyncMock
+
+    from app.multi_llm_pool import ConversationOrchestrator, PersonalityConfig
+
+    storage = SimpleNamespace(
+        add_user_to_conversation=AsyncMock(),
+        get_conversation_state=AsyncMock(return_value={"active": True}),
+        update_conversation_round=AsyncMock(),
+        stop_multi_llm_conversation=AsyncMock(),
+    )
+    orch = ConversationOrchestrator(pool=SimpleNamespace(), storage=storage)
+    orch._message_queues[7] = asyncio.Queue()
+
+    async def _interject():
+        privacy_gate.start_turn(MEMBER)
+        return await orch.queue_user_message(7, MEMBER, "m", "my secret")
+
+    assert await asyncio.create_task(_interject())
+    handed: list = []
+
+    async def on_response(name, text):
+        handed.append(name)
+
+    async def fake_round(channel_id, personalities, messages, on_response=None, **kw):
+        await on_response("Claude", "before")
+        _delete(MEMBER)
+        await on_response("Gemini", "after")
+        await on_response(None, None)  # typing still goes through
+        return [("Claude", "before")]
+
+    orch.pool = SimpleNamespace(orchestrate_conversation_round=fake_round)
+    personality = PersonalityConfig(id=1, name="Claude", system_prompt="", model_override=None,
+                                    temperature=None, search_method="none", enable_search=False)
+
+    async def _loop():
+        privacy_gate.start_turn(OTHER)
+        await orch._conversation_loop(
+            channel_id=7, personalities=[personality], initial_message="hi",
+            user_id=OTHER, username="o", channel_name="c", max_rounds=1,
+            compression_threshold=10, on_response=on_response)
+
+    await asyncio.create_task(_loop())
+    assert handed == ["Claude", None, "_system_notice"]  # the closing notice quotes no one
+
+
+def test_the_multi_model_store_checks_before_and_after():
+    src = inspect.getsource(BBSBot)
+    at = src.index('f"{personality_name}: {to_store}"')
+    before = src[at - 1500:at]
+    assert "and not _reply_tainted()" in before
+    after = src[at:at + 900]
+    assert "if stored_id and _reply_tainted():" in after
+    assert "await self.storage.delete_llm_message(stored_id)" in after
