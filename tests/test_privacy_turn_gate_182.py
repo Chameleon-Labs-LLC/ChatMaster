@@ -308,7 +308,7 @@ def test_on_message_drops_the_turn_at_the_lock_and_gates_group_context():
     src = inspect.getsource(BBSBot.on_message)
     at = src.index("async with self._conversation_turn(conversation_lock, key, s):")
     assert "self._drop_turn_after_delete(message.author.id, key, s)" in src[at:at + 200]
-    assert src.count("_privacy_gate.deleted_since_turn(message.author.id)") == 3
+    assert src.count("_privacy_gate.deleted_since_turn(message.author.id)") == 4
 
 
 async def test_short_caches_take_nothing_for_a_deleted_member_in_a_turn():
@@ -422,3 +422,122 @@ def test_a_pre_upgrade_saved_shared_session_names_anyone():
     assert not dc._saved_item_names({"user_id": 0, "speakers": [OTHER]}, MEMBER)
     # A shared end job is no session: it names nobody.
     assert not dc._saved_item_names({"user_id": 0, "conversation_id": "x"}, MEMBER)
+
+
+# --- fourth council round ------------------------------------------------------
+
+def test_slash_commands_are_turns_without_cost_auditing():
+    import inspect
+
+    src = inspect.getsource(BBSBot._install_privacy_turns)
+    assert "_privacy_gate.start_turn(interaction.user.id)" in src
+    init = inspect.getsource(BBSBot)
+    assert init.index("self._install_privacy_turns()") < init.index("self._install_cost_audit()")
+    assert "start_turn" not in inspect.getsource(BBSBot._install_cost_audit)
+
+
+async def test_installed_privacy_turn_check_records_the_member():
+    seen = {}
+
+    async def inner(interaction):
+        seen["turn"] = dict(privacy_gate._TURN.get() or {})
+        return True
+
+    bot = SimpleNamespace(tree=SimpleNamespace(interaction_check=inner))
+    BBSBot._install_privacy_turns(bot)
+
+    async def _cmd():
+        return await bot.tree.interaction_check(SimpleNamespace(user=SimpleNamespace(id=MEMBER)))
+
+    assert await asyncio.create_task(_cmd())
+    assert MEMBER in seen["turn"]
+
+
+async def test_profile_plan_and_away_writes_stop_after_a_delete(tmp_path):
+    from app.storage import Storage
+
+    st = Storage(str(tmp_path / "w.db"))
+    await st.init()
+    try:
+        async def _turn():
+            privacy_gate.start_turn(MEMBER)
+            _delete(MEMBER)
+            return (await st.set_location(MEMBER, 1, "Paris"),
+                    await st.set_user_plan(MEMBER, 1, "plan"),
+                    await st.set_away(MEMBER, 1, "out"))
+        assert await asyncio.create_task(_turn()) == (False, False, False)
+        assert await st.set_location(OTHER, 1, "Rome") is True
+        async with st.get_connection() as db:
+            for table in ("profiles", "user_plans", "user_away"):
+                async with db.execute(f"SELECT COUNT(*) FROM {table} WHERE user_id = ?",
+                                      (str(MEMBER),)) as cur:
+                    assert (await cur.fetchone())[0] == 0, table
+    finally:
+        await st.close_all_connections(checkpoint=False)
+
+
+async def test_a_bridged_command_joins_the_requesters_turn():
+    import inspect
+
+    async def _turn():
+        privacy_gate.start_turn(OTHER)
+        privacy_gate.join_turn(MEMBER)
+        _delete(MEMBER)
+        return privacy_gate.deleted_since_turn(MEMBER), privacy_gate.deleted_since_turn(OTHER)
+
+    assert await asyncio.create_task(_turn()) == (True, False)
+    assert "_privacy_gate.join_turn(requester_id)" in inspect.getsource(BBSBot)
+
+
+def test_a_stale_hush_recreates_nothing():
+    privacy_gate.start_turn(MEMBER)
+    try:
+        _delete(MEMBER)
+        bot = SimpleNamespace(_sessions={})
+        assert BBSBot._hush_user_sessions(bot, 1, MEMBER, _key(MEMBER)) == []
+        assert bot._sessions == {}
+    finally:
+        privacy_gate.leave_turn()
+
+
+async def test_an_eviction_end_marker_is_a_turn_for_its_member():
+    seen = {}
+
+    async def now(key, session, ended_at, observed):
+        seen["turn"] = dict(privacy_gate._TURN.get() or {})
+
+    bot = SimpleNamespace(_end_evicted_session_now=now)
+    await BBSBot._end_evicted_session(bot, _key(MEMBER), _Session(channel_id=2))
+    assert MEMBER in seen["turn"] and privacy_gate._TURN.get() is None
+
+
+async def test_a_reset_shared_session_is_emptied_for_turns_holding_it():
+    shared = _Session(channel_id=9, speakers={MEMBER, OTHER},
+                      history=[{"role": "user", "content": "[m]: secret"}])
+    fake = _live_bot()
+    fake._sessions = {_key(0, 9): shared}
+    await BBSBot._forget_member_live_state(fake, MEMBER)
+    assert shared.history == [] and _key(0, 9) not in fake._sessions
+
+
+async def test_multi_model_conversations_with_the_member_stop():
+    from app.multi_llm_pool import ConversationOrchestrator
+
+    stopped = []
+    orch = object.__new__(ConversationOrchestrator)
+    orch._active_conversations = {1: None, 2: None, 3: None}
+    states = {1: {"active_user_ids": [str(MEMBER)], "started_by": OTHER},
+              2: {"active_user_ids": [], "started_by": MEMBER},
+              3: {"active_user_ids": [str(OTHER)], "started_by": OTHER}}
+
+    async def get_state(cid):
+        return states[cid]
+
+    async def stop(cid, started_by=None):
+        stopped.append(cid)
+        return True
+
+    orch.storage = SimpleNamespace(get_conversation_state=get_state)
+    orch.stop_conversation = stop
+    await orch.forget_member(MEMBER)
+    assert stopped == [1, 2]

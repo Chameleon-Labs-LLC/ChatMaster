@@ -4918,7 +4918,16 @@ class Storage:
                     for r in rows
                 ]
 
-    async def set_location(self, user_id: int, guild_id: int, location: str):
+    async def set_location(self, user_id: int, guild_id: int, location: str) -> bool:
+        """Gated: a turn whose member ran /privacy delete meanwhile stores
+        nothing and returns False (PR 119 council)."""
+        async with privacy_gate.turn_write_allowed(user_id) as allowed:
+            if not allowed:
+                return False
+            await self._set_location(user_id, guild_id, location)
+            return True
+
+    async def _set_location(self, user_id: int, guild_id: int, location: str):
         async with self.get_connection() as db:
             await db.execute(
                 "INSERT INTO profiles(user_id, guild_id, location, updated_at) VALUES (?, ?, ?, ?) "
@@ -6710,7 +6719,16 @@ class Storage:
         return " ".join(parts)
 
     # ========== BBS Features: User Plans ==========
-    async def set_user_plan(self, user_id: int, guild_id: int, plan_text: str):
+    async def set_user_plan(self, user_id: int, guild_id: int, plan_text: str) -> bool:
+        """Gated: a turn whose member ran /privacy delete meanwhile stores
+        nothing and returns False (PR 119 council)."""
+        async with privacy_gate.turn_write_allowed(user_id) as allowed:
+            if not allowed:
+                return False
+            await self._set_user_plan(user_id, guild_id, plan_text)
+            return True
+
+    async def _set_user_plan(self, user_id: int, guild_id: int, plan_text: str):
         """Set a user's plan (Unix-style .plan file)."""
         async with self.get_connection() as db:
             now = now_iso()
@@ -6754,7 +6772,16 @@ class Storage:
             await db.commit()
 
     # ========== BBS Features: Away Status ==========
-    async def set_away(self, user_id: int, guild_id: int, away_message: str | None):
+    async def set_away(self, user_id: int, guild_id: int, away_message: str | None) -> bool:
+        """Gated: a turn whose member ran /privacy delete meanwhile stores
+        nothing and returns False (PR 119 council)."""
+        async with privacy_gate.turn_write_allowed(user_id) as allowed:
+            if not allowed:
+                return False
+            await self._set_away(user_id, guild_id, away_message)
+            return True
+
+    async def _set_away(self, user_id: int, guild_id: int, away_message: str | None):
         """Set user's away status."""
         async with self.get_connection() as db:
             now = now_iso()

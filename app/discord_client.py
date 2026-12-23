@@ -1753,6 +1753,7 @@ class BBSBot(commands.Bot):
             self.llm_client = None
             self.llm_classifier = None
 
+        self._install_privacy_turns()
         self._install_cost_audit()
 
         # Tool pipeline registry for agentic tool calling
@@ -3947,6 +3948,9 @@ class BBSBot(commands.Bot):
 
         named_args, positional_args = self._split_bridge_args(remainder)
         requester_id = self._extract_bridge_requester_id(named_args)
+        # The command runs for the requester: their deletion stops its
+        # writes too (PR 119 council).
+        _privacy_gate.join_turn(requester_id)
         if not self._is_bridge_requester_allowed(
             requester_id,
             getattr(cfg, "allowed_requester_ids", []) or [],
@@ -6383,14 +6387,26 @@ class BBSBot(commands.Bot):
                 scope_id=interaction.guild_id, channel_id=interaction.channel_id,
                 user_id=interaction.user.id, feature="command",
             )
-            # A command is a turn too: its writes for the member stop once
-            # they run /privacy delete, its completion log included
-            # (PR 119 council).
-            _privacy_gate.start_turn(interaction.user.id)
             return await tree_check(interaction)
 
         self.tree.interaction_check = _scoped_check
         log.info("Cost auditing is on: one usage row per model call")
+
+    def _install_privacy_turns(self) -> None:
+        """Every slash command is a turn: its writes for the member stop
+        once they run /privacy delete, its completion log included. Installed
+        apart from cost auditing, which can be off (PR 119 council)."""
+        tree = getattr(self, "tree", None)
+        if tree is None:
+            return
+        inner = tree.interaction_check
+
+        async def _privacy_turn_check(interaction: discord.Interaction) -> bool:
+            # Runs in the command's own task, before its callback.
+            _privacy_gate.start_turn(interaction.user.id)
+            return await inner(interaction)
+
+        tree.interaction_check = _privacy_turn_check
 
     async def setup_hook(self):
         log.info("=== ChatMaster Bot Setup Starting ===")
@@ -25564,6 +25580,10 @@ class BBSBot(commands.Bot):
 
         Returns session_ids that the caller should end in storage.
         """
+        if _privacy_gate.deleted_since_turn(user_id):
+            # A hush from before the member's /privacy delete recreates
+            # nothing (PR 119 council).
+            return []
         ended: list[int] = []
         for skey, session in list(self._sessions.items()):
             if skey.guild_id != scope_id:
@@ -25610,6 +25630,15 @@ class BBSBot(commands.Bot):
             self._note_previous_conversation_end(key, s)
 
     async def _end_evicted_session(
+        self, key, session: "_Session", ended_at: float | None = None,
+        observed: bool = True,
+    ) -> None:
+        """Run as a turn for the session's own member, so its end marker is
+        not stored once they delete their data (PR 119 council)."""
+        with _privacy_gate.turn_for(int(getattr(key, "user_id", 0) or 0)):
+            await self._end_evicted_session_now(key, session, ended_at, observed)
+
+    async def _end_evicted_session_now(
         self, key, session: "_Session", ended_at: float | None = None,
         observed: bool = True,
     ) -> None:
@@ -25848,6 +25877,10 @@ class BBSBot(commands.Bot):
             if own or (not key.user_id and (member in sess.speakers or unknown)):
                 if sessions.get(key) is sess:
                     del sessions[key]
+                # A turn still holding this session reads none of it: the
+                # history and staged images go with it (PR 119 council).
+                sess.history.clear()
+                sess.drop_report_attachments(member)
                 self._mark_route_ended(key, ended_at)
                 pending = sess.row_pending
                 if sess.session_id is None and pending is not None:
@@ -25884,6 +25917,13 @@ class BBSBot(commands.Bot):
                 and str(m.get("reply_to_user_id")) != str(member)
             ]
         (getattr(self, "_reaction_profiles", None) or {}).pop(member, None)
+        orch = getattr(self, "conversation_orchestrator", None)
+        if orch is not None and hasattr(orch, "forget_member"):
+            try:
+                await orch.forget_member(member)
+            except Exception:
+                log.warning("Could not stop multi-model conversations on a data deletion",
+                            exc_info=True)
         # Short-lived caches that hold their files, query summaries and
         # open report previews (PR 119 council).
         try:
@@ -27039,7 +27079,8 @@ class BBSBot(commands.Bot):
         conversation_lock = await self.conversation_router.get_lock(key)
         if _privacy_gate.deleted_since_turn(message.author.id):
             # Deleted their data while this turn got here: it publishes no
-            # session and marks none (PR 119 council).
+            # session, marks none and starts no multi-model conversation
+            # (PR 119 council).
             log.info("Dropping a turn whose author deleted their data meanwhile")
             return
         route_id = key.to_db_string()
@@ -27408,6 +27449,8 @@ class BBSBot(commands.Bot):
 
                 if content:
                     # Queue the message (returns immediately, user message shows in Discord)
+                    if _privacy_gate.deleted_since_turn(message.author.id):
+                        return
                     queued = await self.conversation_orchestrator.queue_user_message(
                         channel_id=message.channel.id,
                         user_id=message.author.id,

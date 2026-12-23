@@ -701,6 +701,21 @@ class ConversationOrchestrator:
         )
         return True
 
+    async def forget_member(self, member: int) -> None:
+        """/privacy delete: stop every running conversation the member
+        started or spoke in, so their words leave its transcript and queue
+        (PR 119 council)."""
+        member = int(member)
+        for channel_id in list(self._active_conversations):
+            try:
+                state = await self.storage.get_conversation_state(channel_id)
+            except Exception:
+                state = None
+            users = {str(u) for u in (state or {}).get('active_user_ids') or ()}
+            if state is None or str(member) in users or state.get('started_by') == member:
+                await self.stop_conversation(channel_id)
+                log.info("Stopped a multi-model conversation on a data deletion")
+
     async def stop_conversation(
         self, channel_id: int, started_by: Optional[int] = None
     ) -> bool:

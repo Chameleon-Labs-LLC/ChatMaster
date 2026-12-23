@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from typing import Any, AsyncIterator
 
 # How many times each member has run /privacy delete in this process.
@@ -68,6 +68,40 @@ def start_turn(*members: Any) -> None:
         if m:
             seen[m] = DELETE_GEN.get(m, 0)
     _TURN.set(seen or None)
+
+
+@contextmanager
+def turn_for(*members: Any):
+    """A turn for background work done on members' behalf (an idle
+    session's end marker), restored afterwards: its writes for them stop
+    once they delete their data (PR 119 council)."""
+    seen: dict[int, int] = {}
+    for m in members:
+        try:
+            m = int(m or 0)
+        except (TypeError, ValueError):
+            continue
+        if m:
+            seen[m] = DELETE_GEN.get(m, 0)
+    token = _TURN.set(seen or None)
+    try:
+        yield
+    finally:
+        _TURN.reset(token)
+
+
+def join_turn(member: Any) -> None:
+    """Add a member to the current task's turn, at their present
+    generation (a bridged command run for a requester)."""
+    try:
+        m = int(member or 0)
+    except (TypeError, ValueError):
+        return
+    if not m:
+        return
+    seen = dict(_TURN.get() or {})
+    seen.setdefault(m, DELETE_GEN.get(m, 0))
+    _TURN.set(seen)
 
 
 def leave_turn() -> None:
