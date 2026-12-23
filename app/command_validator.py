@@ -215,12 +215,14 @@ COST_COMMANDS = ("llm cost", "llm cost_export")
 ALL_COMMANDS_HIDDEN = "*"
 
 # A slash command as a reply would name one: "/name" or "`/name`", at the start
-# of a line or after a space, bracket, quote or markdown mark. Not part of a
-# word, a path, a URL or code ("a/b", "and/or", "https://x/y", "/usr/bin",
-# "/notes.txt", "~/projects", "</div>", "C++/Python", "#/settings"). A
-# sentence's full stop after it still counts.
-_ANY_SLASH_COMMAND = re.compile(
-    r"(?:^|(?<=[\s(\[{\"'`*_]))/[a-z_][a-z0-9_-]*(?![\w/\\-]|\.\w)")
+# of a line or after a space, bracket, quote (straight or curly) or Discord
+# markdown mark (*, _, `, ||, ~~). Not part of a word, a path, a URL or code
+# ("a/b", "and/or", "https://x/y", "/usr/bin", "/notes.txt", "~/projects",
+# "</div>", "C++/Python", "#/settings"). A sentence's full stop after it
+# still counts.
+_COMMAND_START = r"(?:^|(?<=[\s(\[{\"'`*_|\u2018\u2019\u201c\u201d\u00ab\u00bb])|(?<=~~))"
+_COMMAND_END = r"(?![\w/\\-]|\.\w)"
+_ANY_SLASH_COMMAND = re.compile(_COMMAND_START + r"/[a-z_][a-z0-9_-]*" + _COMMAND_END)
 
 
 def _hidden_roots(hidden) -> set:
@@ -251,8 +253,10 @@ def _mentions_hidden(line_lower: str, roots: set) -> bool:
     for root in roots:
         if root == ALL_COMMANDS_HIDDEN:
             continue
-        if re.search(rf"(?<![\w/])/{re.escape(root)}(?![\w-])", line_lower) or \
-                re.search(rf"`/?{re.escape(root)}(?![\w-])", line_lower):
+        # The same edges as _ANY_SLASH_COMMAND: a path, URL, tag or file
+        # name that happens to contain the name is not the command (PR 128).
+        if re.search(_COMMAND_START + "/" + re.escape(root) + _COMMAND_END, line_lower) or \
+                re.search("`/?" + re.escape(root) + _COMMAND_END, line_lower):
             return True
     return False
 

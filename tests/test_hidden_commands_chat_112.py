@@ -444,3 +444,34 @@ def test_the_suggestion_preview_buttons_filter_hidden_commands():
     view = src[src.index("class SuggestSubmitView"):src.index('label="Cancel"', src.index("class SuggestSubmitView"))]
     assert "_self._interaction_text(itx, result.message)" in view
     assert "\\nOr use `/report preview`." in view and "_self._interaction_text(" in view.split("edit_btn", 1)[1]
+
+
+# --- third council round -------------------------------------------------------
+
+def test_with_every_command_off_curly_quoted_and_spoilered_commands_go():
+    for line in ("Try \u201c/ban\u201d to remove them.", "Try \u2018/ban\u2019 now",
+                 "Try ||/ban|| to remove them.", "Try ~~/ban~~ now", "\u00ab/ban\u00bb"):
+        assert strip_hidden_commands(line, ALL_OFF) == "", line
+
+
+def test_a_hidden_name_inside_a_path_tag_or_url_is_not_the_command():
+    for line in ("~/report", "https://app.example.com/#/report", "</report>", "C++/report",
+                 "x=/report", "Open /report.txt", "The file is /report/summary.md",
+                 "Open `/report.txt`"):
+        assert strip_hidden_commands(line, ALL_OFF) == line, line
+    assert strip_hidden_commands("The file is /repo/main.py", {"repo"}) == "The file is /repo/main.py"
+    assert strip_hidden_commands("Call `time.sleep(1)`", {"time"}) == "Call `time.sleep(1)`"
+    # The command itself still goes.
+    for line in ("Use /report.", "Use `/report resume`.", "Use `report`."):
+        assert strip_hidden_commands(line, {"report"}) == "", line
+
+
+def test_suggest_replies_put_report_hints_on_their_own_filtered_line():
+    import inspect
+    from app.discord_client import BBSBot
+
+    src = inspect.getsource(BBSBot)
+    assert src.count("Finish or drop it, then send your suggestion again.\\n") == 2
+    assert src.count("self._interaction_text(\n                        interaction,") >= 2
+    assert '"That draft was already submitted or closed.\\n"' in src
+    assert "_bot._interaction_text(\n                                    btn_interaction," in src

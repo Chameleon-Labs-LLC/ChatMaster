@@ -8095,6 +8095,7 @@ class BBSBot(commands.Bot):
                 )
 
                 _storage = self.storage
+                _bot = self
                 _existing_id = existing["id"]
                 # Interview capture only works in the draft's own channel (#115).
                 _existing_home = existing.get("thread_id") or existing.get("channel_id")
@@ -8109,7 +8110,10 @@ class BBSBot(commands.Bot):
                         # stops capturing messages (#115).
                         if not await _storage.transition_draft_status(_existing_id, "active", "active"):
                             await btn_interaction.response.send_message(
-                                "That draft was already submitted or closed. Use `/report start` for a new one.",
+                                _bot._interaction_text(
+                                    btn_interaction,
+                                    "That draft was already submitted or closed.\n"
+                                    "Use `/report start` for a new one."),
                                 ephemeral=True,
                             )
                             self.stop()
@@ -8215,9 +8219,12 @@ class BBSBot(commands.Bot):
             existing = await self.storage.get_active_draft_for_user(guild_id, interaction.user.id)
             if existing:
                 await interaction.followup.send(
-                    f"You already have an active report draft: **{existing.get('title') or '(untitled)'}** "
-                    f"(#{existing['id']}). Continue it with `/report resume` or `/report preview`, "
-                    f"or drop it with `/report abandon` — then send your suggestion again.",
+                    self._interaction_text(
+                        interaction,
+                        f"You already have an active report draft: **{existing.get('title') or '(untitled)'}** "
+                        f"(#{existing['id']}). Finish or drop it, then send your suggestion again.\n"
+                        f"Continue it with `/report resume` or `/report preview`, "
+                        f"or drop it with `/report abandon`."),
                     ephemeral=True,
                 )
                 return
@@ -8248,9 +8255,12 @@ class BBSBot(commands.Bot):
             existing = await self.storage.get_active_draft_for_user(guild_id, interaction.user.id)
             if existing:
                 await interaction.followup.send(
-                    f"You already have an active report draft: **{existing.get('title') or '(untitled)'}** "
-                    f"(#{existing['id']}). Continue it with `/report resume` or `/report preview`, "
-                    f"or drop it with `/report abandon` — then send your suggestion again.",
+                    self._interaction_text(
+                        interaction,
+                        f"You already have an active report draft: **{existing.get('title') or '(untitled)'}** "
+                        f"(#{existing['id']}). Finish or drop it, then send your suggestion again.\n"
+                        f"Continue it with `/report resume` or `/report preview`, "
+                        f"or drop it with `/report abandon`."),
                     ephemeral=True,
                 )
                 return
