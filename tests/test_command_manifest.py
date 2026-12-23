@@ -175,8 +175,34 @@ def test_covered_entries_point_at_real_tests(coverage):
         assert live or mocked, f"{name} is listed as covered with nothing covering it"
         assert all(isinstance(s, str) and s for s in live), name
         for ref in mocked:
-            path, _, test = ref.partition("::")
-            file = ROOT / path
-            assert file.is_file(), f"{name}: {path} does not exist"
-            assert re.search(rf"def {re.escape(test)}\b", file.read_text(encoding="utf-8")), (
-                f"{name}: {ref} not found")
+            assert _test_exists(ref), f"{name}: {ref} is not a test in this repo"
+
+
+def _test_exists(ref: str) -> bool:
+    """``tests/x.py::test_y`` or ``tests/x.py::TestClass::test_y`` names a real
+    test function (read with ast, so a commented-out or empty name fails)."""
+    path, *names = ref.split("::")
+    file = ROOT / path
+    if not names or not all(names) or not names[-1].startswith("test") or not file.is_file():
+        return False
+    scope: list[ast.stmt] = ast.parse(file.read_text(encoding="utf-8")).body
+    for part in names[:-1]:
+        cls = next((n for n in scope if isinstance(n, ast.ClassDef) and n.name == part), None)
+        if cls is None:
+            return False
+        scope = cls.body
+    return any(isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == names[-1]
+               for n in scope)
+
+
+@pytest.mark.parametrize("ref, expected", [
+    ("tests/test_command_manifest.py::test_summary_counts", True),
+    ("tests/test_command_manifest.py::", False),
+    ("tests/test_command_manifest.py", False),
+    ("tests/test_command_manifest.py::_test_exists", False),
+    ("tests/test_command_manifest.py::test_no_such_test", False),
+    ("tests/test_command_manifest.py::NoClass::test_summary_counts", False),
+    ("tests/no_such_file.py::test_x", False),
+])
+def test_mocked_references_must_name_a_real_test(ref, expected):
+    assert _test_exists(ref) is expected
