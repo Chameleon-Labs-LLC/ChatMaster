@@ -8218,15 +8218,17 @@ class BBSBot(commands.Bot):
             # Same precheck as _do_report_start: never silently shadow an active draft
             existing = await self.storage.get_active_draft_for_user(guild_id, interaction.user.id)
             if existing:
-                await interaction.followup.send(
-                    self._interaction_text(
-                        interaction,
-                        f"You already have an active report draft: **{existing.get('title') or '(untitled)'}** "
-                        f"(#{existing['id']}). Finish or drop it, then send your suggestion again.\n"
-                        f"Continue it with `/report resume` or `/report preview`, "
-                        f"or drop it with `/report abandon`."),
-                    ephemeral=True,
+                # The notice is never filtered: the draft's title is the
+                # member's own text. Only the command hint is left out where
+                # /report is (PR 128 council).
+                notice = (
+                    f"You already have an active report draft: **{existing.get('title') or '(untitled)'}** "
+                    f"(#{existing['id']}). Finish or drop it, then send your suggestion again."
                 )
+                if not command_hidden("report", self._interaction_hidden(interaction)):
+                    notice += ("\nContinue it with `/report resume` or `/report preview`, "
+                               "or drop it with `/report abandon`.")
+                await interaction.followup.send(notice, ephemeral=True)
                 return
 
             # The text is read before the draft exists, and the draft is
@@ -8254,15 +8256,17 @@ class BBSBot(commands.Bot):
             # started meanwhile, so this one cannot shadow it.
             existing = await self.storage.get_active_draft_for_user(guild_id, interaction.user.id)
             if existing:
-                await interaction.followup.send(
-                    self._interaction_text(
-                        interaction,
-                        f"You already have an active report draft: **{existing.get('title') or '(untitled)'}** "
-                        f"(#{existing['id']}). Finish or drop it, then send your suggestion again.\n"
-                        f"Continue it with `/report resume` or `/report preview`, "
-                        f"or drop it with `/report abandon`."),
-                    ephemeral=True,
+                # The notice is never filtered: the draft's title is the
+                # member's own text. Only the command hint is left out where
+                # /report is (PR 128 council).
+                notice = (
+                    f"You already have an active report draft: **{existing.get('title') or '(untitled)'}** "
+                    f"(#{existing['id']}). Finish or drop it, then send your suggestion again."
                 )
+                if not command_hidden("report", self._interaction_hidden(interaction)):
+                    notice += ("\nContinue it with `/report resume` or `/report preview`, "
+                               "or drop it with `/report abandon`.")
+                await interaction.followup.send(notice, ephemeral=True)
                 return
             structured_fields = {
                 key: value for key, value in extracted.items()
@@ -21962,20 +21966,24 @@ class BBSBot(commands.Bot):
             return text
         return strip_hidden_commands(text, hidden)
 
+    def _interaction_hidden(self, interaction) -> set[str]:
+        """_hidden_commands() for whoever used an interaction, where they
+        used it. A direct message, or a check that fails, hides nothing."""
+        try:
+            user = getattr(interaction, "user", None)
+            if getattr(interaction, "guild", None) is None or not isinstance(user, discord.Member):
+                return set()
+            return self._hidden_commands(user, getattr(interaction, "channel", None))
+        except Exception:
+            log.exception("Could not check hidden commands for an interaction")
+            return set()
+
     def _interaction_text(self, interaction, text: str) -> str:
         """_without_hidden_commands() for a reply to a button press: no line
         naming a command the presser can't use in that channel (PR 128)."""
         if not text:
             return text
-        try:
-            user = getattr(interaction, "user", None)
-            if getattr(interaction, "guild", None) is None or not isinstance(user, discord.Member):
-                return text
-            hidden = self._hidden_commands(user, getattr(interaction, "channel", None))
-        except Exception:
-            log.exception("Could not check hidden commands for an interaction")
-            return text
-        return strip_hidden_commands(text, hidden) or "Done."
+        return strip_hidden_commands(text, self._interaction_hidden(interaction)) or "Done."
 
     def _model_reply_without_hidden_commands(self, message, text: str, empty: str = "") -> str:
         """_without_hidden_commands() for text a model wrote: an invented

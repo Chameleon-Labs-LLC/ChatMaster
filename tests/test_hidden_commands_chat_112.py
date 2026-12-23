@@ -471,7 +471,31 @@ def test_suggest_replies_put_report_hints_on_their_own_filtered_line():
     from app.discord_client import BBSBot
 
     src = inspect.getsource(BBSBot)
-    assert src.count("Finish or drop it, then send your suggestion again.\\n") == 2
-    assert src.count("self._interaction_text(\n                        interaction,") >= 2
+    assert src.count("Finish or drop it, then send your suggestion again.") == 2
+    # The notice holds the member's own draft title, so only the hint is
+    # left out, never the notice (fourth council round).
+    assert src.count('if not command_hidden("report", self._interaction_hidden(interaction)):') == 2
     assert '"That draft was already submitted or closed.\\n"' in src
     assert "_bot._interaction_text(\n                                    btn_interaction," in src
+
+
+# --- last council round -------------------------------------------------------
+
+def test_markdown_wrapped_hidden_commands_go():
+    for line in ("Use _/report_ to file.", "Use __/report__ to file."):
+        assert strip_hidden_commands(line, {"report"}) == "", line
+    for line in ("Use /report_admin add", "see /foo_.txt"):
+        assert strip_hidden_commands(line, {"report", "foo"}) == line, line
+
+
+def test_discord_command_mentions_go():
+    assert strip_hidden_commands("Use </report resume:123456789012345678> now.", {"report"}) == ""
+    assert strip_hidden_commands("Use </ban:1>.", ALL_OFF) == ""
+    assert strip_hidden_commands("Close with </div>.", ALL_OFF) == "Close with </div>."
+
+
+def test_interaction_hidden_is_empty_outside_a_server():
+    bot = _bot(_cache("report"))
+    itx = SimpleNamespace(guild=None, user=SimpleNamespace(id=MEMBER), channel=None)
+    assert bot._interaction_hidden(itx) == set()
+    assert bot._interaction_text(itx, "Use /report.") == "Use /report."

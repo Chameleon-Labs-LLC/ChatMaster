@@ -221,8 +221,15 @@ ALL_COMMANDS_HIDDEN = "*"
 # "</div>", "C++/Python", "#/settings"). A sentence's full stop after it
 # still counts.
 _COMMAND_START = r"(?:^|(?<=[\s(\[{\"'`*_|\u2018\u2019\u201c\u201d\u00ab\u00bb])|(?<=~~))"
-_COMMAND_END = r"(?![\w/\\-]|\.\w)"
-_ANY_SLASH_COMMAND = re.compile(_COMMAND_START + r"/[a-z_][a-z0-9_-]*" + _COMMAND_END)
+# An underscore ends the name only when markdown closes on it (_/report_,
+# __/report__); /report_admin, /foo_/bar and /foo_.txt go on (PR 128).
+_COMMAND_END = r"(?![^\W_]|[/\\-]|\.\w|_+(?=[^\W_]|[/\\-]|\.\w))"
+# A Discord command mention, </name sub:id>, which Discord shows as a
+# clickable command (PR 128 council).
+_COMMAND_MENTION = r"</{name}(?: [a-z0-9_-]+)*:\d+>"
+_ANY_SLASH_COMMAND = re.compile(
+    _COMMAND_START + r"/[a-z_][a-z0-9_-]*" + _COMMAND_END
+    + "|" + _COMMAND_MENTION.format(name=r"[a-z_][a-z0-9_-]*"))
 
 
 def _hidden_roots(hidden) -> set:
@@ -256,7 +263,8 @@ def _mentions_hidden(line_lower: str, roots: set) -> bool:
         # The same edges as _ANY_SLASH_COMMAND: a path, URL, tag or file
         # name that happens to contain the name is not the command (PR 128).
         if re.search(_COMMAND_START + "/" + re.escape(root) + _COMMAND_END, line_lower) or \
-                re.search("`/?" + re.escape(root) + _COMMAND_END, line_lower):
+                re.search("`/?" + re.escape(root) + _COMMAND_END, line_lower) or \
+                re.search(_COMMAND_MENTION.format(name=re.escape(root)), line_lower):
             return True
     return False
 
