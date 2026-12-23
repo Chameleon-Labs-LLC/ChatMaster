@@ -637,3 +637,61 @@ async def test_the_report_start_relay_sends_under_the_members_lock():
 
     await asyncio.create_task(_turn())
     assert held == [True]
+
+
+async def test_a_delete_during_an_attachment_download_sends_nothing_to_a_model(monkeypatch):
+    """The member deletes their data while their screenshot downloads: it is
+    not described, and the message is not sent for extraction (ops #182)."""
+    import app.report_interview as ri
+    import app.screenshot_describer as sd
+    from app.discord_client import _PRIVACY_DRAFT_GONE_NOTE
+
+    def no_describer(*a, **k):
+        raise AssertionError("no screenshot is described after the delete")
+
+    async def extract(*a, **k):
+        raise AssertionError("nothing is extracted after the delete")
+
+    monkeypatch.setattr(sd, "get_screenshot_describer", no_describer)
+    monkeypatch.setattr(ri, "extract_from_message", extract)
+
+    async def read():
+        _delete(MEMBER)
+        return b"png"
+
+    bot, msg, replies = _interview_bot(None)
+    msg.attachments = [SimpleNamespace(size=10, filename="shot.png", content_type="image/png",
+                                       url="u", read=read)]
+
+    async def _turn():
+        privacy_gate.start_turn(MEMBER)
+        await BBSBot._handle_interview_message(bot, msg, {"id": 4, "status": "active"})
+
+    await asyncio.create_task(_turn())
+    assert replies == [_PRIVACY_DRAFT_GONE_NOTE]
+
+
+async def test_a_delete_during_the_attachment_reaction_sends_nothing_to_the_model(monkeypatch):
+    import app.report_interview as ri
+    from app.discord_client import _PRIVACY_DRAFT_GONE_NOTE
+
+    async def extract(*a, **k):
+        raise AssertionError("nothing is extracted after the delete")
+
+    monkeypatch.setattr(ri, "extract_from_message", extract)
+
+    async def react(_emoji):
+        _delete(MEMBER)
+
+    bot, msg, replies = _interview_bot(None)
+    bot.storage.add_draft_attachment = lambda *a, **k: _noop()
+    msg.attachments = [SimpleNamespace(size=10, filename="notes.txt", content_type="text/plain",
+                                       url="u")]
+    msg.add_reaction = react
+
+    async def _turn():
+        privacy_gate.start_turn(MEMBER)
+        await BBSBot._handle_interview_message(bot, msg, {"id": 4, "status": "active"})
+
+    await asyncio.create_task(_turn())
+    assert replies == [_PRIVACY_DRAFT_GONE_NOTE]

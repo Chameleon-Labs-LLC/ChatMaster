@@ -24632,8 +24632,8 @@ class BBSBot(commands.Bot):
         attachments_saved = 0
         # Handle file attachments
         if message.attachments:
-            from app.image_utils import is_supported_image, MAX_IMAGE_SIZE
-            from app.screenshot_describer import get_screenshot_describer, SUPPORTED_IMAGE_TYPES
+            from app.image_utils import MAX_IMAGE_SIZE
+            from app.screenshot_describer import get_screenshot_describer
 
             for att in message.attachments:
                 if att.size > MAX_IMAGE_SIZE:
@@ -24641,9 +24641,15 @@ class BBSBot(commands.Bot):
 
                 # Get AI description for images
                 ai_desc = None
-                if is_supported_image(att.filename) or any(att.filename.lower().endswith(ext) for ext in SUPPORTED_IMAGE_TYPES):
+                # By MIME type (issue #39): the old filename test never matched.
+                if _is_reportable_image(att):
                     try:
                         att_bytes = await att.read()
+                        # The download awaits: a delete meanwhile sends
+                        # nothing more to a model (ops #182).
+                        if _privacy_gate.deleted_since_turn(message.author.id):
+                            await self._reply_draft_deleted(message)
+                            return
                         describer = get_screenshot_describer(self.llm_client)
                         ai_desc, _ = await describer.describe_screenshot(
                             att_bytes,
@@ -24676,6 +24682,11 @@ class BBSBot(commands.Bot):
             except Exception:
                 pass
 
+        # The attachment work and the reaction await: a delete meanwhile
+        # sends nothing to the model (ops #182).
+        if _privacy_gate.deleted_since_turn(getattr(getattr(message, "author", None), "id", 0)):
+            await self._reply_draft_deleted(message)
+            return
         # Extract information from message using LLM
         extracted = await extract_from_message(
             content,
