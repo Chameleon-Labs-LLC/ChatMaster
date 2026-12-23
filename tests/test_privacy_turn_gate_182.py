@@ -1,0 +1,185 @@
+"""Ops #182: a chat turn in flight during /privacy delete stores nothing for
+the member afterwards, and shared sessions restored from an older snapshot
+are still found by the delete."""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import time
+from unittest.mock import AsyncMock
+
+import pytest
+
+import app.discord_client as dc
+from app import privacy_gate
+from app.discord_client import BBSBot, _Session
+from tests.test_fresh_chat_isolation import _restore_fake, _saved_item
+from tests.test_privacy_sessions_182 import MEMBER, OTHER, _key, _live_bot
+
+
+def _delete(member: int) -> None:
+    privacy_gate.DELETE_GEN[member] = privacy_gate.DELETE_GEN.get(member, 0) + 1
+
+
+async def _in_turn(member, coro_fn):
+    """Run coro_fn in its own task, as discord.py runs each on_message."""
+    async def _turn():
+        privacy_gate.start_turn(member)
+        return await coro_fn()
+    return await asyncio.create_task(_turn())
+
+
+async def test_the_bot_and_storage_share_one_generation_and_lock():
+    assert dc._PRIVACY_DELETE_GEN is privacy_gate.DELETE_GEN
+    assert dc._privacy_write_lock(MEMBER) is privacy_gate.write_lock(MEMBER)
+
+
+async def test_a_turn_write_is_skipped_after_a_delete():
+    async def _check():
+        async with privacy_gate.turn_write_allowed(MEMBER) as before:
+            pass
+        _delete(MEMBER)
+        async with privacy_gate.turn_write_allowed(MEMBER) as after:
+            pass
+        async with privacy_gate.turn_write_allowed(OTHER) as other:
+            pass
+        return before, after, other, privacy_gate.deleted_since_turn(MEMBER)
+    assert await _in_turn(MEMBER, _check) == (True, False, True, True)
+    # Outside a turn nothing is held back.
+    async with privacy_gate.turn_write_allowed(MEMBER) as allowed:
+        assert allowed
+
+
+async def test_a_turn_write_waits_for_a_delete_holding_the_lock():
+    """The check and the write happen under the member's lock: a write that
+    starts while the delete runs sees the delete when it gets the lock."""
+    order = []
+
+    async def _write():
+        async with privacy_gate.turn_write_allowed(MEMBER) as allowed:
+            order.append(("write", allowed))
+
+    async def _turn():
+        privacy_gate.start_turn(MEMBER)
+        async with privacy_gate.write_lock(MEMBER):
+            task = asyncio.create_task(_write())  # inherits the turn
+            await asyncio.sleep(0)
+            _delete(MEMBER)
+            order.append(("delete", None))
+        await task
+
+    await asyncio.create_task(_turn())
+    assert order == [("delete", None), ("write", False)]
+
+
+async def test_leave_turn_stops_the_checks():
+    async def _check():
+        _delete(MEMBER)
+        privacy_gate.leave_turn()
+        async with privacy_gate.turn_write_allowed(MEMBER) as allowed:
+            return allowed
+    assert await _in_turn(MEMBER, _check) is True
+
+
+async def test_storage_stores_nothing_for_the_member_after_a_delete(tmp_path):
+    from app.storage import MemberDataDeleted, Storage
+
+    st = Storage(str(tmp_path / "t.db"))
+    await st.init()
+    try:
+        async def _turn():
+            sid = await st.create_llm_session(MEMBER, 1, 2, conversation_id="c")
+            first = await st.log_llm_message(sid, MEMBER, 1, 2, "user", "before")
+            _delete(MEMBER)
+            late_msg = await st.log_llm_message(sid, MEMBER, 1, 2, "user", "after")
+            late_reply = await st.log_llm_message(sid, MEMBER, 1, 2, "assistant", "reply")
+            late_log = await st.log_bot_interaction(MEMBER, 1, 2, "chat", None)
+            with pytest.raises(MemberDataDeleted):
+                await st.create_llm_session(MEMBER, 1, 2, conversation_id="d")
+            # Another member's write in the same turn is not held back.
+            other = await st.log_llm_message(sid, OTHER, 1, 2, "user", "theirs")
+            return first, late_msg, late_reply, late_log, other
+
+        first, late_msg, late_reply, late_log, other = await _in_turn(MEMBER, _turn)
+        assert first and other
+        assert late_msg is None and late_reply is None and late_log is None
+        async with st.get_connection() as db:
+            cur = await db.execute("SELECT content FROM llm_messages ORDER BY id")
+            assert [r[0] for r in await cur.fetchall()] == ["before", "theirs"]
+            cur = await db.execute("SELECT COUNT(*) FROM llm_sessions")
+            assert (await cur.fetchone())[0] == 1
+            cur = await db.execute("SELECT COUNT(*) FROM bot_interactions")
+            assert (await cur.fetchone())[0] == 0
+    finally:
+        await st.close_all_connections(checkpoint=False)
+
+
+def test_on_message_starts_a_turn_and_lock_holders_leave_it():
+    import inspect
+
+    head = inspect.getsource(BBSBot.on_message)[:600]
+    assert "_privacy_gate.start_turn(" in head
+    src = inspect.getsource(BBSBot._end_saved_row_in_background)
+    assert src.count("_privacy_gate.leave_turn()") == 2
+    bot_src = inspect.getsource(BBSBot)
+    at = bot_src.index("_privacy_gate.leave_turn()\n                async with _privacy_write_lock(int(user_id)):")
+    assert at > 0
+
+
+# --- shared sessions restored from a snapshot without speakers ---------------
+
+async def test_restore_rebuilds_speakers_from_stored_messages():
+    now = time.time()
+    fake = _restore_fake(json.dumps({"saved_at": now, "sessions": [
+        _saved_item(now, 5, user_id=0, thread_id=9)], "reactions": {}}))
+    fake.storage.list_runtime_kv = AsyncMock(return_value=[])
+    fake.storage.llm_session_speakers = AsyncMock(return_value={MEMBER, OTHER})
+    await BBSBot._restore_runtime_state(fake)
+    s = fake._sessions[_key(0, 9)]
+    assert s.speakers == {MEMBER, OTHER} and not s.speakers_unknown
+    fake.storage.llm_session_speakers.assert_awaited_once_with(1, 5)
+
+
+async def test_restore_marks_speakers_unknown_when_nothing_is_stored():
+    now = time.time()
+    fake = _restore_fake(json.dumps({"saved_at": now, "sessions": [
+        _saved_item(now, 5, user_id=0, thread_id=9),
+        _saved_item(now, 6, thread_id=8),  # a member's own lane: no rebuild
+    ], "reactions": {}}))
+    fake.storage.list_runtime_kv = AsyncMock(return_value=[])
+    fake.storage.llm_session_speakers = AsyncMock(return_value=set())
+    await BBSBot._restore_runtime_state(fake)
+    assert fake._sessions[_key(0, 9)].speakers_unknown
+    assert not fake._sessions[_key(3, 8)].speakers_unknown
+    fake.storage.llm_session_speakers.assert_awaited_once()
+
+
+async def test_a_delete_resets_a_shared_session_with_unknown_speakers(caplog):
+    bot = _live_bot()
+    unknown = _Session(channel_id=9, session_id=12, speakers_unknown=True,
+                       history=[{"role": "user", "content": "[someone]: hi"}])
+    known = _Session(channel_id=8, session_id=13, speakers={OTHER})
+    lane = _Session(channel_id=2, session_id=14)
+    bot._sessions = {_key(0, 9): unknown, _key(0, 8): known, _key(OTHER): lane}
+    with caplog.at_level(logging.INFO, logger=dc.log.name):
+        await BBSBot._forget_member_live_state(bot, MEMBER)
+    # Only the shared session whose speakers are unknown goes; other
+    # members' conversations stay.
+    assert set(bot._sessions) == {_key(0, 8), _key(OTHER)}
+    assert bot.storage.end_llm_session.await_args.args[0] == 12
+    assert "speakers are unknown" in caplog.text
+
+
+async def test_unknown_speakers_survive_a_snapshot_and_its_scrub():
+    import inspect
+
+    assert '"speakers_unknown"' in inspect.getsource(BBSBot._save_runtime_state)
+    blob = json.dumps({"saved_at": time.time(), "sessions": [
+        _saved_item(time.time(), 5, user_id=0, thread_id=9, speakers=[], speakers_unknown=True),
+        _saved_item(time.time(), 6, user_id=0, thread_id=8, speakers=[OTHER]),
+    ]})
+    bot = _live_bot(blob=blob)
+    await BBSBot._forget_member_live_state(bot, MEMBER)
+    written = json.loads(bot.storage.set_runtime_kv.await_args.args[1])
+    assert [i["session_id"] for i in written["sessions"]] == [6]

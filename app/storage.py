@@ -8,6 +8,12 @@ from datetime import datetime, timedelta, timezone
 from contextlib import asynccontextmanager
 from app.time_utils import utcnow, now_iso
 from app.cost_audit import stamp as usage_stamp
+from app import privacy_gate
+
+
+class MemberDataDeleted(RuntimeError):
+    """A chat turn's write for a member who ran /privacy delete after the
+    turn began: not stored (ops #182)."""
 
 # llm_sessions rows that only record where a route's conversation ended
 # (``/llm reset`` with no session, an idle or stale session that never got a
@@ -4006,7 +4012,13 @@ class Storage:
         conversation_id: str | None = None, ended_at: str | None = None,
     ) -> int:
         """Store a session row. ``ended_at`` stores an already-ended row in
-        the same write (a route-end marker, #100)."""
+        the same write (a route-end marker, #100).
+
+        Raises MemberDataDeleted for a chat turn whose member ran /privacy
+        delete after it began. Unlocked: the delete waits for a session's
+        insert already pending, then removes its row (ops #182)."""
+        if privacy_gate.deleted_since_turn(user_id):
+            raise MemberDataDeleted("member data deleted during this turn")
         async with self.get_connection() as db:
             now = now_iso()
             cur = await db.execute(
@@ -4059,6 +4071,26 @@ class Storage:
                 (str(scope_id), lo, hi, after),
             )
             return await cur.fetchone() is not None
+
+    async def llm_session_speakers(self, scope_id: int, session_id: int) -> set[int]:
+        """The members whose messages are stored for this session (ops
+        #182: rebuilds a shared session's speakers from a snapshot saved
+        before they were tracked). Scoped to one server (scope_id)."""
+        async with self.get_connection() as db:
+            cur = await db.execute(
+                "SELECT DISTINCT user_id FROM llm_messages"
+                " WHERE scope_id = ? AND session_id = ? AND role = 'user'",
+                (str(scope_id), int(session_id)),
+            )
+            rows = await cur.fetchall()
+        out: set[int] = set()
+        for (uid,) in rows:
+            try:
+                if int(uid):
+                    out.add(int(uid))
+            except (TypeError, ValueError):
+                continue
+        return out
 
     async def end_llm_session(self, session_id: int, ended_at: str | None = None):
         """Record a session's end. ``ended_at`` (ISO-8601, UTC) defaults to
@@ -4227,6 +4259,30 @@ class Storage:
         is_report_context: bool = False,  # Flag for report context isolation
         conversation_id: str | None = None, # Track which conversation track this belongs to
         restricted_repos: Any = None,  # Marks of restricted repositories read (#42)
+    ) -> int | None:
+        """Store one message. None, and nothing stored, for a chat turn
+        whose member ran /privacy delete after it began (ops #182)."""
+        async with privacy_gate.turn_write_allowed(user_id) as allowed:
+            if not allowed:
+                return None
+            return await self._log_llm_message(
+                session_id, user_id, scope_id, channel_id, role, content,
+                message_id=message_id, is_report_context=is_report_context,
+                conversation_id=conversation_id, restricted_repos=restricted_repos,
+            )
+
+    async def _log_llm_message(
+        self,
+        session_id: int | None,
+        user_id: int,
+        scope_id: int,
+        channel_id: int,
+        role: str,
+        content: str,
+        message_id: int | None = None,
+        is_report_context: bool = False,
+        conversation_id: str | None = None,
+        restricted_repos: Any = None,
     ) -> int:
         from app.repo_access import encode_restricted_marks
         async with self.get_connection() as db:
@@ -4784,6 +4840,26 @@ class Storage:
         return (messages_count, memories_count)
 
     async def log_bot_interaction(
+        self,
+        user_id: int,
+        scope_id: int | None,
+        channel_id: int | None,
+        command: str,
+        options_json: str | None,
+        success: int | None = None,
+        error: str | None = None,
+    ) -> int | None:
+        """None, and nothing stored, for a chat turn whose member ran
+        /privacy delete after it began (ops #182)."""
+        async with privacy_gate.turn_write_allowed(user_id) as allowed:
+            if not allowed:
+                return None
+            return await self._log_bot_interaction(
+                user_id, scope_id, channel_id, command, options_json,
+                success=success, error=error,
+            )
+
+    async def _log_bot_interaction(
         self,
         user_id: int,
         scope_id: int | None,

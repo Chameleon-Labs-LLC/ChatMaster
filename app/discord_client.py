@@ -39,6 +39,7 @@ def _heal_clock() -> float:
 
 from app.storage import Storage
 from app import cost_audit
+from app import privacy_gate as _privacy_gate
 from app import mention_guard
 from app import petscii
 from app.config import AppConfig
@@ -1007,8 +1008,8 @@ _SAVED_STATE_LOCK = asyncio.Lock()
 # How many times each member has run /privacy delete in this process. A
 # row-end job started before a delete must not write the member's id after
 # it, whether or not its runtime_kv record was stored (PR 117 council).
-_PRIVACY_DELETE_GEN: dict[int, int] = {}
-_PRIVACY_WRITE_LOCKS: dict[tuple[Any, int], asyncio.Lock] = {}
+# Shared with storage's chat-turn write checks (app/privacy_gate.py).
+_PRIVACY_DELETE_GEN: dict[int, int] = _privacy_gate.DELETE_GEN
 
 
 def _privacy_write_lock(member: int) -> asyncio.Lock:
@@ -1016,12 +1017,9 @@ def _privacy_write_lock(member: int) -> asyncio.Lock:
     generation and deletes, and a row-end job holds it from its withdrawal
     check through its write. A job's write then lands wholly before the
     delete (which removes it) or the job sees the delete and writes
-    nothing (PR 117 council re-review)."""
-    k = (asyncio.get_running_loop(), int(member))
-    lock = _PRIVACY_WRITE_LOCKS.get(k)
-    if lock is None:
-        lock = _PRIVACY_WRITE_LOCKS[k] = asyncio.Lock()
-    return lock
+    nothing (PR 117 council re-review). A chat turn's stored writes take
+    it too (ops #182, app/privacy_gate.py)."""
+    return _privacy_gate.write_lock(member)
 # How long an end this process saw keeps capping a retired turn's late
 # writes for new sessions on the route (#100 item 5, PR 111 council).
 _ROUTE_END_CAP_SECONDS = 3600
@@ -1149,6 +1147,11 @@ class _Session:
     # Members whose turns are in this session's history, so /privacy delete
     # can find a shared thread session that holds a member's words (ops #182).
     speakers: set = field(default_factory=set)
+    # Restored from a snapshot saved before speakers were tracked, with no
+    # stored messages to rebuild them from: any member may have spoken, so
+    # /privacy delete by anyone resets it (ops #182, one time after the
+    # upgrade).
+    speakers_unknown: bool = False
     instance_id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])  # Unique per session instance
     started_at: float = field(default_factory=time.time)  # Wall-clock session start
     last_active_at: float = field(default_factory=time.time)  # Wall-clock last activity
@@ -16266,6 +16269,9 @@ class BBSBot(commands.Bot):
                     'profile': 0
                 }
 
+                # Run from a bridged chat turn, the delete takes the lock
+                # itself; its own writes are not a turn's (ops #182).
+                _privacy_gate.leave_turn()
                 async with _privacy_write_lock(int(user_id)):
                     _PRIVACY_DELETE_GEN[int(user_id)] = _PRIVACY_DELETE_GEN.get(int(user_id), 0) + 1
                     # Live sessions and the snapshot first, so neither stores
@@ -25583,6 +25589,9 @@ class BBSBot(commands.Bot):
             return stored and await self.storage.get_runtime_kv(job_key) is None
 
         async def _record() -> bool:
+            # The job takes the member's lock itself, and the lock is not
+            # reentrant: it is not held to a chat turn's checks (ops #182).
+            _privacy_gate.leave_turn()
             try:
                 async with _guard():
                     if await _withdrawn(False):
@@ -25602,6 +25611,7 @@ class BBSBot(commands.Bot):
             records.append(recorded)
 
         async def _run() -> None:
+            _privacy_gate.leave_turn()
             stored = await recorded
             delay = _SAVED_ROW_RETRY_DELAY
             attempt = 0
@@ -25688,6 +25698,25 @@ class BBSBot(commands.Bot):
             if session.session_id is None:
                 session.session_id = sid
 
+    async def _rebuild_restored_speakers(self, s: "_Session", key) -> None:
+        """Speakers of a shared session restored from a snapshot that did
+        not record them (ops #182). Read from the session's stored messages;
+        with none stored (an excluded channel) or an unreadable store, they
+        are unknown, so /privacy delete by any member resets the session."""
+        found: set[int] = set()
+        if s.session_id is not None:
+            try:
+                found = await self.storage.llm_session_speakers(
+                    key.guild_id, s.session_id)
+            except Exception:
+                log.warning(
+                    "Could not read the speakers of restored session %s",
+                    s.session_id, exc_info=True,
+                )
+        has_turns = any(h.get("role") == "user" for h in s.history)
+        s.speakers = set(found)
+        s.speakers_unknown = has_turns and not found
+
     async def _forget_member_live_state(self, member: int) -> None:
         """/privacy delete: drop what this process holds in memory about the
         member, so no later turn or snapshot stores it again (ops #182).
@@ -25701,7 +25730,15 @@ class BBSBot(commands.Bot):
         sessions = getattr(self, "_sessions", None) or {}
         for key, sess in list(sessions.items()):
             own = int(key.user_id or 0) == member
-            if own or (not key.user_id and member in sess.speakers):
+            unknown = (not own and not key.user_id and sess.speakers_unknown
+                       and member not in sess.speakers)
+            if unknown:
+                log.info(
+                    "Resetting shared conversation %s on a data deletion: its "
+                    "speakers are unknown (restored from an older snapshot)",
+                    key.to_db_string(),
+                )
+            if own or (not key.user_id and (member in sess.speakers or unknown)):
                 if sessions.get(key) is sess:
                     del sessions[key]
                 self._mark_route_ended(key, ended_at)
@@ -25754,6 +25791,8 @@ class BBSBot(commands.Bot):
         def _names(item) -> bool:
             try:
                 if int(item.get("user_id") or 0) == member:
+                    return True
+                if not item.get("user_id") and item.get("speakers_unknown"):
                     return True
                 return member in {int(u) for u in item.get("speakers") or ()}
             except Exception:
@@ -26431,6 +26470,9 @@ class BBSBot(commands.Bot):
             log.exception("Failed to send empty-response notice")
 
     async def on_message(self, message: discord.Message):
+        # A /privacy delete by the author after this point keeps this turn
+        # from storing their words or id again (ops #182).
+        _privacy_gate.start_turn(getattr(message.author, "id", 0))
         # Each message is handled in its own task: every model call made for
         # it (classifiers, context, the reply) is counted for its author.
         cost_audit.set_usage_scope(
@@ -30360,6 +30402,7 @@ class BBSBot(commands.Bot):
                         # so its marks go with it (#42).
                         "restricted_repos": encode_restricted_marks(sess.restricted_repos),
                         "speakers": sorted(int(u) for u in sess.speakers),
+                        "speakers_unknown": bool(sess.speakers_unknown),
                     })
                 except Exception:
                     continue
@@ -30675,6 +30718,12 @@ class BBSBot(commands.Bot):
                         decode_restricted_marks(item.get("restricted_repos")) or ()
                     )
                     s.speakers = {int(u) for u in item.get("speakers") or ()}
+                    s.speakers_unknown = bool(item.get("speakers_unknown"))
+                    if "speakers" not in item and not key.user_id:
+                        # Saved before speakers were tracked (ops #182):
+                        # rebuild them from the stored messages; with none
+                        # stored, any member may have spoken.
+                        await BBSBot._rebuild_restored_speakers(self, s, key)
                     self._sessions[key] = s
                 except Exception:
                     continue
