@@ -7,6 +7,7 @@ import asyncio
 import json
 import logging
 import time
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -137,7 +138,8 @@ async def test_restore_rebuilds_speakers_from_stored_messages():
     fake.storage.llm_session_speakers = AsyncMock(return_value={MEMBER, OTHER})
     await BBSBot._restore_runtime_state(fake)
     s = fake._sessions[_key(0, 9)]
-    assert s.speakers == {MEMBER, OTHER} and not s.speakers_unknown
+    # Stored rows cannot prove the list complete: still unknown.
+    assert s.speakers == {MEMBER, OTHER} and s.speakers_unknown
     fake.storage.llm_session_speakers.assert_awaited_once_with(1, 5)
 
 
@@ -252,3 +254,127 @@ async def test_privacy_delete_clears_bot_replies_to_the_member_and_short_caches(
         assert set(bot._proofread_previews) == {(5, OTHER)}
     finally:
         tools._attachment_cache.clear()
+
+
+# --- second council round ------------------------------------------------------
+
+async def test_a_session_row_insert_marks_its_member_as_a_speaker_first():
+    """A shared thread the member has not spoken in yet is found by the
+    delete as soon as their turn asks for its row, before any await."""
+    from types import SimpleNamespace
+
+    seen = {}
+
+    async def create(user_id, *a, **k):
+        seen["speakers"] = set(s.speakers)
+        return 77
+
+    bot = SimpleNamespace(storage=SimpleNamespace(create_llm_session=create))
+    s = _Session(channel_id=2)
+    await BBSBot._ensure_llm_session_row(bot, s, MEMBER, 1, 2, "c")
+    assert seen["speakers"] == {MEMBER} and s.session_id == 77
+
+
+async def test_a_queued_turn_is_dropped_after_its_authors_delete():
+    """The turn waited for the conversation lock while its author ran
+    /privacy delete: it adds nothing, and a session published after the
+    delete loses the mark the turn put on it."""
+    from types import SimpleNamespace
+
+    async def _turn():
+        privacy_gate.start_turn(MEMBER)
+        bot = SimpleNamespace(_sessions={})
+        shared = _Session(channel_id=9, speakers={MEMBER, OTHER},
+                          history=[{"role": "user", "content": "[o]: hi"}])
+        own = _Session(channel_id=2, speakers={MEMBER})
+        bot._sessions = {_key(0, 9): shared, _key(MEMBER): own}
+        assert not BBSBot._drop_turn_after_delete(bot, MEMBER, _key(0, 9), shared)
+        _delete(MEMBER)
+        assert BBSBot._drop_turn_after_delete(bot, MEMBER, _key(0, 9), shared)
+        assert BBSBot._drop_turn_after_delete(bot, MEMBER, _key(MEMBER), own)
+        return bot, shared
+
+    bot, shared = await asyncio.create_task(_turn())
+    assert shared.speakers == {OTHER} and set(bot._sessions) == {_key(0, 9)}
+
+
+def test_on_message_drops_the_turn_at_the_lock_and_gates_group_context():
+    import inspect
+
+    src = inspect.getsource(BBSBot.on_message)
+    at = src.index("async with self._conversation_turn(conversation_lock, key, s):")
+    assert "self._drop_turn_after_delete(message.author.id, key, s)" in src[at:at + 200]
+    assert src.count("_privacy_gate.deleted_since_turn(message.author.id)") == 2
+
+
+async def test_short_caches_take_nothing_for_a_deleted_member_in_a_turn():
+    from app import tools
+    from app.context_intelligence import QueryCache
+
+    cache = QueryCache(max_size=10, ttl_seconds=300)
+
+    async def _turn():
+        privacy_gate.start_turn(MEMBER)
+        _delete(MEMBER)
+        tools.cache_attachment(5, "a.txt", b"mine", "text/plain", owner_id=MEMBER)
+        cache.set(MEMBER, "q", "detect", "x")
+
+    try:
+        await asyncio.create_task(_turn())
+        assert not any(v[4] == MEMBER for v in tools._attachment_cache.values())
+        assert cache.get(MEMBER, "q", "detect") is None
+    finally:
+        tools._attachment_cache.clear()
+
+
+async def test_preferences_are_deleted_and_a_late_turn_cannot_store_one(tmp_path):
+    import inspect
+
+    from app.storage import Storage
+
+    src = inspect.getsource(BBSBot)
+    assert 'DELETE FROM user_preferences WHERE user_id = ?' in src
+    st = Storage(str(tmp_path / "p.db"))
+    await st.init()
+    try:
+        async def _turn():
+            privacy_gate.start_turn(MEMBER)
+            _delete(MEMBER)
+            return await st.store_preference(MEMBER, 1, "name", "Sam")
+        assert await asyncio.create_task(_turn()) is None
+        assert await st.get_user_preferences(MEMBER, 1) == []
+    finally:
+        await st.close_all_connections(checkpoint=False)
+
+
+def test_a_command_that_began_before_the_delete_logs_nothing():
+    from datetime import datetime, timezone
+
+    privacy_gate.mark_deleted(MEMBER)
+    before = SimpleNamespace(created_at=datetime.fromtimestamp(
+        privacy_gate.DELETED_AT[MEMBER] - 5, tz=timezone.utc))
+    after = SimpleNamespace(created_at=datetime.fromtimestamp(
+        privacy_gate.DELETED_AT[MEMBER] + 5, tz=timezone.utc))
+    assert dc._command_began_before_delete(before, MEMBER)
+    assert not dc._command_began_before_delete(after, MEMBER)
+    assert not dc._command_began_before_delete(before, OTHER)
+    import inspect
+    assert "_command_began_before_delete(interaction, user_id)" in inspect.getsource(
+        BBSBot.on_app_command_completion)
+    assert "_command_began_before_delete(interaction, user_id)" in inspect.getsource(
+        BBSBot.on_app_command_error)
+
+
+def test_access_is_checked_again_after_consent():
+    import inspect
+
+    sub = inspect.getsource(BBSBot._submit_interview_with_consent)
+    consent = sub.index("_decide_report(")
+    assert sub.index("self._draft_block_reason(", consent) < sub.index("_submit_interview_draft(", consent)
+    chat = inspect.getsource(BBSBot._file_chat_report_issue)
+    assert "self._report_block_reason(" in chat and "access_read = resolve" in chat
+
+
+def test_a_pre_upgrade_saved_shared_session_names_anyone():
+    assert dc._saved_item_names({"user_id": 0, "history": []}, MEMBER)
+    assert not dc._saved_item_names({"user_id": 0, "speakers": [OTHER]}, MEMBER)

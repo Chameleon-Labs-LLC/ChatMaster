@@ -6563,8 +6563,18 @@ class Storage:
             preference_value: The preference value
 
         Returns:
-            Preference ID
+            Preference ID, or None when not stored: a chat turn whose member
+            ran /privacy delete after it began (ops #182).
         """
+        async with privacy_gate.turn_write_allowed(user_id) as allowed:
+            if not allowed:
+                return None
+            return await self._store_preference(
+                user_id, scope_id, preference_key, preference_value)
+
+    async def _store_preference(
+        self, user_id: int, scope_id: int, preference_key: str, preference_value: str,
+    ) -> int:
         async with self.get_connection() as db:
             now = now_iso()
             cur = await db.execute(

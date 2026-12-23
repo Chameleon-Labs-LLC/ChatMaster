@@ -24,6 +24,9 @@ from typing import Any, AsyncIterator
 
 # How many times each member has run /privacy delete in this process.
 DELETE_GEN: dict[int, int] = {}
+# When each member last ran it (time.time()), for work that did not start
+# as a chat turn: a slash command's completion log (PR 119 council).
+DELETED_AT: dict[int, float] = {}
 _LOCKS: dict[tuple[Any, int], asyncio.Lock] = {}
 _TURN: contextvars.ContextVar[dict[int, int] | None] = contextvars.ContextVar(
     "privacy_turn", default=None
@@ -37,6 +40,26 @@ def write_lock(member: int) -> asyncio.Lock:
     if lock is None:
         lock = _LOCKS[k] = asyncio.Lock()
     return lock
+
+
+def mark_deleted(member: int) -> None:
+    """Called by /privacy delete while it holds the member's lock."""
+    import time
+
+    m = int(member)
+    DELETE_GEN[m] = DELETE_GEN.get(m, 0) + 1
+    DELETED_AT[m] = time.time()
+
+
+def began_before_delete(member: Any, started_at: float | None) -> bool:
+    """Whether work for the member that started at ``started_at`` (a unix
+    time) began before their latest /privacy delete in this process."""
+    try:
+        m = int(member or 0)
+    except (TypeError, ValueError):
+        return False
+    at = DELETED_AT.get(m)
+    return at is not None and started_at is not None and float(started_at) <= at
 
 
 def start_turn(*members: Any) -> None:

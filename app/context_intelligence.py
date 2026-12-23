@@ -126,6 +126,10 @@ class QueryCache:
         self, user_id: int, message: str, operation: str, value: Any, context_key: str = ""
     ) -> None:
         """Cache a result with timestamp."""
+        from app import privacy_gate
+
+        if privacy_gate.deleted_since_turn(user_id):
+            return  # the member ran /privacy delete during this turn (ops #182)
         # Evict oldest if at capacity
         if len(self._cache) >= self._max_size:
             oldest_key = min(self._cache, key=lambda k: self._cache[k][1])

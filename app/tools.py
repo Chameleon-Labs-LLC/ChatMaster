@@ -159,6 +159,11 @@ def cache_attachment(
     found in message history rather than uploaded this turn: its owner
     reads it only while they can still read its source (PR 108 review)."""
     global _attachment_cache
+    from app import privacy_gate
+
+    if owner_id is not None and privacy_gate.deleted_since_turn(owner_id):
+        # The owner ran /privacy delete during this turn (PR 119 council).
+        return
     # Clean up expired entries (lazy cleanup)
     now = time.time()
     expired = [k for k, v in _attachment_cache.items() if now - v[2] > ATTACHMENT_CACHE_TTL]

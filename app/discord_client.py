@@ -1015,7 +1015,11 @@ def _saved_item_names(item: dict, member: int) -> bool:
             return True
         # A shared session whose speakers are unknown may hold anyone's
         # turns (restored from an older snapshot).
-        if not item.get("user_id") and item.get("speakers_unknown"):
+        if not item.get("user_id") and (
+            item.get("speakers_unknown") or "speakers" not in item
+        ):
+            # Saved before speakers were tracked, or not known: it may hold
+            # anyone's turns (PR 119 council).
             return True
         return member in {int(u) for u in item.get("speakers") or ()}
     except Exception:
@@ -1025,6 +1029,23 @@ def _saved_item_names(item: dict, member: int) -> bool:
 # it, whether or not its runtime_kv record was stored (PR 117 council).
 # Shared with storage's chat-turn write checks (app/privacy_gate.py).
 _PRIVACY_DELETE_GEN: dict[int, int] = _privacy_gate.DELETE_GEN
+
+
+class _SkipCommandLog(Exception):
+    """Leaves out a command log that would name a member who deleted their
+    data after the command began."""
+
+
+def _command_began_before_delete(interaction: Any, user_id: int) -> bool:
+    """A slash command that started before its member's /privacy delete
+    (that command included) logs nothing about them afterwards (PR 119
+    council)."""
+    created = getattr(interaction, "created_at", None)
+    try:
+        started = created.timestamp() if created is not None else None
+    except Exception:
+        started = None
+    return _privacy_gate.began_before_delete(user_id, started)
 
 
 def _privacy_write_lock(member: int) -> asyncio.Lock:
@@ -16295,7 +16316,7 @@ class BBSBot(commands.Bot):
                 # itself; its own writes are not a turn's (ops #182).
                 _privacy_gate.leave_turn()
                 async with _privacy_write_lock(int(user_id)):
-                    _PRIVACY_DELETE_GEN[int(user_id)] = _PRIVACY_DELETE_GEN.get(int(user_id), 0) + 1
+                    _privacy_gate.mark_deleted(int(user_id))
                     # Live sessions and the snapshot first, so neither stores
                     # the member again after the delete (ops #182).
                     # A failure here fails the deletion: the member is told
@@ -16334,6 +16355,10 @@ class BBSBot(commands.Bot):
 
                         # Delete away status
                         cur = await db.execute("DELETE FROM user_away WHERE user_id = ?", (str(user_id),))
+                        # Preferences (a name to be called, pronouns): the
+                        # reply below says they are removed (PR 119 council).
+                        cur = await db.execute("DELETE FROM user_preferences WHERE user_id = ?", (str(user_id),))
+                        deleted_counts['preferences'] = cur.rowcount
 
                         await db.commit()
 
@@ -22508,15 +22533,16 @@ class BBSBot(commands.Bot):
             channel_id = int(interaction.channel.id) if interaction.channel else 0
             data = interaction.data or {}
             opts = data.get("options") if isinstance(data, dict) else None
-            await self.storage.log_bot_interaction(
-                user_id=user_id,
-                scope_id=scope_id,
-                channel_id=channel_id,
-                command=command.name if command else str(data.get("name", "unknown")),
-                options_json=json.dumps(opts) if opts else None,
-                success=1,
-                error=None,
-            )
+            if not _command_began_before_delete(interaction, user_id):
+                await self.storage.log_bot_interaction(
+                    user_id=user_id,
+                    scope_id=scope_id,
+                    channel_id=channel_id,
+                    command=command.name if command else str(data.get("name", "unknown")),
+                    options_json=json.dumps(opts) if opts else None,
+                    success=1,
+                    error=None,
+                )
             # Record for BBS Leaderboard
             await self.storage.record_bbs_stat(
                 user_id=user_id,
@@ -22664,6 +22690,8 @@ class BBSBot(commands.Bot):
 
         # Log failed command with error string
         try:
+            if _command_began_before_delete(interaction, user_id):
+                raise _SkipCommandLog
             await self.storage.log_bot_interaction(
                 user_id=user_id,
                 scope_id=scope_id,
@@ -24205,6 +24233,24 @@ class BBSBot(commands.Bot):
                     return None
                 return current
 
+        if interaction is not None and guild is not None:
+            # The consent prompt can wait minutes after Confirm: access to
+            # /report is checked again at the final read, and a refusal
+            # files nothing on GitHub (the report stays saved). PR 119
+            # council.
+            access_read = resolve
+
+            async def resolve() -> ReportTarget | None:
+                if self._report_block_reason(
+                    user, guild, getattr(interaction, "channel", None)
+                ) is not None:
+                    log.warning(
+                        "Chat report #%s: report access changed after Confirm; "
+                        "not filed on GitHub", report_id,
+                    )
+                    return None
+                return await access_read()
+
         filing, note, show_link = await self._decide_and_file_report(
             interaction,
             target=target,
@@ -24764,6 +24810,14 @@ class BBSBot(commands.Bot):
                                 "probabilities=%s", ref, probabilities,
                             )
                             return InterviewSubmitResult(INTERVIEW_DRAFT_CHANGED_NOTE, True)
+                    if reason in ("consented", "reporter_choice"):
+                        # The consent prompt can wait minutes: access is
+                        # checked again before anything is filed (PR 119
+                        # council). The draft stays open to cancel.
+                        blocked = self._draft_block_reason(
+                            interaction.user, interaction.guild, interaction.channel, draft)
+                        if blocked is not None:
+                            return InterviewSubmitResult(_REPORT_BLOCK_REPLIES[blocked], True)
                     decision = (target, visibility, reason, probabilities)
             except Exception:
                 # Nothing is saved or claimed yet: leave the draft open.
@@ -25722,9 +25776,11 @@ class BBSBot(commands.Bot):
 
     async def _rebuild_restored_speakers(self, s: "_Session", key) -> None:
         """Speakers of a shared session restored from a snapshot that did
-        not record them (ops #182). Read from the session's stored messages;
-        with none stored (an excluded channel) or an unreadable store, they
-        are unknown, so /privacy delete by any member resets the session."""
+        not record them (ops #182). Read from the session's stored messages,
+        but stored rows cannot show the list is complete (a failed write, a
+        member who deleted before the upgrade), so they stay unknown: a
+        /privacy delete by any member resets the session, once, within a
+        session timeout of the upgrade (PR 119 council)."""
         found: set[int] = set()
         if s.session_id is not None:
             try:
@@ -25737,7 +25793,7 @@ class BBSBot(commands.Bot):
                 )
         has_turns = any(h.get("role") == "user" for h in s.history)
         s.speakers = set(found)
-        s.speakers_unknown = has_turns and not found
+        s.speakers_unknown = has_turns
 
     async def _forget_member_live_state(self, member: int) -> None:
         """/privacy delete: drop what this process holds in memory about the
@@ -25879,6 +25935,23 @@ class BBSBot(commands.Bot):
                 exc_info=True,
             )
 
+    def _drop_turn_after_delete(self, author_id: int, key, s) -> bool:
+        """At the start of a chat turn's locked part: True when its author
+        ran /privacy delete since the turn began, so nothing of it goes into
+        the conversation (PR 119 council). A session published after the
+        delete holds nothing of theirs but the speaker mark this turn added:
+        it is removed (their own, still empty) or the mark is (a later turn
+        of theirs adds it again)."""
+        if not _privacy_gate.deleted_since_turn(author_id):
+            return False
+        log.info("Dropping a turn whose author deleted their data meanwhile")
+        if s is not None and self._sessions.get(key) is s:
+            if key.user_id and not s.history:
+                self._sessions.pop(key, None)
+            else:
+                s.speakers.discard(int(author_id))
+        return True
+
     async def _ensure_llm_session_row(
         self, s: "_Session", user_id: int, scope_id: int, channel_id: int,
         conversation_id: str,
@@ -25886,6 +25959,14 @@ class BBSBot(commands.Bot):
         """Give the session its llm_sessions row, once. Two turns that race
         on a new session wait for the same insert instead of each storing a
         row (#93)."""
+        # Before any await: a /privacy delete by this member from here on
+        # finds the session, waits for its insert and removes the row, even
+        # on a shared thread they have not spoken in yet (PR 119 council).
+        try:
+            if int(user_id or 0):
+                s.speakers.add(int(user_id))
+        except (TypeError, ValueError):
+            pass
         if s.session_id is not None:
             return
         pending = s.row_pending
@@ -26994,7 +27075,8 @@ class BBSBot(commands.Bot):
         group_context_active = (not is_dm) and await self._group_context_active(message, key)
         # This message's buffer entry; marked in_lane once it joins the lane history
         group_ctx_entry: dict | None = None
-        if group_context_active and message.content:
+        if (group_context_active and message.content
+                and not _privacy_gate.deleted_since_turn(message.author.id)):
             from app.group_context import append_entry
             ctx = self._channel_contexts.get(message.channel.id)
             if ctx is None:
@@ -27579,6 +27661,8 @@ class BBSBot(commands.Bot):
         # can say it is unavailable (PR 110 review).
         recalled_lost_at_lock = False
         async with self._conversation_turn(conversation_lock, key, s):
+            if self._drop_turn_after_delete(message.author.id, key, s):
+                return
             # Recalled files were found and downloaded before this turn
             # waited for the lock; access to their channels can be taken
             # away meanwhile, so check again before they are used (ops #180).
@@ -29500,7 +29584,9 @@ class BBSBot(commands.Bot):
                         s.history = s.history[-SESSION_HISTORY_MAX:]
     
                 # Record bot response in channel context for group awareness
-                if group_context_active:
+                # Not after the member's /privacy delete: the entry names
+                # them (PR 119 council).
+                if group_context_active and not _privacy_gate.deleted_since_turn(message.author.id):
                     ctx = self._channel_contexts.get(message.channel.id)
                     if ctx is not None and reply:
                         from app.group_context import append_entry

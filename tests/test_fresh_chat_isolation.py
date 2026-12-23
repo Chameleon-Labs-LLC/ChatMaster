@@ -2528,7 +2528,7 @@ def test_privacy_delete_bumps_the_generation_before_deleting():
     src = inspect.getsource(BBSBot)
     at = src.index("async def privacy_delete(")
     lock = src.index("async with _privacy_write_lock(int(user_id)):", at)
-    assert lock < src.index("_PRIVACY_DELETE_GEN[int(user_id)] =", at) < src.index(
+    assert lock < src.index("_privacy_gate.mark_deleted(int(user_id))", at) < src.index(
         '"DELETE FROM llm_messages WHERE user_id = ?"', at)
 
 

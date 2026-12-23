@@ -112,7 +112,7 @@ def test_privacy_delete_clears_live_state_under_the_lock_before_deleting():
     import inspect
 
     src = inspect.getsource(BBSBot)
-    i = src.index("_PRIVACY_DELETE_GEN[int(user_id)] = ")
+    i = src.index("_privacy_gate.mark_deleted(int(user_id))")
     assert i < src.index("_forget_member_live_state(int(user_id))", i) < src.index(
         'DELETE FROM llm_messages WHERE user_id', i)
 
