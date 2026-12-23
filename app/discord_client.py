@@ -743,6 +743,12 @@ def _ephemeral_msg(content: str) -> str:
 # Answer for a command whose save was refused because the member ran
 # /privacy delete while it ran (ops follow-up to PR 119).
 _PRIVACY_SKIPPED_NOTE = "Your data was deleted while this ran, so nothing was saved."
+_REPORT_DATA_DELETED_NOTE = (
+    "Nothing was filed, because data this report was written from was deleted."
+)
+_PRIVACY_DRAFT_GONE_NOTE = (
+    "Your data was deleted, including this report draft, so nothing was saved."
+)
 
 SESSION_HISTORY_MAX = 30  # max in-memory messages kept per chat session
 REPORT_CONTEXT_MAX_TURNS = 12  # earlier report-conversation turns sent with a report follow-up
@@ -6246,6 +6252,14 @@ class BBSBot(commands.Bot):
                 )
 
         # No message for confirmation OR skip_confirmation - create the report directly
+        if _privacy_gate.deleted_since_turn(getattr(user, "id", 0)) or (
+                origin_session is not None and origin_session.cleared_by_delete):
+            # Filed with no preview, so this is the last check: the reporter
+            # deleted their data during the model call, or another member's
+            # delete reset the conversation it was written from, which may
+            # quote them (ops follow-up to PR 119).
+            log.info("Not filing a report written from data deleted during the turn")
+            return _REPORT_DATA_DELETED_NOTE
         if skip_confirmation:
             log.info(f"Quick report creation (skip_confirmation=True) for {repo_name} by {user}")
 
@@ -24581,6 +24595,13 @@ class BBSBot(commands.Bot):
         content_lower = content.lower()
         guild_id = message.guild.id if message.guild else 0
 
+        if _privacy_gate.deleted_since_turn(getattr(getattr(message, "author", None), "id", 0)):
+            # The member deleted their data after this draft was read: the
+            # row is gone, so nothing is shown or saved from the copy held
+            # here (ops follow-up to PR 119).
+            await self._reply_draft_deleted(message)
+            return
+
         # Handle control keywords. Only a short message is a command (#82):
         # "I tried to cancel the order and it hung" is a detail, not an
         # order to throw the draft away.
@@ -24715,6 +24736,9 @@ class BBSBot(commands.Bot):
 
             # Refresh draft
             draft = await self.storage.get_report_draft(draft["id"])
+            if draft is None:
+                await self._reply_draft_deleted(message)
+                return
         elif draft.get("status") == "submitting":
             # Nothing to save, but the report may have been filed: ask a
             # follow-up only once the Submit has handed the draft back.
@@ -24748,6 +24772,9 @@ class BBSBot(commands.Bot):
                     log.exception("Could not reply about draft %s", draft.get("id"))
                 return
             draft = await self.storage.get_report_draft(draft["id"])
+            if draft is None:
+                await self._reply_draft_deleted(message)
+                return
 
         # Generate follow-up question
         follow_up = await generate_follow_up(
@@ -24757,6 +24784,14 @@ class BBSBot(commands.Bot):
         )
 
         await message.reply(follow_up, mention_author=False)
+
+    async def _reply_draft_deleted(self, message) -> None:
+        """Answer an interview message whose draft a /privacy delete removed
+        while the turn ran (ops follow-up to PR 119)."""
+        try:
+            await message.reply(_PRIVACY_DRAFT_GONE_NOTE, mention_author=False)
+        except Exception:
+            log.debug("Could not answer about a deleted draft", exc_info=True)
 
     async def _show_interview_submit_preview(
         self,
