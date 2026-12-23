@@ -35,6 +35,15 @@ warnings), not a publishing step.
    `Docs/Discord_Command_Limits.md` (usage vs Discord's 100-command cap).
 7. Update `Scripts/Admin_Moderator_Features.md` or `Scripts/User_Features.md`
    to match the command's permission level.
+8. **`tests/command_coverage.json`**: list the command under `covered`, with
+   the live scenario or mocked-interaction test (`tests/<file>.py::<test>`)
+   that exercises it. `tests/test_command_manifest.py` fails for a command in
+   neither `covered` nor `uncovered`, and for a renamed or removed one. Add to
+   `uncovered` only with a reason in the PR.
+
+`python Scripts/generate_command_manifest.py` prints the full command list as
+JSON (category, tier, bridge flags, option types); `--summary` gives counts.
+It is the work list for live Discord test runs.
 
 ## Valid categories (do NOT use "Admin" -- use "Administration")
 

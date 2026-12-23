@@ -1941,6 +1941,18 @@ Standalone maintenance, setup, and asset-generation tools run manually (not by t
 | validate_help_coverage | 1873 | No | Compares help entries against `AVAILABLE_COMMANDS` in `app/command_validator.py`; reports coverage gaps |
 | main | 1900 | No | Generates and writes the help documentation files |
 
+#### Command Manifest Generator
+**Path**: `Scripts/generate_command_manifest.py` - 250 lines
+**Purpose**: Writes every slash command as JSON (category, permission tier, bridge flags, option types) from the AST of `app/discord_client.py`; the work list for live Discord tests. `tests/test_command_manifest.py` checks it and the coverage list in `tests/command_coverage.json`.
+
+| Function | Line | Async | Description |
+|----------|------|-------|-------------|
+| help_entries | 67 | No | `_add_help()` calls keyed by name, with their literal keyword values |
+| command_functions | 143 | No | Slash-command callbacks keyed by full name (decorator, group and deferred `deco_x` patterns) |
+| build_manifest | 190 | No | Joins help entries, callbacks and validator tiers into the manifest dict |
+| summary | 222 | No | One-line counts by tier and bridge reach |
+| main | 232 | No | CLI: JSON to stdout or `--out`, or `--summary` |
+
 #### Decision Model Check
 **Path**: `Scripts/check_decision_model.py` - 37 lines
 **Purpose**: Sends one harmless request to the decision model and prints the answers; run once after setting `TYPESAFE_API_KEY`, before relying on public report posting.
