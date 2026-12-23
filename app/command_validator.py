@@ -227,9 +227,9 @@ _COMMAND_END = r"(?![^\W_]|[/\\-]|\.\w|_+(?=[^\W_]|[/\\-]|\.\w))"
 # A Discord command mention, </name sub:id>, which Discord shows as a
 # clickable command (PR 128 council).
 _COMMAND_MENTION = r"</{name}(?: [a-z0-9_-]+)*:\d+>"
+_ANY_COMMAND_MENTION = re.compile(_COMMAND_MENTION.format(name=r"[a-z_][a-z0-9_-]*"))
 _ANY_SLASH_COMMAND = re.compile(
-    _COMMAND_START + r"/[a-z_][a-z0-9_-]*" + _COMMAND_END
-    + "|" + _COMMAND_MENTION.format(name=r"[a-z_][a-z0-9_-]*"))
+    _COMMAND_START + r"/(?P<name>[a-z_][a-z0-9_-]*)" + _COMMAND_END)
 
 
 def _hidden_roots(hidden) -> set:
@@ -250,13 +250,42 @@ def command_hidden(name: str, hidden) -> bool:
     return _in_hidden(name, _hidden_roots(hidden))
 
 
-def _mentions_hidden(line_lower: str, roots: set) -> bool:
+# The first word of every command the bot has, such as "report" for
+# "report start".
+_REGISTERED_ROOTS = frozenset(name.split()[0] for name in AVAILABLE_COMMANDS)
+# Top-level folders and URL roots that a reply names as paths, not commands:
+# "logs go to /tmp", "call /api" (PR 128 review). A command the bot has is
+# never on this list.
+_PATH_WORDS = frozenset({
+    "api", "app", "bin", "boot", "data", "dev", "etc", "home", "lib", "mnt",
+    "opt", "proc", "root", "sbin", "src", "srv", "sys", "tmp", "users", "usr",
+    "var", "v1", "v2",
+}) - _REGISTERED_ROOTS
+
+
+def _is_loose_command(match) -> bool:
+    """An unregistered ``/word`` that reads as a command, not as a path or
+    a tone tag such as ``/s``."""
+    name = match.group("name")
+    return len(name) > 1 and name not in _PATH_WORDS
+
+
+def _mentions_hidden(line_lower: str, roots: set, in_code: bool = False) -> bool:
     """A line that names a hidden command as a command: ``/name`` or
     backticked ``name``. Bare words are left alone, since names such as
-    "report" or "poll" are everyday words. With every command hidden, any
-    slash command counts, registered or not."""
-    if ALL_COMMANDS_HIDDEN in roots and _ANY_SLASH_COMMAND.search(line_lower):
-        return True
+    "report" or "poll" are everyday words.
+
+    With every command hidden, every command the bot has counts, and so do
+    a Discord command mention and any other ``/word`` that reads as a
+    command, such as an invented ``/mute``. In a fenced code block
+    (``in_code``) only the bot's own commands count, so ``cd /tmp`` and
+    ``fetch("/api")`` stay (PR 128 review)."""
+    if ALL_COMMANDS_HIDDEN in roots:
+        if _ANY_COMMAND_MENTION.search(line_lower):
+            return True
+        if not in_code and any(_is_loose_command(m) for m in _ANY_SLASH_COMMAND.finditer(line_lower)):
+            return True
+        roots = set(roots) | _REGISTERED_ROOTS
     for root in roots:
         if root == ALL_COMMANDS_HIDDEN:
             continue
@@ -317,9 +346,10 @@ def filter_unauthorized_commands(content: str, is_admin: bool = False, is_modera
 
     # Split content into lines
     lines = content.split('\n')
+    in_code = _fenced_lines(lines)
     filtered_lines = []
 
-    for line in lines:
+    for idx, line in enumerate(lines):
         # Check if this line mentions any forbidden command (with or without slash)
         line_lower = line.lower()
         contains_forbidden = False
@@ -329,7 +359,7 @@ def filter_unauthorized_commands(content: str, is_admin: bool = False, is_modera
             if f"/{cmd}" in line_lower or f" {cmd}" in line_lower or f"`{cmd}" in line_lower:
                 contains_forbidden = True
                 break
-        if not contains_forbidden and _mentions_hidden(line_lower, hidden_roots):
+        if not contains_forbidden and _mentions_hidden(line_lower, hidden_roots, in_code[idx]):
             contains_forbidden = True
 
         # Only keep lines that don't mention forbidden commands
@@ -351,6 +381,18 @@ def filter_unauthorized_commands(content: str, is_admin: bool = False, is_modera
     return filtered_content
 
 
+def _fenced_lines(lines: list) -> list:
+    """For each line, whether it is part of a fenced code block, the ```
+    lines included."""
+    out, inside = [], False
+    for line in lines:
+        fence = line.lstrip().startswith("```")
+        out.append(inside or fence)
+        if fence:
+            inside = not inside
+    return out
+
+
 def _is_lead_in(line: str) -> bool:
     """A line that only introduces what follows, such as ``You can:`` or
     ``**Example:**``."""
@@ -368,7 +410,8 @@ def strip_hidden_commands(content: str, hidden) -> str:
     if not content or not roots:
         return content
     lines = content.split("\n")
-    dropped = [_mentions_hidden(line.lower(), roots) for line in lines]
+    in_code = _fenced_lines(lines)
+    dropped = [_mentions_hidden(line.lower(), roots, in_code[i]) for i, line in enumerate(lines)]
     if not any(dropped):
         return content
     kept: list[str] = []

@@ -21963,8 +21963,8 @@ class BBSBot(commands.Bot):
             hidden = self._hidden_commands_for_message(message)
         except Exception:
             log.exception("Could not check hidden commands for message %s", getattr(message, "id", None))
-            return text
-        return strip_hidden_commands(text, hidden)
+            return _sanitize(text)
+        return _sanitize(strip_hidden_commands(text, hidden))
 
     def _interaction_hidden(self, interaction) -> set[str]:
         """_hidden_commands() for whoever used an interaction, where they
@@ -21983,25 +21983,26 @@ class BBSBot(commands.Bot):
         naming a command the presser can't use in that channel (PR 128)."""
         if not text:
             return text
-        return strip_hidden_commands(text, self._interaction_hidden(interaction)) or "Done."
+        return _sanitize(strip_hidden_commands(text, self._interaction_hidden(interaction)) or "Done.")
 
     def _model_reply_without_hidden_commands(self, message, text: str, empty: str = "") -> str:
         """_without_hidden_commands() for text a model wrote: an invented
         command loses its slash first, as in the main chat reply. A reply
-        that had text and loses all of it becomes ``empty``."""
+        that had text and loses all of it becomes ``empty``. The result is
+        sanitized for Discord (Greptile, PR 128)."""
         if not text or not text.strip():
-            return text
+            return _sanitize(text)
         try:
             hidden = self._hidden_commands_for_message(message)
         except Exception:
             log.exception("Could not check hidden commands for message %s", getattr(message, "id", None))
-            return text
+            return _sanitize(text)
         if not hidden:
-            return text
+            return _sanitize(text)
         # Hidden lines go first: an invented command loses its slash after,
         # so it can't slip past as a bare word (PR 128 council).
         out = filter_hallucinated_commands(strip_hidden_commands(text, hidden))
-        return out if out.strip() else empty
+        return _sanitize(out if out.strip() else empty)
 
     def _hidden_command_extras(self, message) -> list[str]:
         """System text for a model call answering ``message`` where the
@@ -24700,16 +24701,17 @@ class BBSBot(commands.Bot):
 
         if is_interview_command(content_lower, "pause", "save for later"):
             preview = format_draft_preview(draft)
-            msg = (
-                "💾 **Draft Saved!**\n\n"
-                f"{preview}\n\n"
+            # The preview is the member's own draft, so it is never filtered:
+            # only the bot's hints after it are (PR 128 review).
+            hints = self._without_hidden_commands(message, (
                 "Your draft has been saved. You can:\n"
                 "• `/report resume` - Continue where you left off\n"
                 "• `/report preview` - See your current draft\n"
                 "• `/report abandon` - Delete this draft\n\n"
                 "Your draft will be kept until you submit or abandon it."
-            )
-            await message.reply(self._without_hidden_commands(message, msg), mention_author=False)
+            ))
+            msg = f"💾 **Draft Saved!**\n\n{preview}\n\n{hints}"
+            await message.reply(_sanitize(msg), mention_author=False)
             return
 
         # A message on a draft that is being filed does not start an interview.
@@ -26629,7 +26631,7 @@ class BBSBot(commands.Bot):
 
                         # Send response with visual separator
                         emb = discord.Embed(
-                            title=f"🎭 {name}",
+                            title=_sanitize(f"🎭 {name}"),
                             description=self._model_reply_without_hidden_commands(
                                 message, response, empty="That command isn't available here.")[:1000],
                             color=discord.Color.purple()

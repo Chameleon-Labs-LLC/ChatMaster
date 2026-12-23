@@ -499,3 +499,70 @@ def test_interaction_hidden_is_empty_outside_a_server():
     itx = SimpleNamespace(guild=None, user=SimpleNamespace(id=MEMBER), channel=None)
     assert bot._interaction_hidden(itx) == set()
     assert bot._interaction_text(itx, "Use /report.") == "Use /report."
+
+
+# --- CL PR Reviewer and Greptile on 3f439ae ----------------------------------
+
+def test_all_off_keeps_paths_code_and_tone_tags():
+    keep = ["cd /tmp && make", "logs go to /tmp", 'fetch("/api")', '"path": "/users"',
+            "that was a joke /s", "see /usr/bin/env"]
+    for line in keep:
+        assert strip_hidden_commands(line, ALL_OFF) == line, line
+    code = "```\ncd /tmp\nmkdir /build\nfetch('/search-index')\n```"
+    assert strip_hidden_commands(code, ALL_OFF) == code
+
+
+def test_all_off_still_drops_commands_in_and_out_of_code():
+    for line in ("Try `/ban` now.", '"/mute" them', "Use /hush.", "Use </ban:1>."):
+        assert strip_hidden_commands(line, ALL_OFF) == "", line
+    # In a code block only the bot's own commands go: an invented one there
+    # is shown as code, not offered.
+    out = strip_hidden_commands("```\ncd /tmp\n/report start\n```\nUse /mute", ALL_OFF)
+    assert out == "```\ncd /tmp\n```"
+
+
+def test_main_reply_filter_keeps_code_where_every_command_is_off():
+    from app.command_validator import filter_unauthorized_commands
+
+    text = "Run this:\n```\nmkdir /build\n```\nThen use /hush.\nDone."
+    assert filter_unauthorized_commands(text, is_admin=True, hidden=ALL_OFF) == (
+        "Run this:\n```\nmkdir /build\n```\nDone.")
+
+
+async def test_draft_saved_keeps_the_members_own_preview(monkeypatch):
+    import app.report_interview as ri
+    from app.discord_client import BBSBot
+
+    monkeypatch.setattr(ri, "format_draft_preview",
+                        lambda d: "**Title:** /hush crashes\nIt logs to /tmp")
+    bot = _bot(_cache("report", "hush"))
+    bot._without_hidden_commands = lambda m, t: BBSBot._without_hidden_commands(bot, m, t)
+    bot._hidden_commands_for_message = lambda m: set(ALL_OFF)
+    replies = []
+
+    async def reply(text, **_k):
+        replies.append(text)
+
+    msg = SimpleNamespace(id=1, content="pause", attachments=[], guild=None,
+                          author=SimpleNamespace(id=MEMBER), reply=reply)
+    await BBSBot._handle_interview_message(bot, msg, {"id": 4, "status": "active"})
+    assert len(replies) == 1
+    out = replies[0]
+    assert "**Title:** /hush crashes\nIt logs to /tmp" in out
+    assert "/report" not in out and "You can:" not in out
+    assert out.startswith("💾 **Draft Saved!**")
+
+
+def test_outgoing_filtered_text_is_sanitized():
+    from app.discord_client import BBSBot
+
+    bad = "ok \ud800 there"
+    bot = _bot(_cache("report"))
+    channel = _channel(app_commands=False)
+    msg = _message(_member(), channel)
+    assert BBSBot._model_reply_without_hidden_commands(bot, msg, bad) == "ok  there"
+    assert BBSBot._without_hidden_commands(bot, msg, bad) == "ok  there"
+    dm = SimpleNamespace(id=2, author=SimpleNamespace(id=MEMBER), guild=None, channel=None)
+    assert BBSBot._model_reply_without_hidden_commands(bot, dm, bad) == "ok  there"
+    itx = SimpleNamespace(guild=None, user=SimpleNamespace(id=MEMBER), channel=None)
+    assert BBSBot._interaction_text(bot, itx, bad) == "ok  there"
