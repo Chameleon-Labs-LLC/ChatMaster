@@ -2590,7 +2590,6 @@ def _arm_deadlock_watchdog(task, grace: float = DEADLOCK_GRACE_SECONDS, exit_fn=
     coverage data. Under pytest-xdist it ends one worker, and xdist reports
     the crash against whatever test that worker runs then. ``task.done()``
     is read from the watchdog thread: it only reads one attribute."""
-    import faulthandler
     import threading
     import time
 
@@ -2608,8 +2607,6 @@ def _arm_deadlock_watchdog(task, grace: float = DEADLOCK_GRACE_SECONDS, exit_fn=
                 "test failed; ending the run so teardown cannot hang (ops #145).\n"
             )
             sys.stderr.flush()
-            # Where it is stuck: every thread's stack, the worker included.
-            faulthandler.dump_traceback(file=sys.__stderr__, all_threads=True)
         finally:
             # The run still ends if the diagnostic cannot be written.
             exit_fn(DEADLOCK_EXIT_CODE)

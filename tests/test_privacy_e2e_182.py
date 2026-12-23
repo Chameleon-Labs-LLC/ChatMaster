@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -88,6 +89,28 @@ async def _stored(st):
     return msgs, rows
 
 
+async def _tables_holding_secret(st):
+    """Every table with a text value that holds SECRET, so a late write to
+    any table (not only the two _stored reads) fails the delete tests.
+    FTS5 shadow tables are skipped for now (see ops #183)."""
+    found = []
+    async with st.get_connection() as db:
+        async with db.execute("SELECT name FROM sqlite_master WHERE type='table'") as c:
+            tables = [r[0] for r in await c.fetchall()
+                      if not re.search(r"_fts_(data|idx|docsize|config|content)$", r[0])]
+        for table in tables:
+            async with db.execute(f'PRAGMA table_info("{table}")') as c:
+                cols = [r[1] for r in await c.fetchall()]
+            if not cols:
+                continue
+            where = " OR ".join(f'instr(CAST("{col}" AS TEXT), ?) > 0' for col in cols)
+            async with db.execute(f'SELECT 1 FROM "{table}" WHERE {where} LIMIT 1',
+                                  (SECRET,) * len(cols)) as c:
+                if await c.fetchone():
+                    found.append(table)
+    return found
+
+
 def _held_anywhere(bot) -> bool:
     return any(SECRET in str(h.get("content")) for s in bot._sessions.values() for h in s.history)
 
@@ -98,6 +121,7 @@ async def test_an_ordinary_turn_stores_both_messages(harness):
     msgs, rows = await _stored(harness.st)
     assert [m[0] for m in msgs] == ["user", "assistant"] and len(rows) == 1
     assert "the reply" in harness.channel.sent
+    assert "llm_messages" in await _tables_holding_secret(harness.st)
 
 
 async def test_a_turn_paused_during_the_model_call(harness):
@@ -108,6 +132,7 @@ async def test_a_turn_paused_during_the_model_call(harness):
     harness.calls["gate"].set()
     await asyncio.wait_for(turn, 20)
     assert await _stored(harness.st) == ([], [])
+    assert await _tables_holding_secret(harness.st) == []
     assert not _held_anywhere(harness.bot)
 
 
@@ -128,6 +153,7 @@ async def test_a_turn_paused_during_session_creation(harness, monkeypatch):
     release.set()
     await asyncio.wait_for(asyncio.gather(turn, delete), 20)
     assert await _stored(harness.st) == ([], [])
+    assert await _tables_holding_secret(harness.st) == []
     assert not _held_anywhere(harness.bot)
 
 
@@ -142,4 +168,5 @@ async def test_a_turn_queued_behind_another_when_the_delete_runs(harness):
     harness.calls["gate"].set()
     await asyncio.wait_for(asyncio.gather(first, second), 20)
     assert await _stored(harness.st) == ([], [])
+    assert await _tables_holding_secret(harness.st) == []
     assert not _held_anywhere(harness.bot)
