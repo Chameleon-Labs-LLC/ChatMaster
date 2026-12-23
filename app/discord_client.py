@@ -37,7 +37,7 @@ def _heal_clock() -> float:
     return time.monotonic()
 
 
-from app.storage import Storage
+from app.storage import MemberDataDeleted, Storage
 from app import cost_audit
 from app import privacy_gate as _privacy_gate
 from app import mention_guard
@@ -1765,6 +1765,7 @@ class BBSBot(commands.Bot):
             self.llm_classifier = None
 
         self._install_privacy_turns()
+        self._install_component_privacy_turns()
         self._install_cost_audit()
 
         # Tool pipeline registry for agentic tool calling
@@ -5858,13 +5859,18 @@ class BBSBot(commands.Bot):
                             log.warning("Could not re-enable the report preview buttons", exc_info=True)
                         self.busy = False
                         return
-                    if _privacy_gate.DELETE_GEN.get(int(_user.id), 0) != _preview_gen:
+                    if (_privacy_gate.DELETE_GEN.get(int(_user.id), 0) != _preview_gen
+                            or (_origin_session is not None
+                                and _origin_session.cleared_by_delete)):
+                        # Also when the conversation it was written from
+                        # was reset by another member's delete: it may
+                        # quote them (PR 119 council).
                         # The member deleted their data after this preview
                         # was shown: nothing of it is saved (PR 119 council).
                         self.stop()
                         try:
                             await interaction.followup.send(
-                                "This preview was closed because your data was deleted.",
+                                "This preview was closed because data in it was deleted.",
                                 ephemeral=True)
                         except Exception:
                             log.warning("Could not close a report preview", exc_info=True)
@@ -6403,6 +6409,32 @@ class BBSBot(commands.Bot):
 
         self.tree.interaction_check = _scoped_check
         log.info("Cost auditing is on: one usage row per model call")
+
+    @staticmethod
+    def _install_component_privacy_turns() -> None:
+        """Button, select and modal callbacks are turns too: discord.py runs
+        each in its own task, which starts here. Their writes for the member
+        stop once the member deletes their data (PR 119 council)."""
+        from discord.ui.view import BaseView
+        from discord.ui import Modal
+
+        if getattr(BaseView._scheduled_task, "_privacy_turn", False):
+            return
+        view_task = BaseView._scheduled_task
+        modal_task = Modal._scheduled_task
+
+        async def _view_task(self, item, interaction):
+            _privacy_gate.start_turn(getattr(getattr(interaction, "user", None), "id", 0))
+            return await view_task(self, item, interaction)
+
+        async def _modal_task(self, interaction, *args, **kwargs):
+            _privacy_gate.start_turn(getattr(getattr(interaction, "user", None), "id", 0))
+            return await modal_task(self, interaction, *args, **kwargs)
+
+        _view_task._privacy_turn = True  # type: ignore[attr-defined]
+        _modal_task._privacy_turn = True  # type: ignore[attr-defined]
+        BaseView._scheduled_task = _view_task
+        Modal._scheduled_task = _modal_task
 
     def _install_privacy_turns(self) -> None:
         """Every slash command is a turn: its writes for the member stop
@@ -22760,6 +22792,20 @@ class BBSBot(commands.Bot):
             pass
         cmd_name = cmd_name or str(data.get("name", "unknown"))
 
+        if isinstance(getattr(error, "original", error), MemberDataDeleted):
+            # The member deleted their data while this command ran: nothing
+            # was saved, and nothing about them is logged or reported (PR
+            # 119 council).
+            try:
+                msg = "Your data was deleted while this ran, so nothing was saved."
+                if interaction.response.is_done():
+                    await interaction.followup.send(msg, ephemeral=True)
+                else:
+                    await interaction.response.send_message(msg, ephemeral=True)
+            except Exception:
+                log.debug("Could not answer a command stopped by a data deletion", exc_info=True)
+            return
+
         # Log failed command with error string
         try:
             if _command_log_skipped(interaction):
@@ -22904,6 +22950,8 @@ class BBSBot(commands.Bot):
             relevance=relevance,
             classification_reason=reason,
         )
+        if event_id is None:
+            return  # the draft is gone (a /privacy delete): nothing to relay
 
         cfg = self.report_automation
         if not cfg or not cfg.enabled:
@@ -27079,8 +27127,20 @@ class BBSBot(commands.Bot):
 
                     # Track this user in the active conversation
                     state = await self.storage.get_conversation_state(message.channel.id)
+                    if _privacy_gate.deleted_since_turn(message.author.id):
+                        return  # deleted their data meanwhile (PR 119 council)
                     if state and state.get('active'):
                         await self.storage.add_user_to_conversation(message.channel.id, message.author.id)
+                        if _privacy_gate.deleted_since_turn(message.author.id):
+                            # The delete landed during the write: the
+                            # conversation is stopped (it may hold their
+                            # earlier words), then their id comes off it.
+                            orch = self.conversation_orchestrator
+                            if orch is not None:
+                                await orch.stop_conversation(message.channel.id)
+                            await self.storage.forget_conversation_member(
+                                message.channel.id, message.author.id)
+                            return
 
                     # Wrap in lock to prevent concurrent multi-replies in same track
                     async with conversation_lock:
@@ -29630,6 +29690,7 @@ class BBSBot(commands.Bot):
                 # review).
                 log.info("Discarding a reply written from a conversation reset by a data deletion")
                 reply = PRIVACY_RESET_REPLY
+                file_requests = []  # generated from it too
             # Response actions: the LLM may ask to react or stay silent instead
             # of replying with text; the echo guard also converts verbatim
             # echoes. Skipped for structured report/interview flows, where
@@ -29765,6 +29826,22 @@ class BBSBot(commands.Bot):
                         )
                     if thinking_msg and thinking_delay > 0:
                         await asyncio.sleep(thinking_delay)
+                    if s is not None and s.cleared_by_delete and not reply_discarded:
+                        # Reset by a member's /privacy delete during the
+                        # waits above: the reply, its files and its group
+                        # context entry are dropped (PR 119 council).
+                        log.info("Discarding a reply written from a conversation reset by a data deletion")
+                        reply_discarded = True
+                        reply = stored_reply = PRIVACY_RESET_REPLY
+                        pending_files = []
+                        file_requests = []
+                        s.history.clear()
+                        _ctx = self._channel_contexts.get(message.channel.id)
+                        if _ctx is not None:
+                            for _i in range(len(_ctx.messages) - 1, -1, -1):
+                                if str(_ctx.messages[_i].get("reply_to_user_id")) == str(message.author.id):
+                                    del _ctx.messages[_i]
+                                    break
     
                     # Send text response if present
                     reply_msg = None
@@ -29855,8 +29932,10 @@ class BBSBot(commands.Bot):
                             await self.storage.incr_llm_bot_reply(s.session_id)
                         except Exception:
                             pass
-                    # Skip storage for excluded channels to keep content private
-                    if not is_excluded_channel:
+                    # Skip storage for excluded channels to keep content private,
+                    # and a reply from a conversation a /privacy delete reset
+                    # while it was sent (PR 119 council).
+                    if not is_excluded_channel and not (s.cleared_by_delete and not reply_discarded):
                         try:
                             await self._log_assistant_reply(
                                 session_id=s.session_id,
@@ -29943,7 +30022,8 @@ class BBSBot(commands.Bot):
                                     pass
 
                             # Skip storage for excluded channels to keep content private
-                            if not is_excluded_channel:
+                            # (and see the reset check above).
+                            if not is_excluded_channel and not (s.cleared_by_delete and not reply_discarded):
                                 try:
                                     await self._log_assistant_reply(
                                         session_id=s.session_id,
@@ -30113,6 +30193,10 @@ class BBSBot(commands.Bot):
         Returns:
             Report ID if created successfully, None otherwise
         """
+        if isinstance(error, MemberDataDeleted) or isinstance(
+            getattr(error, "original", None), MemberDataDeleted
+        ):
+            return None  # stopped by the member's /privacy delete: no report
         import traceback
 
         try:

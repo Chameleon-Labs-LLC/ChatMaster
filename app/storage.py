@@ -46,10 +46,13 @@ ROW_END_JOB_PREFIX = "row_end_job:"
 # report (PR 119 review).
 UNFILED_DRAFT_EVENTS_DELETE_SQL = (
     "DELETE FROM report_start_events WHERE draft_id IN "
-    "(SELECT id FROM report_drafts WHERE user_id = ? AND status != 'submitted')"
+    "(SELECT id FROM report_drafts WHERE user_id = ? "
+    "AND status NOT IN ('submitted', 'submitting'))"
 )
 UNFILED_DRAFTS_DELETE_SQL = (
-    "DELETE FROM report_drafts WHERE user_id = ? AND status != 'submitted'"
+    # A draft being filed right now keeps its row as the report's record.
+    "DELETE FROM report_drafts WHERE user_id = ? "
+    "AND status NOT IN ('submitted', 'submitting')"
 )
 
 # /privacy delete removes a member's unfinished row-end jobs: each names the
@@ -3894,8 +3897,9 @@ class Storage:
         first_message: str,
         relevance: str,
         classification_reason: str | None = None,
-    ) -> int:
+    ) -> int | None:
         """Create or replace the searchable first-message log for a report draft.
+        Returns the entry's id, or None when nothing was stored.
 
         Written only while the draft exists: /privacy delete removes an
         unfiled draft and its entry, so an entry a turn writes afterwards
@@ -3934,7 +3938,15 @@ class Storage:
                 ),
             )
             await db.commit()
-            return int(cur.lastrowid or draft_id)
+            if not cur.rowcount:
+                # No draft any more: nothing stored, and a stale
+                # last-insert id must not be handed back (PR 119 council).
+                return None
+            async with db.execute(
+                "SELECT id FROM report_start_events WHERE draft_id = ?", (int(draft_id),)
+            ) as sel:
+                row = await sel.fetchone()
+            return int(row[0]) if row else None
 
     async def get_report_start_event_for_draft(self, draft_id: int) -> dict | None:
         """Get the saved report-start event for a draft, if any."""

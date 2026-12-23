@@ -308,7 +308,7 @@ def test_on_message_drops_the_turn_at_the_lock_and_gates_group_context():
     src = inspect.getsource(BBSBot.on_message)
     at = src.index("async with self._conversation_turn(conversation_lock, key, s):")
     assert "self._drop_turn_after_delete(message.author.id, key, s)" in src[at:at + 200]
-    assert src.count("_privacy_gate.deleted_since_turn(message.author.id)") == 6
+    assert src.count("_privacy_gate.deleted_since_turn(message.author.id)") == 8
 
 
 async def test_short_caches_take_nothing_for_a_deleted_member_in_a_turn():
@@ -395,7 +395,7 @@ def test_a_preview_confirmed_after_the_delete_saves_nothing():
 
     src = inspect.getsource(BBSBot)
     gen = src.index("_preview_gen = _privacy_gate.turn_gen(user.id)")
-    check = src.index("!= _preview_gen:", gen)
+    check = src.index("!= _preview_gen", gen)
     assert check < src.index("report_id = await _self.storage.create_report(", check)
 
 
@@ -570,6 +570,10 @@ async def test_a_deleted_starter_or_interjection_reaches_no_conversation():
     orch.storage = SimpleNamespace(add_user_to_conversation=add_user,
                                    forget_conversation_member=forget)
 
+    async def stop_locked(cid):
+        orch._message_queues.pop(cid, None)
+    orch._stop_locked = stop_locked
+
     async def _turn():
         privacy_gate.start_turn(MEMBER)
         return await orch.queue_user_message(5, MEMBER, "m", "secret")
@@ -732,3 +736,121 @@ async def test_a_reply_written_from_a_reset_conversation_is_not_kept():
     assert src.index("reply = PRIVACY_RESET_REPLY", at) < src.index(
         's.history.append({"role": "assistant", "content": history_reply})', at)
     assert "someone in it deleted their data" in dc.PRIVACY_RESET_REPLY
+
+
+# --- council on the combined head ------------------------------------------------
+
+async def test_a_late_interjection_stops_the_conversation_before_dropping_the_id():
+    """A was already a participant: their later interjection meets their
+    delete. The conversation (holding A's earlier words) is stopped under
+    the lock before A's id comes off the row, so nothing keeps running."""
+    from app.multi_llm_pool import ConversationOrchestrator
+
+    orch = object.__new__(ConversationOrchestrator)
+    orch._channel_locks = {}
+    q = asyncio.Queue()
+    orch._message_queues = {5: q}
+    orch._active_conversations = {5: None}
+    calls = []
+
+    async def add_user(cid, uid):
+        _delete(MEMBER)
+
+    async def forget(cid, uid):
+        calls.append(("forget", cid))
+
+    async def stop_locked(cid):
+        calls.append(("stop", cid))
+        orch._message_queues.pop(cid, None)
+
+    orch.storage = SimpleNamespace(add_user_to_conversation=add_user,
+                                   forget_conversation_member=forget)
+    orch._stop_locked = stop_locked
+
+    async def _turn():
+        privacy_gate.start_turn(MEMBER)
+        return await orch.queue_user_message(5, MEMBER, "m", "again")
+
+    assert await asyncio.create_task(_turn()) is False
+    assert calls == [("stop", 5), ("forget", 5)] and q.empty()
+
+
+async def test_a_start_event_for_a_deleted_draft_returns_none(tmp_path):
+    from app.storage import Storage
+
+    st = Storage(str(tmp_path / "e.db"))
+    await st.init()
+    try:
+        kw = dict(guild_id=1, user_id=MEMBER, channel_id=2, thread_id=None, project=None,
+                  category="bug", first_message="hi", relevance="high")
+        assert await st.create_report_start_event(draft_id=424242, **kw) is None
+    finally:
+        await st.close_all_connections(checkpoint=False)
+
+
+def test_a_draft_being_filed_keeps_its_row():
+    from app.storage import UNFILED_DRAFTS_DELETE_SQL, UNFILED_DRAFT_EVENTS_DELETE_SQL
+
+    for sql in (UNFILED_DRAFTS_DELETE_SQL, UNFILED_DRAFT_EVENTS_DELETE_SQL):
+        assert "'submitting'" in sql and "'submitted'" in sql
+
+
+async def test_a_command_stopped_by_the_delete_is_not_reported():
+    from discord import app_commands
+
+    from app.storage import MemberDataDeleted
+
+    sent = []
+    bot = SimpleNamespace(storage=SimpleNamespace(log_bot_interaction=AsyncMock()),
+                          _auto_report_error=AsyncMock())
+    itx = SimpleNamespace(
+        user=SimpleNamespace(id=MEMBER), guild=None, channel=None, data={"name": "report"},
+        command=SimpleNamespace(name="report", qualified_name="report start"),
+        response=SimpleNamespace(is_done=lambda: False,
+                                 send_message=AsyncMock(side_effect=lambda m, **k: sent.append(m))),
+    )
+    err = app_commands.CommandInvokeError(SimpleNamespace(name="report", qualified_name="report start"),
+                                          MemberDataDeleted("gone"))
+    await BBSBot.on_app_command_error(bot, itx, err)
+    assert sent and "nothing was saved" in sent[0]
+    bot._auto_report_error.assert_not_awaited()
+    bot.storage.log_bot_interaction.assert_not_awaited()
+    assert await BBSBot._auto_report_error(SimpleNamespace(), error=MemberDataDeleted("x"),
+                                           context="c") is None
+
+
+async def test_component_callbacks_are_turns():
+    from discord.ui import Modal
+    from discord.ui.view import BaseView
+
+    seen = {}
+    orig = BaseView._scheduled_task, Modal._scheduled_task
+    try:
+        async def fake_view_task(self, item, interaction):
+            seen["view"] = dict(privacy_gate._TURN.get() or {})
+
+        async def fake_modal_task(self, interaction, *a, **k):
+            seen["modal"] = dict(privacy_gate._TURN.get() or {})
+
+        BaseView._scheduled_task = fake_view_task
+        Modal._scheduled_task = fake_modal_task
+        BBSBot._install_component_privacy_turns()
+        itx = SimpleNamespace(user=SimpleNamespace(id=MEMBER))
+        await asyncio.create_task(BaseView._scheduled_task(object(), None, itx))
+        await asyncio.create_task(Modal._scheduled_task(object(), itx, [], {}))
+        assert MEMBER in seen["view"] and MEMBER in seen["modal"]
+    finally:
+        BaseView._scheduled_task, Modal._scheduled_task = orig
+
+
+def test_the_reply_is_checked_again_after_the_waits_and_before_storing():
+    import inspect
+
+    src = inspect.getsource(BBSBot.on_message)
+    sleep = src.index("await asyncio.sleep(thinking_delay)")
+    recheck = src.index("if s is not None and s.cleared_by_delete and not reply_discarded:", sleep)
+    assert recheck < src.index("formatted_reply = _format_discord_markdown(reply)", sleep)
+    assert src.count("not (s.cleared_by_delete and not reply_discarded)") == 2
+    assert "file_requests = []  # generated from it too" in src
+    full = inspect.getsource(BBSBot)
+    assert "_origin_session.cleared_by_delete" in full

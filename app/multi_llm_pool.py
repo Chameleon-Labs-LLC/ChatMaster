@@ -379,18 +379,24 @@ class ConversationOrchestrator:
             # Add user to conversation participants
             await self.storage.add_user_to_conversation(channel_id, user_id)
 
+            if privacy_gate.deleted_since_turn(user_id):
+                # Deleted their data while they were added: not queued. The
+                # conversation may already hold their earlier words, and the
+                # delete will no longer find them on the row, so it is
+                # stopped here, under the lock, before their id comes off
+                # the row (PR 119 council).
+                if self._message_queues.get(channel_id) is queue:
+                    await self._stop_locked(channel_id)
+                await self.storage.forget_conversation_member(channel_id, user_id)
+                return False
+
             # Re-check after the await: the conversation may have ended
             # meanwhile (a start or stop can't run while the lock is held,
             # but a loop's own ending can). Only the queue of the
             # conversation this message was sent to may take it (#91).
+            # Checked with no await before the put, so a later delete stops
+            # this conversation.
             if self._message_queues.get(channel_id) is not queue:
-                return False
-            if privacy_gate.deleted_since_turn(user_id):
-                # Deleted their data while they were added: not queued, and
-                # their id comes off the row. Checked with no await before
-                # the put, so a later delete stops this conversation (PR 119
-                # council).
-                await self.storage.forget_conversation_member(channel_id, user_id)
                 return False
 
             # Queue the message (non-blocking). Its marks travel with it:
