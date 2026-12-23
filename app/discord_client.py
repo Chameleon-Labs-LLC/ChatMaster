@@ -24650,12 +24650,17 @@ class BBSBot(commands.Bot):
                         if _privacy_gate.deleted_since_turn(message.author.id):
                             await self._reply_draft_deleted(message)
                             return
+                        from app.image_utils import get_mime_type
+                        mime_type = ((att.content_type or "").split(";")[0].strip()
+                                     or get_mime_type(att.filename or ""))
                         describer = get_screenshot_describer(self.llm_client)
+                        # Within the describer's per-member rate limit, as
+                        # on /report project; over it, the screenshot is
+                        # saved without a description.
                         ai_desc, _ = await describer.describe_screenshot(
                             att_bytes,
-                            att.content_type or "image/png",
+                            mime_type,
                             message.author.id,
-                            skip_rate_limit=True,
                         )
                     except Exception as e:
                         log.warning(f"Failed to describe attachment: {e}")

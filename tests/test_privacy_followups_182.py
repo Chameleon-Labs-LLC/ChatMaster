@@ -646,8 +646,9 @@ async def test_a_delete_during_an_attachment_download_sends_nothing_to_a_model(m
     import app.screenshot_describer as sd
     from app.discord_client import _PRIVACY_DRAFT_GONE_NOTE
 
-    def no_describer(*a, **k):
-        raise AssertionError("no screenshot is described after the delete")
+    from unittest.mock import MagicMock
+
+    no_describer = MagicMock()
 
     async def extract(*a, **k):
         raise AssertionError("nothing is extracted after the delete")
@@ -669,6 +670,8 @@ async def test_a_delete_during_an_attachment_download_sends_nothing_to_a_model(m
 
     await asyncio.create_task(_turn())
     assert replies == [_PRIVACY_DRAFT_GONE_NOTE]
+    # Asserted here: the handler would catch an error raised inside it.
+    no_describer.assert_not_called()
 
 
 async def test_a_delete_during_the_attachment_reaction_sends_nothing_to_the_model(monkeypatch):
