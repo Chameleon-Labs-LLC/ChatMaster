@@ -21939,17 +21939,18 @@ class BBSBot(commands.Bot):
             return set()
 
     def _slash_help_text(self, message) -> str:
-        """The answer to "slash commands not working?". Where the server
-        turned the bot's commands off in the channel, refreshing won't bring
-        them back, so it says that instead (#129)."""
+        """The answer to "slash commands not working?". Where none of the
+        bot's commands are available to the member in the channel,
+        refreshing won't bring them back, so it says that instead (#129)."""
         try:
             all_off = ALL_COMMANDS_HIDDEN in self._hidden_commands_for_message(message)
         except Exception:
             log.exception("Could not check hidden commands for message %s", getattr(message, "id", None))
             all_off = False
         if all_off:
-            return ("This server has turned off the bot's commands in this channel, so they "
-                    "won't appear here. A moderator can tell you where they're available.")
+            # Only this member's access is known here, not why (#129).
+            return ("The bot's commands aren't available to you in this channel, so they "
+                    "won't appear here. A moderator can tell you where you can use them.")
         refresh_msg = (
             "## 🔄 Slash Commands Not Working?\n\n"
             "Try refreshing Discord to reload the command list:\n\n"

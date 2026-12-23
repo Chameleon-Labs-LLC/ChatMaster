@@ -269,6 +269,8 @@ def command_hidden(name: str, hidden) -> bool:
 
 # The first word of every command the bot has, such as "report" for
 # "report start".
+_URL_TOKEN = re.compile(r"[^\s<>()\[\]]*://[^\s<>()\[\]]*")
+_ROOT_START = r"(?:" + _COMMAND_START + r"|(?<=\|))"
 _REGISTERED_ROOTS = frozenset(name.split()[0] for name in AVAILABLE_COMMANDS)
 # Top-level folders and URL roots that a reply names as paths, not commands:
 # "logs go to /tmp", "call /api" (PR 128 review). A command the bot has is
@@ -297,6 +299,9 @@ def _mentions_hidden(line_lower: str, roots: set, in_code: bool = False) -> bool
     command, such as an invented ``/mute``. In a fenced code block
     (``in_code``) only the bot's own commands count, so ``cd /tmp`` and
     ``fetch("/api")`` stay (PR 128 review)."""
+    # A URL is never a command, even where its query holds "path:/report"
+    # after a colon (#129).
+    line_lower = _URL_TOKEN.sub(" ", line_lower)
     if ALL_COMMANDS_HIDDEN in roots:
         if _ANY_COMMAND_MENTION.search(line_lower):
             return True
@@ -308,7 +313,9 @@ def _mentions_hidden(line_lower: str, roots: set, in_code: bool = False) -> bool
             continue
         # The same edges as _ANY_SLASH_COMMAND: a path, URL, tag or file
         # name that happens to contain the name is not the command (PR 128).
-        if re.search(_COMMAND_START + "/" + re.escape(root) + _COMMAND_END, line_lower) or \
+        # One pipe also starts the bot's own names, so a compact table cell
+        # "|/report|" still counts while "|Route|/health|" stays (#129).
+        if re.search(_ROOT_START + "/" + re.escape(root) + _COMMAND_END, line_lower) or \
                 re.search("`/?" + re.escape(root) + _COMMAND_END, line_lower) or \
                 re.search(_COMMAND_MENTION.format(name=re.escape(root)), line_lower):
             return True
@@ -401,13 +408,18 @@ def filter_unauthorized_commands(content: str, is_admin: bool = False, is_modera
 def _fenced_lines(lines: list) -> list:
     """For each line, whether it is part of a fenced code block, the ```
     lines included. A line with a whole block on it (```x```) opens none,
-    and a fence at the end of a line closes one (PR 128 council)."""
-    out, inside = [], False
+    and a fence at the end of a line closes one (PR 128 council). A block
+    closes only on a fence at least as long as the one that opened it, so
+    a ``` line inside a ```` block is content (#129)."""
+    out, open_len = [], 0
     for line in lines:
-        fences = line.count("```")
-        out.append(inside or (fences % 2 == 1 and line.lstrip().startswith("```")))
-        if fences % 2 == 1:
-            inside = not inside
+        was_inside = open_len > 0
+        for run in re.findall(r"`{3,}", line):
+            if not open_len:
+                open_len = len(run)
+            elif len(run) >= open_len:
+                open_len = 0
+        out.append(was_inside or (open_len > 0 and line.lstrip().startswith("```")))
     return out
 
 

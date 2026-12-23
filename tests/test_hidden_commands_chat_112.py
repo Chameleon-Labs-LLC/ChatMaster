@@ -594,6 +594,37 @@ def test_a_single_pipe_is_a_table_cell_not_a_spoiler():
     assert strip_hidden_commands("||/report||", ["report"]) == ""
 
 
+def test_a_compact_table_cell_still_names_the_bots_own_commands():
+    # One pipe is a boundary for the bot's own command names only: the
+    # compact cell "|/report|" is a command, "|Route|/health|" is a path.
+    for text in ("|/report|", "|Run|/hush|", "a|/report b"):
+        assert strip_hidden_commands(text, ["report", "hush"]) == "", text
+        assert strip_hidden_commands(text, ALL_OFF) == "", text
+    assert strip_hidden_commands("|/report|", ["hush"]) == "|/report|"
+    assert strip_hidden_commands("|Route|/health|", ALL_OFF) == "|Route|/health|"
+
+
+def test_a_shorter_fence_inside_a_longer_block_does_not_close_it():
+    # A ``` line inside a ```` block is content; the block ends on ```` (#129).
+    from app.command_validator import filter_hallucinated_commands
+    text = "````\n```\nx\n````\nUse /mute"
+    assert filter_hallucinated_commands(text).endswith("\nUse mute")
+    assert strip_hidden_commands(text, ALL_OFF) == "````\n```\nx\n````"
+    inner = "````\n```\ncd /tmp\n```\n````"
+    assert filter_hallucinated_commands(inner) == inner
+
+
+def test_a_colon_inside_a_url_is_not_a_command_boundary():
+    # "Help:/report" names the command; a URL's query that holds
+    # "path:/report" does not (#129).
+    for text in ("See https://example.com/search?q=path:/report",
+                 "<https://example.com/a:/report>"):
+        assert strip_hidden_commands(text, ["report"]) == text, text
+        assert strip_hidden_commands(text, ALL_OFF) == text, text
+    for text in ("Help:/report", "Try this:/report resume", "Go to https://x.com then Help:/report"):
+        assert strip_hidden_commands(text, ["report"]) == "", text
+
+
 def test_an_underscore_inside_a_name_is_not_an_italic_mark():
     assert strip_hidden_commands("/foo_/bar", ALL_OFF) == "/foo_/bar"
     for text in ("_/report_", "__/report__", "x __/report"):
@@ -627,7 +658,9 @@ def test_a_button_reply_that_loses_every_line_says_why():
 def test_slash_help_says_commands_are_off_instead_of_refresh():
     bot, msg = _helper_bot("hush", "admin_resync_commands")
     text = bot._slash_help_text(msg)
-    assert "turned off" in text and "Ctrl+R" not in text and not re.search(r"/[a-z]", text)
+    # Only this member's access is known, not the server's setting (#129).
+    assert "aren't available to you" in text and "server" not in text.lower()
+    assert "Ctrl+R" not in text and not re.search(r"/[a-z]", text)
 
 
 def test_slash_help_still_offers_refresh_where_commands_work():
