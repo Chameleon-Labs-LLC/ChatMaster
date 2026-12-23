@@ -83,6 +83,11 @@ def _interview_bot(get_draft):
     bot._reply_draft_deleted = lambda m: BBSBot._reply_draft_deleted(bot, m)
     bot._maybe_log_and_notify_report_start = lambda *a, **k: _noop()
     bot._draft_write_after_submit = lambda *a, **k: _true()
+    bot._without_hidden_commands = lambda m, t: BBSBot._without_hidden_commands(bot, m, t)
+    bot._model_reply_without_hidden_commands = (
+        lambda m, t, empty="": BBSBot._model_reply_without_hidden_commands(bot, m, t, empty))
+    bot._hidden_commands_for_message = lambda m: BBSBot._hidden_commands_for_message(bot, m)
+    bot._hidden_command_extras = lambda m: BBSBot._hidden_command_extras(bot, m)
     msg = SimpleNamespace(
         content="it crashes on start", attachments=[], guild=None,
         author=SimpleNamespace(id=MEMBER),

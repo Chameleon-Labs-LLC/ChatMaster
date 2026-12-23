@@ -6,7 +6,7 @@
 
 **[Interactive user documentation](https://chameleon-labs-llc.github.io/ChatMaster/)** · **[Server registry](Docs/Server_Registry.md)**: find a ChatMaster community, or list your own server.
 
-**Version 0.35.21**
+**Version 0.35.22**
 
 A Discord bot that combines retro BBS features, private channel management, and an AI chatbot with multiple personalities.
 

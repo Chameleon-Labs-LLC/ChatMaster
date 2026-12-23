@@ -2501,7 +2501,7 @@ SEARCH_CODEBASE_TOOL: Dict[str, Any] = {
 
 LIST_SYMBOLS_TOOL: Dict[str, Any] = {
     "name": "list_symbols",
-    "description": "List all functions, classes (also C structs, enums and typedefs), methods, or macros (C #define, assembly EQU and MACRO) in an indexed repository. Use this for API discovery and understanding code structure. Requires repository to be indexed first with /repo index.",
+    "description": "List all functions, classes (also C structs, enums and typedefs), methods, or macros (C #define, assembly EQU and MACRO) in an indexed repository. Use this for API discovery and understanding code structure. Works only on a repository that has been indexed.",
     "parameters": {
         "type": "object",
         "properties": {

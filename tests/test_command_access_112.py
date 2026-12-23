@@ -603,7 +603,9 @@ def test_a_channel_that_denies_application_commands_hides_them_all():
         return SimpleNamespace(value=0, administrator=admin, use_application_commands=False)
 
     channel = SimpleNamespace(id=CHAN, permissions_for=lambda m: perms(False))
-    assert c.hidden_roots(c.usable_for(_member(), channel)) == {"report", "poll", "wall"}
+    # Every command is ruled out, so no slash command at all may be named
+    # there (PR 128).
+    assert c.hidden_roots(c.usable_for(_member(), channel)) == {"report", "poll", "wall", "*"}
     admin_channel = SimpleNamespace(id=CHAN, permissions_for=lambda m: perms(True))
     assert c.hidden_roots(c.usable_for(_member(), admin_channel)) == set()
 

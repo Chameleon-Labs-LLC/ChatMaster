@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 from dataclasses import dataclass
 
 from app.config import LLMSettings
@@ -137,7 +137,8 @@ Provide a brief summary that captures the key points and context."""
         messages: List[Dict[str, str]],
         user_id: int,
         username: str,
-        channel_name: str
+        channel_name: str,
+        system_extras: Optional[List[str]] = None,
     ) -> str:
         """Get a response from a specific personality with rate limiting.
 
@@ -147,6 +148,8 @@ Provide a brief summary that captures the key points and context."""
             user_id: Discord user ID (for logging)
             username: Discord username (for logging)
             channel_name: Channel name (for logging)
+            system_extras: Extra system text, such as which commands may be
+                named here (PR 128)
 
         Returns:
             LLM response text
@@ -158,6 +161,7 @@ Provide a brief summary that captures the key points and context."""
                 messages=messages,
                 temperature=personality.temperature,
                 system_prompt_override=personality.system_prompt,
+                system_extras=system_extras or None,
                 username=username,
                 channel_name=channel_name,
                 search_method=personality.search_method,
@@ -186,7 +190,9 @@ Provide a brief summary that captures the key points and context."""
         channel_name: str,
         compression_threshold: int = 10,
         on_response: Optional[callable] = None,
-        conversation_id: str | None = None
+        conversation_id: str | None = None,
+        system_extras: Optional[List[str]] = None,
+        reply_filter: Optional[Callable[[str], str]] = None,
     ) -> List[Tuple[str, str]]:
         """Orchestrate one round of conversation between personalities.
 
@@ -199,6 +205,10 @@ Provide a brief summary that captures the key points and context."""
             channel_name: Channel name for logging
             compression_threshold: Number of messages before compression (uses config default if None)
             on_response: Optional callback(personality_name, response_text) called after each response
+            system_extras: Extra system text for every model call
+            reply_filter: Applied to each reply before anything else reads
+                it: the next speaker, the round history and on_response
+                (PR 128: commands the starter can't use here)
 
         Returns:
             List of (personality_name, response_text) tuples
@@ -253,8 +263,11 @@ Provide a brief summary that captures the key points and context."""
                     messages=current_messages,
                     user_id=user_id,
                     username=f"{personality.name} (AI)",
-                    channel_name=channel_name
+                    channel_name=channel_name,
+                    system_extras=system_extras,
                 )
+                if reply_filter is not None:
+                    response = reply_filter(response)
 
                 # Add this response to the conversation context as a user-role
                 # transcript line: Anthropic rejects request histories that end
@@ -425,6 +438,8 @@ class ConversationOrchestrator:
         on_response: Optional[callable] = None,
         conversation_id: str | None = None,
         marks: Optional[set] = None,
+        system_extras: Optional[List[str]] = None,
+        reply_filter: Optional[Callable[[str], str]] = None,
     ) -> None:
         """Start a new multi-LLM conversation.
 
@@ -442,6 +457,9 @@ class ConversationOrchestrator:
                 (kept by reference); an interjection's marks are added to it
                 just before the first reply that read the interjection is
                 handed to on_response, which stores it (#91).
+            system_extras, reply_filter: as for
+                MultiLLMPool.orchestrate_conversation_round, for every round
+                and the closing notice (PR 128)
         """
         async with self._lock(channel_id):
             if privacy_gate.deleted_since_turn(user_id):
@@ -531,6 +549,8 @@ class ConversationOrchestrator:
                 conversation_id=conversation_id,
                 marks=marks,
                 queue=queue,
+                system_extras=system_extras,
+                reply_filter=reply_filter,
             ))
             self._active_conversations[channel_id] = task
 
@@ -548,6 +568,8 @@ class ConversationOrchestrator:
         conversation_id: str | None = None,
         marks: Optional[set] = None,
         queue: Optional[asyncio.Queue] = None,
+        system_extras: Optional[List[str]] = None,
+        reply_filter: Optional[Callable[[str], str]] = None,
     ) -> None:
         """Internal conversation loop that runs rounds until max_rounds or stop.
 
@@ -633,7 +655,9 @@ class ConversationOrchestrator:
                 channel_name=channel_name,
                 compression_threshold=compression_threshold,
                 on_response=respond,
-                conversation_id=conversation_id
+                conversation_id=conversation_id,
+                system_extras=system_extras,
+                reply_filter=reply_filter,
             )
             # Add responses to message history as user-role transcript
             # lines — a trailing assistant message would make the next
@@ -691,8 +715,8 @@ class ConversationOrchestrator:
                 if on_response:
                     continuation_notice = (
                         f"💬 **Conversation Complete** ({round_num} rounds)\n\n"
-                        f"✨ Want more? Use `/multi_llm continue` while a conversation is running, "
-                        f"or mention the personalities again to start a new one.\n"
+                        f"✨ Want more? Use `/multi_llm continue` while a conversation is running.\n"
+                        f"Or mention the personalities again to start a new one.\n"
                         f"📥 Use `/chat_export` to download the full conversation history."
                     )
                     # Send as a special message (callback expects personality_name, response_text)

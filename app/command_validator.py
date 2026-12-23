@@ -178,6 +178,8 @@ def filter_hallucinated_commands(content: str) -> str:
     pattern = (
         r'(?<![:/])(?:^|(?<=\s))(?P<prefix>[/!`])'
         r'(?P<cmd>[a-zA-Z_][a-zA-Z0-9_]*)'
+        # Not a path such as /usr/bin or /notes.txt (PR 128 council).
+        r'(?![\w/\\-]|\.\w)'
         r'(?: (?P<sub>[a-zA-Z_][a-zA-Z0-9_-]*))?'
     )
 
@@ -207,6 +209,29 @@ def filter_hallucinated_commands(content: str) -> str:
 COST_COMMANDS = ("llm cost", "llm cost_export")
 
 
+# In a hidden set, every command at all is hidden: the member can use none of
+# the bot's commands here, as in a channel where the server turned them off.
+# Then no slash command may be named, registered or not (PR 128 council).
+ALL_COMMANDS_HIDDEN = "*"
+
+# A slash command as a reply would name one: "/name" or "`/name`", at the start
+# of a line or after a space, bracket, quote (straight or curly) or Discord
+# markdown mark (*, _, `, ||, ~~). Not part of a word, a path, a URL or code
+# ("a/b", "and/or", "https://x/y", "/usr/bin", "/notes.txt", "~/projects",
+# "</div>", "C++/Python", "#/settings"). A sentence's full stop after it
+# still counts.
+_COMMAND_START = r"(?:^|(?<=[\s(\[{\"'`*_|\u2018\u2019\u201c\u201d\u00ab\u00bb])|(?<=~~))"
+# An underscore ends the name only when markdown closes on it (_/report_,
+# __/report__); /report_admin, /foo_/bar and /foo_.txt go on (PR 128).
+_COMMAND_END = r"(?![^\W_]|[/\\-]|\.\w|_+(?=[^\W_]|[/\\-]|\.\w))"
+# A Discord command mention, </name sub:id>, which Discord shows as a
+# clickable command (PR 128 council).
+_COMMAND_MENTION = r"</{name}(?: [a-z0-9_-]+)*:\d+>"
+_ANY_COMMAND_MENTION = re.compile(_COMMAND_MENTION.format(name=r"[a-z_][a-z0-9_-]*"))
+_ANY_SLASH_COMMAND = re.compile(
+    _COMMAND_START + r"/(?P<name>[a-z_][a-z0-9_-]*)" + _COMMAND_END)
+
+
 def _hidden_roots(hidden) -> set:
     """Top-level command names a server's own settings keep from this member
     (#112); see ``app/command_access.py``."""
@@ -214,16 +239,61 @@ def _hidden_roots(hidden) -> set:
 
 
 def _in_hidden(name: str, roots: set) -> bool:
-    return bool(roots) and name.split(" ", 1)[0].lower() in roots
+    if not roots:
+        return False
+    return ALL_COMMANDS_HIDDEN in roots or name.split(" ", 1)[0].lower() in roots
 
 
-def _mentions_hidden(line_lower: str, roots: set) -> bool:
+def command_hidden(name: str, hidden) -> bool:
+    """Whether command ``name`` is one ``hidden`` (from
+    ``BBSBot._hidden_commands``) keeps from the member."""
+    return _in_hidden(name, _hidden_roots(hidden))
+
+
+# The first word of every command the bot has, such as "report" for
+# "report start".
+_REGISTERED_ROOTS = frozenset(name.split()[0] for name in AVAILABLE_COMMANDS)
+# Top-level folders and URL roots that a reply names as paths, not commands:
+# "logs go to /tmp", "call /api" (PR 128 review). A command the bot has is
+# never on this list.
+_PATH_WORDS = frozenset({
+    "api", "app", "bin", "boot", "data", "dev", "etc", "home", "lib", "mnt",
+    "opt", "proc", "root", "sbin", "src", "srv", "sys", "tmp", "users", "usr",
+    "var", "v1", "v2",
+}) - _REGISTERED_ROOTS
+
+
+def _is_loose_command(match) -> bool:
+    """An unregistered ``/word`` that reads as a command, not as a path or
+    a tone tag such as ``/s``."""
+    name = match.group("name")
+    return len(name) > 1 and name not in _PATH_WORDS
+
+
+def _mentions_hidden(line_lower: str, roots: set, in_code: bool = False) -> bool:
     """A line that names a hidden command as a command: ``/name`` or
     backticked ``name``. Bare words are left alone, since names such as
-    "report" or "poll" are everyday words."""
+    "report" or "poll" are everyday words.
+
+    With every command hidden, every command the bot has counts, and so do
+    a Discord command mention and any other ``/word`` that reads as a
+    command, such as an invented ``/mute``. In a fenced code block
+    (``in_code``) only the bot's own commands count, so ``cd /tmp`` and
+    ``fetch("/api")`` stay (PR 128 review)."""
+    if ALL_COMMANDS_HIDDEN in roots:
+        if _ANY_COMMAND_MENTION.search(line_lower):
+            return True
+        if not in_code and any(_is_loose_command(m) for m in _ANY_SLASH_COMMAND.finditer(line_lower)):
+            return True
+        roots = set(roots) | _REGISTERED_ROOTS
     for root in roots:
-        if re.search(rf"(?<![\w/])/{re.escape(root)}(?![\w-])", line_lower) or \
-                re.search(rf"`/?{re.escape(root)}(?![\w-])", line_lower):
+        if root == ALL_COMMANDS_HIDDEN:
+            continue
+        # The same edges as _ANY_SLASH_COMMAND: a path, URL, tag or file
+        # name that happens to contain the name is not the command (PR 128).
+        if re.search(_COMMAND_START + "/" + re.escape(root) + _COMMAND_END, line_lower) or \
+                re.search("`/?" + re.escape(root) + _COMMAND_END, line_lower) or \
+                re.search(_COMMAND_MENTION.format(name=re.escape(root)), line_lower):
             return True
     return False
 
@@ -276,9 +346,10 @@ def filter_unauthorized_commands(content: str, is_admin: bool = False, is_modera
 
     # Split content into lines
     lines = content.split('\n')
+    in_code = _fenced_lines(lines)
     filtered_lines = []
 
-    for line in lines:
+    for idx, line in enumerate(lines):
         # Check if this line mentions any forbidden command (with or without slash)
         line_lower = line.lower()
         contains_forbidden = False
@@ -288,7 +359,7 @@ def filter_unauthorized_commands(content: str, is_admin: bool = False, is_modera
             if f"/{cmd}" in line_lower or f" {cmd}" in line_lower or f"`{cmd}" in line_lower:
                 contains_forbidden = True
                 break
-        if not contains_forbidden and _mentions_hidden(line_lower, hidden_roots):
+        if not contains_forbidden and _mentions_hidden(line_lower, hidden_roots, in_code[idx]):
             contains_forbidden = True
 
         # Only keep lines that don't mention forbidden commands
@@ -308,6 +379,61 @@ def filter_unauthorized_commands(content: str, is_admin: bool = False, is_modera
     filtered_content = filtered_content.strip()
 
     return filtered_content
+
+
+def _fenced_lines(lines: list) -> list:
+    """For each line, whether it is part of a fenced code block, the ```
+    lines included. A line with a whole block on it (```x```) opens none,
+    and a fence at the end of a line closes one (PR 128 council)."""
+    out, inside = [], False
+    for line in lines:
+        fences = line.count("```")
+        out.append(inside or (fences % 2 == 1 and line.lstrip().startswith("```")))
+        if fences % 2 == 1:
+            inside = not inside
+    return out
+
+
+def _is_lead_in(line: str) -> bool:
+    """A line that only introduces what follows, such as ``You can:`` or
+    ``**Example:**``."""
+    bare = line.strip().strip("*_").strip()
+    return bool(bare) and bare.endswith(":")
+
+
+def strip_hidden_commands(content: str, hidden) -> str:
+    """Remove every line of ``content`` that names a command ``hidden`` keeps
+    from the member (#112), for text the bot writes itself, not only model
+    replies. A lead-in line such as ``You can:`` that loses everything after
+    it goes too, so no empty list is left behind. Text with no such line is
+    returned unchanged."""
+    roots = _hidden_roots(hidden)
+    if not content or not roots:
+        return content
+    lines = content.split("\n")
+    in_code = _fenced_lines(lines)
+    dropped = [_mentions_hidden(line.lower(), roots, in_code[i]) for i, line in enumerate(lines)]
+    if not any(dropped):
+        return content
+    kept: list[str] = []
+    for i, line in enumerate(lines):
+        if dropped[i]:
+            continue
+        if _is_lead_in(line):
+            # Keep it only if a line it introduces survives. The list may
+            # start after a blank line (CodeRabbit, PR 128).
+            j = i + 1
+            while j < len(lines) and not lines[j].strip():
+                j += 1
+            followers = []
+            while j < len(lines) and lines[j].strip() and not _is_lead_in(lines[j]):
+                followers.append(not dropped[j])
+                j += 1
+            if followers and not any(followers):
+                continue
+        kept.append(line)
+    out = re.sub(r"\n{3,}", "\n\n", "\n".join(kept)).strip()
+    return out
 
 
 def get_command_list_for_prompt(is_admin: bool = False, is_moderator: bool = False) -> str:
@@ -400,6 +526,13 @@ def get_command_awareness_prompt(is_admin: bool = False, is_moderator: bool = Fa
     if forbidden_commands:
         forbidden_list = ", ".join(forbidden_commands)
         forbidden_text = f"\n- CRITICAL: You are FORBIDDEN from mentioning these commands to this user: {forbidden_list}. If asked about them, say 'That requires special permissions. Contact an admin.'"
+
+    if hidden_roots and not commands:
+        # Every command is limited here, as in a channel where the server
+        # turned the bot's commands off: name none at all.
+        return """When discussing Discord commands:
+- No slash commands are available to this user here. Never mention, suggest or describe any slash command, and never tell the user to type one.
+- If the user asks how to do something a command would do, say "That command isn't available here." and help in chat instead."""
 
     return f"""When discussing Discord commands:
 - ONLY mention commands from this exact list: {command_list}

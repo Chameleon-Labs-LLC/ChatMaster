@@ -48,7 +48,7 @@ import litellm.exceptions
 from app.llm_classifier import LLMClassifier
 from app import channel_guide as channel_guide_mod
 from app.message_intent import detect_invite_intent, detect_hush_intent, detect_new_report_request, starts_new_report, decide_report_turn, detect_complete_report, PROJECT_ALIASES, detect_interview_offer_opportunity, classify_report_topic
-from app.command_validator import filter_hallucinated_commands, filter_unauthorized_commands, get_command_awareness_prompt, build_command_context
+from app.command_validator import filter_hallucinated_commands, filter_unauthorized_commands, get_command_awareness_prompt, build_command_context, strip_hidden_commands, command_hidden
 from app.response_actions import RESPONSE_ACTION_GUIDANCE, parse_response_action
 from app.conversation_context import compress_conversation_context, should_include_full_history
 from app.multi_llm_pool import MultiLLMPool, ConversationOrchestrator
@@ -532,7 +532,7 @@ _RESUBMIT_HINT = (
 )
 INTERVIEW_KEPT_OPEN_NOTE = (
     "Nothing was submitted. Your draft is still open: edit it, or press Submit again "
-    "when you are ready. " + _RESUBMIT_HINT
+    "when you are ready.\n" + _RESUBMIT_HINT
 )
 # Sent instead of a reply written from a conversation that a member's
 # /privacy delete reset meanwhile (PR 119 review).
@@ -543,11 +543,11 @@ PRIVACY_RESET_REPLY = (
 
 INTERVIEW_DRAFT_CHANGED_NOTE = (
     "Your draft changed while you were deciding, so nothing was submitted. "
-    "It is still open: please press Submit again. " + _RESUBMIT_HINT
+    "It is still open: please press Submit again.\n" + _RESUBMIT_HINT
 )
 INTERVIEW_NOT_SUBMITTED_NOTE = (
     "⚠️ Your report could not be submitted right now. Nothing was saved and your draft "
-    "is still open: please try again shortly. " + _RESUBMIT_HINT
+    "is still open: please try again shortly.\n" + _RESUBMIT_HINT
 )
 INTERVIEW_SUBMIT_PENDING_NOTE = "ℹ️ This draft is already being submitted."
 # A submit that raised after the claim. The report may be saved here
@@ -556,10 +556,10 @@ INTERVIEW_SUBMIT_PENDING_NOTE = "ℹ️ This draft is already being submitted."
 # filed, so the second note claims nothing about GitHub.
 INTERVIEW_FILING_FAILED_NOTE = (
     "⚠️ Your report could not be submitted right now. Nothing was posted to GitHub "
-    "and your draft is still open: please press Submit again shortly. " + _RESUBMIT_HINT
+    "and your draft is still open: please press Submit again shortly.\n" + _RESUBMIT_HINT
 )
 INTERVIEW_FILING_STOPPED_NOTE = (
-    "⚠️ Something went wrong while submitting your report, and this draft is now closed. "
+    "⚠️ Something went wrong while submitting your report, and this draft is now closed.\n"
     "Use `/report resume` to see where your report conversation is."
 )
 
@@ -8095,6 +8095,7 @@ class BBSBot(commands.Bot):
                 )
 
                 _storage = self.storage
+                _bot = self
                 _existing_id = existing["id"]
                 # Interview capture only works in the draft's own channel (#115).
                 _existing_home = existing.get("thread_id") or existing.get("channel_id")
@@ -8109,7 +8110,10 @@ class BBSBot(commands.Bot):
                         # stops capturing messages (#115).
                         if not await _storage.transition_draft_status(_existing_id, "active", "active"):
                             await btn_interaction.response.send_message(
-                                "That draft was already submitted or closed. Use `/report start` for a new one.",
+                                _bot._interaction_text(
+                                    btn_interaction,
+                                    "That draft was already submitted or closed.\n"
+                                    "Use `/report start` for a new one."),
                                 ephemeral=True,
                             )
                             self.stop()
@@ -8214,12 +8218,17 @@ class BBSBot(commands.Bot):
             # Same precheck as _do_report_start: never silently shadow an active draft
             existing = await self.storage.get_active_draft_for_user(guild_id, interaction.user.id)
             if existing:
-                await interaction.followup.send(
+                # The notice is never filtered: the draft's title is the
+                # member's own text. Only the command hint is left out where
+                # /report is (PR 128 council).
+                notice = (
                     f"You already have an active report draft: **{existing.get('title') or '(untitled)'}** "
-                    f"(#{existing['id']}). Continue it with `/report resume` or `/report preview`, "
-                    f"or drop it with `/report abandon` — then send your suggestion again.",
-                    ephemeral=True,
+                    f"(#{existing['id']}). Finish or drop it, then send your suggestion again."
                 )
+                if not command_hidden("report", self._interaction_hidden(interaction)):
+                    notice += ("\nContinue it with `/report resume` or `/report preview`, "
+                               "or drop it with `/report abandon`.")
+                await interaction.followup.send(notice, ephemeral=True)
                 return
 
             # The text is read before the draft exists, and the draft is
@@ -8247,12 +8256,17 @@ class BBSBot(commands.Bot):
             # started meanwhile, so this one cannot shadow it.
             existing = await self.storage.get_active_draft_for_user(guild_id, interaction.user.id)
             if existing:
-                await interaction.followup.send(
+                # The notice is never filtered: the draft's title is the
+                # member's own text. Only the command hint is left out where
+                # /report is (PR 128 council).
+                notice = (
                     f"You already have an active report draft: **{existing.get('title') or '(untitled)'}** "
-                    f"(#{existing['id']}). Continue it with `/report resume` or `/report preview`, "
-                    f"or drop it with `/report abandon` — then send your suggestion again.",
-                    ephemeral=True,
+                    f"(#{existing['id']}). Finish or drop it, then send your suggestion again."
                 )
+                if not command_hidden("report", self._interaction_hidden(interaction)):
+                    notice += ("\nContinue it with `/report resume` or `/report preview`, "
+                               "or drop it with `/report abandon`.")
+                await interaction.followup.send(notice, ephemeral=True)
                 return
             structured_fields = {
                 key: value for key, value in extracted.items()
@@ -8289,15 +8303,17 @@ class BBSBot(commands.Bot):
                         return
                     await itx.response.defer(ephemeral=True)
                     result = await _self._submit_interview_with_consent(itx, self.draft)
-                    await itx.followup.send(result.message, ephemeral=True)
+                    await itx.followup.send(_self._interaction_text(itx, result.message), ephemeral=True)
                     if not result.draft_open:
                         self.stop()
 
                 @discord.ui.button(label="Keep editing (interview)", style=discord.ButtonStyle.blurple, emoji="✏️")
                 async def edit_btn(self, itx: discord.Interaction, button: discord.ui.Button):
                     await itx.response.send_message(
-                        "OK — @mention me in a channel with more details and I'll keep building the draft. "
-                        "Say `done` when you're finished, or use `/report preview`.",
+                        _self._interaction_text(
+                            itx,
+                            "OK — @mention me in a channel with more details and I'll keep building the draft. "
+                            "Say `done` when you're finished.\nOr use `/report preview`."),
                         ephemeral=True,
                     )
                     self.stop()
@@ -21922,6 +21938,94 @@ class BBSBot(commands.Bot):
             log.exception("Could not list hidden commands for member %s", getattr(member, "id", None))
             return set()
 
+    def _hidden_commands_for_message(self, message) -> set[str]:
+        """_hidden_commands() for a message's author in its channel. A
+        direct message, or an author the server's member list doesn't
+        hold, hides nothing."""
+        guild = getattr(message, "guild", None)
+        if guild is None:
+            return set()
+        member = guild.get_member(message.author.id)
+        if member is None and isinstance(message.author, discord.Member):
+            member = message.author
+        if member is None:
+            return set()
+        return self._hidden_commands(member, message.channel)
+
+    def _without_hidden_commands(self, message, text: str) -> str:
+        """Text the bot sends in answer to ``message``, without any line
+        that names a command the author can't use there: a server that
+        turns the bot's commands off in a channel gets no command
+        suggestions in it, from fixed text or a model (#112)."""
+        if not text:
+            return text
+        # Sanitized first, so a removed surrogate can't join a command back
+        # together after the filter ran (PR 128 council).
+        text = _sanitize(text)
+        try:
+            hidden = self._hidden_commands_for_message(message)
+        except Exception:
+            log.exception("Could not check hidden commands for message %s", getattr(message, "id", None))
+            return text
+        return strip_hidden_commands(text, hidden)
+
+    def _interaction_hidden(self, interaction) -> set[str]:
+        """_hidden_commands() for whoever used an interaction, where they
+        used it. A direct message, or a check that fails, hides nothing."""
+        try:
+            user = getattr(interaction, "user", None)
+            if getattr(interaction, "guild", None) is None or not isinstance(user, discord.Member):
+                return set()
+            return self._hidden_commands(user, getattr(interaction, "channel", None))
+        except Exception:
+            log.exception("Could not check hidden commands for an interaction")
+            return set()
+
+    def _interaction_text(self, interaction, text: str) -> str:
+        """_without_hidden_commands() for a reply to a button press: no line
+        naming a command the presser can't use in that channel (PR 128)."""
+        if not text:
+            return text
+        return strip_hidden_commands(_sanitize(text), self._interaction_hidden(interaction)) or "Done."
+
+    def _model_reply_without_hidden_commands(self, message, text: str, empty: str = "") -> str:
+        """_without_hidden_commands() for text a model wrote: an invented
+        command loses its slash first, as in the main chat reply. A reply
+        that had text and loses all of it becomes ``empty``. The result is
+        sanitized for Discord (Greptile, PR 128)."""
+        # Sanitized first, so a removed surrogate can't join a command back
+        # together after the filter ran (PR 128 council).
+        text = _sanitize(text)
+        if not text or not text.strip():
+            return text
+        try:
+            hidden = self._hidden_commands_for_message(message)
+        except Exception:
+            log.exception("Could not check hidden commands for message %s", getattr(message, "id", None))
+            return text
+        if not hidden:
+            return text
+        # Hidden lines go first: an invented command loses its slash after,
+        # so it can't slip past as a bare word (PR 128 council).
+        out = filter_hallucinated_commands(strip_hidden_commands(text, hidden))
+        return out if out.strip() else empty
+
+    def _hidden_command_extras(self, message) -> list[str]:
+        """System text for a model call answering ``message`` where the
+        server keeps commands from its author: which commands may be named,
+        or that none may (PR 128 council). Empty when nothing is hidden."""
+        try:
+            hidden = self._hidden_commands_for_message(message)
+        except Exception:
+            log.exception("Could not check hidden commands for message %s", getattr(message, "id", None))
+            return []
+        if not hidden:
+            return []
+        is_admin, is_mod = self.get_effective_permissions(message.author.id, None)
+        return [get_command_awareness_prompt(
+            is_admin=is_admin, is_moderator=is_mod,
+            can_view_costs=self._cost_guidance_allowed(message), hidden=hidden)]
+
     async def on_guild_join(self, guild: discord.Guild) -> None:
         await self._load_command_access([guild.id], spacing=0, force=True)
 
@@ -24603,16 +24707,17 @@ class BBSBot(commands.Bot):
 
         if is_interview_command(content_lower, "pause", "save for later"):
             preview = format_draft_preview(draft)
-            msg = (
-                "💾 **Draft Saved!**\n\n"
-                f"{preview}\n\n"
+            # The preview is the member's own draft, so it is never filtered:
+            # only the bot's hints after it are (PR 128 review).
+            hints = self._without_hidden_commands(message, (
                 "Your draft has been saved. You can:\n"
                 "• `/report resume` - Continue where you left off\n"
                 "• `/report preview` - See your current draft\n"
                 "• `/report abandon` - Delete this draft\n\n"
                 "Your draft will be kept until you submit or abandon it."
-            )
-            await message.reply(msg, mention_author=False)
+            ))
+            msg = f"💾 **Draft Saved!**\n\n{preview}\n\n{hints}"
+            await message.reply(_sanitize(msg), mention_author=False)
             return
 
         # A message on a draft that is being filed does not start an interview.
@@ -24759,13 +24864,16 @@ class BBSBot(commands.Bot):
             draft,
             draft.get("project"),
             self.llm_client,
+            command_note="\n\n".join(self._hidden_command_extras(message)) or None,
         )
         # Written from the draft: not posted if it was deleted meanwhile.
         if _privacy_gate.deleted_since_turn(getattr(getattr(message, "author", None), "id", 0)):
             await self._reply_draft_deleted(message)
             return
 
-        await message.reply(follow_up, mention_author=False)
+        await message.reply(self._model_reply_without_hidden_commands(message, follow_up)
+                            or "Anything else I should know about this?",
+                            mention_author=False)
 
     async def _reply_draft_deleted(self, message) -> None:
         """Answer an interview message whose draft a /privacy delete removed
@@ -24832,7 +24940,8 @@ class BBSBot(commands.Bot):
                     return
                 await interaction.response.defer()
                 result = await _self._submit_interview_with_consent(interaction, _draft)
-                await interaction.followup.send(result.message, ephemeral=True)
+                await interaction.followup.send(
+                    _self._interaction_text(interaction, result.message), ephemeral=True)
                 if not result.draft_open:
                     self.stop()
 
@@ -24847,7 +24956,8 @@ class BBSBot(commands.Bot):
             @discord.ui.button(label="Save Draft", style=discord.ButtonStyle.secondary, emoji="💾")
             async def save_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
                 await interaction.response.send_message(
-                    "💾 Draft saved! Use `/report resume` to continue later.",
+                    _self._interaction_text(
+                        interaction, "💾 Draft saved!\nUse `/report resume` to continue later."),
                     ephemeral=True
                 )
                 self.stop()
@@ -26459,9 +26569,12 @@ class BBSBot(commands.Bot):
         # Send helpful message about hush functionality
         try:
             await message.reply(
-                "🤫 Got it! I'll be quiet now.\n\n"
-                "**To resume chatting:** Just mention me again in any message.\n"
-                "**Alternative:** Use `/hush` command or say 'hush' in a message.",
+                self._without_hidden_commands(
+                    message,
+                    "🤫 Got it! I'll be quiet now.\n\n"
+                    "**To resume chatting:** Just mention me again in any message.\n"
+                    "**Alternative:** Use `/hush` command or say 'hush' in a message.",
+                ),
                 mention_author=False,
             )
         except Exception:
@@ -26489,8 +26602,14 @@ class BBSBot(commands.Bot):
                 await message.reply("No personalities available.")
                 return
 
-            # Send initial message
-            await message.channel.send(f"🎭 **Comparing {len(profiles)} personalities** with your prompt:\n> {prompt[:100]}{'...' if len(prompt) > 100 else ''}\n")
+            # Send initial message. The quoted prompt can name a command the
+            # member can't use here (PR 128 council): it goes then.
+            quoted = self._without_hidden_commands(
+                message, f"> {prompt[:100]}{'...' if len(prompt) > 100 else ''}")
+            header = f"🎭 **Comparing {len(profiles)} personalities**" + (
+                f" with your prompt:\n{quoted}\n" if quoted else "")
+            await message.channel.send(header)
+            command_extras = self._hidden_command_extras(message)
 
             # Process each personality with real-time feedback
             for idx, (profile_id, name, system_prompt) in enumerate(profiles, 1):
@@ -26507,6 +26626,7 @@ class BBSBot(commands.Bot):
                             temperature=0.7,
                             max_tokens=150,
                             system_prompt_override=system_prompt,
+                            system_extras=command_extras or None,
                         )
 
                         # Delete status message
@@ -26517,8 +26637,9 @@ class BBSBot(commands.Bot):
 
                         # Send response with visual separator
                         emb = discord.Embed(
-                            title=f"🎭 {name}",
-                            description=response[:1000],
+                            title=_sanitize(f"🎭 {name}"),
+                            description=self._model_reply_without_hidden_commands(
+                                message, response, empty="That command isn't available here.")[:1000],
                             color=discord.Color.purple()
                         )
                         emb.set_footer(text=f"Response {idx} of {len(profiles)}")
@@ -26540,7 +26661,8 @@ class BBSBot(commands.Bot):
                     await message.channel.send(embed=emb)
 
             # Send completion message
-            await message.channel.send(f"✅ **Comparison complete!** Use `/personality <name>` to switch to your favorite!")
+            await message.channel.send(self._without_hidden_commands(
+                message, "✅ **Comparison complete!**\nUse `/personality <name>` to switch to your favorite!"))
 
         except Exception as e:
             log.exception("Failed to handle personality comparison")
@@ -26678,6 +26800,16 @@ class BBSBot(commands.Bot):
                 if not response_text or not response_text.strip():
                     return
 
+                # No line naming a command the starter can't use here (#112).
+                # The pool filtered the reply before the next speaker read it;
+                # this catches the system notices.
+                response_text = self._without_hidden_commands(message, response_text)
+                if not response_text.strip():
+                    if personality_name == "_system_notice":
+                        return
+                    # A reply made only of such lines (CodeRabbit, PR 128).
+                    response_text = "That command isn't available here."
+
                 # Check if this is a system notice (continuation message, etc.)
                 if personality_name == "_system_notice":
                     # Send system notice without embed, just as regular message
@@ -26753,6 +26885,12 @@ class BBSBot(commands.Bot):
                 conversation_id=conversation_id,
                 # The live set, so interjected marks reach the stored replies.
                 marks=session.restricted_repos if session is not None else None,
+                # Commands the starter can't use here stay out of the
+                # prompts and of every reply, before the next speaker
+                # reads it (PR 128 council).
+                system_extras=self._hidden_command_extras(message),
+                reply_filter=lambda text: self._model_reply_without_hidden_commands(
+                    message, text, empty="That command isn't available here."),
             )
 
             log.info(f"Started multi-LLM conversation in channel {message.channel.id} with personalities: {mentioned_personalities}")
@@ -27072,7 +27210,8 @@ class BBSBot(commands.Bot):
                 "If commands still don't appear, an admin can run `/admin_resync_commands`."
             )
             try:
-                await message.reply(refresh_msg, mention_author=False)
+                await message.reply(self._without_hidden_commands(message, refresh_msg),
+                                    mention_author=False)
             except Exception:
                 log.exception("Failed to send slash command help")
             # Don't return - allow other processing to continue
@@ -27233,7 +27372,8 @@ class BBSBot(commands.Bot):
                                 f"• Use `/personalities` to see the full list\n"
                                 f"• Use `/multi_llm continue` to extend conversations"
                             )
-                            await message.channel.send(welcome_msg, delete_after=30)
+                            await message.channel.send(
+                                self._without_hidden_commands(message, welcome_msg), delete_after=30)
                         except Exception:
                             log.exception("Failed to send multi-LLM welcome message")
                             pass  # Don't block conversation if welcome fails
@@ -27640,7 +27780,8 @@ class BBSBot(commands.Bot):
                     await self.ai_disclosure.show_disclosure_if_needed(
                         user=message.author,
                         channel=message.channel,
-                        disclosure_type=disclosure_type
+                        disclosure_type=disclosure_type,
+                        hidden=self._hidden_commands_for_message(message),
                     )
             except Exception:
                 log.exception("AI disclosure check failed")
@@ -27990,7 +28131,8 @@ class BBSBot(commands.Bot):
                         f"that shape how they respond to you!"
                     )
 
-                    await message.reply(response_text, mention_author=False)
+                    await message.reply(self._without_hidden_commands(message, response_text),
+                                        mention_author=False)
                     log.info(f"Provided memory/personality explanation to {message.author.name}")
                     return
                 except Exception:
@@ -28282,9 +28424,15 @@ class BBSBot(commands.Bot):
                     # Issue #127: the roster comes from this guild's personality
                     # table (global + guild rows, /be order), never a literal list.
                     personality_roster = await self._personality_roster_rows(guild_id)
+                    # #112: commands this server's own settings keep from the
+                    # member. Read before any prompt text is built, so no part
+                    # of it names one (PR 128 council).
+                    hidden_commands: set[str] = self._hidden_commands_for_message(message)
+                    can_switch = not command_hidden("be", hidden_commands)
                     self_awareness = (
                         f"You are {bot_name}, a Discord bot running ChatMaster version {CHATMASTER_VERSION}. "
-                        + personality_roster_context(personality_roster, personality_name) + " "
+                        + personality_roster_context(personality_roster, personality_name,
+                                                     can_switch=can_switch) + " "
                         "The bot supports BBS-style commands, private channels, user keys, and retro theming. "
                         "You have full conversation context - reference earlier messages when relevant. "
                         "Don't treat each message as isolated. If someone refers to something said earlier, use your conversation history."
@@ -28297,13 +28445,9 @@ class BBSBot(commands.Bot):
                     # Add command awareness to prevent hallucinations (filtered by user permissions)
                     is_admin = False
                     is_mod = False
-                    hidden_commands: set[str] = set()
                     if message.guild:
                         member = message.guild.get_member(message.author.id)
                         if member:
-                            # #112: commands this server's own settings keep
-                            # from the member stay out of the context.
-                            hidden_commands = self._hidden_commands(member, message.channel)
                             if has_admin_override:
                                 # ADMIN_OVERRIDE: Show real permissions in LLM response
                                 is_admin = member.guild_permissions.administrator
@@ -28587,7 +28731,7 @@ class BBSBot(commands.Bot):
                                 code_search="search_codebase" in bound_tools,
                                 tool_personalities=tool_switch_targets(
                                     personality_roster, personality_name, personality_enable_tools
-                                ),
+                                ) if can_switch else [],
                                 user_id=str(message.author.id),
                                 channel=message.channel,
                             )
@@ -29686,9 +29830,6 @@ class BBSBot(commands.Bot):
                                 log.error(f"Unexpected error parsing create_report tool JSON: {e}", exc_info=True)
                                 continue
     
-                    # Filter out hallucinated commands from response
-                    reply = filter_hallucinated_commands(reply)
-    
                     # Filter out unauthorized admin/moderator commands based on effective permissions
                     # Note: We use effective (emulated) permissions for filtering UNLESS user included ADMIN_OVERRIDE
                     # ADMIN_OVERRIDE allows seeing admin commands in responses, but execution still uses emulated perms
@@ -29707,6 +29848,12 @@ class BBSBot(commands.Bot):
                             reply, is_admin=True, is_moderator=True,
                             can_view_costs=True, hidden=hidden_commands)
                     # else: ADMIN_OVERRIDE present - don't filter bot response, but execution will still use emulated perms
+
+                    # Filter out hallucinated commands from response. After the
+                    # filters above: an invented command that loses its slash
+                    # first would slip past a hidden-command check as a bare
+                    # word (PR 128 council).
+                    reply = filter_hallucinated_commands(reply)
             except TurnStopped:
                 # A recalled file the model already read went out of reach
                 # mid-turn: no further model call, a short reply (ops #180).

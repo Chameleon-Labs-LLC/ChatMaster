@@ -35,6 +35,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Optional
 
+from app.command_validator import ALL_COMMANDS_HIDDEN
+
 log = logging.getLogger(__name__)
 
 PERM_ROLE = 1
@@ -361,10 +363,16 @@ class CommandAccessCache:
         return usable
 
     def hidden_roots(self, usable: Optional[Callable[[str], bool]]) -> set[str]:
-        """The registered top-level commands this check rules out."""
+        """The registered top-level commands this check rules out. When it
+        rules out every one, as in a channel where the server turned the
+        bot's commands off, the set also holds ``ALL_COMMANDS_HIDDEN``: no
+        slash command at all may be named there (PR 128 council)."""
         if usable is None:
             return set()
-        return {name for name in self._commands if not usable(name)}
+        hidden = {name for name in self._commands if not usable(name)}
+        if hidden and len(hidden) == len(self._commands):
+            hidden.add(ALL_COMMANDS_HIDDEN)
+        return hidden
 
 
 async def load_guild_permissions(cache: CommandAccessCache, http: Any, app_id: int, guild_id: int) -> bool:
