@@ -24,9 +24,6 @@ from typing import Any, AsyncIterator
 
 # How many times each member has run /privacy delete in this process.
 DELETE_GEN: dict[int, int] = {}
-# When each member last ran it (time.time()), for work that did not start
-# as a chat turn: a slash command's completion log (PR 119 council).
-DELETED_AT: dict[int, float] = {}
 _LOCKS: dict[tuple[Any, int], asyncio.Lock] = {}
 _TURN: contextvars.ContextVar[dict[int, int] | None] = contextvars.ContextVar(
     "privacy_turn", default=None
@@ -44,22 +41,19 @@ def write_lock(member: int) -> asyncio.Lock:
 
 def mark_deleted(member: int) -> None:
     """Called by /privacy delete while it holds the member's lock."""
-    import time
-
     m = int(member)
     DELETE_GEN[m] = DELETE_GEN.get(m, 0) + 1
-    DELETED_AT[m] = time.time()
 
 
-def began_before_delete(member: Any, started_at: float | None) -> bool:
-    """Whether work for the member that started at ``started_at`` (a unix
-    time) began before their latest /privacy delete in this process."""
-    try:
-        m = int(member or 0)
-    except (TypeError, ValueError):
-        return False
-    at = DELETED_AT.get(m)
-    return at is not None and started_at is not None and float(started_at) <= at
+def turn_gen(member: Any) -> int:
+    """The member's deletion generation as this task's turn recorded it,
+    or the current one outside a turn: work a turn schedules (a retried
+    write) is held to the turn's start, not to when it was scheduled."""
+    m = int(member or 0)
+    seen = _TURN.get()
+    if seen and m in seen:
+        return seen[m]
+    return DELETE_GEN.get(m, 0)
 
 
 def start_turn(*members: Any) -> None:
@@ -90,6 +84,23 @@ def deleted_since_turn(member: Any) -> bool:
     except (TypeError, ValueError):
         return False
     return bool(seen) and m in seen and DELETE_GEN.get(m, 0) != seen[m]
+
+
+def turn_member_deleted() -> bool:
+    """Whether any member this task's turn recorded has run /privacy
+    delete since it began."""
+    seen = _TURN.get()
+    return bool(seen) and any(DELETE_GEN.get(m, 0) != g for m, g in seen.items())
+
+
+class TurnDeletedFilter:
+    """A logging filter: a turn whose member ran /privacy delete meanwhile
+    writes nothing more to the interaction log about them (PR 119
+    council). Logging calls run in the turn's own task, so the check sees
+    its generations."""
+
+    def filter(self, record) -> bool:  # noqa: D401 - logging.Filter API
+        return not turn_member_deleted()
 
 
 @asynccontextmanager

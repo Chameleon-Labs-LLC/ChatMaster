@@ -188,9 +188,9 @@ async def test_unknown_speakers_survive_a_snapshot_and_its_scrub():
 
 
 async def test_privacy_delete_settles_the_members_pending_insert_without_deadlock(tmp_path):
-    """The delete holds the member's lock and waits for their own session
-    insert still in flight. The insert takes no lock, so the wait ends: the
-    insert sees the delete and stores nothing."""
+    """The delete holds the member's lock while their own session insert is
+    in flight. It does not wait for the insert, which waits for the lock
+    and then stores nothing."""
     from types import SimpleNamespace
 
     from app.storage import Storage
@@ -218,7 +218,11 @@ async def test_privacy_delete_settles_the_members_pending_insert_without_deadloc
             own.row_pending = pending
             bot._sessions = {_key(MEMBER): own}
             await asyncio.wait_for(BBSBot._forget_member_live_state(bot, MEMBER), 2)
-        assert own.session_id is None and pending.done()
+        # The insert waited for the member's lock, then saw the delete.
+        from app.storage import MemberDataDeleted
+        with pytest.raises(MemberDataDeleted):
+            await pending
+        assert own.session_id is None
         async with st.get_connection() as db:
             cur = await db.execute("SELECT COUNT(*) FROM llm_sessions")
             assert (await cur.fetchone())[0] == 0
@@ -277,8 +281,8 @@ async def test_a_session_row_insert_marks_its_member_as_a_speaker_first():
 
 async def test_a_queued_turn_is_dropped_after_its_authors_delete():
     """The turn waited for the conversation lock while its author ran
-    /privacy delete: it adds nothing, and a session published after the
-    delete loses the mark the turn put on it."""
+    /privacy delete: it adds nothing. Their own empty session goes; a mark
+    on a shared session stays (a newer turn of theirs may have spoken)."""
     from types import SimpleNamespace
 
     async def _turn():
@@ -295,7 +299,7 @@ async def test_a_queued_turn_is_dropped_after_its_authors_delete():
         return bot, shared
 
     bot, shared = await asyncio.create_task(_turn())
-    assert shared.speakers == {OTHER} and set(bot._sessions) == {_key(0, 9)}
+    assert shared.speakers == {MEMBER, OTHER} and set(bot._sessions) == {_key(0, 9)}
 
 
 def test_on_message_drops_the_turn_at_the_lock_and_gates_group_context():
@@ -304,7 +308,7 @@ def test_on_message_drops_the_turn_at_the_lock_and_gates_group_context():
     src = inspect.getsource(BBSBot.on_message)
     at = src.index("async with self._conversation_turn(conversation_lock, key, s):")
     assert "self._drop_turn_after_delete(message.author.id, key, s)" in src[at:at + 200]
-    assert src.count("_privacy_gate.deleted_since_turn(message.author.id)") == 2
+    assert src.count("_privacy_gate.deleted_since_turn(message.author.id)") == 3
 
 
 async def test_short_caches_take_nothing_for_a_deleted_member_in_a_turn():
@@ -347,22 +351,60 @@ async def test_preferences_are_deleted_and_a_late_turn_cannot_store_one(tmp_path
         await st.close_all_connections(checkpoint=False)
 
 
-def test_a_command_that_began_before_the_delete_logs_nothing():
-    from datetime import datetime, timezone
-
-    privacy_gate.mark_deleted(MEMBER)
-    before = SimpleNamespace(created_at=datetime.fromtimestamp(
-        privacy_gate.DELETED_AT[MEMBER] - 5, tz=timezone.utc))
-    after = SimpleNamespace(created_at=datetime.fromtimestamp(
-        privacy_gate.DELETED_AT[MEMBER] + 5, tz=timezone.utc))
-    assert dc._command_began_before_delete(before, MEMBER)
-    assert not dc._command_began_before_delete(after, MEMBER)
-    assert not dc._command_began_before_delete(before, OTHER)
+def test_privacy_delete_does_not_log_itself_and_commands_are_turns():
     import inspect
-    assert "_command_began_before_delete(interaction, user_id)" in inspect.getsource(
-        BBSBot.on_app_command_completion)
-    assert "_command_began_before_delete(interaction, user_id)" in inspect.getsource(
-        BBSBot.on_app_command_error)
+
+    delete = SimpleNamespace(command=SimpleNamespace(qualified_name="privacy delete"))
+    other = SimpleNamespace(command=SimpleNamespace(qualified_name="llm history"))
+    raw = SimpleNamespace(command=None, data={"name": "privacy", "options": [{"name": "delete", "type": 1}]})
+    assert dc._command_log_skipped(delete) and dc._command_log_skipped(raw)
+    assert not dc._command_log_skipped(other)
+    assert "_command_log_skipped(interaction)" in inspect.getsource(BBSBot.on_app_command_completion)
+    assert "_command_log_skipped(interaction)" in inspect.getsource(BBSBot.on_app_command_error)
+    assert "_privacy_gate.start_turn(interaction.user.id)" in inspect.getsource(BBSBot)
+
+
+async def test_a_job_scheduled_by_a_turn_is_held_to_the_turns_start():
+    """A /llm reset's retried marker scheduled after the member's delete
+    (by a turn that began before it) is withdrawn."""
+    async def _turn():
+        privacy_gate.start_turn(MEMBER)
+        _delete(MEMBER)
+        return privacy_gate.turn_gen(MEMBER)
+    assert await asyncio.create_task(_turn()) == privacy_gate.DELETE_GEN[MEMBER] - 1
+    import inspect
+    assert "gen = _privacy_gate.turn_gen(member)" in inspect.getsource(
+        BBSBot._end_saved_row_in_background)
+
+
+async def test_the_interaction_log_takes_nothing_after_a_delete_in_the_turn():
+    flt = privacy_gate.TurnDeletedFilter()
+
+    async def _turn():
+        privacy_gate.start_turn(MEMBER)
+        before = flt.filter(None)
+        _delete(MEMBER)
+        return before, flt.filter(None)
+    assert await asyncio.create_task(_turn()) == (True, False)
+    assert any(isinstance(f, privacy_gate.TurnDeletedFilter)
+               for f in logging.getLogger("llm.interactions").filters)
+
+
+def test_a_preview_confirmed_after_the_delete_saves_nothing():
+    import inspect
+
+    src = inspect.getsource(BBSBot)
+    gen = src.index("_preview_gen = _privacy_gate.turn_gen(user.id)")
+    check = src.index("!= _preview_gen:", gen)
+    assert check < src.index("report_id = await _self.storage.create_report(", check)
+
+
+def test_on_message_publishes_nothing_after_a_delete():
+    import inspect
+
+    src = inspect.getsource(BBSBot.on_message)
+    at = src.index("conversation_lock = await self.conversation_router.get_lock(key)\n        if _privacy_gate.deleted_since_turn(message.author.id):")
+    assert at < src.index("self._sessions[key] = s", at)
 
 
 def test_access_is_checked_again_after_consent():
@@ -378,3 +420,5 @@ def test_access_is_checked_again_after_consent():
 def test_a_pre_upgrade_saved_shared_session_names_anyone():
     assert dc._saved_item_names({"user_id": 0, "history": []}, MEMBER)
     assert not dc._saved_item_names({"user_id": 0, "speakers": [OTHER]}, MEMBER)
+    # A shared end job is no session: it names nobody.
+    assert not dc._saved_item_names({"user_id": 0, "conversation_id": "x"}, MEMBER)

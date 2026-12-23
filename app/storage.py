@@ -4014,11 +4014,20 @@ class Storage:
         """Store a session row. ``ended_at`` stores an already-ended row in
         the same write (a route-end marker, #100).
 
-        Raises MemberDataDeleted for a chat turn whose member ran /privacy
-        delete after it began. Unlocked: the delete waits for a session's
-        insert already pending, then removes its row (ops #182)."""
-        if privacy_gate.deleted_since_turn(user_id):
-            raise MemberDataDeleted("member data deleted during this turn")
+        Raises MemberDataDeleted for a turn whose member ran /privacy delete
+        after it began: checked and written under the member's lock, so the
+        row lands before a delete (which removes it) or not at all (ops
+        #182, PR 119 council)."""
+        async with privacy_gate.turn_write_allowed(user_id) as allowed:
+            if not allowed:
+                raise MemberDataDeleted("member data deleted during this turn")
+            return await self._insert_llm_session(
+                user_id, scope_id, channel_id, conversation_id, ended_at)
+
+    async def _insert_llm_session(
+        self, user_id: int, scope_id: int, channel_id: int,
+        conversation_id: str | None, ended_at: str | None,
+    ) -> int:
         async with self.get_connection() as db:
             now = now_iso()
             cur = await db.execute(

@@ -164,6 +164,9 @@ from app.decision_model import DecisionModelError
 
 log = logging.getLogger("discord")
 log_interactions = logging.getLogger("llm.interactions")
+# The interaction log names members and quotes them: nothing more from a
+# turn whose member deleted their data meanwhile (PR 119 council).
+log_interactions.addFilter(_privacy_gate.TurnDeletedFilter())
 
 # Replies for a report on a public target that went to the private repository:
 # the first when its content or how it was sent made it private, the second for
@@ -1016,7 +1019,9 @@ def _saved_item_names(item: dict, member: int) -> bool:
         # A shared session whose speakers are unknown may hold anyone's
         # turns (restored from an older snapshot).
         if not item.get("user_id") and (
-            item.get("speakers_unknown") or "speakers" not in item
+            item.get("speakers_unknown")
+            # A saved session (it has a history), not an end job.
+            or ("speakers" not in item and "history" in item)
         ):
             # Saved before speakers were tracked, or not known: it may hold
             # anyone's turns (PR 119 council).
@@ -1036,16 +1041,19 @@ class _SkipCommandLog(Exception):
     data after the command began."""
 
 
-def _command_began_before_delete(interaction: Any, user_id: int) -> bool:
-    """A slash command that started before its member's /privacy delete
-    (that command included) logs nothing about them afterwards (PR 119
-    council)."""
-    created = getattr(interaction, "created_at", None)
-    try:
-        started = created.timestamp() if created is not None else None
-    except Exception:
-        started = None
-    return _privacy_gate.began_before_delete(user_id, started)
+def _command_log_skipped(interaction: Any) -> bool:
+    """/privacy delete logs nothing about the member it just deleted (PR
+    119 council). Other commands are turns: their logs are held to the
+    member's deletion generation by storage."""
+    cmd = getattr(interaction, "command", None)
+    name = getattr(cmd, "qualified_name", None) or ""
+    if not name:
+        data = getattr(interaction, "data", None) or {}
+        if isinstance(data, dict):
+            subs = [o.get("name") for o in data.get("options") or ()
+                    if isinstance(o, dict) and o.get("type") in (1, 2)]
+            name = " ".join([str(data.get("name") or "")] + [str(x) for x in subs[:1]])
+    return name.strip() == "privacy delete"
 
 
 def _privacy_write_lock(member: int) -> asyncio.Lock:
@@ -5577,6 +5585,9 @@ class BBSBot(commands.Bot):
             # Ops #65: where typing orig finds this preview; the entry goes
             # when the preview is finished, so its view is not kept alive.
             _preview_key = (message.channel.id, user.id)
+            # A /privacy delete after this preview is shown closes it at
+            # Confirm (PR 119 council).
+            _preview_gen = _privacy_gate.turn_gen(user.id)
 
             def _proofread_done(view) -> None:
                 previews = getattr(_self, "_proofread_previews", None)
@@ -5830,6 +5841,17 @@ class BBSBot(commands.Bot):
                         except Exception:
                             log.warning("Could not re-enable the report preview buttons", exc_info=True)
                         self.busy = False
+                        return
+                    if _privacy_gate.DELETE_GEN.get(int(_user.id), 0) != _preview_gen:
+                        # The member deleted their data after this preview
+                        # was shown: nothing of it is saved (PR 119 council).
+                        self.stop()
+                        try:
+                            await interaction.followup.send(
+                                "This preview was closed because your data was deleted.",
+                                ephemeral=True)
+                        except Exception:
+                            log.warning("Could not close a report preview", exc_info=True)
                         return
                     # Ops #181: access to /report is checked again at Confirm;
                     # it may have been removed while the preview was open.
@@ -6361,6 +6383,10 @@ class BBSBot(commands.Bot):
                 scope_id=interaction.guild_id, channel_id=interaction.channel_id,
                 user_id=interaction.user.id, feature="command",
             )
+            # A command is a turn too: its writes for the member stop once
+            # they run /privacy delete, its completion log included
+            # (PR 119 council).
+            _privacy_gate.start_turn(interaction.user.id)
             return await tree_check(interaction)
 
         self.tree.interaction_check = _scoped_check
@@ -22533,7 +22559,7 @@ class BBSBot(commands.Bot):
             channel_id = int(interaction.channel.id) if interaction.channel else 0
             data = interaction.data or {}
             opts = data.get("options") if isinstance(data, dict) else None
-            if not _command_began_before_delete(interaction, user_id):
+            if not _command_log_skipped(interaction):
                 await self.storage.log_bot_interaction(
                     user_id=user_id,
                     scope_id=scope_id,
@@ -22690,7 +22716,7 @@ class BBSBot(commands.Bot):
 
         # Log failed command with error string
         try:
-            if _command_began_before_delete(interaction, user_id):
+            if _command_log_skipped(interaction):
                 raise _SkipCommandLog
             await self.storage.log_bot_interaction(
                 user_id=user_id,
@@ -25650,7 +25676,10 @@ class BBSBot(commands.Bot):
         })
 
         member = int(key.user_id or 0)
-        gen = _PRIVACY_DELETE_GEN.get(member, 0)
+        # Scheduled from a turn (a /llm reset's retried marker), the job is
+        # held to the turn's start: a delete in between withdraws it
+        # (PR 119 council).
+        gen = _privacy_gate.turn_gen(member)
 
         def _guard():
             # Shared thread jobs (user 0) name nobody and need no lock.
@@ -25820,7 +25849,18 @@ class BBSBot(commands.Bot):
                 if sessions.get(key) is sess:
                     del sessions[key]
                 self._mark_route_ended(key, ended_at)
-                await self._settle_pending_row(sess, self.storage, ended_at)
+                pending = sess.row_pending
+                if sess.session_id is None and pending is not None:
+                    # Not awaited: the insert takes the member's lock, which
+                    # this deletion holds. The member's own is refused under
+                    # it; another member's is ended once stored (PR 119
+                    # council).
+                    if not own:
+                        if pending.done():
+                            _end_row_when_stored(self.storage, ended_at)(pending)
+                        else:
+                            pending.add_done_callback(_end_row_when_stored(self.storage, ended_at))
+                    continue
                 if not own and sess.session_id is not None:
                     try:
                         await self.storage.end_llm_session(
@@ -25940,16 +25980,14 @@ class BBSBot(commands.Bot):
         ran /privacy delete since the turn began, so nothing of it goes into
         the conversation (PR 119 council). A session published after the
         delete holds nothing of theirs but the speaker mark this turn added:
-        it is removed (their own, still empty) or the mark is (a later turn
-        of theirs adds it again)."""
+        their own, still empty, is removed. A mark on a shared session is
+        kept: a newer turn of theirs may have spoken there, and a spare mark
+        only makes a later delete reset the session (PR 119 council)."""
         if not _privacy_gate.deleted_since_turn(author_id):
             return False
         log.info("Dropping a turn whose author deleted their data meanwhile")
-        if s is not None and self._sessions.get(key) is s:
-            if key.user_id and not s.history:
-                self._sessions.pop(key, None)
-            else:
-                s.speakers.discard(int(author_id))
+        if s is not None and self._sessions.get(key) is s and key.user_id and not s.history:
+            self._sessions.pop(key, None)
         return True
 
     async def _ensure_llm_session_row(
@@ -25959,9 +25997,13 @@ class BBSBot(commands.Bot):
         """Give the session its llm_sessions row, once. Two turns that race
         on a new session wait for the same insert instead of each storing a
         row (#93)."""
+        # A turn whose member deleted their data meanwhile marks and stores
+        # nothing (PR 119 council).
+        if _privacy_gate.deleted_since_turn(user_id):
+            return
         # Before any await: a /privacy delete by this member from here on
-        # finds the session, waits for its insert and removes the row, even
-        # on a shared thread they have not spoken in yet (PR 119 council).
+        # finds the session and its insert, even on a shared thread they
+        # have not spoken in yet (PR 119 council).
         try:
             if int(user_id or 0):
                 s.speakers.add(int(user_id))
@@ -26995,6 +27037,11 @@ class BBSBot(commands.Bot):
         # ════════════════════════════════════════════════════════════════
         key = self.conversation_router.get_key(message)
         conversation_lock = await self.conversation_router.get_lock(key)
+        if _privacy_gate.deleted_since_turn(message.author.id):
+            # Deleted their data while this turn got here: it publishes no
+            # session and marks none (PR 119 council).
+            log.info("Dropping a turn whose author deleted their data meanwhile")
+            return
         route_id = key.to_db_string()
         s = self._sessions.get(key)
         allowlisted_bot_chat = bool(getattr(message.author, "bot", False) and self._is_allowlisted_bot_author(message))
