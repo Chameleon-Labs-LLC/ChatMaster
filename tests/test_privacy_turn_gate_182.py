@@ -399,6 +399,23 @@ def test_a_preview_confirmed_after_the_delete_saves_nothing():
     assert check < src.index("report_id = await _self.storage.create_report(", check)
 
 
+
+def test_a_confirmed_preview_is_saved_under_the_reporters_lock():
+    """The Confirm save holds the reporter's delete lock and checks the
+    generation and the source conversation again inside it; a source reset
+    during the save removes the row before anything is filed (ops #182)."""
+    import inspect
+
+    src = inspect.getsource(BBSBot)
+    gen = src.index("_preview_gen = _privacy_gate.turn_gen(user.id)")
+    lock = src.index("async with _privacy_write_lock(int(_user.id)):", gen)
+    recheck = src.index("== _preview_gen", lock)
+    save = src.index("report_id = await _self.storage.create_report(", lock)
+    assert lock < recheck < save
+    assert src.index("await _self.storage.delete_new_report(report_id)", save) < src.index(
+        "await _self.storage.update_report_target_repo(report_id, _repo_name)", save)
+
+
 def test_on_message_publishes_nothing_after_a_delete():
     import inspect
 

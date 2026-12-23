@@ -5931,13 +5931,35 @@ class BBSBot(commands.Bot):
 
                     # Create the report
                     try:
-                        report_id = await _self.storage.create_report(
-                            guild_id=_guild_id,
-                            user_id=_user.id,
-                            category=_category,
-                            title=_title,
-                            details=_details,
-                        )
+                        # Under the reporter's delete lock, checked again
+                        # inside it, so their delete cannot land between the
+                        # check above and the insert (ops #182).
+                        report_id = None
+                        async with _privacy_write_lock(int(_user.id)):
+                            if (_privacy_gate.DELETE_GEN.get(int(_user.id), 0) == _preview_gen
+                                    and not (_origin_session is not None
+                                             and _origin_session.cleared_by_delete)):
+                                report_id = await _self.storage.create_report(
+                                    guild_id=_guild_id,
+                                    user_id=_user.id,
+                                    category=_category,
+                                    title=_title,
+                                    details=_details,
+                                )
+                        if (report_id is not None and _origin_session is not None
+                                and _origin_session.cleared_by_delete):
+                            # Another member's delete (their own lock) reset
+                            # the source conversation during the save.
+                            await _self.storage.delete_new_report(report_id)
+                            report_id = None
+                        if report_id is None:
+                            try:
+                                await interaction.followup.send(
+                                    "This preview was closed because data in it was deleted.",
+                                    ephemeral=True)
+                            except Exception:
+                                log.warning("Could not close a report preview", exc_info=True)
+                            return
                         await _self.storage.update_report_target_repo(report_id, _repo_name)
 
                         # The report exists now: end report mode first, before
@@ -22945,6 +22967,11 @@ class BBSBot(commands.Bot):
             heading=heading,
             source_label=source_label,
         )
+        if _privacy_gate.deleted_since_turn(message.author.id) or (
+                await self.storage.get_report_start_event_for_draft(draft["id"])) is None:
+            # The member deleted their data while the destination was
+            # looked up: their name and words are not relayed (ops #182).
+            return
         try:
             sent = await destination.send(relay_text)
             await self.storage.mark_report_start_event_notified(
@@ -25188,14 +25215,20 @@ class BBSBot(commands.Bot):
         target = None
         show_link = False
         try:
-            # Create report in database
-            report_id = await self.storage.create_report(
-                guild_id=guild_id,
-                user_id=user.id,
-                category=report_category(draft.get("category")),
-                title=draft.get("title", "Untitled Report"),
-                details=draft.get("description"),
-            )
+            # Create report in database, under the owner's delete lock: a
+            # delete that ran after the claim removed the draft, and then
+            # nothing of it is saved or filed (ops #182).
+            async with _privacy_write_lock(int(user.id)):
+                if await self.storage.get_report_draft(draft["id"]) is None:
+                    log.info("Not submitting report draft %s: deleted with its owner's data", draft["id"])
+                    return _PRIVACY_DRAFT_GONE_NOTE
+                report_id = await self.storage.create_report(
+                    guild_id=guild_id,
+                    user_id=user.id,
+                    category=report_category(draft.get("category")),
+                    title=draft.get("title", "Untitled Report"),
+                    details=draft.get("description"),
+                )
             await self.storage.update_report_target_repo(report_id, repo_name)
 
             # Format for GitHub

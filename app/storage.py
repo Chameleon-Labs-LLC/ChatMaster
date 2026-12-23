@@ -72,17 +72,20 @@ async def delete_orphan_embeddings(db) -> int:
     return cur.rowcount
 
 
+# A member's semantic-search vectors, removed before their messages (ops #182).
+MESSAGE_EMBEDDINGS_DELETE_SQL = (
+    "DELETE FROM message_embeddings WHERE message_id IN "
+    "(SELECT id FROM llm_messages WHERE user_id = ?)"
+)
+
+
 async def delete_message_embeddings(db, user_id) -> int:
     """Remove the semantic-search vectors of a member's llm_messages rows,
     before those rows are deleted (ops #182). Without the vector table
     there is nothing to remove."""
     if not await _embeddings_table_exists(db):
         return 0
-    cur = await db.execute(
-        "DELETE FROM message_embeddings WHERE message_id IN "
-        "(SELECT id FROM llm_messages WHERE user_id = ?)",
-        (str(user_id),),
-    )
+    cur = await db.execute(MESSAGE_EMBEDDINGS_DELETE_SQL, (str(user_id),))
     return cur.rowcount
 
 

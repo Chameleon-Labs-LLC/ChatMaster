@@ -530,3 +530,36 @@ async def test_a_refused_draft_write_after_the_delete_says_the_draft_is_gone():
 
     await asyncio.create_task(_turn())
     assert replies == [_PRIVACY_DRAFT_GONE_NOTE]
+
+
+async def _relay(event_after_lookup):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock
+
+    from app.discord_client import BBSBot
+
+    bot = MagicMock()
+    bot.storage.get_report_start_event_for_draft = AsyncMock(side_effect=[None, event_after_lookup])
+    bot.storage.create_report_start_event = AsyncMock(return_value=1)
+    bot.storage.mark_report_start_event_notified = AsyncMock()
+    bot.report_automation = SimpleNamespace(enabled=True, notify_only_verified_software_reports=False)
+    destination = MagicMock()
+    destination.send = AsyncMock()
+    bot._get_report_relay_destination = AsyncMock(return_value=destination)
+    bot._format_report_start_notification = MagicMock(return_value="relay")
+    message = MagicMock()
+    message.content = "the app crashes"
+    message.author.id = MEMBER
+    draft = {"id": 5, "guild_id": 1, "user_id": str(MEMBER), "project": "p", "category": "error"}
+    await BBSBot._maybe_log_and_notify_report_start(bot, message, draft)
+    return destination.send
+
+
+async def test_the_report_start_relay_is_not_sent_once_the_draft_is_deleted():
+    """The member's delete removed the draft and its start entry while the
+    relay destination was looked up: their name and words are not relayed
+    (ops #182)."""
+    send = await _relay(None)
+    send.assert_not_awaited()
+    send = await _relay({"id": 1})
+    send.assert_awaited_once()
