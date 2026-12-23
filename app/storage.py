@@ -46,13 +46,10 @@ ROW_END_JOB_PREFIX = "row_end_job:"
 # report (PR 119 review).
 UNFILED_DRAFT_EVENTS_DELETE_SQL = (
     "DELETE FROM report_start_events WHERE draft_id IN "
-    "(SELECT id FROM report_drafts WHERE user_id = ? "
-    "AND status NOT IN ('submitted', 'submitting'))"
+    "(SELECT id FROM report_drafts WHERE user_id = ? AND status != 'submitted')"
 )
 UNFILED_DRAFTS_DELETE_SQL = (
-    # A draft being filed right now keeps its row as the report's record.
-    "DELETE FROM report_drafts WHERE user_id = ? "
-    "AND status NOT IN ('submitted', 'submitting')"
+    "DELETE FROM report_drafts WHERE user_id = ? AND status != 'submitted'"
 )
 
 # /privacy delete removes a member's unfinished row-end jobs: each names the
@@ -4338,6 +4335,14 @@ class Storage:
                 message_id=message_id, is_report_context=is_report_context,
                 conversation_id=conversation_id, restricted_repos=restricted_repos,
             )
+
+    async def delete_llm_message(self, msg_id: int) -> None:
+        """Remove one stored message by id (a reply written from a
+        conversation a /privacy delete reset while it was stored, PR 119
+        council)."""
+        async with self.get_connection() as db:
+            await db.execute("DELETE FROM llm_messages WHERE id = ?", (int(msg_id),))
+            await db.commit()
 
     async def _log_llm_message(
         self,

@@ -3072,6 +3072,7 @@ class BBSBot(commands.Bot):
         is_report_context: bool,
         conversation_id: str | None,
         restricted_repos: Any = None,
+        session: Any = None,
     ) -> None:
         if session_id is None or not reply:
             return
@@ -3083,7 +3084,7 @@ class BBSBot(commands.Bot):
             max_len = max(50, max_len)
             to_store = (reply[: max_len - 1] + "…") if len(reply) > max_len else reply
 
-        await self.storage.log_llm_message(
+        msg_id = await self.storage.log_llm_message(
             session_id,
             user_id,
             scope_id,
@@ -3095,6 +3096,12 @@ class BBSBot(commands.Bot):
             conversation_id=conversation_id,
             restricted_repos=restricted_repos,
         )
+        if msg_id and getattr(session, "cleared_by_delete", False):
+            # The conversation was reset by a member's /privacy delete while
+            # this was stored: the reply may quote them, so it goes again
+            # (PR 119 council). The delete never removes this member's rows,
+            # so this cannot race it.
+            await self.storage.delete_llm_message(msg_id)
 
     async def _apply_response_action(
         self,
@@ -27137,9 +27144,11 @@ class BBSBot(commands.Bot):
                             # earlier words), then their id comes off it.
                             orch = self.conversation_orchestrator
                             if orch is not None:
-                                await orch.stop_conversation(message.channel.id)
-                            await self.storage.forget_conversation_member(
-                                message.channel.id, message.author.id)
+                                await orch.drop_deleted_participant(
+                                    message.channel.id, message.author.id)
+                            else:
+                                await self.storage.forget_conversation_member(
+                                    message.channel.id, message.author.id)
                             return
 
                     # Wrap in lock to prevent concurrent multi-replies in same track
@@ -29835,6 +29844,7 @@ class BBSBot(commands.Bot):
                         reply = stored_reply = PRIVACY_RESET_REPLY
                         pending_files = []
                         file_requests = []
+                        petscii_screens = []
                         s.history.clear()
                         _ctx = self._channel_contexts.get(message.channel.id)
                         if _ctx is not None:
@@ -29947,6 +29957,7 @@ class BBSBot(commands.Bot):
                                 is_report_context=is_report_context,
                                 conversation_id=conversation_id,
                                 restricted_repos=s.restricted_repos,
+                                session=s,
                             )
                         except Exception:
                             log.exception("Failed to store assistant message in llm_messages")
@@ -30035,6 +30046,7 @@ class BBSBot(commands.Bot):
                                         is_report_context=is_report_context,
                                         conversation_id=conversation_id,
                                         restricted_repos=s.restricted_repos,
+                                        session=s,
                                     )
                                 except Exception:
                                     log.exception("Failed to store chunked assistant message in llm_messages")

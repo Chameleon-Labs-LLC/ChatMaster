@@ -763,8 +763,12 @@ async def test_a_late_interjection_stops_the_conversation_before_dropping_the_id
         calls.append(("stop", cid))
         orch._message_queues.pop(cid, None)
 
+    async def get_state(cid):
+        return {"active_user_ids": [str(MEMBER)], "started_by": OTHER}
+
     orch.storage = SimpleNamespace(add_user_to_conversation=add_user,
-                                   forget_conversation_member=forget)
+                                   forget_conversation_member=forget,
+                                   get_conversation_state=get_state)
     orch._stop_locked = stop_locked
 
     async def _turn():
@@ -788,11 +792,13 @@ async def test_a_start_event_for_a_deleted_draft_returns_none(tmp_path):
         await st.close_all_connections(checkpoint=False)
 
 
-def test_a_draft_being_filed_keeps_its_row():
+def test_only_a_filed_draft_survives_the_delete():
+    """A draft still being filed goes too: a failed submit would otherwise
+    put it back to active (PR 119 council)."""
     from app.storage import UNFILED_DRAFTS_DELETE_SQL, UNFILED_DRAFT_EVENTS_DELETE_SQL
 
     for sql in (UNFILED_DRAFTS_DELETE_SQL, UNFILED_DRAFT_EVENTS_DELETE_SQL):
-        assert "'submitting'" in sql and "'submitted'" in sql
+        assert "'submitting'" not in sql and "status != 'submitted'" in sql
 
 
 async def test_a_command_stopped_by_the_delete_is_not_reported():
@@ -854,3 +860,54 @@ def test_the_reply_is_checked_again_after_the_waits_and_before_storing():
     assert "file_requests = []  # generated from it too" in src
     full = inspect.getsource(BBSBot)
     assert "_origin_session.cleared_by_delete" in full
+
+
+async def test_a_closing_conversation_is_stopped_and_a_replacement_left_alone():
+    from app.multi_llm_pool import ConversationOrchestrator
+
+    orch = object.__new__(ConversationOrchestrator)
+    orch._channel_locks = {}
+    orch._active_conversations = {5: None}  # closing: its queue already gone
+    orch._message_queues = {}
+    calls = []
+    rows = {"active_user_ids": [str(MEMBER)], "started_by": OTHER}
+
+    async def get_state(cid):
+        return dict(rows)
+
+    async def forget(cid, uid):
+        calls.append("forget")
+
+    async def stop_locked(cid):
+        calls.append("stop")
+
+    orch.storage = SimpleNamespace(get_conversation_state=get_state,
+                                   forget_conversation_member=forget)
+    orch._stop_locked = stop_locked
+    await orch.drop_deleted_participant(5, MEMBER)
+    assert calls == ["stop", "forget"]
+    calls.clear()
+    rows.update(active_user_ids=[str(OTHER)])  # a replacement without them
+    await orch.drop_deleted_participant(5, MEMBER)
+    assert calls == ["forget"]
+
+
+async def test_a_reply_stored_as_the_reset_lands_is_removed():
+    from types import SimpleNamespace as NS
+
+    s = _Session(channel_id=9)
+    deleted = []
+
+    async def log_msg(*a, **k):
+        s.cleared_by_delete = True  # the reset lands during the write
+        return 77
+
+    async def delete(mid):
+        deleted.append(mid)
+
+    bot = NS(cfg=NS(llm=NS(max_log_chars=600)),
+             storage=NS(log_llm_message=log_msg, delete_llm_message=delete))
+    await BBSBot._log_assistant_reply(
+        bot, session_id=5, user_id=OTHER, scope_id=1, channel_id=2, reply="quoting m",
+        reply_message_id=None, is_report_context=False, conversation_id=None, session=s)
+    assert deleted == [77]
