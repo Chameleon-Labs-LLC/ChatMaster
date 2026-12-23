@@ -84,6 +84,16 @@ class TestGlobCharacterClasses:
 # ---------------------------------------------------------------- finding 2
 
 
+def _pretend_ripgrep_is_installed(monkeypatch):
+    """The mocked search answers as ripgrep, and the cache key names the
+    engine ``shutil.which("rg")`` finds, so pin it: without rg on the host
+    (a CI runner) the read key would name the built-in engine (#132)."""
+    import app.repo_search as rs
+    real_which = rs.shutil.which
+    monkeypatch.setattr(rs.shutil, "which",
+                        lambda cmd, *a, **k: "/usr/bin/rg" if cmd == "rg" else real_which(cmd, *a, **k))
+
+
 def _response(query="q"):
     return SearchResponse(
         query=query, repo_owner=OWNER, repo_name=NAME,
@@ -121,6 +131,7 @@ class TestSearchCacheKey:
     async def test_write_and_read_share_the_key(self, tmp_path, monkeypatch):
         import app.github_issues as gi
         monkeypatch.setattr(gi, "resolve_github_token", lambda *a, **k: None)
+        _pretend_ripgrep_is_installed(monkeypatch)
         cache = RepoCacheManager(cache_dir=str(tmp_path / "c"))
         mgr = RepoSearchManager(cache)
         local = AsyncMock(side_effect=lambda *a, **k: _response())

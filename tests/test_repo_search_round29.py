@@ -29,6 +29,7 @@ import pytest
 
 import app.repo_search as rs
 from app.repo_cache import RepoCacheManager, search_cache_prefix
+from tests.test_repo_search_round24 import _pretend_ripgrep_is_installed
 from app.repo_search import (
     RepoSearchManager,
     RepositoryIdentityError,
@@ -101,7 +102,8 @@ class TestCacheKeyAccessMode:
         pattern = re.escape(search_cache_prefix(OWNER, NAME)) + r"[0-9a-f]{64}\.json"
         assert re.fullmatch(pattern, f"{key}.json".lower())
 
-    async def test_public_and_credentialed_results_never_share_an_entry(self, tmp_path):
+    async def test_public_and_credentialed_results_never_share_an_entry(self, tmp_path, monkeypatch):
+        _pretend_ripgrep_is_installed(monkeypatch)
         cache = RepoCacheManager(cache_dir=str(tmp_path / "c"))
         mgr = RepoSearchManager(cache, github_token="tok")
         mgr._search_via_ripgrep = AsyncMock(side_effect=lambda *a, **k: _response())
