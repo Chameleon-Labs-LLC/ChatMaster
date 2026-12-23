@@ -313,7 +313,11 @@ def test_on_message_feeds_roster_into_prompt_and_tool_hint():
     """Source check that the chat path wires the DB roster into both places."""
     src = (REPO / "app" / "discord_client.py").read_text(encoding="utf-8")
     assert "personality_roster = await self._personality_roster_rows(guild_id)" in src
-    assert "personality_roster_context(personality_roster, personality_name)" in src
+    assert "personality_roster_context(personality_roster, personality_name," in src
+    # PR 128: where the server keeps /be from the member, the roster names no
+    # command and no switch is suggested.
+    assert "can_switch=can_switch" in src
+    assert ") if can_switch else []," in src
     assert "tool_personalities=tool_switch_targets(" in src
     assert "personality_roster, personality_name, personality_enable_tools" in src
 

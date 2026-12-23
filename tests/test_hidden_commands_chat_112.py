@@ -144,3 +144,219 @@ def test_direct_messages_and_check_failures_change_nothing():
     bot._hidden_commands = boom
     msg = _message(_member(), _channel(app_commands=False))
     assert bot._without_hidden_commands(msg, "Use /hush") == "Use /hush"
+
+
+# --- PR 128 council and CodeRabbit follow-ups ---------------------------------
+
+ALL_OFF = {"hush", "report", "*"}
+
+
+def test_with_every_command_off_any_slash_command_goes():
+    for line in ("Try `/ban` to remove them.", "Use /settings.", "Run /clear now",
+                 "(/mute) works", "Say /hush"):
+        assert strip_hidden_commands(line, ALL_OFF) == "", line
+
+
+def test_with_every_command_off_paths_urls_and_words_stay():
+    for line in ("see a/b", "this and/or that", "go to https://x/y today",
+                 "the file /usr/bin/python", "open /notes.txt", "1/2 cup"):
+        assert strip_hidden_commands(line, ALL_OFF) == line, line
+
+
+def test_one_command_off_leaves_other_slash_commands():
+    assert strip_hidden_commands("Use /poll.", {"hush"}) == "Use /poll."
+
+
+def test_the_main_reply_filter_drops_unregistered_commands_when_all_are_off():
+    from app.command_validator import filter_unauthorized_commands
+
+    out = filter_unauthorized_commands("Try `/ban` now.\nHappy to help.", hidden=ALL_OFF)
+    assert out == "Happy to help."
+
+
+def test_a_lead_in_goes_when_a_blank_line_separates_its_emptied_list():
+    text = "Try these:\n\n• `/report` - file\n• `/report resume` - go on\n\nThanks!"
+    assert strip_hidden_commands(text, {"report"}) == "Thanks!"
+
+
+def test_all_off_is_marked_only_when_every_command_is_ruled_out():
+    from app.command_access import PERM_CHANNEL
+
+    c = _cache("hush", "poll")
+    assert "*" in c.hidden_roots(c.usable_for(_member(), _channel(app_commands=False)))
+    c.set_guild_permissions(GUILD, [
+        {"id": 70, "permissions": [{"id": CHAN, "type": PERM_CHANNEL, "permission": False}]},
+    ])
+    assert c.hidden_roots(c.usable_for(_member(), _channel())) == {"hush"}
+
+
+ROWS = [(1, "ChatMaster", "Default", True), (2, "Pirate", "Arr", False)]
+
+
+def test_the_roster_names_no_command_where_be_is_off():
+    from app.prompt_tools import personality_roster_context
+
+    for rows in (ROWS, [], None):
+        text = personality_roster_context(rows, "ChatMaster", can_switch=False)
+        assert "/" not in text, text
+        assert "never tell them how to switch" in text
+    assert '"Pirate"' in personality_roster_context(ROWS, "ChatMaster", can_switch=False)
+    assert "/be" in personality_roster_context(ROWS, "ChatMaster")
+
+
+def test_the_list_symbols_tool_names_no_command():
+    from app.tools import LIST_SYMBOLS_TOOL
+
+    assert "/repo" not in LIST_SYMBOLS_TOOL["description"]
+
+
+def test_the_ai_notice_names_no_command_and_keeps_privacy_where_all_are_off():
+    from app.compliance.ai_disclosure import DISCLOSURE_TEMPLATES, disclosure_body
+
+    for lang, templates in DISCLOSURE_TEMPLATES.items():
+        body = disclosure_body(templates, ALL_OFF | {"help", "privacy"})
+        assert "/" not in body, lang
+        assert templates["privacy_ask"] in body, lang
+        assert disclosure_body(templates, set()) == templates["body"]
+    en = DISCLOSURE_TEMPLATES["en"]
+    only_help = disclosure_body(en, {"help"})
+    assert "/help" not in only_help and "/privacy info" in only_help
+
+
+def test_resubmit_notes_keep_their_message_without_report():
+    import app.discord_client as dc
+
+    for note in (dc.INTERVIEW_KEPT_OPEN_NOTE, dc.INTERVIEW_DRAFT_CHANGED_NOTE,
+                 dc.INTERVIEW_NOT_SUBMITTED_NOTE, dc.INTERVIEW_FILING_FAILED_NOTE,
+                 dc.INTERVIEW_FILING_STOPPED_NOTE):
+        out = strip_hidden_commands(note, {"report"})
+        assert "/report" not in out and out == note.split("\n", 1)[0], note
+
+
+def _comparison_bot(cache, reply):
+    bot = _bot(cache)
+    bot.storage = SimpleNamespace(list_selectable_personality_prompts=AsyncMock(
+        return_value=[(1, "ChatMaster", "You are ChatMaster.")]))
+    bot.llm_client = SimpleNamespace(complete=AsyncMock(return_value=reply))
+    bot.get_effective_permissions = lambda *_a: (False, False)
+    bot._cost_guidance_allowed = lambda _m: False
+    return bot
+
+
+class _Typing:
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_a):
+        return False
+
+
+def _comparison_channel(app_commands):
+    sent = []
+    channel = _channel(app_commands)
+
+    async def send(content=None, embed=None, **_k):
+        sent.append(content if embed is None else embed.description)
+        return SimpleNamespace(delete=AsyncMock())
+
+    channel.send = send
+    channel.typing = lambda: _Typing()
+    return channel, sent
+
+
+@pytest.mark.asyncio
+async def test_a_comparison_where_commands_are_off_names_none_anywhere():
+    from app.discord_client import BBSBot
+
+    bot = _comparison_bot(_cache("hush", "personality"), "Use `/ban` for that.\nOr ask nicely.")
+    channel, sent = _comparison_channel(app_commands=False)
+    msg = _message(_member(), channel)
+
+    await BBSBot._handle_personality_comparison(bot, msg, "explain /hush please")
+
+    assert sent and not any(re.search(r"/[a-z]", t or "") for t in sent), sent
+    assert "Or ask nicely." in sent
+    extras = bot.llm_client.complete.await_args.kwargs["system_extras"]
+    assert any("No slash commands are available" in e for e in extras)
+
+
+@pytest.mark.asyncio
+async def test_a_comparison_reply_of_only_hidden_lines_says_so():
+    from app.discord_client import BBSBot
+
+    bot = _comparison_bot(_cache("hush"), "Use /hush.")
+    channel, sent = _comparison_channel(app_commands=False)
+    await BBSBot._handle_personality_comparison(bot, _message(_member(), channel), "how to stop?")
+    assert "That command isn't available here." in sent
+
+
+@pytest.mark.asyncio
+async def test_a_comparison_where_commands_work_is_unchanged():
+    from app.discord_client import BBSBot
+
+    bot = _comparison_bot(_cache("hush", "personality"), "Use `/hush` to stop.")
+    channel, sent = _comparison_channel(app_commands=True)
+    await BBSBot._handle_personality_comparison(bot, _message(_member(), channel), "explain /hush")
+    assert "Use `/hush` to stop." in sent
+    assert bot.llm_client.complete.await_args.kwargs["system_extras"] is None
+
+
+@pytest.mark.asyncio
+async def test_multi_model_rounds_filter_each_reply_before_the_next_speaker(monkeypatch):
+    from app.multi_llm_pool import MultiLLMPool
+    import app.multi_llm_pool as pool_mod
+
+    async def no_sleep(_s):
+        return None
+
+    monkeypatch.setattr(pool_mod.asyncio, "sleep", no_sleep)
+    pool = MultiLLMPool.__new__(MultiLLMPool)
+    pool.settings = SimpleNamespace(context_compression_threshold=99)
+    seen, extras_seen = [], []
+
+    async def get_response(personality, messages, user_id, username, channel_name,
+                           system_extras=None):
+        seen.append([m["content"] for m in messages])
+        extras_seen.append(system_extras)
+        return "Use /ban on them.\nI agree."
+
+    pool.get_response = get_response
+    people = [SimpleNamespace(name="A"), SimpleNamespace(name="B")]
+    sent = []
+
+    async def on_response(name, text):
+        if name is not None:
+            sent.append(text)
+
+    out = await MultiLLMPool.orchestrate_conversation_round(
+        pool, 1, people, [{"role": "user", "content": "Bob: hi"}], 7, "Bob", "chan",
+        on_response=on_response, system_extras=["NO COMMANDS"],
+        reply_filter=lambda t: strip_hidden_commands(t, ALL_OFF))
+
+    assert sent == ["I agree.", "I agree."]
+    assert [r for _n, r in out] == ["I agree.", "I agree."]
+    assert seen[1][-1] == "A: I agree."
+    assert extras_seen == [["NO COMMANDS"], ["NO COMMANDS"]]
+
+
+def test_the_closing_notice_keeps_the_restart_hint_without_multi_llm():
+    import inspect
+    import app.multi_llm_pool as pool_mod
+
+    src = inspect.getsource(pool_mod.ConversationOrchestrator._conversation_loop)
+    start = src.index("💬 **Conversation Complete**")
+    notice = src[start:src.index(")", src.index("chat_export", start))]
+    # The notice's lines, as sent: the restart hint is its own line.
+    lines = [seg for seg in notice.split("\\n")]
+    assert any("mention the personalities again" in seg and "/multi_llm" not in seg
+               for seg in lines), notice
+
+
+@pytest.mark.asyncio
+async def test_interview_follow_ups_get_the_command_note(monkeypatch):
+    import app.report_interview as ri
+
+    client = SimpleNamespace(chat_simple=AsyncMock(return_value="What happened?"))
+    await ri.generate_follow_up({"category": "bug", "title": None}, "Proj", client,
+                                command_note="NO COMMANDS HERE")
+    assert client.chat_simple.await_args.kwargs["system_prompt"].endswith("NO COMMANDS HERE")

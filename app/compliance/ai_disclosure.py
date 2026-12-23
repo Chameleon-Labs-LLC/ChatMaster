@@ -16,6 +16,7 @@ from typing import Optional
 import discord
 from app.storage import Storage
 from app.time_utils import utcnow, now_iso
+from app.command_validator import command_hidden, strip_hidden_commands
 
 log = logging.getLogger("compliance.disclosure")
 
@@ -33,6 +34,9 @@ DISCLOSURE_TEMPLATES = {
             "**Need help?** Type `/help` for available commands\n"
             "**Privacy:** Type `/privacy info` to learn about data handling"
         ),
+        # Said instead of the line above where /privacy is not available to
+        # the member (PR 128): the privacy information stays.
+        "privacy_ask": "**Privacy:** Ask a moderator or administrator how your data is handled",
         "short": "🤖 **AI Assistant**: I'm an automated chatbot, not a human professional.",
         "help_notice": (
             "\n\n**AI Notice:** This bot uses AI language models. "
@@ -51,6 +55,9 @@ DISCLOSURE_TEMPLATES = {
             "**¿Necesitas ayuda?** Escribe `/help` para comandos disponibles\n"
             "**Privacidad:** Escribe `/privacy info` para información sobre datos"
         ),
+        # Said instead of the line above where /privacy is not available to
+        # the member (PR 128): the privacy information stays.
+        "privacy_ask": "**Privacidad:** Pregunta a un moderador o administrador cómo se tratan tus datos",
         "short": "🤖 **Asistente IA**: Soy un chatbot automatizado, no un profesional humano.",
         "help_notice": (
             "\n\n**Aviso de IA:** Este bot usa modelos de lenguaje IA. "
@@ -69,6 +76,9 @@ DISCLOSURE_TEMPLATES = {
             "**Besoin d'aide?** Tapez `/help` pour les commandes disponibles\n"
             "**Confidentialité:** Tapez `/privacy info` pour en savoir plus sur la gestion des données"
         ),
+        # Said instead of the line above where /privacy is not available to
+        # the member (PR 128): the privacy information stays.
+        "privacy_ask": "**Confidentialité:** Demandez à un modérateur ou à un administrateur comment vos données sont traitées",
         "short": "🤖 **Assistant IA**: Je suis un chatbot automatisé, pas un professionnel humain.",
         "help_notice": (
             "\n\n**Avis IA:** Ce bot utilise des modèles de langage IA. "
@@ -87,6 +97,9 @@ DISCLOSURE_TEMPLATES = {
             "**Hilfe benötigt?** Geben Sie `/help` ein für verfügbare Befehle\n"
             "**Datenschutz:** Geben Sie `/privacy info` ein für Informationen zur Datenverarbeitung"
         ),
+        # Said instead of the line above where /privacy is not available to
+        # the member (PR 128): the privacy information stays.
+        "privacy_ask": "**Datenschutz:** Fragen Sie einen Moderator oder Administrator, wie Ihre Daten verarbeitet werden",
         "short": "🤖 **KI-Assistent**: Ich bin ein automatisierter Chatbot, kein menschlicher Fachmann.",
         "help_notice": (
             "\n\n**KI-Hinweis:** Dieser Bot verwendet KI-Sprachmodelle. "
@@ -105,6 +118,9 @@ DISCLOSURE_TEMPLATES = {
             "**Precisa de ajuda?** Digite `/help` para comandos disponíveis\n"
             "**Privacidade:** Digite `/privacy info` para saber sobre o tratamento de dados"
         ),
+        # Said instead of the line above where /privacy is not available to
+        # the member (PR 128): the privacy information stays.
+        "privacy_ask": "**Privacidade:** Pergunte a um moderador ou administrador como seus dados são tratados",
         "short": "🤖 **Assistente de IA**: Sou um chatbot automatizado, não um profissional humano.",
         "help_notice": (
             "\n\n**Aviso de IA:** Este bot usa modelos de linguagem de IA. "
@@ -112,6 +128,19 @@ DISCLOSURE_TEMPLATES = {
         )
     }
 }
+
+
+def disclosure_body(templates: dict, hidden=None) -> str:
+    """A notice's body without lines naming a command ``hidden`` keeps from
+    the member. The privacy line is replaced, not dropped: where /privacy
+    can't be used, it tells them to ask a moderator or administrator."""
+    body = templates["body"]
+    if not hidden:
+        return body
+    if command_hidden("privacy", hidden):
+        body = "\n".join(templates["privacy_ask"] if "/privacy" in line else line
+                         for line in body.split("\n"))
+    return strip_hidden_commands(body, hidden)
 
 
 class AIDisclosureManager:
@@ -218,7 +247,8 @@ class AIDisclosureManager:
     def get_disclosure_embed(
         self,
         language: str = "en",
-        disclosure_type: str = "first_dm"
+        disclosure_type: str = "first_dm",
+        hidden=None,
     ) -> discord.Embed:
         """
         Get formatted disclosure embed for display.
@@ -226,6 +256,9 @@ class AIDisclosureManager:
         Args:
             language: Language code
             disclosure_type: Type of disclosure
+            hidden: Commands the server keeps from the member where the
+                notice is shown (#112): a line naming one is left out, and
+                the privacy line then says to ask a moderator (PR 128)
 
         Returns:
             Discord embed with disclosure content
@@ -233,7 +266,7 @@ class AIDisclosureManager:
         templates = DISCLOSURE_TEMPLATES.get(language, DISCLOSURE_TEMPLATES["en"])
         embed = discord.Embed(
             title=templates["title"],
-            description=templates["body"],
+            description=disclosure_body(templates, hidden),
             color=discord.Color.blue(),
             timestamp=utcnow()
         )
@@ -270,7 +303,8 @@ class AIDisclosureManager:
         self,
         user: discord.User | discord.Member,
         channel: discord.abc.Messageable,
-        disclosure_type: str = "first_dm"
+        disclosure_type: str = "first_dm",
+        hidden=None,
     ) -> bool:
         """
         Show disclosure to user if they haven't seen it yet.
@@ -279,6 +313,7 @@ class AIDisclosureManager:
             user: Discord user
             channel: Channel to send disclosure in
             disclosure_type: Type of disclosure
+            hidden: Commands the server keeps from the user in ``channel``
 
         Returns:
             True if disclosure was shown
@@ -295,7 +330,7 @@ class AIDisclosureManager:
         language = self._detect_user_locale(user)
 
         # Send disclosure
-        embed = self.get_disclosure_embed(language, disclosure_type)
+        embed = self.get_disclosure_embed(language, disclosure_type, hidden=hidden)
         try:
             await channel.send(embed=embed)
             await self.record_disclosure(user_id, guild_id, channel_id, disclosure_type, language)

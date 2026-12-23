@@ -207,6 +207,17 @@ def filter_hallucinated_commands(content: str) -> str:
 COST_COMMANDS = ("llm cost", "llm cost_export")
 
 
+# In a hidden set, every command at all is hidden: the member can use none of
+# the bot's commands here, as in a channel where the server turned them off.
+# Then no slash command may be named, registered or not (PR 128 council).
+ALL_COMMANDS_HIDDEN = "*"
+
+# A slash command as a reply would name one: "/name" or "`/name`", not part of
+# a word, a path or a URL ("a/b", "and/or", "https://x/y", "/usr/bin",
+# "/notes.txt"). A sentence's full stop after it still counts.
+_ANY_SLASH_COMMAND = re.compile(r"(?<![\w/:.\\])/[a-z_][a-z0-9_-]*(?![\w/\\-]|\.\w)")
+
+
 def _hidden_roots(hidden) -> set:
     """Top-level command names a server's own settings keep from this member
     (#112); see ``app/command_access.py``."""
@@ -214,14 +225,27 @@ def _hidden_roots(hidden) -> set:
 
 
 def _in_hidden(name: str, roots: set) -> bool:
-    return bool(roots) and name.split(" ", 1)[0].lower() in roots
+    if not roots:
+        return False
+    return ALL_COMMANDS_HIDDEN in roots or name.split(" ", 1)[0].lower() in roots
+
+
+def command_hidden(name: str, hidden) -> bool:
+    """Whether command ``name`` is one ``hidden`` (from
+    ``BBSBot._hidden_commands``) keeps from the member."""
+    return _in_hidden(name, _hidden_roots(hidden))
 
 
 def _mentions_hidden(line_lower: str, roots: set) -> bool:
     """A line that names a hidden command as a command: ``/name`` or
     backticked ``name``. Bare words are left alone, since names such as
-    "report" or "poll" are everyday words."""
+    "report" or "poll" are everyday words. With every command hidden, any
+    slash command counts, registered or not."""
+    if ALL_COMMANDS_HIDDEN in roots and _ANY_SLASH_COMMAND.search(line_lower):
+        return True
     for root in roots:
+        if root == ALL_COMMANDS_HIDDEN:
+            continue
         if re.search(rf"(?<![\w/])/{re.escape(root)}(?![\w-])", line_lower) or \
                 re.search(rf"`/?{re.escape(root)}(?![\w-])", line_lower):
             return True
@@ -335,8 +359,11 @@ def strip_hidden_commands(content: str, hidden) -> str:
         if dropped[i]:
             continue
         if _is_lead_in(line):
-            # Keep it only if a line it introduces survives.
+            # Keep it only if a line it introduces survives. The list may
+            # start after a blank line (CodeRabbit, PR 128).
             j = i + 1
+            while j < len(lines) and not lines[j].strip():
+                j += 1
             followers = []
             while j < len(lines) and lines[j].strip() and not _is_lead_in(lines[j]):
                 followers.append(not dropped[j])

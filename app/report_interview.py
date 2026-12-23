@@ -520,6 +520,7 @@ async def generate_follow_up(
     draft: dict,
     project_name: str | None,
     llm_client,
+    command_note: str | None = None,
 ) -> str:
     """
     Generate a conversational follow-up message.
@@ -528,6 +529,8 @@ async def generate_follow_up(
         draft: Current draft state
         project_name: Project name for context
         llm_client: LLM client for API calls
+        command_note: Extra system text on which commands may be named,
+            where the server keeps some from the member (PR 128)
 
     Returns:
         Follow-up message string
@@ -548,6 +551,8 @@ async def generate_follow_up(
         project=project_name or "the project",
         missing_fields=", ".join(missing),
     )
+    if command_note:
+        prompt += "\n\n" + command_note
 
     try:
         response = await llm_client.chat_simple(

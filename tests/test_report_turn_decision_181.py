@@ -77,16 +77,17 @@ def test_a_refused_turn_hides_report_from_the_reply():
     from app.discord_client import BBSBot
 
     src = inspect.getsource(BBSBot)
-    at = src.index("hidden_commands = self._hidden_commands(member, message.channel)")
+    # PR 128: read once, before any prompt text is built.
+    at = src.index("hidden_commands: set[str] = self._hidden_commands_for_message(message)")
     tail = src[at:src.index("get_command_awareness_prompt(", at)]
     assert 'if report_blocked:' in tail
     assert 'hidden_commands = set(hidden_commands) | {"report"}' in tail
-    # Outside the cached-member branch: an uncached member is refused too.
+    # Outside the cached-member branch, at the level of the read itself: an
+    # uncached member is refused too.
     def indent(pos):
         start = src.rfind("\n", 0, pos) + 1
         return pos - start
-    member_if = src.rfind("if member:", 0, at)
-    assert indent(at + tail.index("if report_blocked:")) < indent(member_if)
+    assert indent(at + tail.index("if report_blocked:")) == indent(at)
 
 def test_the_reply_filter_drops_report_lines_when_hidden():
     from app.command_validator import filter_unauthorized_commands
