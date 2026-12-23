@@ -24,6 +24,7 @@ import base64
 import json
 import os
 import sqlite3
+import sys
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -2571,6 +2572,46 @@ async def _wait_started(started, task, timeout=5.0, release=None, drain_timeout=
         await asyncio.sleep(0.01)
 
 
+# How long a deadlocked child may outlive its failed test before the
+# watchdog ends the run, and the exit code it uses (ops #145).
+DEADLOCK_GRACE_SECONDS = 60.0
+DEADLOCK_EXIT_CODE = 70
+
+
+def _arm_deadlock_watchdog(task, grace: float = DEADLOCK_GRACE_SECONDS, exit_fn=os._exit):
+    """A deadlocked child is still running when the test fails, so fixture
+    teardown and event-loop shutdown would wait on it, and the run would
+    hang with no report. Watch it from a daemon thread: if it still has not
+    stopped ``grace`` seconds later, say why on stderr and end the process
+    with a failure code, so the run fails within a bound (ops #145).
+    Returns the thread."""
+    import sys
+    import threading
+    import time
+
+    def watch():
+        deadline = time.monotonic() + grace
+        while time.monotonic() < deadline:
+            if task.done():
+                return
+            time.sleep(0.2)
+        if task.done():  # stopped during the last sleep
+            return
+        try:
+            sys.stderr.write(
+                f"\nA test task is deadlocked and still running {grace:.0f}s after its "
+                "test failed; ending the run so teardown cannot hang (ops #145).\n"
+            )
+            sys.stderr.flush()
+        finally:
+            # The run still ends if the diagnostic cannot be written.
+            exit_fn(DEADLOCK_EXIT_CODE)
+
+    thread = threading.Thread(target=watch, name="deadlock-watchdog", daemon=True)
+    thread.start()
+    return thread
+
+
 async def _cancel_and_drain(task, attempts: int = 6, wait: float = 5.0):
     """Failure cleanup for a child task whose test-controlled blockers the
     caller has already released: cancel it and wait, at most ``attempts``
@@ -2584,6 +2625,7 @@ async def _cancel_and_drain(task, attempts: int = 6, wait: float = 5.0):
         task.cancel()
         await asyncio.wait({task}, timeout=wait)
     if not task.done():
+        _arm_deadlock_watchdog(task)
         raise AssertionError(
             f"cleanup failed: the task did not stop within {attempts} cancellations "
             f"({attempts * wait:.0f}s); it is deadlocked and may outlive the test"
@@ -4594,3 +4636,95 @@ class TestOps145:
             await knowledge.remove_repository(repo_id, delete_clone=False)
         assert await knowledge.get_repository_by_id(repo_id) is not None
         assert clone.exists()
+
+
+class TestOps145DeadlockWatchdog:
+    """Ops #145 item 1: a child that never stops ends the run within a bound
+    instead of hanging teardown."""
+
+    async def test_a_deadlocked_child_ends_the_run_after_the_grace(self):
+        import threading
+
+        release = threading.Event()
+        exited = []
+        task = asyncio.create_task(asyncio.to_thread(release.wait))
+        try:
+            thread = _arm_deadlock_watchdog(task, grace=0.3, exit_fn=exited.append)
+            await asyncio.to_thread(thread.join, 5)
+            assert exited == [DEADLOCK_EXIT_CODE]
+        finally:
+            release.set()
+            await task
+
+    async def test_a_child_that_stops_in_time_is_left_alone(self):
+        exited = []
+        task = asyncio.create_task(asyncio.sleep(0.05))
+        thread = _arm_deadlock_watchdog(task, grace=5, exit_fn=exited.append)
+        await task
+        await asyncio.to_thread(thread.join, 5)
+        assert not thread.is_alive() and exited == []
+
+    async def test_a_child_that_stops_during_the_last_sleep_is_left_alone(self):
+        class Flips:
+            """Not done at the first check, done by the one after the loop."""
+            def __init__(self):
+                self.calls = 0
+
+            def done(self):
+                self.calls += 1
+                return self.calls > 1
+
+        exited = []
+        thread = _arm_deadlock_watchdog(Flips(), grace=0.1, exit_fn=exited.append)
+        await asyncio.to_thread(thread.join, 5)
+        assert exited == []
+
+    async def test_it_still_ends_the_run_when_stderr_fails(self, monkeypatch):
+        import threading
+
+        class Broken:
+            def write(self, *_):
+                raise OSError("closed")
+
+            def flush(self):
+                pass
+
+        monkeypatch.setattr(sys, "stderr", Broken())
+        release = threading.Event()
+        exited = []
+        task = asyncio.create_task(asyncio.to_thread(release.wait))
+        try:
+            thread = _arm_deadlock_watchdog(task, grace=0.1, exit_fn=exited.append)
+            await asyncio.to_thread(thread.join, 5)
+            assert exited == [DEADLOCK_EXIT_CODE]
+        finally:
+            release.set()
+            await task
+
+    async def test_cancel_and_drain_arms_it_for_a_child_that_cannot_stop(self, monkeypatch):
+        import threading
+
+        armed = []
+        monkeypatch.setattr(
+            sys.modules[__name__], "_arm_deadlock_watchdog", lambda t, **k: armed.append(t)
+        )
+        release = threading.Event()
+
+        async def stubborn():
+            while not release.is_set():
+                try:
+                    await asyncio.sleep(0.01)
+                except asyncio.CancelledError:
+                    pass  # swallows every cancellation: a deadlock
+
+        task = asyncio.create_task(stubborn())
+        await asyncio.sleep(0.02)  # started: a cancel before its first step would end it
+        try:
+            with pytest.raises(AssertionError, match="deadlocked"):
+                await _cancel_and_drain(task, attempts=2, wait=0.05)
+            assert armed == [task]
+        finally:
+            release.set()
+            # A cancellation may still be pending: wait without raising it.
+            await asyncio.wait({task}, timeout=5)
+            assert task.done()
