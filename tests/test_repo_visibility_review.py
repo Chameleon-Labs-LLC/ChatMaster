@@ -2595,12 +2595,17 @@ def _arm_deadlock_watchdog(task, grace: float = DEADLOCK_GRACE_SECONDS, exit_fn=
             if task.done():
                 return
             time.sleep(0.2)
-        sys.stderr.write(
-            f"\nA test task is deadlocked and still running {grace:.0f}s after its "
-            "test failed; ending the run so teardown cannot hang (ops #145).\n"
-        )
-        sys.stderr.flush()
-        exit_fn(DEADLOCK_EXIT_CODE)
+        if task.done():  # stopped during the last sleep
+            return
+        try:
+            sys.stderr.write(
+                f"\nA test task is deadlocked and still running {grace:.0f}s after its "
+                "test failed; ending the run so teardown cannot hang (ops #145).\n"
+            )
+            sys.stderr.flush()
+        finally:
+            # The run still ends if the diagnostic cannot be written.
+            exit_fn(DEADLOCK_EXIT_CODE)
 
     thread = threading.Thread(target=watch, name="deadlock-watchdog", daemon=True)
     thread.start()
@@ -4658,6 +4663,43 @@ class TestOps145DeadlockWatchdog:
         await task
         await asyncio.to_thread(thread.join, 5)
         assert not thread.is_alive() and exited == []
+
+    async def test_a_child_that_stops_during_the_last_sleep_is_left_alone(self):
+        class Flips:
+            """Not done at the first check, done by the one after the loop."""
+            def __init__(self):
+                self.calls = 0
+
+            def done(self):
+                self.calls += 1
+                return self.calls > 1
+
+        exited = []
+        thread = _arm_deadlock_watchdog(Flips(), grace=0.1, exit_fn=exited.append)
+        await asyncio.to_thread(thread.join, 5)
+        assert exited == []
+
+    async def test_it_still_ends_the_run_when_stderr_fails(self, monkeypatch):
+        import threading
+
+        class Broken:
+            def write(self, *_):
+                raise OSError("closed")
+
+            def flush(self):
+                pass
+
+        monkeypatch.setattr(sys, "stderr", Broken())
+        release = threading.Event()
+        exited = []
+        task = asyncio.create_task(asyncio.to_thread(release.wait))
+        try:
+            thread = _arm_deadlock_watchdog(task, grace=0.1, exit_fn=exited.append)
+            await asyncio.to_thread(thread.join, 5)
+            assert exited == [DEADLOCK_EXIT_CODE]
+        finally:
+            release.set()
+            await task
 
     async def test_cancel_and_drain_arms_it_for_a_child_that_cannot_stop(self, monkeypatch):
         import threading
