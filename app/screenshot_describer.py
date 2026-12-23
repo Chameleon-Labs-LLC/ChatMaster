@@ -9,7 +9,7 @@ concise 2-3 sentence descriptions focusing on UI elements and error messages.
 import base64
 import logging
 import time
-from typing import Optional
+from typing import Any, Callable, Optional
 
 import aiohttp
 
@@ -187,9 +187,14 @@ class ScreenshotDescriber:
         category: str | None = None,
         title: str | None = None,
         details: str | None = None,
+        before_send: Callable[[], Any] | None = None,
     ) -> tuple[str | None, str | None]:
         """
         Generate an AI description of a screenshot.
+
+        ``before_send`` is passed to ``llm_client.complete``: it runs right
+        before the image is sent, and if it raises nothing is sent and no
+        description is returned (ops #182).
 
         Args:
             image_bytes: Raw image data
@@ -206,6 +211,10 @@ class ScreenshotDescriber:
             - On success: (description_text, None)
             - On failure: (None, error_message)
         """
+        # Too big to send: nothing goes to the model (and no rate-limit slot
+        # is used).
+        if len(image_bytes) > MAX_FILE_SIZE:
+            return None, "Image too large to describe"
         # Rate limit check
         if not skip_rate_limit and not self._check_rate_limit(user_id):
             return None, "Rate limited: max 3 screenshot descriptions per minute"
@@ -255,6 +264,7 @@ class ScreenshotDescriber:
                 ),
                 enable_tools=False,
                 model_override=model,
+                before_send=before_send,
             )
 
             if response:

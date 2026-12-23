@@ -24657,13 +24657,25 @@ class BBSBot(commands.Bot):
                         # Within the describer's per-member rate limit, as
                         # on /report project; over it, the screenshot is
                         # saved without a description.
+                        def _not_deleted(author_id=message.author.id):
+                            # Right before the image is sent, after every
+                            # await in the model call (ops #182).
+                            if _privacy_gate.deleted_since_turn(author_id):
+                                raise RuntimeError("member data deleted during the turn")
+
                         ai_desc, _ = await describer.describe_screenshot(
                             att_bytes,
                             mime_type,
                             message.author.id,
+                            before_send=_not_deleted,
                         )
                     except Exception as e:
                         log.warning(f"Failed to describe attachment: {e}")
+                    # The description awaited: after a delete, nothing of it
+                    # is written to the draft (ops #182).
+                    if _privacy_gate.deleted_since_turn(message.author.id):
+                        await self._reply_draft_deleted(message)
+                        return
 
                 if not await self._draft_write_after_submit(
                     draft["id"],

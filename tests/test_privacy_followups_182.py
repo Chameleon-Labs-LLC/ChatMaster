@@ -698,3 +698,71 @@ async def test_a_delete_during_the_attachment_reaction_sends_nothing_to_the_mode
 
     await asyncio.create_task(_turn())
     assert replies == [_PRIVACY_DRAFT_GONE_NOTE]
+
+
+async def test_a_delete_during_the_describe_call_sends_no_image_and_saves_nothing(monkeypatch):
+    """The member deletes their data while the model call is being prepared:
+    the hook right before the send stops it, and no description is written
+    to the draft (ops #182)."""
+    import app.report_interview as ri
+    import app.screenshot_describer as sd
+    from app.discord_client import _PRIVACY_DRAFT_GONE_NOTE
+
+    sent = []
+
+    class _Client:
+        async def complete(self, user_id, messages, **kw):
+            await asyncio.sleep(0)
+            _delete(MEMBER)  # lands during the call's own awaits
+            if kw.get("before_send") is not None:
+                kw["before_send"]()
+            sent.append(messages)
+            return "a description"
+
+    async def extract(*a, **k):
+        raise AssertionError("nothing is extracted after the delete")
+
+    monkeypatch.setattr(sd, "get_screenshot_describer", lambda _c: sd.ScreenshotDescriber(_Client()))
+    monkeypatch.setattr(ri, "extract_from_message", extract)
+    sd._rate_limit_cache.pop(MEMBER, None)
+
+    async def read():
+        return b"png"
+
+    writes = []
+
+    async def no_write(*a, **k):
+        writes.append(k)  # recorded: the handler catches what is raised here
+        return True
+
+    bot, msg, replies = _interview_bot(None)
+    bot.storage.add_draft_attachment = no_write
+    msg.attachments = [SimpleNamespace(size=10, filename="shot.png", content_type="image/png",
+                                       url="u", read=read)]
+
+    async def _turn():
+        privacy_gate.start_turn(MEMBER)
+        await BBSBot._handle_interview_message(bot, msg, {"id": 4, "status": "active"})
+
+    await asyncio.create_task(_turn())
+    assert sent == []
+    assert writes == []
+    assert replies == [_PRIVACY_DRAFT_GONE_NOTE]
+
+
+async def test_an_image_over_the_describer_size_limit_is_not_sent():
+    import app.screenshot_describer as sd
+
+    calls = []
+
+    class _Client:
+        async def complete(self, *a, **k):
+            calls.append(a)  # recorded: the describer catches what is raised here
+            return "a description"
+
+    sd._rate_limit_cache.pop(OTHER, None)
+    desc, err = await sd.ScreenshotDescriber(_Client()).describe_screenshot(
+        b"x" * (sd.MAX_FILE_SIZE + 1), "image/png", OTHER)
+    assert desc is None and err
+    assert calls == []
+    assert OTHER not in sd._rate_limit_cache or not sd._rate_limit_cache[OTHER]
