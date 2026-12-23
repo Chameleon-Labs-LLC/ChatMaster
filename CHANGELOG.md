@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.35.22] - 2026-12-23
+
+- In channels where a server has turned off the bot's slash commands, the bot no longer suggests slash commands anywhere: chat replies, the "be quiet" reply, personality comparisons, multi-model conversations, report interviews and the first-time AI notice.
+
 ## [0.35.21] - 2026-12-23
 
 - The report guides no longer say interview screenshots get an AI description.
