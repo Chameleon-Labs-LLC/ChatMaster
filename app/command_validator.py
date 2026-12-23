@@ -310,6 +310,44 @@ def filter_unauthorized_commands(content: str, is_admin: bool = False, is_modera
     return filtered_content
 
 
+def _is_lead_in(line: str) -> bool:
+    """A line that only introduces what follows, such as ``You can:`` or
+    ``**Example:**``."""
+    bare = line.strip().strip("*_").strip()
+    return bool(bare) and bare.endswith(":")
+
+
+def strip_hidden_commands(content: str, hidden) -> str:
+    """Remove every line of ``content`` that names a command ``hidden`` keeps
+    from the member (#112), for text the bot writes itself, not only model
+    replies. A lead-in line such as ``You can:`` that loses everything after
+    it goes too, so no empty list is left behind. Text with no such line is
+    returned unchanged."""
+    roots = _hidden_roots(hidden)
+    if not content or not roots:
+        return content
+    lines = content.split("\n")
+    dropped = [_mentions_hidden(line.lower(), roots) for line in lines]
+    if not any(dropped):
+        return content
+    kept: list[str] = []
+    for i, line in enumerate(lines):
+        if dropped[i]:
+            continue
+        if _is_lead_in(line):
+            # Keep it only if a line it introduces survives.
+            j = i + 1
+            followers = []
+            while j < len(lines) and lines[j].strip() and not _is_lead_in(lines[j]):
+                followers.append(not dropped[j])
+                j += 1
+            if followers and not any(followers):
+                continue
+        kept.append(line)
+    out = re.sub(r"\n{3,}", "\n\n", "\n".join(kept)).strip()
+    return out
+
+
 def get_command_list_for_prompt(is_admin: bool = False, is_moderator: bool = False) -> str:
     """Generate comma-separated list of valid commands for system prompt based on permissions.
 
@@ -400,6 +438,13 @@ def get_command_awareness_prompt(is_admin: bool = False, is_moderator: bool = Fa
     if forbidden_commands:
         forbidden_list = ", ".join(forbidden_commands)
         forbidden_text = f"\n- CRITICAL: You are FORBIDDEN from mentioning these commands to this user: {forbidden_list}. If asked about them, say 'That requires special permissions. Contact an admin.'"
+
+    if hidden_roots and not commands:
+        # Every command is limited here, as in a channel where the server
+        # turned the bot's commands off: name none at all.
+        return """When discussing Discord commands:
+- No slash commands are available to this user here. Never mention, suggest or describe any slash command, and never tell the user to type one.
+- If the user asks how to do something a command would do, say "That command isn't available here." and help in chat instead."""
 
     return f"""When discussing Discord commands:
 - ONLY mention commands from this exact list: {command_list}

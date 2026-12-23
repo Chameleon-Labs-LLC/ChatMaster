@@ -48,7 +48,7 @@ import litellm.exceptions
 from app.llm_classifier import LLMClassifier
 from app import channel_guide as channel_guide_mod
 from app.message_intent import detect_invite_intent, detect_hush_intent, detect_new_report_request, starts_new_report, decide_report_turn, detect_complete_report, PROJECT_ALIASES, detect_interview_offer_opportunity, classify_report_topic
-from app.command_validator import filter_hallucinated_commands, filter_unauthorized_commands, get_command_awareness_prompt, build_command_context
+from app.command_validator import filter_hallucinated_commands, filter_unauthorized_commands, get_command_awareness_prompt, build_command_context, strip_hidden_commands
 from app.response_actions import RESPONSE_ACTION_GUIDANCE, parse_response_action
 from app.conversation_context import compress_conversation_context, should_include_full_history
 from app.multi_llm_pool import MultiLLMPool, ConversationOrchestrator
@@ -21922,6 +21922,34 @@ class BBSBot(commands.Bot):
             log.exception("Could not list hidden commands for member %s", getattr(member, "id", None))
             return set()
 
+    def _hidden_commands_for_message(self, message) -> set[str]:
+        """_hidden_commands() for a message's author in its channel. A
+        direct message, or an author the server's member list doesn't
+        hold, hides nothing."""
+        guild = getattr(message, "guild", None)
+        if guild is None:
+            return set()
+        member = guild.get_member(message.author.id)
+        if member is None and isinstance(message.author, discord.Member):
+            member = message.author
+        if member is None:
+            return set()
+        return self._hidden_commands(member, message.channel)
+
+    def _without_hidden_commands(self, message, text: str) -> str:
+        """Text the bot sends in answer to ``message``, without any line
+        that names a command the author can't use there: a server that
+        turns the bot's commands off in a channel gets no command
+        suggestions in it, from fixed text or a model (#112)."""
+        if not text:
+            return text
+        try:
+            hidden = self._hidden_commands_for_message(message)
+        except Exception:
+            log.exception("Could not check hidden commands for message %s", getattr(message, "id", None))
+            return text
+        return strip_hidden_commands(text, hidden)
+
     async def on_guild_join(self, guild: discord.Guild) -> None:
         await self._load_command_access([guild.id], spacing=0, force=True)
 
@@ -24612,7 +24640,7 @@ class BBSBot(commands.Bot):
                 "• `/report abandon` - Delete this draft\n\n"
                 "Your draft will be kept until you submit or abandon it."
             )
-            await message.reply(msg, mention_author=False)
+            await message.reply(self._without_hidden_commands(message, msg), mention_author=False)
             return
 
         # A message on a draft that is being filed does not start an interview.
@@ -24765,7 +24793,9 @@ class BBSBot(commands.Bot):
             await self._reply_draft_deleted(message)
             return
 
-        await message.reply(follow_up, mention_author=False)
+        await message.reply(self._without_hidden_commands(message, follow_up)
+                            or "Anything else I should know about this?",
+                            mention_author=False)
 
     async def _reply_draft_deleted(self, message) -> None:
         """Answer an interview message whose draft a /privacy delete removed
@@ -26459,9 +26489,12 @@ class BBSBot(commands.Bot):
         # Send helpful message about hush functionality
         try:
             await message.reply(
-                "🤫 Got it! I'll be quiet now.\n\n"
-                "**To resume chatting:** Just mention me again in any message.\n"
-                "**Alternative:** Use `/hush` command or say 'hush' in a message.",
+                self._without_hidden_commands(
+                    message,
+                    "🤫 Got it! I'll be quiet now.\n\n"
+                    "**To resume chatting:** Just mention me again in any message.\n"
+                    "**Alternative:** Use `/hush` command or say 'hush' in a message.",
+                ),
                 mention_author=False,
             )
         except Exception:
@@ -26518,7 +26551,7 @@ class BBSBot(commands.Bot):
                         # Send response with visual separator
                         emb = discord.Embed(
                             title=f"🎭 {name}",
-                            description=response[:1000],
+                            description=self._without_hidden_commands(message, response)[:1000] or "…",
                             color=discord.Color.purple()
                         )
                         emb.set_footer(text=f"Response {idx} of {len(profiles)}")
@@ -26540,7 +26573,8 @@ class BBSBot(commands.Bot):
                     await message.channel.send(embed=emb)
 
             # Send completion message
-            await message.channel.send(f"✅ **Comparison complete!** Use `/personality <name>` to switch to your favorite!")
+            await message.channel.send(self._without_hidden_commands(
+                message, "✅ **Comparison complete!**\nUse `/personality <name>` to switch to your favorite!"))
 
         except Exception as e:
             log.exception("Failed to handle personality comparison")
@@ -26676,6 +26710,11 @@ class BBSBot(commands.Bot):
 
                 # Skip if response is empty or just whitespace (personality chose to skip turn)
                 if not response_text or not response_text.strip():
+                    return
+
+                # No line naming a command the starter can't use here (#112).
+                response_text = self._without_hidden_commands(message, response_text)
+                if not response_text.strip():
                     return
 
                 # Check if this is a system notice (continuation message, etc.)
@@ -27072,7 +27111,8 @@ class BBSBot(commands.Bot):
                 "If commands still don't appear, an admin can run `/admin_resync_commands`."
             )
             try:
-                await message.reply(refresh_msg, mention_author=False)
+                await message.reply(self._without_hidden_commands(message, refresh_msg),
+                                    mention_author=False)
             except Exception:
                 log.exception("Failed to send slash command help")
             # Don't return - allow other processing to continue
@@ -27233,7 +27273,8 @@ class BBSBot(commands.Bot):
                                 f"• Use `/personalities` to see the full list\n"
                                 f"• Use `/multi_llm continue` to extend conversations"
                             )
-                            await message.channel.send(welcome_msg, delete_after=30)
+                            await message.channel.send(
+                                self._without_hidden_commands(message, welcome_msg), delete_after=30)
                         except Exception:
                             log.exception("Failed to send multi-LLM welcome message")
                             pass  # Don't block conversation if welcome fails
@@ -27990,7 +28031,8 @@ class BBSBot(commands.Bot):
                         f"that shape how they respond to you!"
                     )
 
-                    await message.reply(response_text, mention_author=False)
+                    await message.reply(self._without_hidden_commands(message, response_text),
+                                        mention_author=False)
                     log.info(f"Provided memory/personality explanation to {message.author.name}")
                     return
                 except Exception:
