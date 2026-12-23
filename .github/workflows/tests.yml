@@ -1,0 +1,84 @@
+# The Python test suite, on every PR and every push to main (issue #132).
+#
+# Until this workflow, nothing in CI ran pytest, so the command coverage
+# ratchet (tests/test_command_manifest.py) and the help-parity tests only
+# failed when someone ran the suite locally.
+#
+# Two jobs, so the fast command checks report on their own even when the
+# full suite is slow or one unrelated test fails:
+#   - command-sync: the manifest, coverage and help-parity tests (seconds).
+#   - full-suite:   everything under tests/ (about three minutes).
+#
+# Same conventions as security.yml and githooks.yml: actions pinned to a full
+# commit SHA (Dependabot proposes the bumps), `pull_request` never
+# `pull_request_target`, a read-only token, no secrets. The tests mock Discord
+# and the LLM providers, so they need no network beyond pip.
+name: tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  # Run against any ref, to tell a regression from an old failure:
+  #   gh workflow run tests.yml --ref <branch>
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Keyed on the ref, so PRs and main never cancel each other.
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  command-sync:
+    name: command manifest and help parity
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The deployed image is python:3.14 (Scripts/Dockerfile).
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt -r requirements-dev.txt
+
+      - name: Run the command manifest, coverage and help-parity tests
+        run: >-
+          python -m pytest -q -p no:cacheprovider
+          tests/test_command_manifest.py
+          tests/test_help_docs_command_coverage.py
+
+  full-suite:
+    name: full test suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt -r requirements-dev.txt
+
+      # --durations lists the slowest tests, to spot timing-sensitive ones.
+      - name: Run the full suite
+        run: python -m pytest -q -p no:cacheprovider --durations=15
