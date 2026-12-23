@@ -24,6 +24,8 @@ from typing import Any, AsyncIterator
 
 # How many times each member has run /privacy delete in this process.
 DELETE_GEN: dict[int, int] = {}
+# Members whose /privacy delete is running now (under their lock).
+DELETING: set[int] = set()
 _LOCKS: dict[tuple[Any, int], asyncio.Lock] = {}
 _TURN: contextvars.ContextVar[dict[int, int] | None] = contextvars.ContextVar(
     "privacy_turn", default=None
@@ -40,9 +42,15 @@ def write_lock(member: int) -> asyncio.Lock:
 
 
 def mark_deleted(member: int) -> None:
-    """Called by /privacy delete while it holds the member's lock."""
+    """Called by /privacy delete while it holds the member's lock; pair it
+    with finish_delete."""
     m = int(member)
     DELETE_GEN[m] = DELETE_GEN.get(m, 0) + 1
+    DELETING.add(m)
+
+
+def finish_delete(member: int) -> None:
+    DELETING.discard(int(member))
 
 
 def turn_gen(member: Any) -> int:
@@ -82,7 +90,9 @@ def turn_for(*members: Any):
         except (TypeError, ValueError):
             continue
         if m:
-            seen[m] = DELETE_GEN.get(m, 0)
+            # Background work that begins while the member's delete runs
+            # holds data from before it: it writes nothing (PR 119 council).
+            seen[m] = -1 if m in DELETING else DELETE_GEN.get(m, 0)
     token = _TURN.set(seen or None)
     try:
         yield

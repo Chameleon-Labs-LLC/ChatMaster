@@ -16360,50 +16360,53 @@ class BBSBot(commands.Bot):
                 _privacy_gate.leave_turn()
                 async with _privacy_write_lock(int(user_id)):
                     _privacy_gate.mark_deleted(int(user_id))
-                    # Live sessions and the snapshot first, so neither stores
-                    # the member again after the delete (ops #182).
-                    # A failure here fails the deletion: the member is told
-                    # to try again rather than that everything is gone.
-                    await self._forget_member_live_state(int(user_id))
-                    async with self.storage.get_connection() as db:
-                        # Delete LLM messages
-                        cur = await db.execute("DELETE FROM llm_messages WHERE user_id = ?", (str(user_id),))
-                        deleted_counts['messages'] = cur.rowcount
+                    try:
+                        # Live sessions and the snapshot first, so neither stores
+                        # the member again after the delete (ops #182).
+                        # A failure here fails the deletion: the member is told
+                        # to try again rather than that everything is gone.
+                        await self._forget_member_live_state(int(user_id))
+                        async with self.storage.get_connection() as db:
+                            # Delete LLM messages
+                            cur = await db.execute("DELETE FROM llm_messages WHERE user_id = ?", (str(user_id),))
+                            deleted_counts['messages'] = cur.rowcount
 
-                        # Delete LLM sessions. End markers on shared (thread)
-                        # routes are kept without the member's id: other
-                        # members' saved conversations rely on them (#100).
-                        from app.storage import (
-                            ROW_END_JOBS_DELETE_SQL,
-                            SHARED_ROUTE_MARKERS_ANONYMIZE_SQL,
-                            row_end_jobs_delete_args,
-                        )
-                        await db.execute(SHARED_ROUTE_MARKERS_ANONYMIZE_SQL, (str(user_id),))
-                        # Unfinished row-end jobs name the member; a running one
-                        # stops once its entry is gone (PR 117 review).
-                        await db.execute(ROW_END_JOBS_DELETE_SQL, row_end_jobs_delete_args(user_id))
-                        cur = await db.execute("DELETE FROM llm_sessions WHERE user_id = ?", (str(user_id),))
-                        deleted_counts['sessions'] = cur.rowcount
+                            # Delete LLM sessions. End markers on shared (thread)
+                            # routes are kept without the member's id: other
+                            # members' saved conversations rely on them (#100).
+                            from app.storage import (
+                                ROW_END_JOBS_DELETE_SQL,
+                                SHARED_ROUTE_MARKERS_ANONYMIZE_SQL,
+                                row_end_jobs_delete_args,
+                            )
+                            await db.execute(SHARED_ROUTE_MARKERS_ANONYMIZE_SQL, (str(user_id),))
+                            # Unfinished row-end jobs name the member; a running one
+                            # stops once its entry is gone (PR 117 review).
+                            await db.execute(ROW_END_JOBS_DELETE_SQL, row_end_jobs_delete_args(user_id))
+                            cur = await db.execute("DELETE FROM llm_sessions WHERE user_id = ?", (str(user_id),))
+                            deleted_counts['sessions'] = cur.rowcount
 
-                        # Delete bot interactions
-                        cur = await db.execute("DELETE FROM bot_interactions WHERE user_id = ?", (str(user_id),))
-                        deleted_counts['interactions'] = cur.rowcount
+                            # Delete bot interactions
+                            cur = await db.execute("DELETE FROM bot_interactions WHERE user_id = ?", (str(user_id),))
+                            deleted_counts['interactions'] = cur.rowcount
 
-                        # Delete profile
-                        cur = await db.execute("DELETE FROM profiles WHERE user_id = ?", (str(user_id),))
-                        deleted_counts['profile'] = cur.rowcount
+                            # Delete profile
+                            cur = await db.execute("DELETE FROM profiles WHERE user_id = ?", (str(user_id),))
+                            deleted_counts['profile'] = cur.rowcount
 
-                        # Delete user plans
-                        cur = await db.execute("DELETE FROM user_plans WHERE user_id = ?", (str(user_id),))
+                            # Delete user plans
+                            cur = await db.execute("DELETE FROM user_plans WHERE user_id = ?", (str(user_id),))
 
-                        # Delete away status
-                        cur = await db.execute("DELETE FROM user_away WHERE user_id = ?", (str(user_id),))
-                        # Preferences (a name to be called, pronouns): the
-                        # reply below says they are removed (PR 119 council).
-                        cur = await db.execute("DELETE FROM user_preferences WHERE user_id = ?", (str(user_id),))
-                        deleted_counts['preferences'] = cur.rowcount
+                            # Delete away status
+                            cur = await db.execute("DELETE FROM user_away WHERE user_id = ?", (str(user_id),))
+                            # Preferences (a name to be called, pronouns): the
+                            # reply below says they are removed (PR 119 council).
+                            cur = await db.execute("DELETE FROM user_preferences WHERE user_id = ?", (str(user_id),))
+                            deleted_counts['preferences'] = cur.rowcount
 
-                        await db.commit()
+                            await db.commit()
+                    finally:
+                        _privacy_gate.finish_delete(int(user_id))
 
                 # Usage rows keep their totals but no longer point at the person,
                 # including a call still in flight now (forgotten first).
@@ -25920,11 +25923,9 @@ class BBSBot(commands.Bot):
         (getattr(self, "_reaction_profiles", None) or {}).pop(member, None)
         orch = getattr(self, "conversation_orchestrator", None)
         if orch is not None and hasattr(orch, "forget_member"):
-            try:
-                await orch.forget_member(member)
-            except Exception:
-                log.warning("Could not stop multi-model conversations on a data deletion",
-                            exc_info=True)
+            # A failure fails the deletion: the member is told to try again
+            # (PR 119 council).
+            await orch.forget_member(member)
         # Short-lived caches that hold their files, query summaries and
         # open report previews (PR 119 council).
         try:

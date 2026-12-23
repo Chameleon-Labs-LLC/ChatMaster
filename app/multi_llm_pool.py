@@ -721,6 +721,7 @@ class ConversationOrchestrator:
         started or spoke in, so their words leave its transcript and queue
         (PR 119 council)."""
         member = int(member)
+        failed = 0
         for channel_id in list(self._active_conversations):
             try:
                 state = await self.storage.get_conversation_state(channel_id)
@@ -728,8 +729,22 @@ class ConversationOrchestrator:
                 state = None
             users = {str(u) for u in (state or {}).get('active_user_ids') or ()}
             if state is None or str(member) in users or state.get('started_by') == member:
-                await self.stop_conversation(channel_id)
-                log.info("Stopped a multi-model conversation on a data deletion")
+                try:
+                    await self.stop_conversation(channel_id)
+                    log.info("Stopped a multi-model conversation on a data deletion")
+                except Exception:
+                    # The task is cancelled before the state write: keep
+                    # going, and fail the deletion at the end if one is
+                    # still running (PR 119 council).
+                    log.warning("Could not stop a multi-model conversation on a data deletion",
+                                exc_info=True)
+                    task = self._active_conversations.pop(channel_id, None)
+                    self._message_queues.pop(channel_id, None)
+                    if task is not None and not task.done():
+                        task.cancel()
+                    failed += 1
+        if failed:
+            raise RuntimeError(f"{failed} multi-model conversation(s) could not be stopped cleanly")
 
     async def stop_conversation(
         self, channel_id: int, started_by: Optional[int] = None

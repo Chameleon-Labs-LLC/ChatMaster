@@ -579,3 +579,48 @@ def test_the_start_and_reply_appends_check_the_deletion():
     src = inspect.getsource(BBSBot)
     at = src.index('s.history.append({"role": "assistant", "content": history_reply})')
     assert "_privacy_gate.deleted_since_turn(message.author.id)" in src[at - 300:at]
+
+
+# --- sixth council round -------------------------------------------------------
+
+def test_background_work_begun_during_a_delete_writes_nothing():
+    privacy_gate.mark_deleted(MEMBER)
+    try:
+        with privacy_gate.turn_for(MEMBER):
+            assert privacy_gate.deleted_since_turn(MEMBER)
+    finally:
+        privacy_gate.finish_delete(MEMBER)
+    with privacy_gate.turn_for(MEMBER):
+        assert not privacy_gate.deleted_since_turn(MEMBER)
+    import inspect
+    src = inspect.getsource(BBSBot)
+    at = src.index("_privacy_gate.mark_deleted(int(user_id))")
+    assert src.index("finally:", at) < src.index("_privacy_gate.finish_delete(int(user_id))", at)
+
+
+async def test_one_failed_stop_does_not_leave_other_conversations_running():
+    from app.multi_llm_pool import ConversationOrchestrator
+
+    orch = object.__new__(ConversationOrchestrator)
+    tasks = {c: asyncio.create_task(asyncio.sleep(30)) for c in (1, 2)}
+    orch._active_conversations = dict(tasks)
+    orch._message_queues = {1: asyncio.Queue(), 2: asyncio.Queue()}
+    stopped = []
+
+    async def get_state(cid):
+        return {"active_user_ids": [str(MEMBER)], "started_by": OTHER}
+
+    async def stop(cid, started_by=None):
+        if cid == 1:
+            raise OSError("db busy")
+        stopped.append(cid)
+        orch._active_conversations.pop(cid, None)
+        tasks[cid].cancel()
+
+    orch.storage = SimpleNamespace(get_conversation_state=get_state)
+    orch.stop_conversation = stop
+    with pytest.raises(RuntimeError):
+        await orch.forget_member(MEMBER)
+    await asyncio.sleep(0)
+    assert stopped == [2] and orch._active_conversations == {}
+    assert all(t.cancelled() or t.done() for t in tasks.values())
