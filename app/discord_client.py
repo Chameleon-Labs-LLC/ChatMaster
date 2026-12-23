@@ -25949,6 +25949,15 @@ class BBSBot(commands.Bot):
         member = int(member)
         ended_at = time.time()
         sessions = getattr(self, "_sessions", None) or {}
+        # First, with no await since the deletion was marked: every session
+        # that will be reset is flagged and emptied, so no reply written
+        # from one can be stored while the loop below awaits (PR 119
+        # review).
+        for key, sess in list(sessions.items()):
+            own = int(key.user_id or 0) == member
+            if own or (not key.user_id and (member in sess.speakers or sess.speakers_unknown)):
+                sess.cleared_by_delete = True
+                sess.history.clear()
         for key, sess in list(sessions.items()):
             own = int(key.user_id or 0) == member
             unknown = (not own and not key.user_id and sess.speakers_unknown

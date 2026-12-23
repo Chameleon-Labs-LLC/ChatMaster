@@ -939,3 +939,24 @@ async def test_the_conversation_they_wrote_to_stops_even_if_the_list_lost_them()
     calls.clear()
     await orch.drop_deleted_participant(5, MEMBER, instance=object())  # replaced
     assert calls == ["forget"]
+
+
+async def test_every_reset_session_is_flagged_before_the_first_await():
+    """A reply stored while the delete awaits on an earlier session finds
+    its own session already flagged (PR 119 review)."""
+    first = _Session(channel_id=9, speakers={MEMBER, OTHER}, session_id=11,
+                     history=[{"role": "user", "content": "[m]: one"}])
+    later = _Session(channel_id=8, speakers={MEMBER}, session_id=12,
+                     history=[{"role": "user", "content": "[m]: two"}])
+    other = _Session(channel_id=7, speakers={OTHER}, session_id=13, history=[{"role": "user", "content": "x"}])
+    fake = _live_bot()
+    fake._sessions = {_key(0, 9): first, _key(0, 8): later, _key(0, 7): other}
+    seen = []
+
+    async def end(sid, **k):
+        seen.append((sid, later.cleared_by_delete, later.history == []))
+
+    fake.storage.end_llm_session = end
+    await BBSBot._forget_member_live_state(fake, MEMBER)
+    assert seen[0] == (11, True, True)
+    assert not other.cleared_by_delete and other.history
