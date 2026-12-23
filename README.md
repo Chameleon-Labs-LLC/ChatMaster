@@ -1,4 +1,10 @@
+<p align="center">
+  <img src="Images/Bot%20Logo-transparent.png" alt="ChatMaster logo" width="200">
+</p>
+
 # ChatMaster
+
+**[Interactive user documentation](https://chameleon-labs-llc.github.io/ChatMaster/)** · **[Server registry](Docs/Server_Registry.md)**: find a ChatMaster community, or list your own server.
 
 **Version 0.35.20**
 
