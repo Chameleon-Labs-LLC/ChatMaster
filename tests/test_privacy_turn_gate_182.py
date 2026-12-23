@@ -538,7 +538,11 @@ async def test_multi_model_conversations_with_the_member_stop():
         return True
 
     orch.storage = SimpleNamespace(get_conversation_state=get_state)
-    orch.stop_conversation = stop
+    orch._channel_locks = {}
+
+    async def stop_locked(cid):
+        await stop(cid)
+    orch._stop_locked = stop_locked
     await orch.forget_member(MEMBER)
     assert stopped == [1, 2]
 
@@ -618,9 +622,44 @@ async def test_one_failed_stop_does_not_leave_other_conversations_running():
         tasks[cid].cancel()
 
     orch.storage = SimpleNamespace(get_conversation_state=get_state)
-    orch.stop_conversation = stop
+    orch._channel_locks = {}
+
+    async def stop_locked(cid):
+        await stop(cid)
+    orch._stop_locked = stop_locked
     with pytest.raises(RuntimeError):
         await orch.forget_member(MEMBER)
     await asyncio.sleep(0)
     assert stopped == [2] and orch._active_conversations == {}
     assert all(t.cancelled() or t.done() for t in tasks.values())
+
+
+async def test_a_replacement_conversation_is_not_stopped_for_the_member():
+    """Read and stop happen under the channel lock: a conversation that
+    replaced the member's while the delete waited is left alone."""
+    from app.multi_llm_pool import ConversationOrchestrator
+
+    orch = object.__new__(ConversationOrchestrator)
+    orch._channel_locks = {}
+    orch._active_conversations = {1: None}
+    orch._message_queues = {}
+    state = {"active_user_ids": [str(MEMBER)], "started_by": OTHER}
+    stopped = []
+
+    async def get_state(cid):
+        return dict(state)
+
+    async def stop_locked(cid):
+        stopped.append(cid)
+
+    orch.storage = SimpleNamespace(get_conversation_state=get_state)
+    orch._stop_locked = stop_locked
+    lock = orch._lock(1)
+    await lock.acquire()
+    run = asyncio.create_task(orch.forget_member(MEMBER))
+    await asyncio.sleep(0)
+    # A replacement by OTHER lands while the delete waits for the lock.
+    state.update(active_user_ids=[], started_by=OTHER)
+    lock.release()
+    await run
+    assert stopped == []
