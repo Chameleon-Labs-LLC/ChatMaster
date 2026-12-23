@@ -25,7 +25,10 @@ private channels, and multi-provider LLM chat. It runs headless on a server.
   `SHARED_ROUTE_MARKERS_ANONYMIZE_SQL`). A guild filter there would leave
   the member's id behind. The same holds for the member's unfiled report
   drafts and their first-message entries (`UNFILED_DRAFTS_DELETE_SQL`,
-  `UNFILED_DRAFT_EVENTS_DELETE_SQL`). Also:
+  `UNFILED_DRAFT_EVENTS_DELETE_SQL`), and the semantic-search vectors of
+  their messages (`delete_message_embeddings`). The retention purge's sweep
+  of vectors whose message is gone (`delete_orphan_embeddings`) runs over
+  every server too: those rows belong to no live message. Also:
   `/llm cost` and `/llm cost_export` read `llm_usage` for every server and
   for direct messages (`scope_id=None`, which includes the scope `0` rows of
   DM turns) only for a bot administrator in a direct message; `/privacy info`

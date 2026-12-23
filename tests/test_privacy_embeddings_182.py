@@ -158,3 +158,25 @@ async def test_a_failed_vector_cleanup_still_deletes_the_message(env, monkeypatc
     async with st.get_connection() as db:
         async with db.execute("SELECT 1 FROM llm_messages WHERE id = ?", (mid,)) as c:
             assert await c.fetchone() is None
+
+
+async def test_a_reindex_skips_a_message_deleted_between_batches(env):
+    """The reindex reads its rows once: a message deleted while an earlier
+    batch is with the provider is not sent in a later batch (PR 122 council)."""
+    st, svc, sent = env
+    first = await st.log_llm_message(1, OTHER, GUILD, 5, "user", "someone else's long message here")
+    gone = await st.log_llm_message(2, MEMBER, GUILD, 5, "user", TEXT)
+    calls = []
+
+    async def embed_batch(texts):
+        calls.append(list(texts))
+        if len(calls) == 1:
+            await st.delete_llm_message(gone)  # lands while batch one is out
+        sent.extend(texts)
+        return [np.array([1.0, 0.0, 0.0], dtype=np.float32) for _ in texts]
+
+    svc.embed_batch = embed_batch
+    assert await svc.reindex_all(GUILD, batch_size=1) == 1
+    assert TEXT not in sent
+    assert calls == [["someone else's long message here"]]
+    assert await _vector_ids(st) == {first}

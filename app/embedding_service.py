@@ -318,6 +318,13 @@ class EmbeddingService:
         # Process in batches
         for i in range(0, len(rows), batch_size):
             batch = rows[i:i + batch_size]
+            # The rows were read before the loop: a message deleted since
+            # (a /privacy delete during a long reindex) is not sent to the
+            # provider (ops #182).
+            kept = await self._still_saved([(int(r[0]), r[3]) for r in batch])
+            batch = [r for r in batch if int(r[0]) in kept]
+            if not batch:
+                continue
             texts = [r[3] for r in batch]  # content
             embeddings = await self.embed_batch(texts)
 
