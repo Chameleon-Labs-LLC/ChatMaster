@@ -563,3 +563,77 @@ async def test_the_report_start_relay_is_not_sent_once_the_draft_is_deleted():
     send.assert_not_awaited()
     send = await _relay({"id": 1})
     send.assert_awaited_once()
+
+
+async def test_the_report_start_relay_waits_out_a_running_delete_and_is_not_sent():
+    """The member's delete holds their lock when the relay is about to go:
+    the check and the send wait for it, then see it (PR 123 council)."""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock
+
+    from app.discord_client import BBSBot
+
+    bot = MagicMock()
+    bot.storage.get_report_start_event_for_draft = AsyncMock(side_effect=[None, {"id": 1}])
+    bot.storage.create_report_start_event = AsyncMock(return_value=1)
+    bot.storage.mark_report_start_event_notified = AsyncMock()
+    bot.report_automation = SimpleNamespace(enabled=True, notify_only_verified_software_reports=False)
+    destination = MagicMock()
+    destination.send = AsyncMock()
+    bot._get_report_relay_destination = AsyncMock(return_value=destination)
+    bot._format_report_start_notification = MagicMock(return_value="relay")
+    message = MagicMock()
+    message.content = "the app crashes"
+    message.author.id = MEMBER
+    draft = {"id": 5, "guild_id": 1, "user_id": str(MEMBER), "project": "p", "category": "error"}
+    lock = privacy_gate.write_lock(MEMBER)
+    await lock.acquire()  # the delete is running
+
+    async def _turn():
+        privacy_gate.start_turn(MEMBER)
+        await BBSBot._maybe_log_and_notify_report_start(bot, message, draft)
+
+    task = asyncio.create_task(_turn())
+    for _ in range(20):
+        await asyncio.sleep(0)
+    destination.send.assert_not_awaited()
+    privacy_gate.mark_deleted(MEMBER)
+    privacy_gate.finish_delete(MEMBER)
+    lock.release()
+    await task
+    destination.send.assert_not_awaited()
+
+
+async def test_the_report_start_relay_sends_under_the_members_lock():
+    """A delete that starts while the relay is sending waits for the send
+    (PR 123 council)."""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock
+
+    from app.discord_client import BBSBot
+
+    held = []
+
+    async def _send(text):
+        held.append(privacy_gate.write_lock(MEMBER).locked())
+
+    bot = MagicMock()
+    bot.storage.get_report_start_event_for_draft = AsyncMock(side_effect=[None, {"id": 1}])
+    bot.storage.create_report_start_event = AsyncMock(return_value=1)
+    bot.storage.mark_report_start_event_notified = AsyncMock()
+    bot.report_automation = SimpleNamespace(enabled=True, notify_only_verified_software_reports=False)
+    destination = MagicMock()
+    destination.send = _send
+    bot._get_report_relay_destination = AsyncMock(return_value=destination)
+    bot._format_report_start_notification = MagicMock(return_value="relay")
+    message = MagicMock()
+    message.content = "the app crashes"
+    message.author.id = MEMBER
+    draft = {"id": 5, "guild_id": 1, "user_id": str(MEMBER), "project": "p", "category": "error"}
+
+    async def _turn():
+        privacy_gate.start_turn(MEMBER)
+        await BBSBot._maybe_log_and_notify_report_start(bot, message, draft)
+
+    await asyncio.create_task(_turn())
+    assert held == [True]

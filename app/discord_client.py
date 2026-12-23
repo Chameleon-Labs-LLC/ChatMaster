@@ -22967,13 +22967,16 @@ class BBSBot(commands.Bot):
             heading=heading,
             source_label=source_label,
         )
-        if _privacy_gate.deleted_since_turn(message.author.id) or (
-                await self.storage.get_report_start_event_for_draft(draft["id"])) is None:
-            # The member deleted their data while the destination was
-            # looked up: their name and words are not relayed (ops #182).
-            return
         try:
-            sent = await destination.send(relay_text)
+            # Checked again and sent under the member's delete lock: a delete
+            # cannot land between the check and the send, so their name and
+            # words are relayed only before it (ops #182). The send is
+            # bounded so a stuck call cannot hold up the delete for long.
+            async with _privacy_gate.turn_write_allowed(message.author.id) as allowed:
+                if not allowed or (
+                        await self.storage.get_report_start_event_for_draft(draft["id"])) is None:
+                    return
+                sent = await asyncio.wait_for(destination.send(relay_text), timeout=15)
             await self.storage.mark_report_start_event_notified(
                 event_id,
                 notified_channel_id=getattr(destination, "id", None),
