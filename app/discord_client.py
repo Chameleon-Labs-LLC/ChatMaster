@@ -16470,6 +16470,7 @@ class BBSBot(commands.Bot):
                 "• Command usage logs\n"
                 "• Profile information\n"
                 "• Plans and away status\n"
+                "• Saved preferences\n"
                 "• Report drafts you have not filed\n\n"
                 "**Important:**\n"
                 "• This action is **permanent** and cannot be undone\n"
