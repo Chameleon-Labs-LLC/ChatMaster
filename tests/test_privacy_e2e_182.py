@@ -120,7 +120,8 @@ async def test_an_ordinary_turn_stores_both_messages(harness):
     await harness.bot.on_message(harness.message())
     msgs, rows = await _stored(harness.st)
     assert [m[0] for m in msgs] == ["user", "assistant"] and len(rows) == 1
-    assert "the reply" in harness.channel.sent
+    # A reply can carry a random flourish (an emoji) after the text.
+    assert any(s.startswith("the reply") for s in harness.channel.sent)
     assert "llm_messages" in await _tables_holding_secret(harness.st)
 
 
