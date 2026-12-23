@@ -459,3 +459,181 @@ async def test_delete_new_report_removes_only_a_bare_new_row(tmp_path, monkeypat
         assert await st.get_report(filed) is not None
     finally:
         await st.close_all_connections()
+
+
+async def test_a_queued_interjection_deleted_while_it_waits_is_not_sent():
+    """MEMBER interjects, then deletes their data before the loop drains the
+    queue: the text never reaches the models, and the loop goes on for the
+    others (ops #182)."""
+    from unittest.mock import AsyncMock
+
+    from app.multi_llm_pool import ConversationOrchestrator, PersonalityConfig
+
+    storage = SimpleNamespace(
+        add_user_to_conversation=AsyncMock(),
+        get_conversation_state=AsyncMock(return_value={"active": True}),
+        update_conversation_round=AsyncMock(),
+        stop_multi_llm_conversation=AsyncMock(),
+    )
+    orch = ConversationOrchestrator(pool=SimpleNamespace(), storage=storage)
+    orch._message_queues[7] = asyncio.Queue()
+
+    async def _interject():
+        privacy_gate.start_turn(MEMBER)
+        return await orch.queue_user_message(7, MEMBER, "m", "my secret")
+
+    assert await asyncio.create_task(_interject())
+    _delete(MEMBER)  # before the loop takes it
+    seen: list = []
+    handed: list = []
+
+    async def on_response(name, text):
+        handed.append(name)
+
+    async def fake_round(channel_id, personalities, messages, on_response=None, **kw):
+        seen.extend(m["content"] for m in messages)
+        await on_response("Claude", "reply")
+        return [("Claude", "reply")]
+
+    orch.pool = SimpleNamespace(orchestrate_conversation_round=fake_round)
+    personality = PersonalityConfig(id=1, name="Claude", system_prompt="", model_override=None,
+                                    temperature=None, search_method="none", enable_search=False)
+
+    async def _loop():
+        privacy_gate.start_turn(OTHER)
+        await orch._conversation_loop(
+            channel_id=7, personalities=[personality], initial_message="hi",
+            user_id=OTHER, username="o", channel_name="c", max_rounds=1,
+            compression_threshold=10, on_response=on_response)
+
+    await asyncio.create_task(_loop())
+    assert not any("my secret" in c for c in seen)
+    assert "Claude" in handed  # not tainted by a message it never used
+
+
+async def test_a_refused_draft_write_after_the_delete_says_the_draft_is_gone():
+    """A screenshot description outlasts the delete, so the attachment write
+    is refused: the reply says the draft was deleted, not that it is being
+    submitted (ops #182)."""
+    from app.discord_client import _PRIVACY_DRAFT_GONE_NOTE
+
+    async def refused(*a, **k):
+        raise AssertionError("no status lookup for a deleted draft")
+
+    bot, msg, replies = _interview_bot(lambda _id: None)
+    bot._draft_refused_reply = refused
+
+    async def _turn():
+        privacy_gate.start_turn(MEMBER)
+        _delete(MEMBER)
+        await BBSBot._reply_draft_edit_not_saved(bot, msg, {"id": 4}, attachments_saved=1)
+
+    await asyncio.create_task(_turn())
+    assert replies == [_PRIVACY_DRAFT_GONE_NOTE]
+
+
+async def _relay(event_after_lookup):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock
+
+    from app.discord_client import BBSBot
+
+    bot = MagicMock()
+    bot.storage.get_report_start_event_for_draft = AsyncMock(side_effect=[None, event_after_lookup])
+    bot.storage.create_report_start_event = AsyncMock(return_value=1)
+    bot.storage.mark_report_start_event_notified = AsyncMock()
+    bot.report_automation = SimpleNamespace(enabled=True, notify_only_verified_software_reports=False)
+    destination = MagicMock()
+    destination.send = AsyncMock()
+    bot._get_report_relay_destination = AsyncMock(return_value=destination)
+    bot._format_report_start_notification = MagicMock(return_value="relay")
+    message = MagicMock()
+    message.content = "the app crashes"
+    message.author.id = MEMBER
+    draft = {"id": 5, "guild_id": 1, "user_id": str(MEMBER), "project": "p", "category": "error"}
+    await BBSBot._maybe_log_and_notify_report_start(bot, message, draft)
+    return destination.send
+
+
+async def test_the_report_start_relay_is_not_sent_once_the_draft_is_deleted():
+    """The member's delete removed the draft and its start entry while the
+    relay destination was looked up: their name and words are not relayed
+    (ops #182)."""
+    send = await _relay(None)
+    send.assert_not_awaited()
+    send = await _relay({"id": 1})
+    send.assert_awaited_once()
+
+
+async def test_the_report_start_relay_waits_out_a_running_delete_and_is_not_sent():
+    """The member's delete holds their lock when the relay is about to go:
+    the check and the send wait for it, then see it (PR 123 council)."""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock
+
+    from app.discord_client import BBSBot
+
+    bot = MagicMock()
+    bot.storage.get_report_start_event_for_draft = AsyncMock(side_effect=[None, {"id": 1}])
+    bot.storage.create_report_start_event = AsyncMock(return_value=1)
+    bot.storage.mark_report_start_event_notified = AsyncMock()
+    bot.report_automation = SimpleNamespace(enabled=True, notify_only_verified_software_reports=False)
+    destination = MagicMock()
+    destination.send = AsyncMock()
+    bot._get_report_relay_destination = AsyncMock(return_value=destination)
+    bot._format_report_start_notification = MagicMock(return_value="relay")
+    message = MagicMock()
+    message.content = "the app crashes"
+    message.author.id = MEMBER
+    draft = {"id": 5, "guild_id": 1, "user_id": str(MEMBER), "project": "p", "category": "error"}
+    lock = privacy_gate.write_lock(MEMBER)
+    await lock.acquire()  # the delete is running
+
+    async def _turn():
+        privacy_gate.start_turn(MEMBER)
+        await BBSBot._maybe_log_and_notify_report_start(bot, message, draft)
+
+    task = asyncio.create_task(_turn())
+    for _ in range(20):
+        await asyncio.sleep(0)
+    destination.send.assert_not_awaited()
+    privacy_gate.mark_deleted(MEMBER)
+    privacy_gate.finish_delete(MEMBER)
+    lock.release()
+    await task
+    destination.send.assert_not_awaited()
+
+
+async def test_the_report_start_relay_sends_under_the_members_lock():
+    """A delete that starts while the relay is sending waits for the send
+    (PR 123 council)."""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock
+
+    from app.discord_client import BBSBot
+
+    held = []
+
+    async def _send(text):
+        held.append(privacy_gate.write_lock(MEMBER).locked())
+
+    bot = MagicMock()
+    bot.storage.get_report_start_event_for_draft = AsyncMock(side_effect=[None, {"id": 1}])
+    bot.storage.create_report_start_event = AsyncMock(return_value=1)
+    bot.storage.mark_report_start_event_notified = AsyncMock()
+    bot.report_automation = SimpleNamespace(enabled=True, notify_only_verified_software_reports=False)
+    destination = MagicMock()
+    destination.send = _send
+    bot._get_report_relay_destination = AsyncMock(return_value=destination)
+    bot._format_report_start_notification = MagicMock(return_value="relay")
+    message = MagicMock()
+    message.content = "the app crashes"
+    message.author.id = MEMBER
+    draft = {"id": 5, "guild_id": 1, "user_id": str(MEMBER), "project": "p", "category": "error"}
+
+    async def _turn():
+        privacy_gate.start_turn(MEMBER)
+        await BBSBot._maybe_log_and_notify_report_start(bot, message, draft)
+
+    await asyncio.create_task(_turn())
+    assert held == [True]

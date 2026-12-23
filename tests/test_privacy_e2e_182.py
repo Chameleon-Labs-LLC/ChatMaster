@@ -171,3 +171,21 @@ async def test_a_turn_queued_behind_another_when_the_delete_runs(harness):
     assert await _stored(harness.st) == ([], [])
     assert await _tables_holding_secret(harness.st) == []
     assert not _held_anywhere(harness.bot)
+
+
+async def test_privacy_delete_removes_the_members_retrieval_index_rows(harness):
+    """The retrieval index holds raw message text; /privacy delete removes
+    the member's rows in every server (and so their FTS5 mirror rows) and
+    keeps everyone else's (ops #182)."""
+    st = harness.st
+    for mid, guild, author in (("m1", "1", MEMBER), ("m2", "2", MEMBER), ("m3", "1", 300)):
+        await st.index_message(discord_message_id=mid, guild_id=guild, channel_id="5",
+                               thread_id=None, author_id=str(author),
+                               content=f"{SECRET} from {author}", timestamp="2026-01-01T00:00:00")
+    await harness.bot._delete_member_data(MEMBER)
+    async with st.get_connection() as db:
+        async with db.execute("SELECT author_id FROM message_index") as c:
+            assert [r[0] for r in await c.fetchall()] == ["300"]
+        async with db.execute("SELECT rowid FROM message_index_fts WHERE message_index_fts MATCH ?",
+                              (SECRET,)) as c:
+            assert len(await c.fetchall()) == 1

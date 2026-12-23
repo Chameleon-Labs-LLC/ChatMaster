@@ -5931,13 +5931,35 @@ class BBSBot(commands.Bot):
 
                     # Create the report
                     try:
-                        report_id = await _self.storage.create_report(
-                            guild_id=_guild_id,
-                            user_id=_user.id,
-                            category=_category,
-                            title=_title,
-                            details=_details,
-                        )
+                        # Under the reporter's delete lock, checked again
+                        # inside it, so their delete cannot land between the
+                        # check above and the insert (ops #182).
+                        report_id = None
+                        async with _privacy_write_lock(int(_user.id)):
+                            if (_privacy_gate.DELETE_GEN.get(int(_user.id), 0) == _preview_gen
+                                    and not (_origin_session is not None
+                                             and _origin_session.cleared_by_delete)):
+                                report_id = await _self.storage.create_report(
+                                    guild_id=_guild_id,
+                                    user_id=_user.id,
+                                    category=_category,
+                                    title=_title,
+                                    details=_details,
+                                )
+                        if (report_id is not None and _origin_session is not None
+                                and _origin_session.cleared_by_delete):
+                            # Another member's delete (their own lock) reset
+                            # the source conversation during the save.
+                            await _self.storage.delete_new_report(report_id)
+                            report_id = None
+                        if report_id is None:
+                            try:
+                                await interaction.followup.send(
+                                    "This preview was closed because data in it was deleted.",
+                                    ephemeral=True)
+                            except Exception:
+                                log.warning("Could not close a report preview", exc_info=True)
+                            return
                         await _self.storage.update_report_target_repo(report_id, _repo_name)
 
                         # The report exists now: end report mode first, before
@@ -22946,7 +22968,15 @@ class BBSBot(commands.Bot):
             source_label=source_label,
         )
         try:
-            sent = await destination.send(relay_text)
+            # Checked again and sent under the member's delete lock: a delete
+            # cannot land between the check and the send, so their name and
+            # words are relayed only before it (ops #182). The send is
+            # bounded so a stuck call cannot hold up the delete for long.
+            async with _privacy_gate.turn_write_allowed(message.author.id) as allowed:
+                if not allowed or (
+                        await self.storage.get_report_start_event_for_draft(draft["id"])) is None:
+                    return
+                sent = await asyncio.wait_for(destination.send(relay_text), timeout=15)
             await self.storage.mark_report_start_event_notified(
                 event_id,
                 notified_channel_id=getattr(destination, "id", None),
@@ -24501,6 +24531,11 @@ class BBSBot(commands.Bot):
         claimed it, or it was filed or abandoned. The write was refused, so
         say so instead of acting as if the detail was added.
         """
+        if _privacy_gate.deleted_since_turn(getattr(getattr(message, "author", None), "id", 0)):
+            # The member's own delete removed the draft: say that, not that
+            # it is being submitted or was closed (ops #182).
+            await self._reply_draft_deleted(message)
+            return
         lost = (
             f"so only {attachments_saved} attachment(s) of this message "
             "reached it; the rest of the message was **not** added."
@@ -25183,14 +25218,20 @@ class BBSBot(commands.Bot):
         target = None
         show_link = False
         try:
-            # Create report in database
-            report_id = await self.storage.create_report(
-                guild_id=guild_id,
-                user_id=user.id,
-                category=report_category(draft.get("category")),
-                title=draft.get("title", "Untitled Report"),
-                details=draft.get("description"),
-            )
+            # Create report in database, under the owner's delete lock: a
+            # delete that ran after the claim removed the draft, and then
+            # nothing of it is saved or filed (ops #182).
+            async with _privacy_write_lock(int(user.id)):
+                if await self.storage.get_report_draft(draft["id"]) is None:
+                    log.info("Not submitting report draft %s: deleted with its owner's data", draft["id"])
+                    return _PRIVACY_DRAFT_GONE_NOTE
+                report_id = await self.storage.create_report(
+                    guild_id=guild_id,
+                    user_id=user.id,
+                    category=report_category(draft.get("category")),
+                    title=draft.get("title", "Untitled Report"),
+                    details=draft.get("description"),
+                )
             await self.storage.update_report_target_repo(report_id, repo_name)
 
             # Format for GitHub
@@ -25967,7 +26008,7 @@ class BBSBot(commands.Bot):
                     # Their search vectors first, while the rows still say
                     # whose they are (ops #182).
                     from app.storage import delete_message_embeddings
-                    await delete_message_embeddings(db, "user_id = ?", (str(user_id),))
+                    await delete_message_embeddings(db, user_id)
                     # Delete LLM messages
                     cur = await db.execute("DELETE FROM llm_messages WHERE user_id = ?", (str(user_id),))
                     deleted_counts['messages'] = cur.rowcount
@@ -25986,6 +26027,11 @@ class BBSBot(commands.Bot):
                     await db.execute(ROW_END_JOBS_DELETE_SQL, row_end_jobs_delete_args(user_id))
                     cur = await db.execute("DELETE FROM llm_sessions WHERE user_id = ?", (str(user_id),))
                     deleted_counts['sessions'] = cur.rowcount
+
+                    # Their messages in the retrieval index, in every
+                    # server, like their saved messages (ops #182).
+                    from app.storage import MESSAGE_INDEX_DELETE_SQL
+                    await db.execute(MESSAGE_INDEX_DELETE_SQL, (str(user_id),))
 
                     # Delete bot interactions
                     cur = await db.execute("DELETE FROM bot_interactions WHERE user_id = ?", (str(user_id),))

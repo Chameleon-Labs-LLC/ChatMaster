@@ -116,6 +116,31 @@ async def test_storage_stores_nothing_for_the_member_after_a_delete(tmp_path):
         await st.close_all_connections(checkpoint=False)
 
 
+async def test_a_turn_cannot_index_the_members_message_after_a_delete(tmp_path):
+    """The retrieval index takes nothing of the member's once their delete
+    ran during the turn; another member's message still goes in (ops #182)."""
+    from app.storage import Storage
+
+    st = Storage(str(tmp_path / "t.db"))
+    await st.init()
+    kw = dict(guild_id="1", channel_id="2", thread_id=None, timestamp="t")
+    try:
+        async def _turn():
+            first = await st.index_message("a", author_id=str(MEMBER), content="before", **kw)
+            _delete(MEMBER)
+            late = await st.index_message("b", author_id=str(MEMBER), content="after", **kw)
+            other = await st.index_message("c", author_id=str(OTHER), content="theirs", **kw)
+            return first, late, other
+
+        first, late, other = await _in_turn(MEMBER, _turn)
+        assert first and other and late is None
+        async with st.get_connection() as db:
+            cur = await db.execute("SELECT content FROM message_index ORDER BY id")
+            assert [r[0] for r in await cur.fetchall()] == ["before", "theirs"]
+    finally:
+        await st.close_all_connections(checkpoint=False)
+
+
 def test_on_message_starts_a_turn_and_lock_holders_leave_it():
     import inspect
 
@@ -397,6 +422,23 @@ def test_a_preview_confirmed_after_the_delete_saves_nothing():
     gen = src.index("_preview_gen = _privacy_gate.turn_gen(user.id)")
     check = src.index("!= _preview_gen", gen)
     assert check < src.index("report_id = await _self.storage.create_report(", check)
+
+
+
+def test_a_confirmed_preview_is_saved_under_the_reporters_lock():
+    """The Confirm save holds the reporter's delete lock and checks the
+    generation and the source conversation again inside it; a source reset
+    during the save removes the row before anything is filed (ops #182)."""
+    import inspect
+
+    src = inspect.getsource(BBSBot)
+    gen = src.index("_preview_gen = _privacy_gate.turn_gen(user.id)")
+    lock = src.index("async with _privacy_write_lock(int(_user.id)):", gen)
+    recheck = src.index("== _preview_gen", lock)
+    save = src.index("report_id = await _self.storage.create_report(", lock)
+    assert lock < recheck < save
+    assert src.index("await _self.storage.delete_new_report(report_id)", save) < src.index(
+        "await _self.storage.update_report_target_repo(report_id, _repo_name)", save)
 
 
 def test_on_message_publishes_nothing_after_a_delete():

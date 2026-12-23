@@ -72,19 +72,27 @@ async def delete_orphan_embeddings(db) -> int:
     return cur.rowcount
 
 
-async def delete_message_embeddings(db, where_sql: str, args) -> int:
-    """Remove the semantic-search vectors of the llm_messages rows that
-    ``where_sql`` selects (``SELECT id FROM llm_messages WHERE <where_sql>``),
+# A member's semantic-search vectors, removed before their messages (ops #182).
+MESSAGE_EMBEDDINGS_DELETE_SQL = (
+    "DELETE FROM message_embeddings WHERE message_id IN "
+    "(SELECT id FROM llm_messages WHERE user_id = ?)"
+)
+
+
+async def delete_message_embeddings(db, user_id) -> int:
+    """Remove the semantic-search vectors of a member's llm_messages rows,
     before those rows are deleted (ops #182). Without the vector table
     there is nothing to remove."""
     if not await _embeddings_table_exists(db):
         return 0
-    cur = await db.execute(
-        "DELETE FROM message_embeddings WHERE message_id IN "
-        f"(SELECT id FROM llm_messages WHERE {where_sql})",
-        args,
-    )
+    cur = await db.execute(MESSAGE_EMBEDDINGS_DELETE_SQL, (str(user_id),))
     return cur.rowcount
+
+
+# /privacy delete removes the member's messages from the retrieval index
+# (message_index); the message_index_ad trigger removes them from its FTS5
+# mirror (ops #182).
+MESSAGE_INDEX_DELETE_SQL = "DELETE FROM message_index WHERE author_id = ?"
 
 
 # /privacy delete removes a member's unfinished row-end jobs: each names the
@@ -10646,8 +10654,22 @@ class Storage:
         """Index a Discord message for later retrieval. Ignores duplicates.
 
         Returns:
-            Row ID if inserted, None if duplicate.
+            Row ID if inserted, None if duplicate, or None without a write
+            for a turn whose author ran /privacy delete after it began
+            (checked and written under the author's lock, ops #182).
         """
+        async with privacy_gate.turn_write_allowed(author_id) as allowed:
+            if not allowed:
+                return None
+            return await self._insert_message_index(
+                discord_message_id, guild_id, channel_id, thread_id, author_id,
+                content, timestamp, jump_url, attachment_metadata, tags,
+            )
+
+    async def _insert_message_index(
+        self, discord_message_id, guild_id, channel_id, thread_id, author_id,
+        content, timestamp, jump_url, attachment_metadata, tags,
+    ) -> Optional[int]:
         async with self.get_connection() as db:
             now = now_iso()
             cur = await db.execute(

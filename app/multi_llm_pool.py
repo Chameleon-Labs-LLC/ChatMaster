@@ -605,7 +605,14 @@ class ConversationOrchestrator:
                 except asyncio.QueueEmpty:
                     break
                 if user_msg.get('user_id'):
-                    privacy_gate.join_turn(user_msg['user_id'], user_msg.get('gen'))
+                    gen = user_msg.get('gen')
+                    if gen is not None and privacy_gate.DELETE_GEN.get(
+                            int(user_msg['user_id']), 0) != gen:
+                        # Its author deleted their data while it waited:
+                        # it is dropped, not sent to the models (ops #182).
+                        log.info(f"Dropped a queued message deleted while it waited in channel {channel_id}")
+                        continue
+                    privacy_gate.join_turn(user_msg['user_id'], gen)
                 if user_msg.get('marks'):
                     pending_marks.update(user_msg['marks'])
                 messages.append({

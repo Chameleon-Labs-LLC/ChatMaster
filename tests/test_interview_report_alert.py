@@ -31,6 +31,7 @@ def _bot(guild):
     bot._notify_admins_mods_report = AsyncMock()
     bot.storage.transition_draft_status = AsyncMock(return_value=True)
     bot.storage.release_submitting_draft = AsyncMock(return_value=True)
+    bot.storage.get_report_draft = AsyncMock(return_value={"id": 5, "status": "submitting"})
     # The target is read before the token check: this row's legacy target.
     bot._report_target = AsyncMock(
         return_value=ReportTarget(repo="acme/widgets", public=False, private_repo=None)
@@ -176,3 +177,18 @@ async def test_final_status_write_is_retried(monkeypatch):
     calls = [c.args for c in bot.storage.transition_draft_status.await_args_list]
     assert calls[1:] == [(5, "submitting", "submitted")] * 2
     bot.storage.create_report.assert_awaited_once()
+
+
+async def test_a_draft_deleted_after_the_claim_is_not_saved_or_filed(monkeypatch):
+    """The owner's /privacy delete ran after Submit claimed the draft: it
+    removed the draft, so nothing of it is saved, filed or announced
+    (ops #182)."""
+    from app.discord_client import _PRIVACY_DRAFT_GONE_NOTE
+
+    bot = _bot(MagicMock())
+    bot.storage.get_report_draft = AsyncMock(return_value=None)
+    result = await BBSBot._submit_interview_draft(bot, _draft(), _reporter())
+    assert result == _PRIVACY_DRAFT_GONE_NOTE
+    bot.storage.create_report.assert_not_awaited()
+    bot._notify_admins_mods_report.assert_not_awaited()
+    bot._post_public_report_note.assert_not_awaited()

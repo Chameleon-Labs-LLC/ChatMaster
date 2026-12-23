@@ -69,7 +69,7 @@ async def test_a_queued_message_deleted_before_indexing_is_not_embedded(env):
     gone = await st.log_llm_message(1, MEMBER, GUILD, 5, "user", TEXT)
     kept = await st.log_llm_message(2, OTHER, GUILD, 5, "user", "someone else's long message here")
     async with st.get_connection() as db:
-        await delete_message_embeddings(db, "user_id = ?", (str(MEMBER),))
+        await delete_message_embeddings(db, MEMBER)
         await db.execute("DELETE FROM llm_messages WHERE user_id = ?", (str(MEMBER),))
         await db.commit()
 
@@ -127,7 +127,7 @@ async def test_without_semantic_search_the_delete_has_nothing_to_remove(tmp_path
     try:
         mid = await st.log_llm_message(1, MEMBER, GUILD, 5, "user", TEXT)
         async with st.get_connection() as db:
-            assert await delete_message_embeddings(db, "user_id = ?", (str(MEMBER),)) == 0
+            assert await delete_message_embeddings(db, MEMBER) == 0
         await st.delete_llm_message(mid)
     finally:
         await st.close_all_connections()
