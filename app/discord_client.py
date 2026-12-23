@@ -25941,6 +25941,10 @@ class BBSBot(commands.Bot):
                 # to try again rather than that everything is gone.
                 await self._forget_member_live_state(int(user_id))
                 async with self.storage.get_connection() as db:
+                    # Their search vectors first, while the rows still say
+                    # whose they are (ops #182).
+                    from app.storage import delete_message_embeddings
+                    await delete_message_embeddings(db, "user_id = ?", (str(user_id),))
                     # Delete LLM messages
                     cur = await db.execute("DELETE FROM llm_messages WHERE user_id = ?", (str(user_id),))
                     deleted_counts['messages'] = cur.rowcount

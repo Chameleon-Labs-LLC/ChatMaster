@@ -137,17 +137,55 @@ class EmbeddingService:
         channel_id: int,
         embedding: np.ndarray,
         created_at: str,
-    ) -> None:
-        """Store a message embedding in the database."""
+        content: Optional[str] = None,
+    ) -> bool:
+        """Store a message embedding in the database. With ``content``, it is
+        stored only while that message is still saved with that text, in the
+        same statement, so a message deleted meanwhile (or an id reused by a
+        newer message) gets no vector (ops #182). Returns True if stored."""
         blob = self._vec_to_blob(embedding)
         async with self.storage.get_connection() as db:
-            await db.execute(
-                """INSERT OR REPLACE INTO message_embeddings
-                   (message_id, scope_id, channel_id, embedding, created_at)
-                   VALUES (?, ?, ?, ?, ?)""",
-                (message_id, str(scope_id), str(channel_id), blob, created_at),
-            )
+            if content is None:
+                cur = await db.execute(
+                    """INSERT OR REPLACE INTO message_embeddings
+                       (message_id, scope_id, channel_id, embedding, created_at)
+                       VALUES (?, ?, ?, ?, ?)""",
+                    (message_id, str(scope_id), str(channel_id), blob, created_at),
+                )
+            else:
+                cur = await db.execute(
+                    """INSERT OR REPLACE INTO message_embeddings
+                       (message_id, scope_id, channel_id, embedding, created_at)
+                       SELECT ?, ?, ?, ?, ?
+                       WHERE EXISTS (SELECT 1 FROM llm_messages
+                                     WHERE id = ? AND content = ?)""",
+                    (message_id, str(scope_id), str(channel_id), blob, created_at,
+                     message_id, content),
+                )
             await db.commit()
+            return bool(cur.rowcount)
+
+    async def _still_saved(self, items: List[Tuple[int, str]]) -> set:
+        """The ids among ``(message_id, content)`` pairs whose message is
+        still saved with that text: a queued message deleted since it was
+        queued is not sent to the embedding provider (ops #182)."""
+        if not items:
+            return set()
+        wanted = dict(items)
+        found = set()
+        async with self.storage.get_connection() as db:
+            ids = list(wanted)
+            for i in range(0, len(ids), 500):
+                chunk = ids[i:i + 500]
+                marks = ",".join("?" * len(chunk))
+                async with db.execute(
+                    f"SELECT id, content FROM llm_messages WHERE id IN ({marks})",
+                    chunk,
+                ) as cur:
+                    for mid, text in await cur.fetchall():
+                        if wanted.get(int(mid)) == text:
+                            found.add(int(mid))
+        return found
 
     # ── Indexing Pipeline ────────────────────────────────────────────
 
@@ -163,12 +201,15 @@ class EmbeddingService:
         if not content or len(content.strip()) < 10:
             return False  # Skip very short messages
 
+        if message_id not in await self._still_saved([(message_id, content)]):
+            return False
         vec = await self.embed_text(content)
         if vec is None:
             return False
 
-        await self.store_embedding(message_id, scope_id, channel_id, vec, created_at)
-        return True
+        return await self.store_embedding(
+            message_id, scope_id, channel_id, vec, created_at, content=content,
+        )
 
     def queue_message(self, message_id: int, scope_id: int, channel_id: int,
                       content: str, created_at: str) -> None:
@@ -211,11 +252,21 @@ class EmbeddingService:
                             texts.append(content)
                             meta.append((mid, int(scope_id), int(channel_id), created_at))
 
+                    # A message deleted while it waited here is neither
+                    # sent to the provider nor stored (ops #182).
+                    if texts:
+                        kept = await self._still_saved(
+                            [(m[0], t) for m, t in zip(meta, texts)]
+                        )
+                        pairs = [(m, t) for m, t in zip(meta, texts) if m[0] in kept]
+                        meta = [m for m, _ in pairs]
+                        texts = [t for _, t in pairs]
+
                     if texts:
                         embeddings = await self.embed_batch(texts)
-                        for (mid, sid, cid, cat), emb in zip(meta, embeddings):
+                        for (mid, sid, cid, cat), emb, text in zip(meta, embeddings, texts):
                             if emb is not None:
-                                await self.store_embedding(mid, sid, cid, emb, cat)
+                                await self.store_embedding(mid, sid, cid, emb, cat, content=text)
 
                     log.debug(f"Embedding worker processed {len(texts)} messages")
 
@@ -272,9 +323,11 @@ class EmbeddingService:
 
             for row, emb in zip(batch, embeddings):
                 if emb is not None:
-                    msg_id, sid, cid, _, created_at = row
-                    await self.store_embedding(int(msg_id), int(sid), int(cid), emb, created_at)
-                    count += 1
+                    msg_id, sid, cid, text, created_at = row
+                    if await self.store_embedding(
+                        int(msg_id), int(sid), int(cid), emb, created_at, content=text,
+                    ):
+                        count += 1
 
             log.info(f"Reindex progress: {min(i + batch_size, len(rows))}/{len(rows)}")
 

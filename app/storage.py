@@ -52,6 +52,25 @@ UNFILED_DRAFTS_DELETE_SQL = (
     "DELETE FROM report_drafts WHERE user_id = ? AND status != 'submitted'"
 )
 
+
+async def delete_message_embeddings(db, where_sql: str, args) -> int:
+    """Remove the semantic-search vectors of the llm_messages rows that
+    ``where_sql`` selects (``SELECT id FROM llm_messages WHERE <where_sql>``),
+    before those rows are deleted (ops #182). The table exists only where
+    semantic search was turned on; without it there is nothing to remove."""
+    async with db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'message_embeddings'"
+    ) as cur:
+        if await cur.fetchone() is None:
+            return 0
+    cur = await db.execute(
+        "DELETE FROM message_embeddings WHERE message_id IN "
+        f"(SELECT id FROM llm_messages WHERE {where_sql})",
+        args,
+    )
+    return cur.rowcount
+
+
 # /privacy delete removes a member's unfinished row-end jobs: each names the
 # member (user id, conversation id). A job on a shared thread route (user 0)
 # names no member and is kept (PR 117 review).
@@ -4341,6 +4360,7 @@ class Storage:
         conversation a /privacy delete reset while it was stored, PR 119
         council)."""
         async with self.get_connection() as db:
+            await delete_message_embeddings(db, "id = ?", (int(msg_id),))
             await db.execute("DELETE FROM llm_messages WHERE id = ?", (int(msg_id),))
             await db.commit()
 
