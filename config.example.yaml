@@ -575,6 +575,9 @@ anti_spam:
   trusted_bot_ids: []
   # Suspicious-poster alerts (/antispam suspicious). Posts that look like
   # recruiting, or repeat an earlier post, are scored by the decision model.
+  # Without the decision model's API key (environment variable
+  # TYPESAFE_API_KEY), or with decision_model off, the checks are off in
+  # every server, whatever the settings below say.
   suspicious_posters:
     # Bot-wide switch. false turns the checks off in every server, whatever
     # /antispam suspicious says there. Must be true or false (anything else
