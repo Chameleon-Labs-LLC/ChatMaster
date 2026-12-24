@@ -1714,10 +1714,23 @@ class CopyGlobalPersonalityView(discord.ui.View):
 
 
 def _error_reply(what: str, exc: BaseException) -> str:
-    """A failure reply that names only the error type. Admin mode posts such
-    replies in the channel, and a provider or git error can carry part of a
-    key or a URL with a token; the log keeps the full exception (PR 139)."""
+    """A failure reply that names only the error type. Bridge replies post
+    in the channel, and a provider or git error can carry part of a key or a
+    URL with a token; the log keeps the full exception (PR 139).
+
+    discord.py wraps an exception a command callback raises in
+    CommandInvokeError, whose text repeats the original message, so the
+    reply names the original exception's type instead."""
+    original = getattr(exc, "original", None)
+    if isinstance(exc, app_commands.CommandInvokeError) and isinstance(original, BaseException):
+        exc = original
     return f"{what} ({type(exc).__name__}); details are in the bot log."
+
+
+class _BridgeArgumentError(ValueError):
+    """A bridge argument the caller typed is wrong. Its text names only the
+    parameter and the caller's own input, so the reply may show it; any
+    other error gets _error_reply."""
 
 
 # Admin commands test admin mode still refuses: their slash reply is shown
@@ -3286,7 +3299,7 @@ class BBSBot(commands.Bot):
             # requester_id:bad requester_id:123 the checks would read one
             # value and a reader of the message another (PR 139 CodeRabbit).
             if key in self._BRIDGE_IDENTITY_KEYS and key in args:
-                raise ValueError(f"'{key}' is given more than once.")
+                raise _BridgeArgumentError(f"'{key}' is given more than once.")
             args[key] = value.strip()
         return args, positional
 
@@ -3363,21 +3376,25 @@ class BBSBot(commands.Bot):
                         return choice.value
                     return choice
             options = ", ".join(str(c.value) for c in choices)
-            raise ValueError(f"Invalid value for '{param.name}': {raw_value}. Use one of: {options}")
+            raise _BridgeArgumentError(f"Invalid value for '{param.name}': {raw_value}. Use one of: {options}")
         option_type = getattr(param, "type", None)
         if option_type == discord.AppCommandOptionType.string:
             return str(raw_value)
         if option_type in (discord.AppCommandOptionType.integer, discord.AppCommandOptionType.number):
-            value = int(raw_value) if option_type == discord.AppCommandOptionType.integer else float(raw_value)
+            try:
+                value = int(raw_value) if option_type == discord.AppCommandOptionType.integer else float(raw_value)
+            except ValueError:
+                kind = "a whole number" if option_type == discord.AppCommandOptionType.integer else "a number"
+                raise _BridgeArgumentError(f"'{param.name}' must be {kind}, not {raw_value}.") from None
             if value != value or value in (float("inf"), float("-inf")):
-                raise ValueError(f"'{param.name}' must be a finite number, not {raw_value}.")
+                raise _BridgeArgumentError(f"'{param.name}' must be a finite number, not {raw_value}.")
             # Discord enforces a declared range on real input; the bridge must
             # too (PR 139 CodeRabbit: report_admin caps per_user:-1).
             low = getattr(param, "min_value", None)
             high = getattr(param, "max_value", None)
             if (low is not None and value < low) or (high is not None and value > high):
                 bounds = f"{low if low is not None else '…'} to {high if high is not None else '…'}"
-                raise ValueError(f"'{param.name}' must be {bounds}, not {raw_value}.")
+                raise _BridgeArgumentError(f"'{param.name}' must be {bounds}, not {raw_value}.")
             return value
         if option_type == discord.AppCommandOptionType.boolean:
             lowered = str(raw_value).strip().lower()
@@ -3385,9 +3402,9 @@ class BBSBot(commands.Bot):
                 return True
             if lowered in {"0", "false", "no", "off"}:
                 return False
-            raise ValueError(f"Invalid boolean for '{param.name}': {raw_value}")
+            raise _BridgeArgumentError(f"Invalid boolean for '{param.name}': {raw_value}")
         option_name = getattr(option_type, "name", str(option_type))
-        raise ValueError(f"Parameter '{param.name}' uses unsupported bridge type '{option_name}'.")
+        raise _BridgeArgumentError(f"Parameter '{param.name}' uses unsupported bridge type '{option_name}'.")
 
     def _build_bridge_command_kwargs(
         self,
@@ -3414,16 +3431,16 @@ class BBSBot(commands.Bot):
                 else:
                     raw_value = remaining.pop(0)
             elif getattr(param, "required", False):
-                raise ValueError(f"Missing required argument '{param.name}'.")
+                raise _BridgeArgumentError(f"Missing required argument '{param.name}'.")
             if raw_value is None:
                 continue
             kwargs[param.name] = self._coerce_bridge_parameter_value(param, raw_value, command=command)
 
         unknown_named = sorted(set(named_args) - used_named - bridge_meta_args)
         if unknown_named:
-            raise ValueError(f"Unknown arguments: {', '.join(unknown_named)}")
+            raise _BridgeArgumentError(f"Unknown arguments: {', '.join(unknown_named)}")
         if remaining:
-            raise ValueError(f"Too many positional arguments: {' '.join(remaining)}")
+            raise _BridgeArgumentError(f"Too many positional arguments: {' '.join(remaining)}")
         return kwargs
 
     def _resolve_generic_bridge_command(
@@ -4231,12 +4248,12 @@ class BBSBot(commands.Bot):
                     named_args=named_args,
                     positional_args=positional_args,
                 )
-        except ValueError as exc:
+        except _BridgeArgumentError as exc:
             await message.reply(f"🤖 Bot command `/{command_name}` parse error: {exc}", mention_author=False)
             return True
         except Exception as exc:
             log.exception("Bot bridge command failed: command=%s requester_id=%s", command_name, requester_id)
-            await message.reply(f"🤖 Bot command `/{command_name}` failed: {exc}", mention_author=False)
+            await message.reply(_error_reply(f"🤖 Bot command `/{command_name}` failed", exc), mention_author=False)
             return True
 
         requester_label = getattr(requester, "display_name", None) or getattr(requester, "name", None)
@@ -13861,12 +13878,15 @@ class BBSBot(commands.Bot):
 
                     if self.news_id_to_edit:
                         # Edit existing
-                        existing = await storage_ref.get_news_item(self.news_id_to_edit)
+                        existing = await storage_ref.get_news_item(
+                            self.news_id_to_edit, guild_id=modal_interaction.guild.id)
                         if not existing:
                             await modal_interaction.response.send_message(f"News item #{self.news_id_to_edit} not found.", ephemeral=True)
                             return
 
-                        success = await storage_ref.update_news(self.news_id_to_edit, clean_title, clean_content)
+                        success = await storage_ref.update_news(
+                            self.news_id_to_edit, clean_title, clean_content,
+                            guild_id=modal_interaction.guild.id)
                         if success:
                             await modal_interaction.response.send_message(
                                 f"✅ News item #{self.news_id_to_edit} updated: **{clean_title}**",
@@ -13889,7 +13909,7 @@ class BBSBot(commands.Bot):
 
             # If editing, pre-fill the modal with existing content
             if news_id:
-                existing = await self.storage.get_news_item(news_id)
+                existing = await self.storage.get_news_item(news_id, guild_id=interaction.guild.id)
                 if existing:
                     _, title, content, _, _ = existing
                     modal = NewsModal(news_id_to_edit=news_id, existing_title=title, existing_content=content)
@@ -13928,12 +13948,12 @@ class BBSBot(commands.Bot):
                     return
 
             # Get news item to confirm it exists
-            existing = await self.storage.get_news_item(news_id)
+            existing = await self.storage.get_news_item(news_id, guild_id=interaction.guild.id)
             if not existing:
                 await interaction.response.send_message(_ephemeral_msg(f"News item #{news_id} not found."), ephemeral=True)
                 return
 
-            success = await self.storage.delete_news(news_id)
+            success = await self.storage.delete_news(news_id, guild_id=interaction.guild.id)
             if success:
                 _, title, _, _, _ = existing
                 await interaction.response.send_message(
@@ -21634,11 +21654,14 @@ class BBSBot(commands.Bot):
                 count = await self._embedding_service.reindex_all(
                     scope_id=interaction.guild.id,
                     batch_size=batch_size,
+                    should_continue=self._semantic_active,
                 )
-                await interaction.followup.send(
-                    f"Reindex complete: indexed **{count:,}** messages.",
-                    ephemeral=True
-                )
+                if self._semantic_active():
+                    done = f"Reindex complete: indexed **{count:,}** messages."
+                else:
+                    done = (f"Reindex stopped: semantic search was paused. "
+                            f"Indexed **{count:,}** messages before it stopped.")
+                await interaction.followup.send(done, ephemeral=True)
             except Exception as e:
                 log.error(f"Reindex failed: {e}", exc_info=True)
                 await interaction.followup.send(

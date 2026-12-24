@@ -7215,36 +7215,37 @@ class Storage:
                 rows = await cur.fetchall()
                 return [(int(r[0]), str(r[1]), str(r[2]), int(r[3]), str(r[4])) for r in rows]
 
-    async def get_news_item(self, news_id: int) -> tuple[int, str, str, int, str] | None:
-        """Get a specific news item. Returns (id, title, content, posted_by, posted_at) or None."""
+    async def get_news_item(self, news_id: int, *, guild_id: int) -> tuple[int, str, str, int, str] | None:
+        """Get one of this server's news items. Returns (id, title, content,
+        posted_by, posted_at), or None when the id is not this server's."""
         async with self.get_connection() as db:
             async with db.execute(
-                "SELECT id, title, content, posted_by, posted_at FROM news_items WHERE id = ?",
-                (news_id,),
+                "SELECT id, title, content, posted_by, posted_at FROM news_items WHERE id = ? AND guild_id = ?",
+                (news_id, guild_id),
             ) as cur:
                 row = await cur.fetchone()
                 return (int(row[0]), str(row[1]), str(row[2]), int(row[3]), str(row[4])) if row else None
 
-    async def update_news(self, news_id: int, title: str, content: str) -> bool:
-        """Update a news item. Returns True if successful."""
+    async def update_news(self, news_id: int, title: str, content: str, *, guild_id: int) -> bool:
+        """Update one of this server's news items. Returns True if it changed one."""
         async with self.get_connection() as db:
             cur = await db.execute(
                 """
                 UPDATE news_items
                 SET title = ?, content = ?
-                WHERE id = ?
+                WHERE id = ? AND guild_id = ?
                 """,
-                (title, content, news_id),
+                (title, content, news_id, guild_id),
             )
             await db.commit()
             return cur.rowcount > 0
 
-    async def delete_news(self, news_id: int) -> bool:
-        """Delete a news item. Returns True if successful."""
+    async def delete_news(self, news_id: int, *, guild_id: int) -> bool:
+        """Delete one of this server's news items. Returns True if it deleted one."""
         async with self.get_connection() as db:
             cur = await db.execute(
-                "DELETE FROM news_items WHERE id = ?",
-                (news_id,),
+                "DELETE FROM news_items WHERE id = ? AND guild_id = ?",
+                (news_id, guild_id),
             )
             await db.commit()
             return cur.rowcount > 0

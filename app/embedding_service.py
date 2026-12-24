@@ -10,7 +10,7 @@ import asyncio
 import logging
 from collections import defaultdict
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -296,8 +296,13 @@ class EmbeddingService:
                 pass
         self._worker_task = None
 
-    async def reindex_all(self, scope_id: int, batch_size: int = 50) -> int:
-        """Bulk reindex all messages for a guild. Returns count of indexed messages."""
+    async def reindex_all(self, scope_id: int, batch_size: int = 50,
+                          should_continue: Optional[Callable[[], bool]] = None) -> int:
+        """Bulk reindex all messages for a guild. Returns count of indexed messages.
+
+        should_continue is asked before each batch; when it returns False
+        (an admin paused semantic search) the job stops and sends nothing
+        more to the embedding provider."""
         count = 0
         async with self.storage.get_connection() as db:
             # Get all messages that don't have embeddings yet
@@ -317,6 +322,9 @@ class EmbeddingService:
 
         # Process in batches
         for i in range(0, len(rows), batch_size):
+            if should_continue is not None and not should_continue():
+                log.info(f"Reindex stopped after {count} messages: semantic search was paused")
+                break
             batch = rows[i:i + batch_size]
             # The rows were read before the loop: a message deleted since
             # (a /privacy delete during a long reindex) is not sent to the
