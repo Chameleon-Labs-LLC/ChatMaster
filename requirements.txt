@@ -13,10 +13,12 @@ python-dotenv>=1.2.4
 # MCP gateway module (which needs the `mcp` package) whenever `tools` are
 # passed. Without it every tool-enabled call fails with
 # "APIConnectionError: No module named 'mcp'" before reaching the provider.
-litellm[mcp]>=1.113.4
+# 1.114.1 is the lowest release outside the OSV range of GHSA-6g5v-v6mm-qqfv.
+litellm[mcp]>=1.114.1
 requests>=2.34.2
 aiohttp>=3.14.5
-pypdf>=6.21.4
+# 7.2.0 is the lowest release outside the OSV range of GHSA-vxwm-8m4v-3m2w.
+pypdf>=7.2.0
 boto3>=1.44.23
 # app/embedding_service.py imports numpy at module level; without it the
 # embedding service fails at startup and semantic search is disabled.
@@ -26,6 +28,16 @@ numpy>=2.5.5
 # Transitive (requests, aiohttp, boto3). 2.7.0 is the lowest release outside every range of
 # SNYK-PYTHON-URLLIB3-14192442, -14192443, -14896210 and -16642024 (all high).
 urllib3>=2.8.0
-# Transitive (litellm[mcp] -> mcp). 0.0.31 is the lowest release outside every
-# OSV range for python-multipart (GHSA-v9pg-7xvm-68hf / PYSEC-2026-3040 last).
-python-multipart>=0.0.34
+# Transitive (litellm[mcp] -> mcp). 0.0.36 is the lowest release outside every
+# OSV range for python-multipart (GHSA-v2qr-c7qm-5hwr last; 0.0.35 fixed
+# GHSA-qj86-fwff-p8c8 and GHSA-2mhv-3mch-9wvq).
+python-multipart>=0.0.36
+# Transitive (huggingface-hub via litellm). 4.3.0 is the lowest release outside
+# every OSV range for filelock (GHSA-22wc-j8c9-7gxg and others).
+filelock>=4.3.0
+# Transitive (huggingface-hub via litellm). 2026.6.0 is the lowest release
+# outside the OSV range of PYSEC-2026-4217.
+fsspec>=2026.6.0
+# Transitive (aiohttp). 6.9.1 is the lowest release outside the OSV range of
+# PYSEC-2026-4244.
+multidict>=6.9.1
