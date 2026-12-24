@@ -254,3 +254,24 @@ def test_covered_entries_must_be_lists_of_names(entry, ok):
 ])
 def test_mocked_references_must_name_a_real_test(ref, expected):
     assert _test_exists(ref) is expected
+
+
+def test_admin_mode_skips_admin_commands_that_open_a_modal(by_name):
+    """The bridge cannot open a modal (PR 139 council)."""
+    assert by_name["news edit"]["tier"] == "admin"
+    assert by_name["news edit"]["bridge_reachable_admin_mode"] is False
+
+
+def test_opens_modal_ignores_nested_handlers():
+    import ast
+    from Scripts.generate_command_manifest import _opens_modal
+
+    direct = ast.parse("async def f(i):\n    await i.response.send_modal(m)\n").body[0]
+    nested = ast.parse(
+        "async def f(i):\n"
+        "    class M:\n"
+        "        async def on_error(self, x):\n"
+        "            await x.response.send_modal(m)\n"
+        "    await i.response.send_message('ok')\n").body[0]
+    assert _opens_modal(direct) is True
+    assert _opens_modal(nested) is False

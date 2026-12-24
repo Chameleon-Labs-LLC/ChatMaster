@@ -175,6 +175,22 @@ def command_functions(tree: ast.Module) -> dict[str, ast.FunctionDef | ast.Async
     return found
 
 
+def _opens_modal(func) -> bool:
+    """Whether a callback calls send_modal in its own body (nested functions
+    and classes, such as a modal's own handlers, are not followed). The
+    bridge cannot open a modal, so such a command fails there."""
+    stack = list(func.body)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            continue
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "send_modal"):
+            return True
+        stack.extend(ast.iter_child_nodes(node))
+    return False
+
+
 def _tier(name: str, entry: dict, user: set[str], moderator: set[str]) -> str:
     if entry.get("requires_administrator"):
         return "admin"
@@ -215,8 +231,10 @@ def build_manifest(source: str | None = None) -> dict:
                                  and not entry.get("requires_administrator")
                                  and all(o["bridge_coercible"] for o in options if o["required"])),
             # With bot_command_bridge.allow_admin_commands on a test bot, an
-            # admin command needs no bot_bridge_safe flag.
+            # admin command needs no bot_bridge_safe flag. One that opens a
+            # modal still cannot run there (PR 139 council).
             "bridge_reachable_admin_mode": ((bridge_safe or tier == "admin") and func is not None
+                                            and not (tier == "admin" and _opens_modal(func))
                                             and all(o["bridge_coercible"] for o in options
                                                     if o["required"])),
             "options": options,

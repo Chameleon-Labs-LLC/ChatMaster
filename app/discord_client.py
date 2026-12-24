@@ -3298,8 +3298,19 @@ class BBSBot(commands.Bot):
         annotation = annotations[param_name]
         if isinstance(annotation, str):
             return "Choice" in annotation
+        import types
         import typing
-        return annotation is app_commands.Choice or typing.get_origin(annotation) is app_commands.Choice
+
+        def is_choice(a: Any) -> bool:
+            return a is app_commands.Choice or typing.get_origin(a) is app_commands.Choice
+
+        if is_choice(annotation):
+            return True
+        # Optional[Choice[str]] / Choice[str] | None, when annotations are
+        # evaluated rather than strings (PR 139 council).
+        if typing.get_origin(annotation) in (typing.Union, types.UnionType):
+            return any(is_choice(a) for a in typing.get_args(annotation))
+        return False
 
     def _coerce_bridge_parameter_value(self, param: app_commands.Parameter, raw_value: str,
                                        *, command: Any = None):
@@ -3575,7 +3586,19 @@ class BBSBot(commands.Bot):
             return False
         return True
 
-    def _bridge_admin_denial_reason(self, cfg, requester_id: int | None) -> str | None:
+    @staticmethod
+    def _strict_bridge_admin_requester(args: dict[str, str]) -> int | None:
+        """The requester of an admin command: exactly one well-formed
+        requester_id, and no user_id / approved_user_id alias beside it. The
+        ordinary extraction skips a malformed requester_id and falls back to
+        the aliases, which an admin command must not do (PR 139 council)."""
+        if any(key in args for key in ("approved_user_id", "user_id")):
+            return None
+        raw = (args.get("requester_id") or "").strip()
+        return int(raw) if raw.isdigit() else None
+
+    def _bridge_admin_denial_reason(self, cfg, requester_id: int | None,
+                                    args: dict[str, str] | None = None) -> str | None:
         """Extra limits on an admin command in admin mode, or None if it may
         run. The bridge's own defaults (any channel, any requester, no
         requester at all) are too loose for admin commands, so each must be
@@ -3585,8 +3608,9 @@ class BBSBot(commands.Bot):
         allowed_requesters = set(getattr(cfg, "allowed_requester_ids", None) or [])
         if not allowed_requesters:
             return "admin mode needs allowed_requester_ids"
-        if requester_id is None:
-            return "admin commands need requester_id"
+        if requester_id is None or (args is not None
+                                    and self._strict_bridge_admin_requester(args) != requester_id):
+            return "admin commands need exactly one valid requester_id and no user_id alias"
         if requester_id not in allowed_requesters:
             return "requester_id is not in allowed_requester_ids"
         # Checked here, not left to the visibility check, which also lets
@@ -4117,7 +4141,7 @@ class BBSBot(commands.Bot):
             return True
         if is_admin_command:
             denial = (
-                self._bridge_admin_denial_reason(cfg, requester_id)
+                self._bridge_admin_denial_reason(cfg, requester_id, named_args)
                 if admin_mode else "admin commands are blocked on this bot"
             )
             if denial:

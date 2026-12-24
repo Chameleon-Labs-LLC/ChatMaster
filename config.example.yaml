@@ -68,6 +68,11 @@ discord:
     # output a slash command would show only to you (costs, for example), so
     # use channels that only admins can read. File output (such as an export)
     # is not attached, and a restart or shutdown ends the bot before it replies.
+    # requester_id is written by the allowlisted bot and is not verified: the
+    # bot cannot tell which person asked it. Whoever controls an allowlisted bot
+    # can act as any allowed requester, so only allowlist a bot you run
+    # yourself, never one (such as an AI agent) that takes instructions from
+    # other people in channels or DMs.
     allow_admin_commands: false
     admin_commands_bot_id: 0
 

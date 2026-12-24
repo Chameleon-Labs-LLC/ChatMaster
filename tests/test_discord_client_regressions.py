@@ -796,6 +796,46 @@ def test_bridge_choice_parameters_match_the_callback_annotation():
     assert kwargs["resolution"].value == "completed"
 
 
+def test_bridge_choice_detection_handles_evaluated_optional_annotations():
+    """Evaluated annotations (no `from __future__ import annotations`):
+    Optional[Choice] and Choice | None still get a Choice (PR 139 council)."""
+    from typing import Optional
+
+    def cmd(annotation):
+        async def cb(interaction, value):
+            pass
+        cb.__annotations__ = {"value": annotation}
+        return SimpleNamespace(callback=cb)
+
+    wants = BBSBot._bridge_callback_wants_choice
+    assert wants(cmd(app_commands.Choice[str]), "value") is True
+    assert wants(cmd(Optional[app_commands.Choice[str]]), "value") is True
+    assert wants(cmd(app_commands.Choice[str] | None), "value") is True
+    assert wants(cmd(str), "value") is False
+    assert wants(cmd(Optional[str]), "value") is False
+    assert wants(cmd("app_commands.Choice[str] | None"), "value") is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("content", [
+    "cmd admin_resync_commands requester_id=invalid user_id=777",
+    "cmd admin_resync_commands user_id=777",
+    "cmd admin_resync_commands approved_user_id=777",
+    "cmd admin_resync_commands requester_id=777 user_id=777",
+])
+async def test_bot_bridge_admin_mode_needs_one_well_formed_requester_id(content):
+    """No fallback to the user_id / approved_user_id aliases for an admin
+    command, and a malformed requester_id refuses (PR 139 council)."""
+    bot, seen = _admin_mode_bridge()
+    message = _admin_mode_message(content)
+
+    handled = await bot._maybe_handle_bot_command_bridge(message)
+
+    assert handled is True
+    assert seen["called"] is False
+    assert "not available through bot bridge" in message.reply.await_args.args[0]
+
+
 @pytest.mark.asyncio
 async def test_bot_bridge_admin_mode_does_not_open_unflagged_moderator_commands():
     bot, seen = _admin_mode_bridge()
