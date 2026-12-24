@@ -76,6 +76,10 @@ private channels, and multi-provider LLM chat. It runs headless on a server.
 ## Build / test
 
 - `python main.py --scope global` overrides the command sync scope for testing.
+- Dependencies: edit `requirements.in` / `requirements-dev.in`, never the
+  generated `requirements*.txt`, then run `sh Scripts/lock_requirements.sh`
+  (needs `uv`). It locks only releases at least 7 days old; a security fix
+  newer than that is let through with `--allow-newer PACKAGE`.
 
 ## Pointers
 

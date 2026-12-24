@@ -1,0 +1,5 @@
+# Test dependencies. requirements-dev.txt is generated from this file, kept
+# consistent with requirements.txt: regenerate both with
+#   sh Scripts/lock_requirements.sh
+pytest>=9.2.0
+pytest-asyncio>=1.5.0
