@@ -50,6 +50,7 @@ Out of scope: application security, cloud IAM, and secret rotation itself (the h
 |---|---|---|---|
 | Pre-commit hook (gitleaks, optional Snyk) | `Scripts/githooks/pre-commit`, with `_secret_gate.sh`, `_lib.sh`, the chain stubs and `install.sh` | Every `git commit`, automatic merge commit (`pre-merge-commit`) and `git am` (`pre-applypatch`) on a machine where it is installed. `git rebase --apply` is covered through `git am`. Not cherry-pick, revert, the default (merge-backend) rebase or stash: git runs no hook there | Yes for secrets, fail-closed. Snyk defaults to `warn` |
 | Hook self-test and shellcheck | `.github/workflows/githooks.yml` | Every PR, push to `main`, manual | Yes, if required |
+| Python tests (ChatMaster): command manifest and help parity, then the full suite | `.github/workflows/tests.yml` | Every PR, push to `main`, manual | Yes, if required |
 | Scans: `gitleaks`, `osv-scanner`, `zizmor`, `npm audit`, `npm audit signatures` | `.github/workflows/security.yml` | Every PR, push to `main`, weekly (Mondays 11:17 UTC), manual | Yes, if required |
 | Dependabot | `.github/dependabot.yml` plus two repo settings | Weekly and on advisories | No (opens PRs) |
 | npm age floor | `.npmrc` | `npm install` | Yes (refuses young versions) |
@@ -151,6 +152,7 @@ Each file explains itself in its header comment. Read it before changing the fil
 | `npm audit` | Root lockfile only; base branch's `.npmrc`; `--include=dev,optional,peer`; fails on high and critical; fails if the PR removes the base branch's lockfile | Same, with the repo's `.npmrc` | Same |
 | `npm audit signatures` | `npm ci --ignore-scripts` with every dependency type, then `npm audit signatures`. Counts only **installed** packages as signed (packages for other platforms are listed as not checked); warns on non-registry dependencies; a v1 lockfile fails; needs `.nvmrc`. Retries only `EMISSINGSIGNATUREKEY` (3 attempts, 15 s apart, `--prefer-online`); any other failure, including a bad signature, fails at once | Same | Same |
 | `hook test suite`, `shellcheck` (`githooks.yml`) | Yes | Yes | Manual only |
+| `command manifest and help parity`, `full test suite` (`tests.yml`) | Yes | Yes | Manual only |
 
 Exit meanings in CI: osv-scanner 0 clean, 1 findings, anything else a scanner error (the job fails and says "scanner error"). `npm audit` output with no `metadata.vulnerabilities` is a registry or network failure and fails with exit 2. A `gitleaks` failure is usually a finding, but the CI job doesn't tell findings from scan errors (a bad config, for one): read the log before acting.
 
