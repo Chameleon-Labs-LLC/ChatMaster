@@ -187,6 +187,11 @@ def _tier(name: str, entry: dict, user: set[str], moderator: set[str]) -> str:
     return "admin"
 
 
+# Mirrors app.discord_client.BRIDGE_ADMIN_MODE_EXCLUDED (kept here so the
+# script needn't import the bot).
+ADMIN_MODE_EXCLUDED = frozenset({"llm cost", "llm cost_export"})
+
+
 def build_manifest(source: str | None = None) -> dict:
     sys.path.insert(0, str(ROOT))
     from app.command_validator import MODERATOR_COMMANDS, USER_COMMANDS
@@ -216,7 +221,9 @@ def build_manifest(source: str | None = None) -> dict:
                                  and all(o["bridge_coercible"] for o in options if o["required"])),
             # With bot_command_bridge.allow_admin_commands on a test bot, an
             # admin command needs no bot_bridge_safe flag.
-            "bridge_reachable_admin_mode": ((bridge_safe or tier == "admin") and func is not None
+            "bridge_reachable_admin_mode": ((bridge_safe or (tier == "admin"
+                                                             and name not in ADMIN_MODE_EXCLUDED))
+                                            and func is not None
                                             and all(o["bridge_coercible"] for o in options
                                                     if o["required"])),
             "options": options,

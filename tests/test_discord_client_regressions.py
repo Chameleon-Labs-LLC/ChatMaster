@@ -771,6 +771,48 @@ async def test_bot_bridge_admin_mode_needs_a_bot_admin_requester():
     assert "not available through bot bridge" in message.reply.await_args.args[0]
 
 
+@pytest.mark.asyncio
+async def test_bot_bridge_admin_mode_keeps_cost_commands_blocked():
+    # /llm cost replies only to the requester; the bridge would post it in
+    # the channel, so admin mode leaves it blocked.
+    bot, seen = _admin_mode_bridge()
+    bot.help_entries["llm cost"] = {"name": "llm cost", "requires_guild": True, "requires_administrator": True}
+
+    def register(tree):
+        group = app_commands.Group(name="llm", description="x")
+
+        @group.command(name="cost", description="x")
+        async def cost(interaction: discord.Interaction):
+            seen["called"] = True
+
+        tree.add_command(group)
+
+    bot.__dict__["_BotBase__tree"] = make_bridge_command_tree(register)
+    message = _admin_mode_message("cmd llm cost requester_id=777")
+
+    await bot._maybe_handle_bot_command_bridge(message)
+
+    assert seen["called"] is False
+    assert "not bridge-enabled" in message.reply.await_args.args[0]
+
+
+def test_bridge_integer_arguments_respect_declared_ranges():
+    bot = make_bot()
+
+    def register(tree):
+        @tree.command(name="caps", description="x")
+        async def caps(interaction: discord.Interaction,
+                       per_user: app_commands.Range[int, 0, 1000] = None):
+            pass
+
+    caps = make_bridge_command_tree(register).get_command("caps")
+    assert bot._build_bridge_command_kwargs(caps, named_args={"per_user": "0"}, positional_args=[]) == {"per_user": 0}
+    assert bot._build_bridge_command_kwargs(caps, named_args={"per_user": "1000"}, positional_args=[]) == {"per_user": 1000}
+    for bad in ("-1", "1001"):
+        with pytest.raises(ValueError):
+            bot._build_bridge_command_kwargs(caps, named_args={"per_user": bad}, positional_args=[])
+
+
 def test_bridge_choice_parameters_match_the_callback_annotation():
     bot = make_bot()
 

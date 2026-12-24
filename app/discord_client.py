@@ -1713,6 +1713,11 @@ class CopyGlobalPersonalityView(discord.ui.View):
             await interaction.followup.send(message, ephemeral=True)
 
 
+# Admin commands test admin mode still refuses: their slash reply is shown
+# only to the requester, but the bridge posts in the channel (PR 139 CodeRabbit).
+BRIDGE_ADMIN_MODE_EXCLUDED = frozenset({"llm cost", "llm cost_export"})
+
+
 class BBSBot(commands.Bot):
     def __init__(self, cfg: AppConfig, storage: Storage):
         intents = discord.Intents.default()
@@ -3319,10 +3324,16 @@ class BBSBot(commands.Bot):
         option_type = getattr(param, "type", None)
         if option_type == discord.AppCommandOptionType.string:
             return str(raw_value)
-        if option_type == discord.AppCommandOptionType.integer:
-            return int(raw_value)
-        if option_type == discord.AppCommandOptionType.number:
-            return float(raw_value)
+        if option_type in (discord.AppCommandOptionType.integer, discord.AppCommandOptionType.number):
+            value = int(raw_value) if option_type == discord.AppCommandOptionType.integer else float(raw_value)
+            # Discord enforces a declared range on real input; the bridge must
+            # too (PR 139 CodeRabbit: report_admin caps per_user:-1).
+            low = getattr(param, "min_value", None)
+            high = getattr(param, "max_value", None)
+            if (low is not None and value < low) or (high is not None and value > high):
+                bounds = f"{low if low is not None else '…'} to {high if high is not None else '…'}"
+                raise ValueError(f"'{param.name}' must be {bounds}, not {raw_value}.")
+            return value
         if option_type == discord.AppCommandOptionType.boolean:
             lowered = str(raw_value).strip().lower()
             if lowered in {"1", "true", "yes", "on"}:
@@ -4108,7 +4119,9 @@ class BBSBot(commands.Bot):
         # Test-instance admin mode (rb-0153): an admin command needs no
         # bot_bridge_safe flag there, since no admin command was ever vetted
         # for the bridge. Every other gate below still applies.
-        admin_mode = is_admin_command and self._bridge_admin_mode_active(cfg)
+        admin_mode = (is_admin_command
+                      and self._normalize_command_name(command_name) not in BRIDGE_ADMIN_MODE_EXCLUDED
+                      and self._bridge_admin_mode_active(cfg))
         if not entry or not (entry.get("bot_bridge_safe") or admin_mode):
             await message.reply(f"🤖 Bot command `/{command_name}` is not bridge-enabled.", mention_author=False)
             return True
