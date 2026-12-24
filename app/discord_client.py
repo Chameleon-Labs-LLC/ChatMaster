@@ -1713,6 +1713,13 @@ class CopyGlobalPersonalityView(discord.ui.View):
             await interaction.followup.send(message, ephemeral=True)
 
 
+def _error_reply(what: str, exc: BaseException) -> str:
+    """A failure reply that names only the error type. Admin mode posts such
+    replies in the channel, and a provider or git error can carry part of a
+    key or a URL with a token; the log keeps the full exception (PR 139)."""
+    return f"{what} ({type(exc).__name__}); details are in the bot log."
+
+
 # Admin commands test admin mode still refuses: their slash reply is shown
 # only to the requester and holds data an admin channel should not see, but
 # the bridge posts in the channel (PR 139 CodeRabbit). Every other command
@@ -1727,6 +1734,11 @@ BRIDGE_ADMIN_MODE_EXCLUDED = frozenset({
     "report_admin remove_repo",  # its refusal names private repositories
     "reports resolve",
     "data_admin export_guild",
+    # Look up or change a record by its global id, with no server check.
+    "news delete", "news edit",
+    # Cannot finish through the bridge, or change bot-wide relay settings
+    # (#140): a modal or an Install button, the relay mode, the news list.
+    "bbs_admin petscii_install", "relay", "news list",
 })
 
 
@@ -7323,7 +7335,7 @@ class BBSBot(commands.Bot):
 
             except Exception as e:
                 log.exception("Failed to resync commands")
-                result_text = f"Error resyncing commands ({type(e).__name__}); details are in the bot log."
+                result_text = _error_reply("Error resyncing commands", e)
                 await interaction.followup.send(result_text, ephemeral=True)
                 await self._maybe_mirror_for_hermes(
                     interaction=interaction,
@@ -16253,7 +16265,7 @@ class BBSBot(commands.Bot):
                 log.exception("channel guide_generate failed for guild %s",
                               getattr(interaction.guild, "id", "?"))
                 await interaction.followup.send(
-                    _ephemeral_msg(f"Guide generation failed ({type(e).__name__}); details are in the bot log."),
+                    _ephemeral_msg(_error_reply("Guide generation failed", e)),
                     ephemeral=True)
 
         _add_help(
@@ -17273,7 +17285,7 @@ class BBSBot(commands.Bot):
             except Exception as e:
                 log.error(f"Error removing repository: {e}", exc_info=True)
                 await interaction.followup.send(
-                    f"❌ Error removing the repository ({type(e).__name__}); details are in the bot log.",
+                    _error_reply("❌ Error removing the repository", e),
                     ephemeral=True)
 
         # Help entry moved to consolidated repo group help below
@@ -18862,7 +18874,7 @@ class BBSBot(commands.Bot):
             except Exception as e:
                 log.exception("Failed to create personality")
                 await interaction.followup.send(
-                    f"Error creating personality ({type(e).__name__}); details are in the bot log.", ephemeral=True)
+                    _error_reply("Error creating personality", e), ephemeral=True)
 
         _add_help(
             name="personality create",
@@ -19520,7 +19532,7 @@ class BBSBot(commands.Bot):
             except Exception as e:
                 log.exception("Failed to set default personality")
                 await interaction.followup.send(
-                    f"Error setting default personality ({type(e).__name__}); details are in the bot log.",
+                    _error_reply("Error setting default personality", e),
                     ephemeral=True)
 
         _add_help(
@@ -21630,7 +21642,7 @@ class BBSBot(commands.Bot):
             except Exception as e:
                 log.error(f"Reindex failed: {e}", exc_info=True)
                 await interaction.followup.send(
-                    f"Reindex failed ({type(e).__name__}); details are in the bot log.", ephemeral=True)
+                    _error_reply("Reindex failed", e), ephemeral=True)
 
         _add_help(
             name="semantic reindex",

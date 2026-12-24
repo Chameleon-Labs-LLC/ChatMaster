@@ -214,6 +214,11 @@ ADMIN_MODE_EXCLUDED = frozenset({
     "report_admin remove_repo",  # its refusal names private repositories
     "reports resolve",
     "data_admin export_guild",
+    # Look up or change a record by its global id, with no server check.
+    "news delete", "news edit",
+    # Cannot finish through the bridge, or change bot-wide relay settings
+    # (#140): a modal or an Install button, the relay mode, the news list.
+    "bbs_admin petscii_install", "relay", "news list",
 })
 
 
