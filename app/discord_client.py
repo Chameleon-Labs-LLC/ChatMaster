@@ -15537,6 +15537,11 @@ class BBSBot(commands.Bot):
                 return
             if await self._refuse_unless_private_manager(interaction, "transfer a private channel"):
                 return
+            if not await self._is_private_channel_of(guild, channel):
+                await interaction.response.send_message(_ephemeral_msg(
+                    f"{channel.mention} is not a private channel created by the bot, so it can't be transferred."),
+                    ephemeral=True)
+                return
 
             # Check bot permissions before attempting to modify channel
             has_perms, error_msg = await check_bot_permissions(
@@ -31868,6 +31873,18 @@ class BBSBot(commands.Bot):
         await interaction.response.send_message(_ephemeral_msg(
             f"Only administrators or members with Manage Channels can {action}."), ephemeral=True)
         return True
+
+    async def _is_private_channel_of(self, guild, channel) -> bool:
+        """True only for a channel of this server that the bot recorded as a
+        private channel. /private transfer changes permissions and the
+        stored owner, so it must never act on another channel. The
+        private_channels table is keyed by channel id; the server is checked
+        on the channel itself."""
+        if guild is None or channel is None:
+            return False
+        if getattr(getattr(channel, "guild", None), "id", None) != getattr(guild, "id", None):
+            return False
+        return await self.storage.get_private_owner(channel.id) is not None
 
     def _user_may_manage_private_area(self, user) -> bool:
         if user is None:

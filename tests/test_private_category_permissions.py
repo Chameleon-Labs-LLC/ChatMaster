@@ -113,3 +113,44 @@ def test_help_lists_them_for_exactly_who_may_run_them(name, user, listed):
     entry = {"name": name, "requires_guild": True, "requires_manage_channels": True}
     visible = dc.BBSBot._entry_visible_for_user(_bot(), entry, user=user, guild=object())
     assert visible is listed
+
+
+# ── /private transfer acts only on the bot's private channels ────────
+
+def _channel(cid, guild_id):
+    return SimpleNamespace(id=cid, guild=SimpleNamespace(id=guild_id), mention=f"<#{cid}>")
+
+
+def _bot_with_owners(owners):
+    bot = _bot()
+
+    async def get_private_owner(channel_id):
+        return owners.get(channel_id)
+
+    bot.storage = SimpleNamespace(get_private_owner=get_private_owner)
+    return bot
+
+
+GUILD = SimpleNamespace(id=77)
+
+
+async def test_a_recorded_private_channel_of_this_server_may_be_transferred():
+    bot = _bot_with_owners({10: 5})
+    assert await dc.BBSBot._is_private_channel_of(bot, GUILD, _channel(10, 77)) is True
+
+
+async def test_a_public_channel_is_refused():
+    bot = _bot_with_owners({10: 5})
+    assert await dc.BBSBot._is_private_channel_of(bot, GUILD, _channel(11, 77)) is False
+
+
+async def test_another_servers_channel_is_refused_even_if_recorded():
+    bot = _bot_with_owners({12: 5})
+    assert await dc.BBSBot._is_private_channel_of(bot, GUILD, _channel(12, 88)) is False
+
+
+def test_transfer_checks_the_channel_before_changing_anything():
+    body = _callback_source("reclaim")
+    check = body.index("if not await self._is_private_channel_of(guild, channel):")
+    assert check < body.index("channel.set_permissions(")
+    assert check < body.index("self.storage.record_private_channel(")
