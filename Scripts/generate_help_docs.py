@@ -714,21 +714,23 @@ def build_help_entries() -> tuple[dict, set]:
 
     _add_help(
         name="private set_category",
-        description="[Admin] Set default category for private channels.",
-        long="Configure which category new private channels are created in.",
+        description="[Mod] Set default category for private channels.",
+        long=("Configure which category new private channels are created in. "
+              "For bot admins and members with Manage Channels or Administrator."),
         usages=["/private set_category category:#Private"],
         category="Administration",
-        requires_administrator=True,
+        requires_manage_channels=True,
         ephemeral=True,
     )
 
     _add_help(
         name="private category",
         description="[Mod] Show current private category.",
-        long="Display which category is currently set for private channels.",
+        long=("Display which category is currently set for private channels. "
+              "For bot admins and members with Manage Channels or Administrator."),
         usages=["/private category"],
         category="Administration",
-        requires_manage_roles=True,
+        requires_manage_channels=True,
         ephemeral=True,
     )
 

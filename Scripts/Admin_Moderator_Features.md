@@ -531,6 +531,15 @@ model fails this rule chats on the bot's default model instead.
 - Transfer channel ownership
 - Show new owner gains full permissions
 
+### 9.2 Default Private Category (bot administrator, or Manage Channels / Administrator)
+**Commands to demonstrate:**
+```
+/private category
+/private set_category category:#Private
+```
+- Show, then set, the category where new private channels are created
+- Members without Manage Channels or Administrator (and not bot administrators) are refused with a message naming the permission, even where a server opened the command to them in Server Settings → Integrations
+
 ---
 
 ## SECTION 10: UTILITY COMMANDS (1 minute)

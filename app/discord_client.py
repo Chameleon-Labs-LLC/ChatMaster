@@ -14972,6 +14972,13 @@ class BBSBot(commands.Bot):
         @app_commands.default_permissions(manage_channels=True)
         @app_commands.describe(category="Category channel to use by default")
         async def set_private_category(interaction: discord.Interaction, category: discord.CategoryChannel):
+            if not interaction.guild:
+                await interaction.response.send_message(_ephemeral_msg("This command requires a guild."), ephemeral=True)
+                return
+            if not self._may_manage_private_category(interaction):
+                await interaction.response.send_message(_ephemeral_msg(
+                    "Only administrators or members with Manage Channels can set the private category."), ephemeral=True)
+                return
             # Check bot permissions before attempting to use this category
             has_perms, error_msg = await check_bot_permissions(
                 interaction.guild, ['manage_channels'], interaction
@@ -14994,26 +15001,33 @@ class BBSBot(commands.Bot):
         _add_help(
             name="private set_category",
             description="Set the default category for private channels.",
-            long="Admins pick the category where new private channels are created by default.",
+            long=("Pick the category where new private channels are created by default. "
+                  "For bot admins and members with Manage Channels or Administrator."),
             usages=["/private set_category category:#Private"],
             category="Administration",
             requires_manage_channels=True,
-            requires_administrator=True,
         )
 
         @private_group.command(name="category", description="Show default private category id")
         @app_commands.default_permissions(manage_channels=True)
         async def get_private_category(interaction: discord.Interaction):
+            if not interaction.guild:
+                await interaction.response.send_message(_ephemeral_msg("This command requires a guild."), ephemeral=True)
+                return
+            if not self._may_manage_private_category(interaction):
+                await interaction.response.send_message(_ephemeral_msg(
+                    "Only administrators or members with Manage Channels can view the private category."), ephemeral=True)
+                return
             v = await self.storage.get_setting(interaction.guild.id, "private_category_id")
             await interaction.response.send_message(_ephemeral_msg(f"Current default private category: {v or self.cfg.discord.private_category_id or 'not set'}."), ephemeral=True)
         _add_help(
             name="private category",
             description="Show the current default private category.",
-            long="Displays which category new private channels will use by default.",
+            long=("Displays which category new private channels will use by default. "
+                  "For bot admins and members with Manage Channels or Administrator."),
             usages=["/private category"],
             category="Administration",
             requires_manage_channels=True,
-            requires_administrator=True,
         )
 
         # ========== Channel Command Group ==========
@@ -31833,6 +31847,16 @@ class BBSBot(commands.Bot):
             return bool(user and (user.id in (getattr(self.cfg.llm, "admin_user_ids", []) or [])))
         except Exception:
             return False
+
+    def _may_manage_private_category(self, interaction: discord.Interaction) -> bool:
+        """A bot admin, or a member with Manage Channels or Administrator in
+        this server. Checked in the callback: a server can widen a command's
+        default permission in Integrations (ops #187)."""
+        user = getattr(interaction, "user", None)
+        if self._is_admin_user_real(user):
+            return True
+        perms = getattr(user, "guild_permissions", None)
+        return bool(perms and (perms.administrator or perms.manage_channels))
 
     def _is_moderator_real(self, interaction: discord.Interaction) -> bool:
         """Check if user is moderator (ignores emulation state).
