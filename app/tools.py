@@ -447,41 +447,28 @@ def _attachment_text(
             ) from e
 
     if mime_lower == 'application/pdf':
+        # Parsed in a separate, memory-capped process with a time limit
+        # (app/pdf_guard.py): a hostile file cannot exhaust the bot's memory
+        # or crash it. This function already runs in a worker thread.
+        from app.pdf_guard import PdfRefused, extract_pdf_text
         try:
-            from pypdf import PdfReader
-            from app import pdf_compat
-            pdf_compat.install()
-        except ImportError as e:
-            log.error("pypdf is not installed; cannot read PDF attachment %s", filename)
-            raise ToolExecutionError("PDF reading is not available on this bot.") from e
-        import io
-        pages: List[str] = []
-        total_pages = 0
-        stopped_after = 0
-        try:
-            reader = PdfReader(io.BytesIO(file_data))
-            total_pages = len(reader.pages)
-            text_so_far = ""
-            for i, page in enumerate(reader.pages):
-                text = page.extract_text() or ""
-                if text.strip():
-                    pages.append(f"--- Page {i + 1} ---\n{text}")
-                    text_so_far = "\n\n".join(pages)
-                lines_so_far = text_so_far.split("\n")
-                # Stop early only once some text exists: a blank first page
-                # must not end the scan before any text was found.
-                if pages and len(lines_so_far) >= need_line and i + 1 < total_pages and (
-                    (end_line is not None and len(lines_so_far) >= end_line)
-                    or len("\n".join(lines_so_far[need_line - 1:])) > need_chars
-                ):
-                    stopped_after = i + 1
-                    break
-        except Exception as e:
-            log.warning("PDF attachment %s could not be read: %s", filename, e)
+            result = extract_pdf_text(
+                file_data, need_line=need_line, need_chars=need_chars, end_line=end_line,
+            )
+        except PdfRefused as refused:
+            log.warning("PDF attachment %s was not read: %s", filename, refused.kind)
+            if refused.retry or refused.kind == "unavailable":
+                raise ToolExecutionError(
+                    f"This PDF was not read: {refused.user_reason}. Tell the user so."
+                ) from None
             raise ToolExecutionError(
-                "This PDF cannot be read: it could not be parsed. Ask the user for a "
-                "different copy, or the text pasted or saved as plain text."
-            ) from e
+                f"This PDF cannot be read: {refused.user_reason}. Reading it again will "
+                f"fail the same way. Tell the user so, and ask for a smaller or simpler "
+                f"copy, or the text pasted or saved as plain text."
+            ) from None
+        pages: List[str] = [f"--- Page {n} ---\n{t}" for n, t in result.pages]
+        total_pages = result.total_pages
+        stopped_after = result.stopped_after
         if not pages:
             raise ToolExecutionError(
                 "This PDF has no text layer (it may be scanned images), so there is "
