@@ -108,6 +108,8 @@ ChatMaster/
 │   ├── multi_llm_client.py            # 188 lines
 │   ├── multi_llm_pool.py              # 589 lines
 │   ├── native_search.py               # 101 lines
+│   ├── pdf_guard.py                   # 201 lines
+│   ├── pdf_worker.py                  # 197 lines
 │   ├── personality_export.py          # 853 lines
 │   ├── poll_utils.py                  # 184 lines
 │   ├── preference_manager.py          # 531 lines
@@ -1607,6 +1609,31 @@ Feature modules, compliance subsystem, configuration, and utility helpers under 
 |----------|------|-------|-------------|
 | resolve_search_method | 27 | public | Picks native vs Serper search for a model, honoring the requested method |
 | get_native_search_tools | 65 | public | Returns provider-native web-search tool definitions for the model (executed server-side by the provider) |
+
+#### pdf_guard
+**Path**: `app/pdf_guard.py` - 201 lines
+**Purpose**: Reads PDF text in a separate, memory-capped child process with a time limit, a size limit and a cap on parallel parses, so a hostile or broken PDF cannot exhaust the bot's memory or crash it. Used by `image_utils.create_document_content` and `tools._attachment_text`.
+**Language**: Python
+
+| Element | Line | Type | Description |
+|---------|------|------|-------------|
+| MAX_PDF_BYTES / PDF_PARSE_TIMEOUT / PDF_MEMORY_LIMIT_BYTES / PDF_MAX_PARALLEL | 35-42 | constants | Size, time, memory and parallelism limits |
+| PdfRefused | 56 | class | Raised when a PDF is not read; `kind`, `user_reason`, `retry` |
+| PdfText | 69 | dataclass | Pages read, total pages, page where the read stopped |
+| extract_pdf_text | 89 | function | Blocking; call from a worker thread. Refuses, or returns the text |
+| _run_worker | 134 | function | Runs `pdf_worker.py` with a minimal environment and maps its exit to a result or a refusal |
+
+#### pdf_worker
+**Path**: `app/pdf_worker.py` - 197 lines
+**Purpose**: The child process `pdf_guard` runs (`python -I`). Caps its own memory (RLIMIT_AS on Linux, a job object on Windows), then extracts page text with pypdf. Imports nothing from `app` except `pdf_compat.py`, loaded by file path.
+**Language**: Python
+
+| Function | Line | Description |
+|----------|------|-------------|
+| cap_memory | 101 | Caps this process's memory; False where no cap can be set |
+| install_pdf_compat | 115 | Installs `pdf_compat`'s pypdf fixes in the child |
+| extract | 129 | Page text with page, character and line-range stopping rules |
+| main | 166 | Reads the JSON header and PDF from stdin, writes one JSON reply |
 
 #### poll_utils
 **Path**: `app/poll_utils.py` - 184 lines

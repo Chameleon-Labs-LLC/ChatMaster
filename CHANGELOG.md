@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.35.25] - 2026-12-23
+
+- PDF attachments are read in a separate process with memory, time and size limits, so a heavy PDF can't slow down the bot.
+- When a PDF has more text than the bot reads, the bot says so instead of offering to read further.
+
 ## [0.35.24] - 2026-12-23
 
 - Dependency updates with security fixes, including the PDF reader library.
