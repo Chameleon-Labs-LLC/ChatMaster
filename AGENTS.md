@@ -78,8 +78,10 @@ private channels, and multi-provider LLM chat. It runs headless on a server.
 - `python main.py --scope global` overrides the command sync scope for testing.
 - Dependencies: edit `requirements.in` / `requirements-dev.in`, never the
   generated `requirements*.txt`, then run `sh Scripts/lock_requirements.sh`
-  (needs `uv`). It locks only releases at least 7 days old; a security fix
-  newer than that is let through with `--allow-newer PACKAGE`.
+  (needs `uv`). It locks only releases at least 7 days old. For a security
+  fix newer than that, raise the floor in `requirements.in` and run it with
+  `--security-fix PACKAGE==VERSION`, VERSION being the lowest fixed release.
+  CI's lock check fails if the committed locks differ from what it makes.
 
 ## Pointers
 

@@ -4,9 +4,10 @@
 # ratchet (tests/test_command_manifest.py) and the help-parity tests only
 # failed when someone ran the suite locally.
 #
-# Two jobs, so the fast command checks report on their own even when the
+# Separate jobs, so the fast checks report on their own even when the
 # full suite is slow or one unrelated test fails:
 #   - command-sync: the manifest, coverage and help-parity tests (seconds).
+#   - lock-check:   the hashed locks match requirements*.in (seconds).
 #   - full-suite:   everything under tests/ (about six minutes), once on
 #                   Python 3.14 (the image) and once on 3.12 (what the EC2
 #                   bot runs today), from the same hashed lock (#134).
@@ -66,6 +67,28 @@ jobs:
           python -m pytest -q -p no:cacheprovider
           tests/test_command_manifest.py
           tests/test_help_docs_command_coverage.py
+
+  # requirements*.txt must be exactly what Scripts/lock_requirements.sh makes
+  # from requirements*.in (#134). Catches a lock edited by hand, an .in change
+  # without a relock, and a Dependabot update that resolved for Linux only
+  # and dropped the Windows-only entries.
+  lock-check:
+    name: dependency lock matches requirements.in
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          # The uv the committed locks were made with; bump both together.
+          version: "0.11.32"
+          enable-cache: false
+
+      - name: Check the locks
+        run: sh Scripts/lock_requirements.sh --check
 
   full-suite:
     # The 3.14 run keeps the plain check name it had before (#133), so a
