@@ -3286,14 +3286,33 @@ class BBSBot(commands.Bot):
             guild_permissions=SimpleNamespace(administrator=False, manage_roles=False, manage_channels=False),
         )
 
-    def _coerce_bridge_parameter_value(self, param: app_commands.Parameter, raw_value: str):
-        # A parameter with choices takes an app_commands.Choice (discord.py
-        # converts only real interactions), matched by value or name.
+    @staticmethod
+    def _bridge_callback_wants_choice(command: Any, param_name: str) -> bool:
+        """Whether a command's callback takes ``app_commands.Choice`` for this
+        parameter, as discord.py hands it, rather than the plain value (a
+        ``mode: str`` with choices gets the value; PR 139 CodeRabbit)."""
+        callback = getattr(command, "callback", None)
+        annotations = getattr(callback, "__annotations__", None) or {}
+        if param_name not in annotations:
+            return True  # unknown: keep the long-standing Choice behaviour
+        annotation = annotations[param_name]
+        if isinstance(annotation, str):
+            return "Choice" in annotation
+        import typing
+        return annotation is app_commands.Choice or typing.get_origin(annotation) is app_commands.Choice
+
+    def _coerce_bridge_parameter_value(self, param: app_commands.Parameter, raw_value: str,
+                                       *, command: Any = None):
+        # A parameter with choices is matched by value or name. The callback
+        # gets an app_commands.Choice when it asks for one, else the value
+        # (discord.py converts only real interactions).
         choices = list(getattr(param, "choices", None) or [])
         if choices:
             wanted = str(raw_value).strip().lower()
             for choice in choices:
                 if wanted in (str(choice.value).strip().lower(), str(choice.name).strip().lower()):
+                    if command is not None and not self._bridge_callback_wants_choice(command, param.name):
+                        return choice.value
                     return choice
             options = ", ".join(str(c.value) for c in choices)
             raise ValueError(f"Invalid value for '{param.name}': {raw_value}. Use one of: {options}")
@@ -3342,7 +3361,7 @@ class BBSBot(commands.Bot):
                 raise ValueError(f"Missing required argument '{param.name}'.")
             if raw_value is None:
                 continue
-            kwargs[param.name] = self._coerce_bridge_parameter_value(param, raw_value)
+            kwargs[param.name] = self._coerce_bridge_parameter_value(param, raw_value, command=command)
 
         unknown_named = sorted(set(named_args) - used_named - bridge_meta_args)
         if unknown_named:
@@ -3570,6 +3589,11 @@ class BBSBot(commands.Bot):
             return "admin commands need requester_id"
         if requester_id not in allowed_requesters:
             return "requester_id is not in allowed_requester_ids"
+        # Checked here, not left to the visibility check, which also lets
+        # cost viewers see /llm cost (PR 139 CodeRabbit).
+        admin_ids = set(getattr(getattr(self.cfg, "llm", None), "admin_user_ids", None) or [])
+        if requester_id not in admin_ids:
+            return "requester_id is not a bot admin (llm.admin_user_ids)"
         return None
 
     def _is_bridge_requester_allowed(

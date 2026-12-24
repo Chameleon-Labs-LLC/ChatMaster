@@ -758,7 +758,9 @@ async def test_bot_bridge_admin_mode_needs_explicit_channels_and_requester(overr
 
 @pytest.mark.asyncio
 async def test_bot_bridge_admin_mode_needs_a_bot_admin_requester():
-    # An allowed requester who is not in llm.admin_user_ids is refused.
+    # An allowed requester who is not in llm.admin_user_ids is refused by the
+    # bridge itself, before the visibility check (which lets cost viewers see
+    # /llm cost), even when that requester is a server administrator.
     bot, seen = _admin_mode_bridge(admin_ids=())
     message = _admin_mode_message("cmd admin_resync_commands requester_id=777")
 
@@ -766,7 +768,32 @@ async def test_bot_bridge_admin_mode_needs_a_bot_admin_requester():
 
     assert handled is True
     assert seen["called"] is False
-    assert "access denied" in message.reply.await_args.args[0].lower()
+    assert "not available through bot bridge" in message.reply.await_args.args[0]
+
+
+def test_bridge_choice_parameters_match_the_callback_annotation():
+    bot = make_bot()
+
+    def register(tree):
+        @tree.command(name="relay", description="x")
+        @app_commands.choices(mode=[app_commands.Choice(name="on", value="on"),
+                                    app_commands.Choice(name="off", value="off")])
+        async def relay(interaction: discord.Interaction, mode: str):
+            pass
+
+        @tree.command(name="resolve", description="x")
+        @app_commands.choices(resolution=[app_commands.Choice(name="Done", value="completed")])
+        async def resolve(interaction: discord.Interaction, resolution: app_commands.Choice[str]):
+            pass
+
+    tree = make_bridge_command_tree(register)
+    relay = tree.get_command("relay")
+    resolve = tree.get_command("resolve")
+
+    assert bot._build_bridge_command_kwargs(relay, named_args={"mode": "on"}, positional_args=[]) == {"mode": "on"}
+    kwargs = bot._build_bridge_command_kwargs(resolve, named_args={"resolution": "done"}, positional_args=[])
+    assert isinstance(kwargs["resolution"], app_commands.Choice)
+    assert kwargs["resolution"].value == "completed"
 
 
 @pytest.mark.asyncio

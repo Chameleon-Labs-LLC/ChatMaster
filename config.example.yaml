@@ -64,7 +64,10 @@ discord:
     # config on another bot leaves admin commands blocked. It also needs non-empty
     # allowed_channel_ids and allowed_requester_ids, and every admin command must
     # carry requester_id=<id> for one of those people, who must also be a bot
-    # admin (llm.admin_user_ids).
+    # admin (llm.admin_user_ids). Replies are posted in the channel, including
+    # output a slash command would show only to you (costs, for example), so
+    # use channels that only admins can read. File output (such as an export)
+    # is not attached, and a restart or shutdown ends the bot before it replies.
     allow_admin_commands: false
     admin_commands_bot_id: 0
 
