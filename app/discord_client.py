@@ -31888,6 +31888,15 @@ class BBSBot(commands.Bot):
             return False
         if getattr(getattr(channel, "guild", None), "id", None) != getattr(guild, "id", None):
             return False
+        # Older versions recorded any channel transfer was pointed at, so a
+        # row alone is not proof: a private channel is also hidden from
+        # @everyone, as /private create makes it.
+        everyone = getattr(guild, "default_role", None)
+        try:
+            if everyone is None or channel.permissions_for(everyone).view_channel:
+                return False
+        except Exception:
+            return False
         return await self.storage.get_private_owner(channel.id) is not None
 
     def _user_may_manage_private_area(self, user) -> bool:
