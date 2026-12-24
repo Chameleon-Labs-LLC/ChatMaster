@@ -214,6 +214,11 @@ def build_manifest(source: str | None = None) -> dict:
             "bridge_reachable": (bridge_safe and func is not None
                                  and not entry.get("requires_administrator")
                                  and all(o["bridge_coercible"] for o in options if o["required"])),
+            # With bot_command_bridge.allow_admin_commands on a test bot, an
+            # admin command needs no bot_bridge_safe flag.
+            "bridge_reachable_admin_mode": ((bridge_safe or tier == "admin") and func is not None
+                                            and all(o["bridge_coercible"] for o in options
+                                                    if o["required"])),
             "options": options,
         })
     return {"version": 1, "commands": commands}
@@ -225,7 +230,9 @@ def summary(manifest: dict) -> str:
     lines = [f"{len(cmds)} commands: "
              + ", ".join(f"{n} {t}" for t, n in tiers.items()),
              f"{sum(c['bot_bridge_safe'] for c in cmds)} bridge-safe, "
-             f"{sum(c['bridge_reachable'] for c in cmds)} reachable through the bridge"]
+             f"{sum(c['bridge_reachable'] for c in cmds)} reachable through the bridge",
+             f"{sum(c['bridge_reachable_admin_mode'] for c in cmds)} reachable in test admin mode "
+             f"({sum(c['bridge_reachable_admin_mode'] and c['tier'] == 'admin' for c in cmds)} admin)"]
     return "\n".join(lines)
 
 

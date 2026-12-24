@@ -101,6 +101,19 @@ def test_bridge_reachability(by_name):
             assert cmd["bot_bridge_safe"] and cmd["tier"] != "admin", cmd["name"]
 
 
+def test_bridge_reachability_in_test_admin_mode(by_name):
+    # Admin mode needs no bot_bridge_safe flag on an admin command.
+    assert by_name["admin_restart"]["bridge_reachable_admin_mode"] is True
+    assert by_name["semantic status"]["bridge_reachable_admin_mode"] is True
+    # It opens nothing new below admin: user and moderator commands keep
+    # needing the flag.
+    for cmd in by_name.values():
+        if cmd["bridge_reachable_admin_mode"] and cmd["tier"] != "admin":
+            assert cmd["bridge_reachable"], cmd["name"]
+        if cmd["bridge_reachable"]:
+            assert cmd["bridge_reachable_admin_mode"], cmd["name"]
+
+
 def test_options_come_from_the_callback_signature(by_name):
     options = {o["name"]: o for o in by_name["llm stats"]["options"]}
     assert options["user"]["required"] is False

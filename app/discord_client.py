@@ -3523,6 +3523,55 @@ class BBSBot(commands.Bot):
         rendered_text = "\n\n".join(part for part in rendered_parts if part).strip()
         return rendered_text or "Command completed."
 
+    def _bridge_entry_requires_admin(self, entry: dict, command_name: str) -> bool:
+        """Whether a help entry is an admin command, by its flag or, for an
+        entry with no permission flags, the legacy admin list."""
+        if entry.get("requires_administrator"):
+            return True
+        if any(entry.get(flag) for flag in ("requires_moderator", "requires_manage_channels",
+                                             "requires_manage_roles")):
+            return False
+        overrides = self._legacy_help_entry_permission_overrides(entry.get("name") or command_name)
+        return bool(overrides.get("requires_administrator"))
+
+    def _bridge_admin_mode_active(self, cfg) -> bool:
+        """Admin commands through the bridge: on only when the config turns it
+        on AND names this very bot. A config copied to another bot, such as
+        production, names the wrong id and leaves admin commands blocked."""
+        if getattr(cfg, "allow_admin_commands", False) is not True:
+            return False
+        try:
+            locked_id = int(getattr(cfg, "admin_commands_bot_id", 0) or 0)
+        except (TypeError, ValueError):
+            locked_id = 0
+        own_id = self.user.id if self.user else 0
+        if not locked_id or not own_id or locked_id != own_id:
+            if not getattr(self, "_bridge_admin_mismatch_logged", False):
+                self._bridge_admin_mismatch_logged = True
+                log.warning(
+                    "bot_command_bridge.allow_admin_commands is on, but admin_commands_bot_id "
+                    "does not name this bot (id %s); admin commands stay blocked",
+                    own_id,
+                )
+            return False
+        return True
+
+    def _bridge_admin_denial_reason(self, cfg, requester_id: int | None) -> str | None:
+        """Extra limits on an admin command in admin mode, or None if it may
+        run. The bridge's own defaults (any channel, any requester, no
+        requester at all) are too loose for admin commands, so each must be
+        set explicitly. The requester's own admin standing is checked after."""
+        if not (getattr(cfg, "allowed_channel_ids", None) or []):
+            return "admin mode needs allowed_channel_ids"
+        allowed_requesters = set(getattr(cfg, "allowed_requester_ids", None) or [])
+        if not allowed_requesters:
+            return "admin mode needs allowed_requester_ids"
+        if requester_id is None:
+            return "admin commands need requester_id"
+        if requester_id not in allowed_requesters:
+            return "requester_id is not in allowed_requester_ids"
+        return None
+
     def _is_bridge_requester_allowed(
         self,
         requester_id: int | None,
@@ -4031,18 +4080,32 @@ class BBSBot(commands.Bot):
 
         requester = await self._resolve_bridge_requester(message, requester_id)
         entry = self._get_help_entry(command_name)
-        if not entry or not entry.get("bot_bridge_safe"):
+        is_admin_command = bool(entry) and self._bridge_entry_requires_admin(entry, command_name)
+        # Test-instance admin mode (rb-0153): an admin command needs no
+        # bot_bridge_safe flag there, since no admin command was ever vetted
+        # for the bridge. Every other gate below still applies.
+        admin_mode = is_admin_command and self._bridge_admin_mode_active(cfg)
+        if not entry or not (entry.get("bot_bridge_safe") or admin_mode):
             await message.reply(f"🤖 Bot command `/{command_name}` is not bridge-enabled.", mention_author=False)
             return True
         if not allow_all_commands and self._normalize_command_name(command_name) not in normalized_allowlist:
             await message.reply(f"🤖 Bot command `/{command_name}` is disabled by config.", mention_author=False)
             return True
-        if entry.get("requires_administrator"):
-            await message.reply(
-                f"🤖 Bot command `/{command_name}` is not available through bot bridge.",
-                mention_author=False,
+        if is_admin_command:
+            denial = (
+                self._bridge_admin_denial_reason(cfg, requester_id)
+                if admin_mode else "admin commands are blocked on this bot"
             )
-            return True
+            if denial:
+                log.info(
+                    "Bot bridge denied admin command for bot_id=%s command=%s requester_id=%s: %s",
+                    getattr(message.author, "id", None), command_name, requester_id, denial,
+                )
+                await message.reply(
+                    f"🤖 Bot command `/{command_name}` is not available through bot bridge.",
+                    mention_author=False,
+                )
+                return True
         if self._bridge_settings_unknown(requester, getattr(message, "guild", None)):
             await message.reply(
                 f"🤖 Access denied for `/{command_name}`: this server's command settings "
@@ -22116,6 +22179,11 @@ class BBSBot(commands.Bot):
 
     async def on_ready(self):
         log.info("Bot connected as %s (ChatMaster v%s)", self.user, CHATMASTER_VERSION)
+        bridge_cfg = getattr(self.cfg.discord, "bot_command_bridge", None)
+        if bridge_cfg is not None and getattr(bridge_cfg, "enabled", False) \
+                and self._bridge_admin_mode_active(bridge_cfg):
+            log.warning("Bot bridge admin mode is ON for this bot: allowlisted bots may run "
+                        "admin commands for allowed requesters. Test instances only.")
         # Track bot start time for uptime calculations
         if self._start_time is None:
             self._start_time = utcnow()
