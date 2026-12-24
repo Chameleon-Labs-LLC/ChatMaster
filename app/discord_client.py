@@ -1713,6 +1713,35 @@ class CopyGlobalPersonalityView(discord.ui.View):
             await interaction.followup.send(message, ephemeral=True)
 
 
+def _error_reply(what: str, exc: BaseException) -> str:
+    """A failure reply that names only the error type. Admin mode posts such
+    replies in the channel, and a provider or git error can carry part of a
+    key or a URL with a token; the log keeps the full exception (PR 139)."""
+    return f"{what} ({type(exc).__name__}); details are in the bot log."
+
+
+# Admin commands test admin mode still refuses: their slash reply is shown
+# only to the requester and holds data an admin channel should not see, but
+# the bridge posts in the channel (PR 139 CodeRabbit). Every other command
+# admin mode opens was read: its private reply is a confirmation, the bot's
+# own settings or status, counts, or channel and news lists.
+BRIDGE_ADMIN_MODE_EXCLUDED = frozenset({
+    "llm cost", "llm cost_export",
+    # Private repository names, other members' ids and query text, report
+    # contents or exported member data (PR 139 CodeRabbit and audit).
+    "repo audit", "repo access",
+    "report_admin add_repo", "report_admin edit_repo", "report_admin list_repos",
+    "report_admin remove_repo",  # its refusal names private repositories
+    "reports resolve",
+    "data_admin export_guild",
+    # Look up or change a record by its global id, with no server check.
+    "news delete", "news edit",
+    # Cannot finish through the bridge, or change bot-wide relay settings
+    # (#140): a modal or an Install button, the relay mode, the news list.
+    "bbs_admin petscii_install", "relay", "news list",
+})
+
+
 class BBSBot(commands.Bot):
     def __init__(self, cfg: AppConfig, storage: Storage):
         intents = discord.Intents.default()
@@ -3237,6 +3266,8 @@ class BBSBot(commands.Bot):
                 return int(raw)
         return None
 
+    _BRIDGE_IDENTITY_KEYS = frozenset({"requester_id", "approved_user_id", "user_id"})
+
     def _split_bridge_args(self, tokens: list[str]) -> tuple[dict[str, str], list[str]]:
         args: dict[str, str] = {}
         positional: list[str] = []
@@ -3250,7 +3281,13 @@ class BBSBot(commands.Bot):
                 positional.append(token)
                 continue
             key, value = token.split(separator, 1)
-            args[key.strip().lower()] = value.strip()
+            key = key.strip().lower()
+            # A repeated identity key is refused, not "last one wins": with
+            # requester_id:bad requester_id:123 the checks would read one
+            # value and a reader of the message another (PR 139 CodeRabbit).
+            if key in self._BRIDGE_IDENTITY_KEYS and key in args:
+                raise ValueError(f"'{key}' is given more than once.")
+            args[key] = value.strip()
         return args, positional
 
     async def _resolve_bridge_requester(
@@ -3286,24 +3323,62 @@ class BBSBot(commands.Bot):
             guild_permissions=SimpleNamespace(administrator=False, manage_roles=False, manage_channels=False),
         )
 
-    def _coerce_bridge_parameter_value(self, param: app_commands.Parameter, raw_value: str):
-        # A parameter with choices takes an app_commands.Choice (discord.py
-        # converts only real interactions), matched by value or name.
+    @staticmethod
+    def _bridge_callback_wants_choice(command: Any, param_name: str) -> bool:
+        """Whether a command's callback takes ``app_commands.Choice`` for this
+        parameter, as discord.py hands it, rather than the plain value (a
+        ``mode: str`` with choices gets the value; PR 139 CodeRabbit)."""
+        callback = getattr(command, "callback", None)
+        annotations = getattr(callback, "__annotations__", None) or {}
+        if param_name not in annotations:
+            return True  # unknown: keep the long-standing Choice behaviour
+        annotation = annotations[param_name]
+        if isinstance(annotation, str):
+            return "Choice" in annotation
+        import types
+        import typing
+
+        def is_choice(a: Any) -> bool:
+            return a is app_commands.Choice or typing.get_origin(a) is app_commands.Choice
+
+        if is_choice(annotation):
+            return True
+        # Optional[Choice[str]] / Choice[str] | None, when annotations are
+        # evaluated rather than strings (PR 139 council).
+        if typing.get_origin(annotation) in (typing.Union, types.UnionType):
+            return any(is_choice(a) for a in typing.get_args(annotation))
+        return False
+
+    def _coerce_bridge_parameter_value(self, param: app_commands.Parameter, raw_value: str,
+                                       *, command: Any = None):
+        # A parameter with choices is matched by value or name. The callback
+        # gets an app_commands.Choice when it asks for one, else the value
+        # (discord.py converts only real interactions).
         choices = list(getattr(param, "choices", None) or [])
         if choices:
             wanted = str(raw_value).strip().lower()
             for choice in choices:
                 if wanted in (str(choice.value).strip().lower(), str(choice.name).strip().lower()):
+                    if command is not None and not self._bridge_callback_wants_choice(command, param.name):
+                        return choice.value
                     return choice
             options = ", ".join(str(c.value) for c in choices)
             raise ValueError(f"Invalid value for '{param.name}': {raw_value}. Use one of: {options}")
         option_type = getattr(param, "type", None)
         if option_type == discord.AppCommandOptionType.string:
             return str(raw_value)
-        if option_type == discord.AppCommandOptionType.integer:
-            return int(raw_value)
-        if option_type == discord.AppCommandOptionType.number:
-            return float(raw_value)
+        if option_type in (discord.AppCommandOptionType.integer, discord.AppCommandOptionType.number):
+            value = int(raw_value) if option_type == discord.AppCommandOptionType.integer else float(raw_value)
+            if value != value or value in (float("inf"), float("-inf")):
+                raise ValueError(f"'{param.name}' must be a finite number, not {raw_value}.")
+            # Discord enforces a declared range on real input; the bridge must
+            # too (PR 139 CodeRabbit: report_admin caps per_user:-1).
+            low = getattr(param, "min_value", None)
+            high = getattr(param, "max_value", None)
+            if (low is not None and value < low) or (high is not None and value > high):
+                bounds = f"{low if low is not None else '…'} to {high if high is not None else '…'}"
+                raise ValueError(f"'{param.name}' must be {bounds}, not {raw_value}.")
+            return value
         if option_type == discord.AppCommandOptionType.boolean:
             lowered = str(raw_value).strip().lower()
             if lowered in {"1", "true", "yes", "on"}:
@@ -3342,7 +3417,7 @@ class BBSBot(commands.Bot):
                 raise ValueError(f"Missing required argument '{param.name}'.")
             if raw_value is None:
                 continue
-            kwargs[param.name] = self._coerce_bridge_parameter_value(param, raw_value)
+            kwargs[param.name] = self._coerce_bridge_parameter_value(param, raw_value, command=command)
 
         unknown_named = sorted(set(named_args) - used_named - bridge_meta_args)
         if unknown_named:
@@ -3522,6 +3597,73 @@ class BBSBot(commands.Bot):
         await command._do_call(interaction, bridge_kwargs)
         rendered_text = "\n\n".join(part for part in rendered_parts if part).strip()
         return rendered_text or "Command completed."
+
+    def _bridge_entry_requires_admin(self, entry: dict, command_name: str) -> bool:
+        """Whether a help entry is an admin command, by its flag or, for an
+        entry with no permission flags, the legacy admin list."""
+        if entry.get("requires_administrator"):
+            return True
+        if any(entry.get(flag) for flag in ("requires_moderator", "requires_manage_channels",
+                                             "requires_manage_roles")):
+            return False
+        overrides = self._legacy_help_entry_permission_overrides(entry.get("name") or command_name)
+        return bool(overrides.get("requires_administrator"))
+
+    def _bridge_admin_mode_active(self, cfg) -> bool:
+        """Admin commands through the bridge: on only when the config turns it
+        on AND names this very bot. A config copied to another bot, such as
+        production, names the wrong id and leaves admin commands blocked."""
+        if getattr(cfg, "allow_admin_commands", False) is not True:
+            return False
+        try:
+            locked_id = int(getattr(cfg, "admin_commands_bot_id", 0) or 0)
+        except (TypeError, ValueError):
+            locked_id = 0
+        own_id = self.user.id if self.user else 0
+        if not locked_id or not own_id or locked_id != own_id:
+            if not getattr(self, "_bridge_admin_mismatch_logged", False):
+                self._bridge_admin_mismatch_logged = True
+                log.warning(
+                    "bot_command_bridge.allow_admin_commands is on, but admin_commands_bot_id "
+                    "does not name this bot (id %s); admin commands stay blocked",
+                    own_id,
+                )
+            return False
+        return True
+
+    @staticmethod
+    def _strict_bridge_admin_requester(args: dict[str, str]) -> int | None:
+        """The requester of an admin command: exactly one well-formed
+        requester_id, and no user_id / approved_user_id alias beside it. The
+        ordinary extraction skips a malformed requester_id and falls back to
+        the aliases, which an admin command must not do (PR 139 council)."""
+        if any(key in args for key in ("approved_user_id", "user_id")):
+            return None
+        raw = (args.get("requester_id") or "").strip()
+        return int(raw) if raw.isdigit() else None
+
+    def _bridge_admin_denial_reason(self, cfg, requester_id: int | None,
+                                    args: dict[str, str] | None = None) -> str | None:
+        """Extra limits on an admin command in admin mode, or None if it may
+        run. The bridge's own defaults (any channel, any requester, no
+        requester at all) are too loose for admin commands, so each must be
+        set explicitly. The requester's own admin standing is checked after."""
+        if not (getattr(cfg, "allowed_channel_ids", None) or []):
+            return "admin mode needs allowed_channel_ids"
+        allowed_requesters = set(getattr(cfg, "allowed_requester_ids", None) or [])
+        if not allowed_requesters:
+            return "admin mode needs allowed_requester_ids"
+        if requester_id is None or (args is not None
+                                    and self._strict_bridge_admin_requester(args) != requester_id):
+            return "admin commands need exactly one valid requester_id and no user_id alias"
+        if requester_id not in allowed_requesters:
+            return "requester_id is not in allowed_requester_ids"
+        # Checked here, not left to the visibility check, which also lets
+        # cost viewers see /llm cost (PR 139 CodeRabbit).
+        admin_ids = set(getattr(getattr(self.cfg, "llm", None), "admin_user_ids", None) or [])
+        if requester_id not in admin_ids:
+            return "requester_id is not a bot admin (llm.admin_user_ids)"
+        return None
 
     def _is_bridge_requester_allowed(
         self,
@@ -4012,7 +4154,11 @@ class BBSBot(commands.Bot):
         if not command_name:
             return False
 
-        named_args, positional_args = self._split_bridge_args(remainder)
+        try:
+            named_args, positional_args = self._split_bridge_args(remainder)
+        except ValueError as exc:
+            await message.reply(f"🤖 Bot command `/{command_name}` parse error: {exc}", mention_author=False)
+            return True
         requester_id = self._extract_bridge_requester_id(named_args)
         # The command runs for the requester: their deletion stops its
         # writes too (PR 119 council).
@@ -4031,18 +4177,34 @@ class BBSBot(commands.Bot):
 
         requester = await self._resolve_bridge_requester(message, requester_id)
         entry = self._get_help_entry(command_name)
-        if not entry or not entry.get("bot_bridge_safe"):
+        is_admin_command = bool(entry) and self._bridge_entry_requires_admin(entry, command_name)
+        # Test-instance admin mode (rb-0153): an admin command needs no
+        # bot_bridge_safe flag there, since no admin command was ever vetted
+        # for the bridge. Every other gate below still applies.
+        admin_mode = (is_admin_command
+                      and self._normalize_command_name(command_name) not in BRIDGE_ADMIN_MODE_EXCLUDED
+                      and self._bridge_admin_mode_active(cfg))
+        if not entry or not (entry.get("bot_bridge_safe") or admin_mode):
             await message.reply(f"🤖 Bot command `/{command_name}` is not bridge-enabled.", mention_author=False)
             return True
         if not allow_all_commands and self._normalize_command_name(command_name) not in normalized_allowlist:
             await message.reply(f"🤖 Bot command `/{command_name}` is disabled by config.", mention_author=False)
             return True
-        if entry.get("requires_administrator"):
-            await message.reply(
-                f"🤖 Bot command `/{command_name}` is not available through bot bridge.",
-                mention_author=False,
+        if is_admin_command:
+            denial = (
+                self._bridge_admin_denial_reason(cfg, requester_id, named_args)
+                if admin_mode else "admin commands are blocked on this bot"
             )
-            return True
+            if denial:
+                log.info(
+                    "Bot bridge denied admin command for bot_id=%s command=%s requester_id=%s: %s",
+                    getattr(message.author, "id", None), command_name, requester_id, denial,
+                )
+                await message.reply(
+                    f"🤖 Bot command `/{command_name}` is not available through bot bridge.",
+                    mention_author=False,
+                )
+                return True
         if self._bridge_settings_unknown(requester, getattr(message, "guild", None)):
             await message.reply(
                 f"🤖 Access denied for `/{command_name}`: this server's command settings "
@@ -7173,7 +7335,7 @@ class BBSBot(commands.Bot):
 
             except Exception as e:
                 log.exception("Failed to resync commands")
-                result_text = f"Error resyncing commands: {e}"
+                result_text = _error_reply("Error resyncing commands", e)
                 await interaction.followup.send(result_text, ephemeral=True)
                 await self._maybe_mirror_for_hermes(
                     interaction=interaction,
@@ -16103,7 +16265,8 @@ class BBSBot(commands.Bot):
                 log.exception("channel guide_generate failed for guild %s",
                               getattr(interaction.guild, "id", "?"))
                 await interaction.followup.send(
-                    _ephemeral_msg(f"Guide generation failed: {e}"), ephemeral=True)
+                    _ephemeral_msg(_error_reply("Guide generation failed", e)),
+                    ephemeral=True)
 
         _add_help(
             name="channel guide_generate",
@@ -17121,7 +17284,9 @@ class BBSBot(commands.Bot):
 
             except Exception as e:
                 log.error(f"Error removing repository: {e}", exc_info=True)
-                await interaction.followup.send(f"❌ Error: {e}", ephemeral=True)
+                await interaction.followup.send(
+                    _error_reply("❌ Error removing the repository", e),
+                    ephemeral=True)
 
         # Help entry moved to consolidated repo group help below
 
@@ -18708,7 +18873,8 @@ class BBSBot(commands.Bot):
 
             except Exception as e:
                 log.exception("Failed to create personality")
-                await interaction.followup.send(f"Error creating personality: {e}", ephemeral=True)
+                await interaction.followup.send(
+                    _error_reply("Error creating personality", e), ephemeral=True)
 
         _add_help(
             name="personality create",
@@ -19365,7 +19531,9 @@ class BBSBot(commands.Bot):
 
             except Exception as e:
                 log.exception("Failed to set default personality")
-                await interaction.followup.send(f"Error setting default personality: {e}", ephemeral=True)
+                await interaction.followup.send(
+                    _error_reply("Error setting default personality", e),
+                    ephemeral=True)
 
         _add_help(
             name="personality default",
@@ -21473,7 +21641,8 @@ class BBSBot(commands.Bot):
                 )
             except Exception as e:
                 log.error(f"Reindex failed: {e}", exc_info=True)
-                await interaction.followup.send(f"Reindex failed: {e}", ephemeral=True)
+                await interaction.followup.send(
+                    _error_reply("Reindex failed", e), ephemeral=True)
 
         _add_help(
             name="semantic reindex",
@@ -22116,6 +22285,11 @@ class BBSBot(commands.Bot):
 
     async def on_ready(self):
         log.info("Bot connected as %s (ChatMaster v%s)", self.user, CHATMASTER_VERSION)
+        bridge_cfg = getattr(self.cfg.discord, "bot_command_bridge", None)
+        if bridge_cfg is not None and getattr(bridge_cfg, "enabled", False) \
+                and self._bridge_admin_mode_active(bridge_cfg):
+            log.warning("Bot bridge admin mode is ON for this bot: allowlisted bots may run "
+                        "admin commands for allowed requesters. Test instances only.")
         # Track bot start time for uptime calculations
         if self._start_time is None:
             self._start_time = utcnow()

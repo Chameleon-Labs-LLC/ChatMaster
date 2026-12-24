@@ -2387,7 +2387,8 @@ Pytest suite (`pytest` + `pytest-asyncio`). Discord APIs are mocked throughout; 
 | `test_bot_bridge_handles_context_command` | 407 | `context` relay |
 | `test_bot_bridge_invokes_generic_be_command_with_positional_args_and_requester_identity` | 448 | Positional args + requester identity forwarded |
 | `test_bot_bridge_uses_requester_permissions_for_moderator_command` | 501 | Moderator commands gated by requester perms |
-| `test_bot_bridge_denies_admin_commands_even_for_admin_requester` | 558 | Admin commands never bridged |
+| `test_bot_bridge_denies_admin_commands_even_for_admin_requester` | 558 | Admin commands blocked unless test admin mode is on |
+| `test_bot_bridge_admin_mode_*` | 702 | Test admin mode: runs only on the bot its id names, with explicit channels and a bot-admin requester |
 | `test_bot_bridge_denies_non_allowlisted_bot` | 615 | Non-allowlisted bots denied |
 | `test_bot_bridge_allows_any_channel_when_allowlist_empty` | 642 | Empty channel allowlist = all |
 | `test_bot_bridge_requires_explicit_mention_when_enabled` | 669 | Mention requirement enforced |

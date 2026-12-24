@@ -638,6 +638,262 @@ async def test_bot_bridge_denies_admin_commands_even_for_admin_requester():
     assert "not available through bot bridge" in denial.lower()
 
 
+def _admin_mode_bridge(*, bot_id: int = 999, lock_id: int | None = 999, channels=(777,),
+                       requesters=(777,), admin_ids=(777,)):
+    """A bot with test admin mode on, and one admin command that is not
+    flagged bot_bridge_safe (as no real admin command but one is)."""
+    bot = make_bot(bot_id=bot_id)
+    bot.help_entries["admin_resync_commands"] = {
+        "name": "admin_resync_commands",
+        "requires_guild": True,
+        "requires_administrator": True,
+    }
+    bridge = bot.cfg.discord.bot_command_bridge
+    bridge.allowed_commands = ["*"]
+    bridge.allowed_channel_ids = list(channels)
+    bridge.allowed_requester_ids = list(requesters)
+    bridge.allow_admin_commands = True
+    bridge.admin_commands_bot_id = lock_id
+    bot.cfg.llm.admin_user_ids = list(admin_ids)
+    bot._command_access_check = lambda user, channel: None
+    bot._bridge_settings_unknown = lambda requester, guild: False
+
+    seen = {"called": False}
+
+    def register_admin(tree):
+        @tree.command(name="admin_resync_commands", description="Admin action")
+        async def admin_resync_commands(interaction: discord.Interaction):
+            seen["called"] = True
+            await interaction.response.send_message("admin ok")
+
+    bot.__dict__["_BotBase__tree"] = make_bridge_command_tree(register_admin)
+    bot._send_bot_bridge_response = AsyncMock()
+    return bot, seen
+
+
+def _admin_mode_message(content: str, *, requester_id: int = 777, bot_id: int = 999):
+    requester = SimpleNamespace(
+        id=requester_id,
+        bot=False,
+        name="Leland",
+        display_name="Leland",
+        guild=object(),
+        guild_permissions=SimpleNamespace(administrator=True, manage_roles=True, manage_channels=True),
+    )
+    author = SimpleNamespace(
+        id=123,
+        bot=True,
+        name="Clawd",
+        display_name="Clawd",
+        mention="<@123>",
+        guild_permissions=SimpleNamespace(administrator=False, manage_roles=False, manage_channels=False),
+    )
+    return SimpleNamespace(
+        author=author,
+        mentions=[SimpleNamespace(id=bot_id)],
+        guild=DummyGuild(members={requester_id: requester}),
+        channel=DummyChannel(channel_id=777),
+        content=f"<@{bot_id}> {content}",
+        reply=AsyncMock(),
+    )
+
+
+@pytest.mark.asyncio
+async def test_bot_bridge_admin_mode_runs_admin_command_for_admin_requester():
+    bot, seen = _admin_mode_bridge()
+    message = _admin_mode_message("cmd admin_resync_commands requester_id=777")
+
+    handled = await bot._maybe_handle_bot_command_bridge(message)
+
+    assert handled is True
+    assert seen["called"] is True
+    message.reply.assert_not_called()
+    bot._send_bot_bridge_response.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lock_id", [None, 0, 1000])
+async def test_bot_bridge_admin_mode_ignored_when_lock_names_another_bot(lock_id):
+    # A config copied from the test bot to another bot (production) names the
+    # wrong id, so admin commands stay blocked there.
+    bot, seen = _admin_mode_bridge(lock_id=lock_id)
+    message = _admin_mode_message("cmd admin_resync_commands requester_id=777")
+
+    handled = await bot._maybe_handle_bot_command_bridge(message)
+
+    assert handled is True
+    assert seen["called"] is False
+    assert "not bridge-enabled" in message.reply.await_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_bot_bridge_admin_mode_off_by_default_keeps_blocking():
+    bot, seen = _admin_mode_bridge()
+    bot.cfg.discord.bot_command_bridge.allow_admin_commands = False
+    bot.help_entries["admin_resync_commands"]["bot_bridge_safe"] = True
+    message = _admin_mode_message("cmd admin_resync_commands requester_id=777")
+
+    await bot._maybe_handle_bot_command_bridge(message)
+
+    assert seen["called"] is False
+    assert "not available through bot bridge" in message.reply.await_args.args[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("overrides,content", [
+    ({"channels": ()}, "cmd admin_resync_commands requester_id=777"),
+    ({"requesters": ()}, "cmd admin_resync_commands requester_id=777"),
+    ({}, "cmd admin_resync_commands"),
+])
+async def test_bot_bridge_admin_mode_needs_explicit_channels_and_requester(overrides, content):
+    bot, seen = _admin_mode_bridge(**overrides)
+    message = _admin_mode_message(content)
+
+    handled = await bot._maybe_handle_bot_command_bridge(message)
+
+    assert handled is True
+    assert seen["called"] is False
+    assert "not available through bot bridge" in message.reply.await_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_bot_bridge_admin_mode_needs_a_bot_admin_requester():
+    # An allowed requester who is not in llm.admin_user_ids is refused by the
+    # bridge itself, before the visibility check (which lets cost viewers see
+    # /llm cost), even when that requester is a server administrator.
+    bot, seen = _admin_mode_bridge(admin_ids=())
+    message = _admin_mode_message("cmd admin_resync_commands requester_id=777")
+
+    handled = await bot._maybe_handle_bot_command_bridge(message)
+
+    assert handled is True
+    assert seen["called"] is False
+    assert "not available through bot bridge" in message.reply.await_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_bot_bridge_admin_mode_keeps_cost_commands_blocked():
+    # /llm cost replies only to the requester; the bridge would post it in
+    # the channel, so admin mode leaves it blocked.
+    bot, seen = _admin_mode_bridge()
+    bot.help_entries["llm cost"] = {"name": "llm cost", "requires_guild": True, "requires_administrator": True}
+
+    def register(tree):
+        group = app_commands.Group(name="llm", description="x")
+
+        @group.command(name="cost", description="x")
+        async def cost(interaction: discord.Interaction):
+            seen["called"] = True
+
+        tree.add_command(group)
+
+    bot.__dict__["_BotBase__tree"] = make_bridge_command_tree(register)
+    message = _admin_mode_message("cmd llm cost requester_id=777")
+
+    await bot._maybe_handle_bot_command_bridge(message)
+
+    assert seen["called"] is False
+    assert "not bridge-enabled" in message.reply.await_args.args[0]
+
+
+def test_bridge_integer_arguments_respect_declared_ranges():
+    bot = make_bot()
+
+    def register(tree):
+        @tree.command(name="caps", description="x")
+        async def caps(interaction: discord.Interaction,
+                       per_user: app_commands.Range[int, 0, 1000] = None):
+            pass
+
+    caps = make_bridge_command_tree(register).get_command("caps")
+    assert bot._build_bridge_command_kwargs(caps, named_args={"per_user": "0"}, positional_args=[]) == {"per_user": 0}
+    assert bot._build_bridge_command_kwargs(caps, named_args={"per_user": "1000"}, positional_args=[]) == {"per_user": 1000}
+    for bad in ("-1", "1001"):
+        with pytest.raises(ValueError):
+            bot._build_bridge_command_kwargs(caps, named_args={"per_user": bad}, positional_args=[])
+
+
+def test_bridge_choice_parameters_match_the_callback_annotation():
+    bot = make_bot()
+
+    def register(tree):
+        @tree.command(name="relay", description="x")
+        @app_commands.choices(mode=[app_commands.Choice(name="on", value="on"),
+                                    app_commands.Choice(name="off", value="off")])
+        async def relay(interaction: discord.Interaction, mode: str):
+            pass
+
+        @tree.command(name="resolve", description="x")
+        @app_commands.choices(resolution=[app_commands.Choice(name="Done", value="completed")])
+        async def resolve(interaction: discord.Interaction, resolution: app_commands.Choice[str]):
+            pass
+
+    tree = make_bridge_command_tree(register)
+    relay = tree.get_command("relay")
+    resolve = tree.get_command("resolve")
+
+    assert bot._build_bridge_command_kwargs(relay, named_args={"mode": "on"}, positional_args=[]) == {"mode": "on"}
+    kwargs = bot._build_bridge_command_kwargs(resolve, named_args={"resolution": "done"}, positional_args=[])
+    assert isinstance(kwargs["resolution"], app_commands.Choice)
+    assert kwargs["resolution"].value == "completed"
+
+
+def test_bridge_choice_detection_handles_evaluated_optional_annotations():
+    """Evaluated annotations (no `from __future__ import annotations`):
+    Optional[Choice] and Choice | None still get a Choice (PR 139 council)."""
+    from typing import Optional
+
+    def cmd(annotation):
+        async def cb(interaction, value):
+            pass
+        cb.__annotations__ = {"value": annotation}
+        return SimpleNamespace(callback=cb)
+
+    wants = BBSBot._bridge_callback_wants_choice
+    assert wants(cmd(app_commands.Choice[str]), "value") is True
+    assert wants(cmd(Optional[app_commands.Choice[str]]), "value") is True
+    assert wants(cmd(app_commands.Choice[str] | None), "value") is True
+    assert wants(cmd(str), "value") is False
+    assert wants(cmd(Optional[str]), "value") is False
+    assert wants(cmd("app_commands.Choice[str] | None"), "value") is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("content", [
+    "cmd admin_resync_commands requester_id=invalid user_id=777",
+    "cmd admin_resync_commands user_id=777",
+    "cmd admin_resync_commands approved_user_id=777",
+    "cmd admin_resync_commands requester_id=777 user_id=777",
+])
+async def test_bot_bridge_admin_mode_needs_one_well_formed_requester_id(content):
+    """No fallback to the user_id / approved_user_id aliases for an admin
+    command, and a malformed requester_id refuses (PR 139 council)."""
+    bot, seen = _admin_mode_bridge()
+    message = _admin_mode_message(content)
+
+    handled = await bot._maybe_handle_bot_command_bridge(message)
+
+    assert handled is True
+    assert seen["called"] is False
+    assert "not available through bot bridge" in message.reply.await_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_bot_bridge_admin_mode_does_not_open_unflagged_moderator_commands():
+    bot, seen = _admin_mode_bridge()
+    bot.help_entries["admin_resync_commands"] = {
+        "name": "admin_resync_commands",
+        "requires_guild": True,
+        "requires_moderator": True,
+    }
+    message = _admin_mode_message("cmd admin_resync_commands requester_id=777")
+
+    await bot._maybe_handle_bot_command_bridge(message)
+
+    assert seen["called"] is False
+    assert "not bridge-enabled" in message.reply.await_args.args[0]
+
+
 @pytest.mark.asyncio
 async def test_bot_bridge_denies_non_allowlisted_bot():
     bot = make_bot()
@@ -1860,3 +2116,93 @@ async def test_execute_report_creation_includes_session_attachments():
     stored = [c.kwargs["filename"] for c in bot.storage.add_report_attachment.await_args_list]
     assert stored == ["earlier.png", "final.jpg"]
     assert "2 attachment(s) included" in result
+
+
+@pytest.mark.parametrize("raw", ["nan", "NaN", "inf", "-inf"])
+def test_bridge_number_arguments_must_be_finite(raw):
+    """nan compares false to both bounds, so it would pass any range."""
+    bot = make_bot()
+    param = SimpleNamespace(name="ratio", type=discord.AppCommandOptionType.number,
+                            choices=[], min_value=0, max_value=1)
+    with pytest.raises(ValueError):
+        bot._coerce_bridge_parameter_value(param, raw)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("content", [
+    "cmd admin_resync_commands requester_id:bad requester_id:777",
+    "cmd admin_resync_commands requester_id=777 requester_id=777",
+    "cmd admin_resync_commands requester_id=777 user_id=1 user_id=777",
+])
+async def test_bot_bridge_refuses_a_repeated_identity_key(content):
+    """Last-one-wins would let the checks and a reader see different ids
+    (PR 139 CodeRabbit): the bridge answers with a parse error instead."""
+    bot, seen = _admin_mode_bridge()
+    message = _admin_mode_message(content)
+
+    handled = await bot._maybe_handle_bot_command_bridge(message)
+
+    assert handled is True
+    assert seen["called"] is False
+    assert "parse error" in message.reply.await_args.args[0]
+    assert "more than once" in message.reply.await_args.args[0]
+
+
+def test_split_bridge_args_allows_repeating_other_keys():
+    bot = make_bot()
+    args, positional = bot._split_bridge_args(["mode=a", "mode=b", "free"])
+    assert args == {"mode": "b"} and positional == ["free"]
+    with pytest.raises(ValueError):
+        bot._split_bridge_args(["approved_user_id=1", "approved_user_id=2"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["repo audit", "report_admin list_repos", "data_admin export_guild"])
+async def test_bot_bridge_admin_mode_keeps_private_reply_commands_blocked(name):
+    """Their slash reply is private and names private repositories, members'
+    queries or exported data; the bridge would post it in the channel."""
+    bot, seen = _admin_mode_bridge()
+    bot.help_entries[name] = {"name": name, "requires_guild": True, "requires_administrator": True}
+    group_name, sub_name = name.split(" ", 1)
+
+    def register(tree):
+        group = app_commands.Group(name=group_name, description="x")
+
+        @group.command(name=sub_name, description="x")
+        async def sub(interaction: discord.Interaction):
+            seen["called"] = True
+
+        tree.add_command(group)
+
+    bot.__dict__["_BotBase__tree"] = make_bridge_command_tree(register)
+    message = _admin_mode_message(f"cmd {name} requester_id=777")
+
+    await bot._maybe_handle_bot_command_bridge(message)
+
+    assert seen["called"] is False
+    assert "not bridge-enabled" in message.reply.await_args.args[0]
+
+
+def test_error_reply_never_contains_the_exception_text():
+    secret = "SENTINEL_NOT_A_KEY"
+    exc = RuntimeError(f"401 from provider: invalid key {secret} at https://x:{secret}@host/repo.git")
+    reply = discord_client_module._error_reply("Reindex failed", exc)
+    assert secret not in reply
+    assert "RuntimeError" in reply and reply.startswith("Reindex failed")
+
+
+@pytest.mark.parametrize("prefix", [
+    "Error resyncing commands", "Guide generation failed", "❌ Error removing the repository",
+    "Error creating personality", "Reindex failed", "Error setting default personality",
+])
+def test_admin_mode_reachable_failures_use_the_error_reply(prefix):
+    """Each of these replies is built by _error_reply, which the test above
+    checks with a secret in the exception (PR 139)."""
+    import inspect
+
+    source = inspect.getsource(discord_client_module)
+    lines = [line for line in source.splitlines() if f'"{prefix}' in line
+             and not line.lstrip().startswith("log.")]
+    assert lines, prefix
+    for line in lines:
+        assert f'_error_reply("{prefix}", e)' in line, line

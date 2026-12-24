@@ -44,7 +44,8 @@ discord:
   # by mentioning ChatMaster in an allowlisted channel/thread.
   #
   # `allowed_commands` accepts either an explicit allowlist or `"*"` to allow every
-  # bridge-compatible non-admin command. Admin commands are still blocked by code.
+  # bridge-compatible non-admin command. Admin commands stay blocked unless the
+  # test-only admin mode below is on.
   bot_command_bridge:
     enabled: false
     allowed_bot_ids: []
@@ -57,6 +58,23 @@ discord:
     prefix: "cmd"
     allowed_commands:
       - "*"
+    # TEST INSTANCES ONLY. Never turn this on for a production bot.
+    # Lets the allowlisted bots run admin commands too. It takes effect only when
+    # admin_commands_bot_id is this bot's own Discord user id, so a copy of this
+    # config on another bot leaves admin commands blocked. It also needs non-empty
+    # allowed_channel_ids and allowed_requester_ids, and every admin command must
+    # carry requester_id=<id> for one of those people, who must also be a bot
+    # admin (llm.admin_user_ids). Replies are posted in the channel, including
+    # output a slash command would show only to you (costs, for example), so
+    # use channels that only admins can read. File output (such as an export)
+    # is not attached, and a restart or shutdown ends the bot before it replies.
+    # requester_id is written by the allowlisted bot and is not verified: the
+    # bot cannot tell which person asked it. Whoever controls an allowlisted bot
+    # can act as any allowed requester, so only allowlist a bot you run
+    # yourself, never one (such as an AI agent) that takes instructions from
+    # other people in channels or DMs.
+    allow_admin_commands: false
+    admin_commands_bot_id: 0
 
   # Mirror selected ephemeral command outputs into an allowlisted channel/thread so
   # Hermes can read them. Mirrored messages are normal visible Discord messages.

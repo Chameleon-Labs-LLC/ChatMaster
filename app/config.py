@@ -195,6 +195,11 @@ class BotCommandBridgeSettings:
     allow_prefix_without_mention_for_allowed_bots: bool
     prefix: str
     allowed_commands: list[str]
+    # Test-instance only: let the allowlisted bot run admin commands. It takes
+    # effect only while this bot's own user id equals admin_commands_bot_id,
+    # so a config copied to another bot (production) keeps them blocked.
+    allow_admin_commands: bool = False
+    admin_commands_bot_id: int = 0
 
 
 @dataclass
@@ -855,6 +860,8 @@ class AppConfig:
                     allow_prefix_without_mention_for_allowed_bots=bool(d.get("bot_command_bridge", {}).get("allow_prefix_without_mention_for_allowed_bots", False)),
                     prefix=str(d.get("bot_command_bridge", {}).get("prefix", "cmd")),
                     allowed_commands=[str(x) for x in d.get("bot_command_bridge", {}).get("allowed_commands", [])],
+                    allow_admin_commands=d.get("bot_command_bridge", {}).get("allow_admin_commands", False) is True,
+                    admin_commands_bot_id=_optional_id(d.get("bot_command_bridge", {}).get("admin_commands_bot_id")),
                 ),
                 ephemeral_mirror=EphemeralMirrorSettings(
                     enabled=bool(d.get("ephemeral_mirror", {}).get("enabled", False)),

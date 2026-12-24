@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.37.0] - 2026-12-24
+
+- Test instances can let an allowlisted bot run admin commands through the command bridge (`bot_command_bridge.allow_admin_commands`, locked to the bot's own id). It is off by default, and production is unchanged.
+- Bridged number arguments must fall inside the command's declared range.
+
+https://claude.ai/code/session_01XJ1CDTKmCik4WaYD3gDUrE
+
 ## [0.36.0] - 2026-12-24
 
 - Bot owners can turn suspicious-poster checks off for the whole bot, and set how many decision-model calls one server may make an hour (0 = no limit), under `anti_spam.suspicious_posters`.
