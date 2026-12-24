@@ -135,18 +135,25 @@ def extract(data: bytes, max_pages, max_chars, need_line, need_chars, end_line) 
     total_pages = len(reader.pages)
     pages = []
     stopped_after = 0
+    limit_reached = False
     text_so_far = ""
     chars = 0
     limit = total_pages if max_pages is None else min(total_pages, max_pages)
     for i in range(limit):
         text = reader.pages[i].extract_text() or ""
+        # The text budget holds for every page, the last one included: a
+        # page is cut to what is left, never added whole and checked after.
+        if len(text) > max_chars - chars:
+            text = text[:max_chars - chars]
+            limit_reached = True
         if text.strip():
             pages.append([i + 1, text])
             chars += len(text)
             if need_line is not None:
                 text_so_far = "\n\n".join(f"--- Page {n} ---\n{t}" for n, t in pages)
         more = i + 1 < total_pages
-        if pages and more and chars >= max_chars:
+        if limit_reached or (more and chars >= max_chars):
+            limit_reached = limit_reached or more
             stopped_after = i + 1
             break
         if need_line is not None and pages and more:
@@ -160,10 +167,29 @@ def extract(data: bytes, max_pages, max_chars, need_line, need_chars, end_line) 
                 stopped_after = i + 1
                 break
     return {"ok": True, "total_pages": total_pages, "pages": pages,
-            "stopped_after": stopped_after}
+            "stopped_after": stopped_after, "limit_reached": limit_reached}
+
+
+def _write_reply(reply: dict) -> None:
+    # UTF-8 bytes, not ASCII escapes: a reply is at most a few bytes a
+    # character, which the parent's output cap is sized for.
+    out = sys.stdout.buffer
+    out.write(json.dumps(reply, ensure_ascii=False).encode("utf-8"))
+    out.flush()
+
+
+def _silence() -> None:
+    """No log or warning output: the parent keeps only a short tail of
+    stderr, and a file that makes pypdf warn in a loop must not fill it."""
+    import logging
+    import warnings
+
+    logging.disable(logging.CRITICAL)
+    warnings.simplefilter("ignore")
 
 
 def main() -> int:
+    _silence()
     stdin = sys.stdin.buffer
     header = json.loads(stdin.readline())
     capped = cap_memory(int(header["memory_bytes"]))
@@ -186,8 +212,7 @@ def main() -> int:
     except Exception as e:  # any parser error: the file is unreadable
         reply = {"ok": False, "reason": "unreadable", "detail": type(e).__name__}
     try:
-        sys.stdout.write(json.dumps(reply))
-        sys.stdout.flush()
+        _write_reply(reply)
     except MemoryError:
         return EXIT_OUT_OF_MEMORY
     return 0

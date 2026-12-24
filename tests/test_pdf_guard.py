@@ -274,3 +274,79 @@ def test_size_message_never_rounds_a_too_large_file_down_to_the_limit():
     with pytest.raises(guard.PdfRefused) as err:
         guard.extract_pdf_text(b"x" * (10 * mb + 1))
     assert "10.1 MB" in err.value.user_reason and "up to 10 MB" in err.value.user_reason
+
+
+# --- PR council fixes: output bounds, text budget, slot wait, environment
+
+
+def test_one_page_is_cut_to_the_text_budget_last_page_included():
+    """The budget holds for a single page and the final page; the read
+    says the limit ended it (PR council)."""
+    single = guard.extract_pdf_text(_pdf("abcdefghij"), max_chars=4)
+    assert [t for _, t in single.pages] == ["abcd"]
+    assert single.limit_reached and single.stopped_after == 1
+
+    two = guard.extract_pdf_text(_pdf("First page", "Second page"), max_chars=14)
+    assert sum(len(t) for _, t in two.pages) == 14
+    assert two.limit_reached and two.stopped_after == 2
+
+    whole = guard.extract_pdf_text(_pdf("First page", "Second page"))
+    assert not whole.limit_reached and whole.stopped_after == 0
+
+
+def test_a_reply_over_the_size_limit_kills_the_child(tmp_path, monkeypatch):
+    _fake_worker(tmp_path, monkeypatch,
+                 "sys.stdin.buffer.read()\n"
+                 "while True:\n    sys.stdout.buffer.write(b'x' * 65536)\n")
+    monkeypatch.setattr(guard, "MAX_REPLY_BYTES", 1024 * 1024)
+    with pytest.raises(guard.PdfRefused) as err:
+        guard.extract_pdf_text(_pdf("x"), timeout=20)
+    assert err.value.kind == "unreadable"
+
+
+def test_only_a_short_tail_of_stderr_is_kept():
+    """A child that writes megabytes to stderr costs the bot a few KB."""
+    code = "import sys; sys.stdin.buffer.read(); sys.stderr.write('w' * 3_000_000 + 'END'); print('{}')"
+    done = guard._run_bounded([sys.executable, "-I", "-c", code], b"", 20)
+    assert len(done.stderr) <= guard.STDERR_TAIL_BYTES
+    assert done.stderr.endswith(b"END")
+    assert done.returncode == 0
+
+
+def test_busy_slots_refuse_quickly_instead_of_queueing():
+    """Callers wait in the event loop's shared thread pool, so a PDF that
+    finds every slot busy is refused within PDF_SLOT_WAIT (PR council)."""
+    import time
+
+    for _ in range(guard.PDF_MAX_PARALLEL):
+        assert guard._slots.acquire(timeout=1)
+    try:
+        start = time.monotonic()
+        with pytest.raises(guard.PdfRefused) as err:
+            guard.extract_pdf_text(_pdf("x"))
+        assert err.value.kind == "busy" and err.value.retry
+        assert time.monotonic() - start < guard.PDF_SLOT_WAIT + 2
+    finally:
+        for _ in range(guard.PDF_MAX_PARALLEL):
+            guard._slots.release()
+
+
+def test_child_environment_has_each_variable_once():
+    env = guard._child_env()
+    assert not any(k.startswith("PYTHON") for k in env)
+    keys = [k.upper() for k in env] if sys.platform == "win32" else list(env)
+    assert len(keys) == len(set(keys))
+
+
+def test_attachment_tool_does_not_promise_text_past_the_limit(monkeypatch):
+    from app.tools import _attachment_text
+
+    monkeypatch.setattr(guard, "extract_pdf_text", lambda *a, **k: guard.PdfText(
+        total_pages=9, pages=[(1, "x" * 10)], stopped_after=3, limit_reached=True))
+    _, note = _attachment_text("big.pdf", b"%PDF", "application/pdf")
+    assert "cannot be read" in note and "later start_line" not in note
+
+    monkeypatch.setattr(guard, "extract_pdf_text", lambda *a, **k: guard.PdfText(
+        total_pages=9, pages=[(1, "x" * 10)], stopped_after=3))
+    _, note = _attachment_text("big.pdf", b"%PDF", "application/pdf")
+    assert "later start_line" in note

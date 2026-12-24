@@ -42,6 +42,15 @@ PDF_MEMORY_LIMIT_BYTES = 256 * 1024 * 1024
 PDF_MAX_PARALLEL = 2
 # Text one parse may return, whatever the caller asks for.
 MAX_PDF_TEXT_CHARS = 4_000_000
+# The child's reply, in bytes: the text as UTF-8 (at most 4 bytes a
+# character) plus JSON framing. A longer reply kills the child.
+MAX_REPLY_BYTES = MAX_PDF_TEXT_CHARS * 4 + 1024 * 1024
+# How much of the child's stderr is kept (its tail), for the log.
+STDERR_TAIL_BYTES = 4096
+# How long a caller waits for a free parse slot. Callers wait in a worker
+# thread of the event loop's shared pool, so this stays short: a PDF that
+# finds both slots busy is refused, not queued (PR council).
+PDF_SLOT_WAIT = 2.0
 
 _WORKER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pdf_worker.py")
 _EXIT_NO_MEMORY_CAP = 70  # pdf_worker.EXIT_NO_MEMORY_CAP
@@ -70,6 +79,7 @@ class PdfText:
     total_pages: int
     pages: List[Tuple[int, str]] = field(default_factory=list)
     stopped_after: int = 0  # last page read when the read stopped early, else 0
+    limit_reached: bool = False  # the text budget ended the read: later text is not readable
 
 
 def _mb(n: int) -> str:
@@ -80,8 +90,16 @@ def _mb(n: int) -> str:
 
 
 def _child_env() -> dict:
-    env = {k: os.environ[k] for k in _ENV_KEEP if k in os.environ}
-    env["PYTHONIOENCODING"] = "utf-8"
+    # Windows looks environment names up case-insensitively, so SYSTEMROOT
+    # and SystemRoot are one variable: keep it once. (No PYTHON* variable:
+    # python -I ignores them; the worker writes UTF-8 bytes itself.)
+    env: dict = {}
+    seen = set()
+    for key in _ENV_KEEP:
+        folded = key.upper() if sys.platform == "win32" else key
+        if folded not in seen and key in os.environ:
+            seen.add(folded)
+            env[key] = os.environ[key]
     return env
 
 
@@ -123,7 +141,7 @@ def extract_pdf_text(
         "need_chars": need_chars,
         "end_line": end_line,
     }
-    if not _slots.acquire(timeout=timeout):
+    if not _slots.acquire(timeout=PDF_SLOT_WAIT):
         raise PdfRefused(
             "busy", "the bot is busy reading other PDFs; try again in a minute",
             retry=True,
@@ -134,28 +152,93 @@ def extract_pdf_text(
         _slots.release()
 
 
+@dataclass
+class _Finished:
+    returncode: int
+    stdout: bytes
+    stderr: bytes
+
+
+def _run_bounded(cmd: List[str], data: bytes, timeout: float, **kwargs) -> _Finished:
+    """Run the child, feeding ``data`` on stdin. Keeps at most
+    MAX_REPLY_BYTES of stdout (more kills the child: OverflowError) and the
+    last STDERR_TAIL_BYTES of stderr, so nothing the child writes can grow
+    the bot's memory (PR council). Raises subprocess.TimeoutExpired after
+    ``timeout`` seconds, with the child killed and reaped."""
+    proc = subprocess.Popen(
+        cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        **kwargs,
+    )
+    out = bytearray()
+    tail = bytearray()
+    overflow = threading.Event()
+
+    def feed() -> None:
+        try:
+            proc.stdin.write(data)
+        except OSError:
+            pass  # the child exited early; its exit code says why
+        finally:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+
+    def read_out() -> None:
+        while chunk := proc.stdout.read(65536):
+            if len(out) + len(chunk) > MAX_REPLY_BYTES:
+                overflow.set()
+                proc.kill()
+                return
+            out.extend(chunk)
+
+    def read_err() -> None:
+        while chunk := proc.stderr.read(4096):
+            tail.extend(chunk)
+            del tail[:-STDERR_TAIL_BYTES]
+
+    threads = [threading.Thread(target=f, daemon=True) for f in (feed, read_out, read_err)]
+    for t in threads:
+        t.start()
+    try:
+        returncode = proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+        for t in threads:
+            t.join(timeout=5)
+        raise
+    for t in threads:
+        t.join(timeout=5)
+    if overflow.is_set():
+        raise OverflowError("PDF reader reply over the size limit")
+    return _Finished(returncode, bytes(out), bytes(tail))
+
+
 def _run_worker(header: dict, data: bytes, timeout: float) -> PdfText:
     kwargs = {}
     if sys.platform == "win32":
         kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
-        proc = subprocess.run(
+        proc = _run_bounded(
             [sys.executable, "-I", _WORKER],
-            input=json.dumps(header).encode() + b"\n" + data,
-            capture_output=True,
-            timeout=timeout,
+            json.dumps(header).encode() + b"\n" + data,
+            timeout,
             env=_child_env(),
             cwd=os.path.dirname(_WORKER),
-            check=False,
             **kwargs,
         )
     except subprocess.TimeoutExpired:
-        # subprocess.run has already killed and reaped the child.
         log.warning("PDF parse stopped after %.0f s", timeout)
         raise PdfRefused(
             "timeout",
             f"reading this PDF took longer than {timeout:.0f} seconds, so it "
             f"was stopped",
+        ) from None
+    except OverflowError:
+        log.warning("PDF reader reply passed %s; PDF refused", _mb(MAX_REPLY_BYTES))
+        raise PdfRefused(
+            "unreadable", "this PDF holds more text than the bot can read at once",
         ) from None
     except OSError as e:
         log.error("Could not start the PDF reader process: %s", e)
@@ -201,4 +284,5 @@ def _run_worker(header: dict, data: bytes, timeout: float) -> PdfText:
         total_pages=int(reply.get("total_pages", 0)),
         pages=pages,
         stopped_after=int(reply.get("stopped_after", 0)),
+        limit_reached=bool(reply.get("limit_reached", False)),
     )

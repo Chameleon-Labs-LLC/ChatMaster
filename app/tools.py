@@ -450,7 +450,7 @@ def _attachment_text(
         # Parsed in a separate, memory-capped process with a time limit
         # (app/pdf_guard.py): a hostile file cannot exhaust the bot's memory
         # or crash it. This function already runs in a worker thread.
-        from app.pdf_guard import PdfRefused, extract_pdf_text
+        from app.pdf_guard import MAX_PDF_TEXT_CHARS, PdfRefused, extract_pdf_text
         try:
             result = extract_pdf_text(
                 file_data, need_line=need_line, need_chars=need_chars, end_line=end_line,
@@ -474,11 +474,22 @@ def _attachment_text(
                 "This PDF has no text layer (it may be scanned images), so there is "
                 "no text to read. Ask the user for a text version."
             )
-        note = (
-            f"PDF text read through page {stopped_after} of {total_pages}; later "
-            f"pages are read when a later start_line asks for them"
-            if stopped_after else ""
-        )
+        if result.limit_reached:
+            # The bot's text limit ended the read: a later start_line cannot
+            # reach past it, so do not promise that (PR council).
+            note = (
+                f"PDF text stops at page {stopped_after} of {total_pages}: the bot "
+                f"reads at most the first {MAX_PDF_TEXT_CHARS:,} characters of a PDF, "
+                f"so text after that point cannot be read. Tell the user if they "
+                f"asked about later pages"
+            )
+        elif stopped_after:
+            note = (
+                f"PDF text read through page {stopped_after} of {total_pages}; later "
+                f"pages are read when a later start_line asks for them"
+            )
+        else:
+            note = ""
         return "\n\n".join(pages), note
 
     textual = (
