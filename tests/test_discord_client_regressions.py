@@ -2181,3 +2181,23 @@ async def test_bot_bridge_admin_mode_keeps_private_reply_commands_blocked(name):
 
     assert seen["called"] is False
     assert "not bridge-enabled" in message.reply.await_args.args[0]
+
+
+@pytest.mark.parametrize("prefix", [
+    "Error resyncing commands", "Guide generation failed", "Error removing the repository",
+    "Error creating personality", "Reindex failed", "Error setting default personality",
+])
+def test_admin_mode_reachable_failures_do_not_echo_the_exception(prefix):
+    """Through the bridge these replies post in the channel, and a provider
+    or git error can carry part of a key or a URL with a token: they name
+    the error type only, and the log has the rest (PR 139)."""
+    import inspect
+
+    source = inspect.getsource(discord_client_module)
+    # The reply lines; the log lines keep the full text on purpose.
+    lines = [line for line in source.splitlines() if prefix in line
+             and not line.lstrip().startswith("log.")]
+    assert lines, prefix
+    for line in lines:
+        assert "{e}" not in line and "{exc}" not in line, line
+        assert "type(e).__name__" in line, line

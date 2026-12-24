@@ -7323,7 +7323,7 @@ class BBSBot(commands.Bot):
 
             except Exception as e:
                 log.exception("Failed to resync commands")
-                result_text = f"Error resyncing commands: {e}"
+                result_text = f"Error resyncing commands ({type(e).__name__}); details are in the bot log."
                 await interaction.followup.send(result_text, ephemeral=True)
                 await self._maybe_mirror_for_hermes(
                     interaction=interaction,
@@ -16253,7 +16253,8 @@ class BBSBot(commands.Bot):
                 log.exception("channel guide_generate failed for guild %s",
                               getattr(interaction.guild, "id", "?"))
                 await interaction.followup.send(
-                    _ephemeral_msg(f"Guide generation failed: {e}"), ephemeral=True)
+                    _ephemeral_msg(f"Guide generation failed ({type(e).__name__}); details are in the bot log."),
+                    ephemeral=True)
 
         _add_help(
             name="channel guide_generate",
@@ -17271,7 +17272,9 @@ class BBSBot(commands.Bot):
 
             except Exception as e:
                 log.error(f"Error removing repository: {e}", exc_info=True)
-                await interaction.followup.send(f"❌ Error: {e}", ephemeral=True)
+                await interaction.followup.send(
+                    f"❌ Error removing the repository ({type(e).__name__}); details are in the bot log.",
+                    ephemeral=True)
 
         # Help entry moved to consolidated repo group help below
 
@@ -18858,7 +18861,8 @@ class BBSBot(commands.Bot):
 
             except Exception as e:
                 log.exception("Failed to create personality")
-                await interaction.followup.send(f"Error creating personality: {e}", ephemeral=True)
+                await interaction.followup.send(
+                    f"Error creating personality ({type(e).__name__}); details are in the bot log.", ephemeral=True)
 
         _add_help(
             name="personality create",
@@ -19515,7 +19519,9 @@ class BBSBot(commands.Bot):
 
             except Exception as e:
                 log.exception("Failed to set default personality")
-                await interaction.followup.send(f"Error setting default personality: {e}", ephemeral=True)
+                await interaction.followup.send(
+                    f"Error setting default personality ({type(e).__name__}); details are in the bot log.",
+                    ephemeral=True)
 
         _add_help(
             name="personality default",
@@ -21623,7 +21629,8 @@ class BBSBot(commands.Bot):
                 )
             except Exception as e:
                 log.error(f"Reindex failed: {e}", exc_info=True)
-                await interaction.followup.send(f"Reindex failed: {e}", ephemeral=True)
+                await interaction.followup.send(
+                    f"Reindex failed ({type(e).__name__}); details are in the bot log.", ephemeral=True)
 
         _add_help(
             name="semantic reindex",
