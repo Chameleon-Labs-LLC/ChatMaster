@@ -34,7 +34,11 @@ log = logging.getLogger(__name__)
 
 MAX_PDF_BYTES = 10 * 1024 * 1024
 PDF_PARSE_TIMEOUT = 30.0
-PDF_MEMORY_LIMIT_BYTES = 512 * 1024 * 1024
+# Sized for a 2 GB host: 2 parses x 256 MB stays under half its free memory.
+# A child reading every page of an ordinary 9 MB text PDF (13,000 pages,
+# compressed) peaked at 124 MB of address space on Linux, the measure
+# RLIMIT_AS caps.
+PDF_MEMORY_LIMIT_BYTES = 256 * 1024 * 1024
 PDF_MAX_PARALLEL = 2
 # Text one parse may return, whatever the caller asks for.
 MAX_PDF_TEXT_CHARS = 4_000_000
@@ -69,7 +73,10 @@ class PdfText:
 
 
 def _mb(n: int) -> str:
-    return f"{n / (1024 * 1024):.0f} MB"
+    """Size in MB, one decimal, so a file just over the limit never reads
+    as the limit itself ("10.1 MB ... up to 10 MB")."""
+    tenths = -(-n * 10 // (1024 * 1024))  # rounded up to the next tenth
+    return f"{tenths // 10} MB" if tenths % 10 == 0 else f"{tenths / 10:.1f} MB"
 
 
 def _child_env() -> dict:

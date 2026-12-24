@@ -108,7 +108,7 @@ ChatMaster/
 │   ├── multi_llm_client.py            # 188 lines
 │   ├── multi_llm_pool.py              # 589 lines
 │   ├── native_search.py               # 101 lines
-│   ├── pdf_guard.py                   # 197 lines
+│   ├── pdf_guard.py                   # 201 lines
 │   ├── pdf_worker.py                  # 197 lines
 │   ├── personality_export.py          # 853 lines
 │   ├── poll_utils.py                  # 184 lines
@@ -1611,17 +1611,17 @@ Feature modules, compliance subsystem, configuration, and utility helpers under 
 | get_native_search_tools | 65 | public | Returns provider-native web-search tool definitions for the model (executed server-side by the provider) |
 
 #### pdf_guard
-**Path**: `app/pdf_guard.py` - 197 lines
+**Path**: `app/pdf_guard.py` - 201 lines
 **Purpose**: Reads PDF text in a separate, memory-capped child process with a time limit, a size limit and a cap on parallel parses, so a hostile or broken PDF cannot exhaust the bot's memory or crash it. Used by `image_utils.create_document_content` and `tools._attachment_text`.
 **Language**: Python
 
 | Element | Line | Type | Description |
 |---------|------|------|-------------|
-| MAX_PDF_BYTES / PDF_PARSE_TIMEOUT / PDF_MEMORY_LIMIT_BYTES / PDF_MAX_PARALLEL | 35-38 | constants | Size, time, memory and parallelism limits |
-| PdfRefused | 52 | class | Raised when a PDF is not read; `kind`, `user_reason`, `retry` |
-| PdfText | 65 | dataclass | Pages read, total pages, page where the read stopped |
-| extract_pdf_text | 85 | function | Blocking; call from a worker thread. Refuses, or returns the text |
-| _run_worker | 130 | function | Runs `pdf_worker.py` with a minimal environment and maps its exit to a result or a refusal |
+| MAX_PDF_BYTES / PDF_PARSE_TIMEOUT / PDF_MEMORY_LIMIT_BYTES / PDF_MAX_PARALLEL | 35-42 | constants | Size, time, memory and parallelism limits |
+| PdfRefused | 56 | class | Raised when a PDF is not read; `kind`, `user_reason`, `retry` |
+| PdfText | 69 | dataclass | Pages read, total pages, page where the read stopped |
+| extract_pdf_text | 89 | function | Blocking; call from a worker thread. Refuses, or returns the text |
+| _run_worker | 134 | function | Runs `pdf_worker.py` with a minimal environment and maps its exit to a result or a refusal |
 
 #### pdf_worker
 **Path**: `app/pdf_worker.py` - 197 lines

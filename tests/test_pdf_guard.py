@@ -12,7 +12,6 @@ import threading
 import pytest
 
 import app.pdf_guard as guard
-from app import pdf_worker
 
 APP_DIR = os.path.dirname(os.path.abspath(guard.__file__))
 CAPPED_OS = sys.platform == "win32" or sys.platform.startswith("linux")
@@ -264,3 +263,14 @@ def test_chat_path_reads_abbreviated_filter_names():
         compat_pdf(entry, encode), "application/pdf", "a.pdf", provider="openai/gpt-3.5-turbo"
     )
     assert TEXT in content["text"]
+
+
+def test_size_message_never_rounds_a_too_large_file_down_to_the_limit():
+
+    mb = 1024 * 1024
+    assert guard._mb(10 * mb) == "10 MB"
+    assert guard._mb(10 * mb + 1) == "10.1 MB"
+    assert guard._mb(10 * mb + mb // 2) == "10.5 MB"
+    with pytest.raises(guard.PdfRefused) as err:
+        guard.extract_pdf_text(b"x" * (10 * mb + 1))
+    assert "10.1 MB" in err.value.user_reason and "up to 10 MB" in err.value.user_reason
