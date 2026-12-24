@@ -154,3 +154,13 @@ def test_transfer_checks_the_channel_before_changing_anything():
     check = body.index("if not await self._is_private_channel_of(guild, channel):")
     assert check < body.index("channel.set_permissions(")
     assert check < body.index("self.storage.record_private_channel(")
+
+
+@pytest.mark.parametrize("state, allowed", [
+    ({"mode": "specific_user", "emulated_is_moderator": True, "emulated_may_manage_private": False}, False),
+    ({"mode": "specific_user", "emulated_is_moderator": True, "emulated_may_manage_private": True}, True),
+    ({"mode": "specific_user", "emulated_is_moderator": True}, False),  # older state: admin flag only
+], ids=["Manage Roles-only target", "Manage Channels target", "state without the flag"])
+def test_emulating_a_member_gets_that_members_answer(state, allowed):
+    bot = _bot(emulation={BOT_ADMIN: state})
+    assert dc.BBSBot._user_may_manage_private_area(bot, _user(user_id=BOT_ADMIN)) is allowed

@@ -7662,7 +7662,11 @@ class BBSBot(commands.Bot):
                     'real_is_admin': real_is_admin,
                     'real_is_moderator': real_is_mod,
                     'emulated_is_admin': target_is_admin,
-                    'emulated_is_moderator': target_is_mod
+                    'emulated_is_moderator': target_is_mod,
+                    # The /private manage rule leaves out Manage Roles.
+                    'emulated_may_manage_private': bool(
+                        target_is_admin or target.guild_permissions.administrator
+                        or target.guild_permissions.manage_channels),
                 }
                 log.info(f"Emulation enabled ({target.display_name}) for {interaction.user} ({interaction.user.id})")
                 response_text = _ephemeral_msg(f"✅ Now emulating: **{target.display_name}**\n"
@@ -31892,7 +31896,11 @@ class BBSBot(commands.Bot):
         state = (getattr(self, "emulation_state", None) or {}).get(getattr(user, "id", None))
         if state:
             # /emulate: an admin testing as another role gets that role's
-            # answer, as everywhere else.
+            # answer, as everywhere else. Emulating a member gets that
+            # member's answer under this rule (Manage Roles is not enough).
+            if state.get("mode") == "specific_user":
+                return bool(state.get("emulated_may_manage_private",
+                                      state.get("emulated_is_admin", False)))
             is_admin, is_mod = self.get_effective_permissions(user.id, None)
             return bool(is_admin or is_mod)
         if self._is_admin_user_real(user):
