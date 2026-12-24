@@ -6,7 +6,7 @@
 
 **[Interactive user documentation](https://chameleon-labs-llc.github.io/ChatMaster/)** · **[Server registry](Docs/Server_Registry.md)**: find a ChatMaster community, or list your own server.
 
-**Version 0.37.1**
+**Version 0.37.2**
 
 A Discord bot that combines retro BBS features, private channel management, and an AI chatbot with multiple personalities.
 
@@ -123,9 +123,9 @@ Commands are organized into groups for easier discovery. Use `/help` for complet
 - **Private Channels** (`/private` group)
   - `/private create <name> [category]`: Create your private channel
   - `/private mine`: Jump to or create your private channel
-  - `/private set_category <category>`: Set default category (admin)
-  - `/private category`: Show current private category (moderator)
-  - `/private transfer <channel> <new_owner>`: Transfer ownership (admin)
+  - `/private set_category <category>`: Set default category (bot admin, Manage Channels or Administrator)
+  - `/private category`: Show current private category (bot admin, Manage Channels or Administrator)
+  - `/private transfer <channel> <new_owner>`: Transfer ownership (bot admin, Manage Channels or Administrator)
   - `/toggleaccess`: Toggle access role on yourself
   - `/invite_server`: Get server invite link
   - `/invite_channel <user> [channel]`: Grant member access to channel

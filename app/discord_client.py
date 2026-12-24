@@ -1713,6 +1713,11 @@ class CopyGlobalPersonalityView(discord.ui.View):
             await interaction.followup.send(message, ephemeral=True)
 
 
+# Bot admins, or Manage Channels / Administrator holders: checked in each
+# callback and used by /help (BBSBot._user_may_manage_private_area).
+PRIVATE_AREA_MANAGE_COMMANDS = frozenset({"private category", "private set_category", "private transfer"})
+
+
 def _error_reply(what: str, exc: BaseException) -> str:
     """A failure reply that names only the error type. Bridge replies post
     in the channel, and a provider or git error can carry part of a key or a
@@ -2169,6 +2174,9 @@ class BBSBot(commands.Bot):
         cmd_name = self._normalize_command_name(entry.get("name"))
         if cmd_name == "emulate" and interaction is not None:
             return self._is_admin_user_real(interaction.user) or self._is_moderator_real(interaction)
+        if cmd_name in PRIVATE_AREA_MANAGE_COMMANDS:
+            # Listed for exactly who the callback lets run it (ops #187).
+            return self._user_may_manage_private_area(user)
 
         requires_administrator = bool(entry.get("requires_administrator"))
         requires_moderator = bool(entry.get("requires_moderator"))
@@ -7654,7 +7662,11 @@ class BBSBot(commands.Bot):
                     'real_is_admin': real_is_admin,
                     'real_is_moderator': real_is_mod,
                     'emulated_is_admin': target_is_admin,
-                    'emulated_is_moderator': target_is_mod
+                    'emulated_is_moderator': target_is_mod,
+                    # The /private manage rule leaves out Manage Roles.
+                    'emulated_may_manage_private': bool(
+                        target_is_admin or target.guild_permissions.administrator
+                        or target.guild_permissions.manage_channels),
                 }
                 log.info(f"Emulation enabled ({target.display_name}) for {interaction.user} ({interaction.user.id})")
                 response_text = _ephemeral_msg(f"✅ Now emulating: **{target.display_name}**\n"
@@ -14972,6 +14984,11 @@ class BBSBot(commands.Bot):
         @app_commands.default_permissions(manage_channels=True)
         @app_commands.describe(category="Category channel to use by default")
         async def set_private_category(interaction: discord.Interaction, category: discord.CategoryChannel):
+            if not interaction.guild:
+                await interaction.response.send_message(_ephemeral_msg("This command requires a guild."), ephemeral=True)
+                return
+            if await self._refuse_unless_private_manager(interaction, "set the private category"):
+                return
             # Check bot permissions before attempting to use this category
             has_perms, error_msg = await check_bot_permissions(
                 interaction.guild, ['manage_channels'], interaction
@@ -14994,26 +15011,31 @@ class BBSBot(commands.Bot):
         _add_help(
             name="private set_category",
             description="Set the default category for private channels.",
-            long="Admins pick the category where new private channels are created by default.",
+            long=("Pick the category where new private channels are created by default. "
+                  "For bot admins and members with Manage Channels or Administrator."),
             usages=["/private set_category category:#Private"],
             category="Administration",
             requires_manage_channels=True,
-            requires_administrator=True,
         )
 
         @private_group.command(name="category", description="Show default private category id")
         @app_commands.default_permissions(manage_channels=True)
         async def get_private_category(interaction: discord.Interaction):
+            if not interaction.guild:
+                await interaction.response.send_message(_ephemeral_msg("This command requires a guild."), ephemeral=True)
+                return
+            if await self._refuse_unless_private_manager(interaction, "view the private category"):
+                return
             v = await self.storage.get_setting(interaction.guild.id, "private_category_id")
             await interaction.response.send_message(_ephemeral_msg(f"Current default private category: {v or self.cfg.discord.private_category_id or 'not set'}."), ephemeral=True)
         _add_help(
             name="private category",
             description="Show the current default private category.",
-            long="Displays which category new private channels will use by default.",
+            long=("Displays which category new private channels will use by default. "
+                  "For bot admins and members with Manage Channels or Administrator."),
             usages=["/private category"],
             category="Administration",
             requires_manage_channels=True,
-            requires_administrator=True,
         )
 
         # ========== Channel Command Group ==========
@@ -15517,6 +15539,13 @@ class BBSBot(commands.Bot):
             if guild is None:
                 await interaction.response.send_message(_ephemeral_msg("Run this in a server."), ephemeral=True)
                 return
+            if await self._refuse_unless_private_manager(interaction, "transfer a private channel"):
+                return
+            if not await self._is_private_channel_of(guild, channel):
+                await interaction.response.send_message(_ephemeral_msg(
+                    f"{channel.mention} is not a private channel created by the bot, so it can't be transferred."),
+                    ephemeral=True)
+                return
 
             # Check bot permissions before attempting to modify channel
             has_perms, error_msg = await check_bot_permissions(
@@ -15574,12 +15603,11 @@ class BBSBot(commands.Bot):
             description="Transfer ownership of a private channel.",
             long=(
                 "Grants the new owner permissions on the channel and removes explicit permissions for the old owner. "
-                "Requires Manage Channels."
+                "For bot admins and members with Manage Channels or Administrator."
             ),
             usages=["/private transfer channel:#private-foo new_owner:@user"],
             category="Administration",
             requires_manage_channels=True,
-            requires_administrator=True,
         )
 
         # ========== Key Command Group ==========
@@ -31833,6 +31861,61 @@ class BBSBot(commands.Bot):
             return bool(user and (user.id in (getattr(self.cfg.llm, "admin_user_ids", []) or [])))
         except Exception:
             return False
+
+    def _may_manage_private_category(self, interaction: discord.Interaction) -> bool:
+        """For /private category, set_category and transfer: a bot admin, or a
+        member with Manage Channels or Administrator in this server. Checked
+        in the callback: a server can widen a command's default permission
+        in Integrations (ops #187)."""
+        return self._user_may_manage_private_area(getattr(interaction, "user", None))
+
+    async def _refuse_unless_private_manager(self, interaction: discord.Interaction, action: str) -> bool:
+        """Send the refusal and return True when the user may not run a
+        PRIVATE_AREA_MANAGE_COMMANDS command; the callback then returns."""
+        if self._may_manage_private_category(interaction):
+            return False
+        await interaction.response.send_message(_ephemeral_msg(
+            f"Only administrators or members with Manage Channels can {action}."), ephemeral=True)
+        return True
+
+    async def _is_private_channel_of(self, guild, channel) -> bool:
+        """True only for a channel of this server that the bot recorded as a
+        private channel. /private transfer changes permissions and the
+        stored owner, so it must never act on another channel. The
+        private_channels table is keyed by channel id; the server is checked
+        on the channel itself."""
+        if guild is None or channel is None:
+            return False
+        if getattr(getattr(channel, "guild", None), "id", None) != getattr(guild, "id", None):
+            return False
+        # Older versions recorded any channel transfer was pointed at, so a
+        # row alone is not proof: a private channel is also hidden from
+        # @everyone, as /private create makes it.
+        everyone = getattr(guild, "default_role", None)
+        try:
+            if everyone is None or channel.permissions_for(everyone).view_channel:
+                return False
+        except Exception:
+            return False
+        return await self.storage.get_private_owner(channel.id) is not None
+
+    def _user_may_manage_private_area(self, user) -> bool:
+        if user is None:
+            return False
+        state = (getattr(self, "emulation_state", None) or {}).get(getattr(user, "id", None))
+        if state:
+            # /emulate: an admin testing as another role gets that role's
+            # answer, as everywhere else. Emulating a member gets that
+            # member's answer under this rule (Manage Roles is not enough).
+            if state.get("mode") == "specific_user":
+                return bool(state.get("emulated_may_manage_private",
+                                      state.get("emulated_is_admin", False)))
+            is_admin, is_mod = self.get_effective_permissions(user.id, None)
+            return bool(is_admin or is_mod)
+        if self._is_admin_user_real(user):
+            return True
+        perms = getattr(user, "guild_permissions", None)
+        return bool(perms and (perms.administrator or perms.manage_channels))
 
     def _is_moderator_real(self, interaction: discord.Interaction) -> bool:
         """Check if user is moderator (ignores emulation state).

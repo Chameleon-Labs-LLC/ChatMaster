@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.37.2] - 2026-12-24
+
+- `/private category`, `/private set_category` and `/private transfer` are for bot admins and members with Manage Channels or Administrator. Anyone else is told which permission they need, even where a server opened the command to more members.
+- `/help` lists these three commands for exactly those members.
+- `/private transfer` works only on private channels the bot created.
+
 ## [0.37.1] - 2026-12-24
 
 - Bot bridge failure replies no longer include error details; they name the error type, and the details stay in the bot log.
