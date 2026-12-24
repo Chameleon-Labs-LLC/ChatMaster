@@ -550,33 +550,39 @@ def create_document_content(
 
     # For PDFs and binary documents
     if mime_lower == 'application/pdf':
-        # Try text extraction first for all providers (as fallback)
+        # Models that read PDFs natively get the file itself, and the bot
+        # never parses it. Text is extracted only for the other models, in
+        # a separate, memory-capped process with a time limit
+        # (app/pdf_guard.py), so a hostile file cannot exhaust the bot's
+        # memory or crash it.
+        native_pdf = is_vision_capable_openai or (not is_openai and (is_claude or is_gemini))
         extracted_text = None
-        try:
-            import io
+        if not native_pdf:
+            from app.pdf_guard import PdfRefused, extract_pdf_text
+            # Max pages from the token budget (~1000 tokens a page): 3 to 20.
+            max_pages = min(max(max_tokens // 1000, 3), 20)
             try:
-                from pypdf import PdfReader
-                from app import pdf_compat
-                pdf_compat.install()
-                reader = PdfReader(io.BytesIO(file_data))
-                text_parts = []
-                total_pages = len(reader.pages)
-                # Calculate max pages based on token budget (estimate ~1000 tokens per page)
-                max_pages = min(max(max_tokens // 1000, 3), 20)  # At least 3 pages, max 20
-                for i, page in enumerate(reader.pages[:max_pages]):
-                    text = page.extract_text()
-                    if text:
-                        text_parts.append(f"--- Page {i+1} ---\n{text}")
-                if text_parts:
-                    extracted_text = "\n\n".join(text_parts)
-                    # Truncate based on token budget
-                    if len(extracted_text) > max_chars:
-                        extracted_text = extracted_text[:max_chars] + f"\n\n[... PDF content truncated (showing {len(text_parts)} of {total_pages} pages) ...]"
-                        log.info(f"Truncated PDF {filename} to {max_chars} chars (budget: {max_tokens} tokens)")
-            except ImportError:
-                log.info("pypdf not installed - will try native PDF support if available")
-        except Exception as e:
-            log.warning(f"Failed to extract PDF text: {e}")
+                result = extract_pdf_text(file_data, max_pages=max_pages, max_chars=max_chars + 1)
+            except PdfRefused as refused:
+                log.warning("PDF %s was not read: %s", filename, refused.kind)
+                return {
+                    "type": "text",
+                    "text": (
+                        f"📄 **PDF: {filename}**\n\n"
+                        f"⚠️ This PDF was not read: {refused.user_reason}. "
+                        f"Tell the user this in plain words"
+                        + (", and that they can try again shortly." if refused.retry
+                           else "." if refused.kind == "unavailable"
+                           else ", and ask them for a smaller or simpler copy, or for "
+                                "the text pasted into the chat.")
+                    ),
+                }
+            text_parts = [f"--- Page {n} ---\n{t}" for n, t in result.pages]
+            if text_parts:
+                extracted_text = "\n\n".join(text_parts)
+                if len(extracted_text) > max_chars:
+                    extracted_text = extracted_text[:max_chars] + f"\n\n[... PDF content truncated (showing {len(text_parts)} of {result.total_pages} pages) ...]"
+                    log.info(f"Truncated PDF {filename} to {max_chars} chars (budget: {max_tokens} tokens)")
 
         # Vision-capable OpenAI models (GPT-5, GPT-4o, etc.) support native PDFs
         if is_vision_capable_openai:

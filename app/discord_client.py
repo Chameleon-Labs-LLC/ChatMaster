@@ -28961,8 +28961,11 @@ class BBSBot(commands.Bot):
                                         cached_count += 1
                                         log.info(f"Large file {attachment['filename']} ({file_size} bytes) cached for lazy loading")
     
-                                    # Pass model name and token budget for smart truncation
-                                    doc_content = create_document_content(
+                                    # Pass model name and token budget for smart truncation.
+                                    # A worker thread: reading a PDF can wait on a
+                                    # child process (app/pdf_guard.py).
+                                    doc_content = await asyncio.to_thread(
+                                        create_document_content,
                                         attachment['data'],
                                         attachment['mime_type'],
                                         attachment['filename'],
