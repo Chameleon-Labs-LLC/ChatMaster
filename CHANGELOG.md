@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.36.0] - 2026-12-24
+
+- Bot owners can turn suspicious-poster checks off for the whole bot, and set how many decision-model calls one server may make an hour (0 = no limit), under `anti_spam.suspicious_posters`.
+- Old offense records are now purged daily even while the checks are off.
+
 ## [0.35.25] - 2026-12-23
 
 - PDF attachments are read in a separate process with memory, time and size limits, so a heavy PDF can't slow down the bot.

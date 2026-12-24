@@ -116,6 +116,34 @@ def _strict_text(value: object) -> tuple[str, bool]:
     return "", True
 
 
+_DEFAULT_SUSPICIOUS_CALLS_PER_HOUR = 60
+
+
+def _suspicious_enabled(value: object) -> bool:
+    """``anti_spam.suspicious_posters.enabled``: absent or null is on. A value
+    that is not a YAML boolean logs an ERROR and turns the checks off, so a
+    typo never sends posts out that the operator meant to keep in."""
+    if value is None:
+        return True
+    if isinstance(value, bool):
+        return value
+    log.error("anti_spam.suspicious_posters.enabled %r is not true or false; "
+              "suspicious-poster checks are off", value)
+    return False
+
+
+def _suspicious_calls_per_hour(value: object) -> int:
+    """``anti_spam.suspicious_posters.calls_per_hour``: a whole number, 0 or
+    more (0 = no limit). Anything else logs an ERROR and gives the default."""
+    if value is None:
+        return _DEFAULT_SUSPICIOUS_CALLS_PER_HOUR
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    log.error("anti_spam.suspicious_posters.calls_per_hour %r is not a whole number "
+              "of 0 or more; using %d", value, _DEFAULT_SUSPICIOUS_CALLS_PER_HOUR)
+    return _DEFAULT_SUSPICIOUS_CALLS_PER_HOUR
+
+
 def _thinking_enabled(value: object) -> bool:
     """``llm.thinking_messages_enabled``: absent or null is on. A value that is
     not a YAML boolean (the string "false" would read as true) logs an ERROR
@@ -302,6 +330,11 @@ class AntiSpamSettings:
     ban_delete_history_days: int = 7
     alert_channel_id: int = 0  # 0 = none; set per guild or in config
     trusted_bot_ids: list[int] = field(default_factory=list)
+    # Suspicious-poster alerts (/antispam suspicious): a bot-wide switch, and
+    # the most decision-model calls one server may make in a rolling hour
+    # (0 = no limit). The per-server /antispam suspicious switch still applies.
+    suspicious_enabled: bool = True
+    suspicious_calls_per_hour: int = _DEFAULT_SUSPICIOUS_CALLS_PER_HOUR
 
 @dataclass
 class SemanticSearchSettings:
@@ -758,6 +791,15 @@ class AppConfig:
         )
 
         asp = data.get("anti_spam", {}) or {}
+        sus = asp.get("suspicious_posters")
+        if sus is None:
+            sus = {}
+        elif not isinstance(sus, dict):
+            # Fail closed, as enabled does: "suspicious_posters: false" (or any
+            # other non-mapping) must never leave the checks on (PR council).
+            log.error("anti_spam.suspicious_posters %r is not a mapping; "
+                      "suspicious-poster checks are off", sus)
+            sus = {"enabled": False}
         anti_spam = AntiSpamSettings(
             enabled=bool(asp.get("enabled", True)),
             window_seconds=int(asp.get("window_seconds", 1)),
@@ -771,6 +813,8 @@ class AppConfig:
             ban_delete_history_days=int(asp.get("ban_delete_history_days", 7)),
             alert_channel_id=_optional_id(asp.get("alert_channel_id")),
             trusted_bot_ids=[int(x) for x in asp.get("trusted_bot_ids", [])],
+            suspicious_enabled=_suspicious_enabled(sus.get("enabled")),
+            suspicious_calls_per_hour=_suspicious_calls_per_hour(sus.get("calls_per_hour")),
         )
 
         repo_aliases = _default_repo_aliases()

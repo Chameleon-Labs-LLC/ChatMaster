@@ -1,6 +1,7 @@
 """Suspicious-poster wiring in the bot (#22): fakes for Discord and Jev."""
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+import asyncio
 from unittest.mock import AsyncMock, MagicMock
 
 import discord
@@ -280,11 +281,45 @@ async def test_member_call_cap(bot):
 
 
 async def test_guild_call_cap(bot):
-    bot._SUSPICIOUS_GUILD_CALLS_PER_HOUR = 2
+    bot.cfg.anti_spam.suspicious_calls_per_hour = 2
     g = _guild({})
     for uid in (10, 11, 12):
         await _post(bot, g, _member(uid=uid), "Looking for developers, DM me")
     assert bot.decision_model.calls == 2
+
+
+async def test_guild_call_cap_defaults_to_60_without_config(bot):
+    assert bot._suspicious_guild_calls_per_hour() == 60
+
+
+async def test_guild_call_cap_zero_means_no_limit(bot):
+    bot.cfg.anti_spam.suspicious_calls_per_hour = 0
+    g = _guild({})
+    for uid in range(100, 170):  # 42 is a bot admin and is never checked
+        await _post(bot, g, _member(uid=uid), "Looking for developers, DM me")
+    assert bot.decision_model.calls == 70
+
+
+async def test_bot_wide_switch_off_checks_nothing(bot):
+    bot.cfg.anti_spam.suspicious_enabled = False
+    g = _guild({})
+    await _post(bot, g, _member(uid=10), "Looking for developers, DM me")
+    assert bot.decision_model.calls == 0
+    msg = SimpleNamespace(guild=g, author=_member(uid=11), content="x")
+    bot._spawn_suspicious_check(msg)
+    assert not bot._suspicious_state()["tasks"]
+
+
+async def test_daily_offense_purge_runs_with_checks_off(bot):
+    bot.cfg.anti_spam.suspicious_enabled = False
+    bot._prune_suspicious_offenses = AsyncMock()
+    st = bot._suspicious_state()
+    st["last_db_prune"] -= 86401
+    bot._spawn_suspicious_check(SimpleNamespace(guild=_guild({}), author=_member(), content="hi"))
+    await asyncio.gather(*list(st["tasks"]))
+    bot._prune_suspicious_offenses.assert_awaited_once()
+    bot._spawn_suspicious_check(SimpleNamespace(guild=_guild({}), author=_member(), content="hi"))
+    assert bot._prune_suspicious_offenses.await_count == 1  # once a day
 
 
 async def test_model_error_lets_a_later_copy_be_checked(bot):
@@ -628,6 +663,18 @@ async def test_enable_warns_when_the_alert_channel_is_in_another_server(bot):
     assert "Set an alert channel" not in inter.response.send_message.await_args.args[0]
 
 
+async def test_enable_reply_names_the_bot_wide_switch_once(bot):
+    bot._is_moderator = lambda i: True
+    bot.cfg.anti_spam.suspicious_enabled = False
+    bot.alert = FakeChannel(ALERT, guild_id=2)  # no usable channel either
+    inter = _interaction(_guild({}))
+    await bot._set_suspicious_enabled(inter, "on")
+    reply = inter.response.send_message.await_args.args[0]
+    assert "turned off for the whole bot" in reply
+    assert "Set an alert channel" not in reply
+    assert reply.count("nothing is checked") == 1
+
+
 async def test_no_usable_alert_channel_means_no_paid_call(bot):
     bot.alert = FakeChannel(ALERT, guild_id=2)
     g, m = _guild({}), _member()
@@ -738,7 +785,7 @@ async def test_an_unposted_offense_does_not_suppress_after_a_restart(bot):
 
 
 async def test_call_cap_warning_is_logged_once_an_hour(bot, caplog):
-    bot._SUSPICIOUS_GUILD_CALLS_PER_HOUR = 1
+    bot.cfg.anti_spam.suspicious_calls_per_hour = 1
     g = _guild({})
     for uid in (10, 11, 12, 13):
         await _post(bot, g, _member(uid=uid), "Looking for developers, DM me")
