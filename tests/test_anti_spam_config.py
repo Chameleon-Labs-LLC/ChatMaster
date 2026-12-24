@@ -129,7 +129,19 @@ def test_suspicious_posters_invalid_values(tmp_path, caplog):
     assert "suspicious_posters.calls_per_hour" in caplog.text
 
 
-def test_suspicious_posters_not_a_mapping(tmp_path, caplog):
-    cfg = _load(tmp_path, "anti_spam:\n  suspicious_posters: [1, 2]\n")
-    assert cfg.anti_spam.suspicious_enabled is True
+@pytest.mark.parametrize("value", ["[1, 2]", "false", "0", '""', "[]", '"off"', "true"])
+def test_suspicious_posters_not_a_mapping_turns_the_checks_off(tmp_path, caplog, value):
+    """Any non-mapping value fails closed with an ERROR, so writing
+    "suspicious_posters: false" never leaves the checks on (PR council)."""
+    cfg = _load(tmp_path, f"anti_spam:\n  suspicious_posters: {value}\n")
+    assert cfg.anti_spam.suspicious_enabled is False
+    assert cfg.anti_spam.suspicious_calls_per_hour == 60
     assert "not a mapping" in caplog.text
+
+
+@pytest.mark.parametrize("value", ["", "null", "{}"])
+def test_suspicious_posters_empty_keeps_the_defaults(tmp_path, caplog, value):
+    cfg = _load(tmp_path, f"anti_spam:\n  suspicious_posters: {value}\n")
+    assert cfg.anti_spam.suspicious_enabled is True
+    assert cfg.anti_spam.suspicious_calls_per_hour == 60
+    assert "not a mapping" not in caplog.text

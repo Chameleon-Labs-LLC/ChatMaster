@@ -791,10 +791,15 @@ class AppConfig:
         )
 
         asp = data.get("anti_spam", {}) or {}
-        sus = asp.get("suspicious_posters") or {}
-        if not isinstance(sus, dict):
-            log.error("anti_spam.suspicious_posters is not a mapping; using its defaults")
+        sus = asp.get("suspicious_posters")
+        if sus is None:
             sus = {}
+        elif not isinstance(sus, dict):
+            # Fail closed, as enabled does: "suspicious_posters: false" (or any
+            # other non-mapping) must never leave the checks on (PR council).
+            log.error("anti_spam.suspicious_posters %r is not a mapping; "
+                      "suspicious-poster checks are off", sus)
+            sus = {"enabled": False}
         anti_spam = AntiSpamSettings(
             enabled=bool(asp.get("enabled", True)),
             window_seconds=int(asp.get("window_seconds", 1)),
