@@ -1549,6 +1549,92 @@ class TestAgentLoopEmptyFinalResponse:
         assert mock_llm.acompletion.await_args_list[1].kwargs["max_tokens"] == 800
 
     @pytest.mark.asyncio
+    async def test_length_retry_runs_even_after_an_earlier_preamble(self):
+        """Text sent alongside a tool call ("Let me check...") is not the
+        answer: a final round cut off by the cap is still retried."""
+        reg = _build_registry_with_echo()
+        mock_llm = MagicMock()
+        mock_llm.acompletion = AsyncMock(
+            side_effect=[
+                _make_litellm_response(
+                    content="Let me check.",
+                    tool_calls=[_make_tool_call("echo", {"text": "hi"}, "call_1")],
+                    finish_reason="tool_calls",
+                ),
+                _make_litellm_response(content="\n", finish_reason="length"),
+                _make_litellm_response(content="The real answer."),
+            ]
+        )
+
+        loop = AgentLoop(registry=reg, litellm_client=mock_llm)
+        result = await loop.run(
+            messages=[{"role": "user", "content": "echo hi"}],
+            model="test-model",
+            max_tokens=800,
+        )
+
+        assert result.text == "The real answer."
+        assert mock_llm.acompletion.call_count == 3
+
+    @pytest.mark.asyncio
+    async def test_failed_length_retry_keeps_earlier_preamble_as_fallback(self):
+        reg = _build_registry_with_echo()
+        mock_llm = MagicMock()
+        mock_llm.acompletion = AsyncMock(
+            side_effect=[
+                _make_litellm_response(
+                    content="Let me check.",
+                    tool_calls=[_make_tool_call("echo", {"text": "hi"}, "call_1")],
+                    finish_reason="tool_calls",
+                ),
+                _make_litellm_response(content=None, finish_reason="length"),
+                _make_litellm_response(content=None, finish_reason="length"),
+            ]
+        )
+
+        loop = AgentLoop(registry=reg, litellm_client=mock_llm)
+        result = await loop.run(
+            messages=[{"role": "user", "content": "echo hi"}],
+            model="test-model",
+            max_tokens=800,
+        )
+
+        assert result.text == "Let me check."
+        assert mock_llm.acompletion.call_count == 3
+
+    @pytest.mark.asyncio
+    async def test_brake_final_answer_cut_off_by_cap_is_retried_once(self):
+        """The iteration brake asks for a final answer; if that is cut off
+        before any text it gets the same single retry, not the canned text."""
+        reg = _build_registry_with_echo()
+        mock_llm = MagicMock()
+        mock_llm.acompletion = AsyncMock(
+            side_effect=[
+                _make_litellm_response(
+                    tool_calls=[_make_tool_call("echo", {"text": "hi"}, "call_1")],
+                    finish_reason="tool_calls",
+                ),
+                _make_litellm_response(content=None, finish_reason="length"),
+                _make_litellm_response(content="Answer from the results."),
+            ]
+        )
+
+        loop = AgentLoop(registry=reg, litellm_client=mock_llm, max_iterations=1)
+        result = await loop.run(
+            messages=[{"role": "user", "content": "echo hi"}],
+            model="test-model",
+            max_tokens=800,
+        )
+
+        assert result.hit_limit is True
+        assert result.text == "Answer from the results."
+        calls = mock_llm.acompletion.await_args_list
+        assert len(calls) == 3
+        assert calls[1].kwargs["max_tokens"] == 800
+        assert calls[2].kwargs["max_tokens"] > 800
+        assert calls[2].kwargs["tool_choice"] == "none"
+
+    @pytest.mark.asyncio
     async def test_length_cut_empty_reply_without_tools_retries_without_note(self):
         reg = _build_registry_with_echo()
         mock_llm = MagicMock()

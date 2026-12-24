@@ -420,22 +420,25 @@ class AgentLoop:
             content = message.get("content") or ""
             tool_calls = message.get("tool_calls", [])
 
-            if content:
+            if content.strip():
                 last_text = content
 
             # No tool calls -> we have the final answer
             if not tool_calls:
-                if (not last_text and not deferred_actions
+                if (not content.strip() and not deferred_actions
                         and choice.get("finish_reason") == "length"):
                     # The output cap ran out before any words, usually on a
                     # thinking model whose hidden reasoning counts against
                     # it once many tool results fill the context. Ask once
-                    # more with a larger cap before giving up.
-                    last_text = await self._retry_after_length(
+                    # more with a larger cap before giving up. Text from an
+                    # earlier round ("Let me check...") is only a fallback.
+                    retry_text = await self._retry_after_length(
                         messages, model, llm_kwargs,
-                        after_tools=iteration > 0, before_call=before_call,
+                        note=_FINAL_ANSWER_NOTE if iteration > 0 else None,
+                        before_call=before_call,
                     )
-                    if last_text:
+                    if retry_text:
+                        last_text = retry_text
                         _replied()
                 if not last_text and not deferred_actions:
                     logger.warning(
@@ -615,7 +618,7 @@ class AgentLoop:
         messages: List[Dict[str, Any]],
         model: str,
         llm_kwargs: Dict[str, Any],
-        after_tools: bool,
+        note: Optional[str],
         before_call: Optional[Callable[[], Any]] = None,
     ) -> str:
         """Ask once more, with a larger output cap and tools switched off,
@@ -646,7 +649,7 @@ class AgentLoop:
         kwargs[token_param] = budget
         text = await self._final_answer(
             messages, model, kwargs, before_call=before_call,
-            note=_FINAL_ANSWER_NOTE if after_tools else None,
+            note=note, retry_on_length=False,
         )
         logger.info(
             "AgentLoop retry with a larger output cap %s",
@@ -661,12 +664,15 @@ class AgentLoop:
         llm_kwargs: Dict[str, Any],
         before_call: Optional[Callable[[], Any]] = None,
         note: Optional[str] = _FINAL_ANSWER_NOTE,
+        retry_on_length: bool = True,
     ) -> str:
         """One last model call, with tools switched off, so the work the tools
         already did reaches the user. Returns "" when the call fails or says
         nothing; the caller then falls back to the earlier text. ``note``
         is the instruction appended for this call; None sends the history
-        as it is."""
+        as it is. A reply cut off by the output cap before any text is
+        asked for once more with a larger cap, unless ``retry_on_length``
+        is off (the retry itself)."""
         kwargs = dict(llm_kwargs)
         if "tools" in kwargs:
             # Keep the schemas: the history holds tool messages, and some
@@ -679,10 +685,11 @@ class AgentLoop:
             resp = await self.litellm.acompletion(
                 model=model, messages=messages + extra, **kwargs
             )
-            message = resp["choices"][0].get("message", {})
+            choice = resp["choices"][0]
+            message = choice.get("message", {})
             if message.get("tool_calls"):
                 return ""
-            return (message.get("content") or "").strip()
+            text = (message.get("content") or "").strip()
         except TurnStopped:
             raise
         except Exception as exc:
@@ -693,3 +700,8 @@ class AgentLoop:
                 model, type(exc).__name__, str(exc)[:200],
             )
             return ""
+        if not text and retry_on_length and choice.get("finish_reason") == "length":
+            return await self._retry_after_length(
+                messages, model, llm_kwargs, note=note, before_call=before_call,
+            )
+        return text
