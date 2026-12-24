@@ -2126,3 +2126,58 @@ def test_bridge_number_arguments_must_be_finite(raw):
                             choices=[], min_value=0, max_value=1)
     with pytest.raises(ValueError):
         bot._coerce_bridge_parameter_value(param, raw)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("content", [
+    "cmd admin_resync_commands requester_id:bad requester_id:777",
+    "cmd admin_resync_commands requester_id=777 requester_id=777",
+    "cmd admin_resync_commands requester_id=777 user_id=1 user_id=777",
+])
+async def test_bot_bridge_refuses_a_repeated_identity_key(content):
+    """Last-one-wins would let the checks and a reader see different ids
+    (PR 139 CodeRabbit): the bridge answers with a parse error instead."""
+    bot, seen = _admin_mode_bridge()
+    message = _admin_mode_message(content)
+
+    handled = await bot._maybe_handle_bot_command_bridge(message)
+
+    assert handled is True
+    assert seen["called"] is False
+    assert "parse error" in message.reply.await_args.args[0]
+    assert "more than once" in message.reply.await_args.args[0]
+
+
+def test_split_bridge_args_allows_repeating_other_keys():
+    bot = make_bot()
+    args, positional = bot._split_bridge_args(["mode=a", "mode=b", "free"])
+    assert args == {"mode": "b"} and positional == ["free"]
+    with pytest.raises(ValueError):
+        bot._split_bridge_args(["approved_user_id=1", "approved_user_id=2"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["repo audit", "report_admin list_repos", "data_admin export_guild"])
+async def test_bot_bridge_admin_mode_keeps_private_reply_commands_blocked(name):
+    """Their slash reply is private and names private repositories, members'
+    queries or exported data; the bridge would post it in the channel."""
+    bot, seen = _admin_mode_bridge()
+    bot.help_entries[name] = {"name": name, "requires_guild": True, "requires_administrator": True}
+    group_name, sub_name = name.split(" ", 1)
+
+    def register(tree):
+        group = app_commands.Group(name=group_name, description="x")
+
+        @group.command(name=sub_name, description="x")
+        async def sub(interaction: discord.Interaction):
+            seen["called"] = True
+
+        tree.add_command(group)
+
+    bot.__dict__["_BotBase__tree"] = make_bridge_command_tree(register)
+    message = _admin_mode_message(f"cmd {name} requester_id=777")
+
+    await bot._maybe_handle_bot_command_bridge(message)
+
+    assert seen["called"] is False
+    assert "not bridge-enabled" in message.reply.await_args.args[0]

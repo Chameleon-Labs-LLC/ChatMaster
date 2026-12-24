@@ -205,7 +205,16 @@ def _tier(name: str, entry: dict, user: set[str], moderator: set[str]) -> str:
 
 # Mirrors app.discord_client.BRIDGE_ADMIN_MODE_EXCLUDED (kept here so the
 # script needn't import the bot).
-ADMIN_MODE_EXCLUDED = frozenset({"llm cost", "llm cost_export"})
+ADMIN_MODE_EXCLUDED = frozenset({
+    "llm cost", "llm cost_export",
+    # Private repository names, other members' ids and query text, report
+    # contents or exported member data (PR 139 CodeRabbit and audit).
+    "repo audit", "repo access",
+    "report_admin add_repo", "report_admin edit_repo", "report_admin list_repos",
+    "report_admin remove_repo",  # its refusal names private repositories
+    "reports resolve",
+    "data_admin export_guild",
+})
 
 
 def build_manifest(source: str | None = None) -> dict:

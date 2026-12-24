@@ -1714,8 +1714,20 @@ class CopyGlobalPersonalityView(discord.ui.View):
 
 
 # Admin commands test admin mode still refuses: their slash reply is shown
-# only to the requester, but the bridge posts in the channel (PR 139 CodeRabbit).
-BRIDGE_ADMIN_MODE_EXCLUDED = frozenset({"llm cost", "llm cost_export"})
+# only to the requester and holds data an admin channel should not see, but
+# the bridge posts in the channel (PR 139 CodeRabbit). Every other command
+# admin mode opens was read: its private reply is a confirmation, the bot's
+# own settings or status, counts, or channel and news lists.
+BRIDGE_ADMIN_MODE_EXCLUDED = frozenset({
+    "llm cost", "llm cost_export",
+    # Private repository names, other members' ids and query text, report
+    # contents or exported member data (PR 139 CodeRabbit and audit).
+    "repo audit", "repo access",
+    "report_admin add_repo", "report_admin edit_repo", "report_admin list_repos",
+    "report_admin remove_repo",  # its refusal names private repositories
+    "reports resolve",
+    "data_admin export_guild",
+})
 
 
 class BBSBot(commands.Bot):
@@ -3242,6 +3254,8 @@ class BBSBot(commands.Bot):
                 return int(raw)
         return None
 
+    _BRIDGE_IDENTITY_KEYS = frozenset({"requester_id", "approved_user_id", "user_id"})
+
     def _split_bridge_args(self, tokens: list[str]) -> tuple[dict[str, str], list[str]]:
         args: dict[str, str] = {}
         positional: list[str] = []
@@ -3255,7 +3269,13 @@ class BBSBot(commands.Bot):
                 positional.append(token)
                 continue
             key, value = token.split(separator, 1)
-            args[key.strip().lower()] = value.strip()
+            key = key.strip().lower()
+            # A repeated identity key is refused, not "last one wins": with
+            # requester_id:bad requester_id:123 the checks would read one
+            # value and a reader of the message another (PR 139 CodeRabbit).
+            if key in self._BRIDGE_IDENTITY_KEYS and key in args:
+                raise ValueError(f"'{key}' is given more than once.")
+            args[key] = value.strip()
         return args, positional
 
     async def _resolve_bridge_requester(
@@ -4122,7 +4142,11 @@ class BBSBot(commands.Bot):
         if not command_name:
             return False
 
-        named_args, positional_args = self._split_bridge_args(remainder)
+        try:
+            named_args, positional_args = self._split_bridge_args(remainder)
+        except ValueError as exc:
+            await message.reply(f"🤖 Bot command `/{command_name}` parse error: {exc}", mention_author=False)
+            return True
         requester_id = self._extract_bridge_requester_id(named_args)
         # The command runs for the requester: their deletion stops its
         # writes too (PR 119 council).
