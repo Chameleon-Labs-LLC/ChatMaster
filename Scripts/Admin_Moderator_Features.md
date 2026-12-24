@@ -380,7 +380,7 @@
 ```
 /news_edit news_id:1
 ```
-- Edit existing news item
+- Edit existing news item (only items posted in this server; another server's id answers "not found")
 
 ```
 /news
@@ -390,7 +390,7 @@
 ```
 /news_delete news_id:2
 ```
-- Remove a news item
+- Remove a news item (only items posted in this server)
 
 ---
 
@@ -611,3 +611,10 @@ model fails this rule chats on the bot's default model instead.
 23:30 - Utility Commands
 24:30 - Conclusion
 ```
+
+### Semantic search reindex (admin)
+```
+/semantic reindex
+```
+- Indexes this server's messages that have no search vector yet.
+- If an admin pauses semantic search (`/semantic toggle enabled:false`) while it runs, the reindex stops before its next batch and replies that it stopped, with the count indexed so far.

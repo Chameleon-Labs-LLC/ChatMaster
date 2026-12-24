@@ -2206,3 +2206,90 @@ def test_admin_mode_reachable_failures_use_the_error_reply(prefix):
     assert lines, prefix
     for line in lines:
         assert f'_error_reply("{prefix}", e)' in line, line
+
+
+async def _bridge_run_raising(callback_body, content="<@999> cmd be requester_id=777"):
+    """Run `cmd be` through the bridge with a callback that does callback_body."""
+    bot = make_bot()
+    bot.help_entries["be"] = {"name": "be", "requires_guild": False, "bot_bridge_safe": True, "mirror_safe": True}
+    bot.cfg.discord.bot_command_bridge.allowed_commands = ["*"]
+    bot.cfg.discord.bot_command_bridge.allowed_requester_ids = [777]
+
+    def register_be(tree):
+        @tree.command(name="be", description="Set personality")
+        async def be(interaction: discord.Interaction, count: int | None = None):
+            await callback_body(interaction)
+
+    bot.__dict__["_BotBase__tree"] = make_bridge_command_tree(register_be)
+    requester = SimpleNamespace(
+        id=777, bot=False, name="Leland", display_name="Leland",
+        guild_permissions=SimpleNamespace(administrator=False, manage_roles=False, manage_channels=False),
+    )
+    author = SimpleNamespace(
+        id=123, bot=True, name="Hermes", display_name="Hermes", mention="<@123>",
+        guild_permissions=SimpleNamespace(administrator=False, manage_roles=False, manage_channels=False),
+    )
+    message = SimpleNamespace(
+        author=author, mentions=[SimpleNamespace(id=999)], guild=DummyGuild(members={777: requester}),
+        channel=DummyChannel(), content=content, reply=AsyncMock(),
+    )
+    assert await bot._maybe_handle_bot_command_bridge(message) is True
+    return message.reply.await_args.args[0]
+
+
+BRIDGE_SECRET = "SENTINEL_NOT_A_KEY"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exc_type", [RuntimeError, ValueError])
+async def test_bridge_failure_reply_hides_the_exception_text(exc_type):
+    async def body(interaction):
+        raise exc_type(f"provider said: invalid key {BRIDGE_SECRET}")
+
+    reply = await _bridge_run_raising(body)
+    assert BRIDGE_SECRET not in reply
+    assert f"({exc_type.__name__})" in reply
+    assert "parse error" not in reply
+
+
+@pytest.mark.asyncio
+async def test_bridge_shows_its_own_modal_refusal():
+    async def body(interaction):
+        await interaction.response.send_modal(object())
+
+    reply = await _bridge_run_raising(body)
+    assert "Modal interactions are not supported through the bot bridge." in reply
+
+
+@pytest.mark.asyncio
+async def test_bridge_argument_error_still_shows_the_input():
+    async def body(interaction):
+        raise AssertionError("not reached")
+
+    reply = await _bridge_run_raising(body, content="<@999> cmd be count=abc requester_id=777")
+    assert "parse error" in reply and "'count' must be a whole number, not abc" in reply
+
+
+@pytest.mark.asyncio
+async def test_bridge_command_that_catches_and_replies_uses_the_error_reply():
+    """A command that catches its own failure (as /be does) and replies
+    through _error_reply posts no exception text through the bridge."""
+    async def body(interaction):
+        await interaction.response.defer(ephemeral=True)
+        try:
+            raise RuntimeError(f"database said {BRIDGE_SECRET}")
+        except RuntimeError as e:
+            await interaction.followup.send(discord_client_module._error_reply("Personality error", e), ephemeral=True)
+
+    reply = await _bridge_run_raising(body)
+    assert BRIDGE_SECRET not in reply and "Personality error (RuntimeError)" in reply
+
+
+@pytest.mark.asyncio
+async def test_bridge_parse_error_stays_under_the_message_limit():
+    async def body(interaction):
+        raise AssertionError("not reached")
+
+    reply = await _bridge_run_raising(body, content="<@999> cmd be count=" + "x" * 3000 + " requester_id=777")
+    assert "parse error" in reply
+    assert len(reply) < 2000
