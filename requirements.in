@@ -23,7 +23,8 @@ python-dotenv>=1.2.4
 litellm[mcp]>=1.113.4
 requests>=2.34.2
 aiohttp>=3.14.5
-pypdf>=6.21.4
+# 7.2.0 is the lowest release outside the OSV range of GHSA-vxwm-8m4v-3m2w.
+pypdf>=7.2.0
 boto3>=1.44.23
 # app/embedding_service.py imports numpy at module level; without it the
 # embedding service fails at startup and semantic search is disabled.
@@ -36,3 +37,12 @@ urllib3>=2.8.0
 # Transitive (litellm[mcp] -> mcp). 0.0.31 is the lowest release outside every
 # OSV range for python-multipart (GHSA-v9pg-7xvm-68hf / PYSEC-2026-3040 last).
 python-multipart>=0.0.34
+# Transitive (huggingface-hub via litellm). 4.3.0 is the lowest release outside
+# every OSV range for filelock (GHSA-22wc-j8c9-7gxg and others).
+filelock>=4.3.0
+# Transitive (huggingface-hub via litellm). 2026.6.0 is the lowest release
+# outside the OSV range of PYSEC-2026-4217.
+fsspec>=2026.6.0
+# Transitive (aiohttp). 6.9.1 is the lowest release outside the OSV range of
+# PYSEC-2026-4244.
+multidict>=6.9.1
