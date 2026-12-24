@@ -313,9 +313,9 @@ def test_only_a_short_tail_of_stderr_is_kept():
     assert done.returncode == 0
 
 
-def test_busy_slots_refuse_quickly_instead_of_queueing():
+def test_busy_slots_refuse_at_once_instead_of_queueing():
     """Callers wait in the event loop's shared thread pool, so a PDF that
-    finds every slot busy is refused within PDF_SLOT_WAIT (PR council)."""
+    finds every slot busy is refused at once, never waits (PR review)."""
     import time
 
     for _ in range(guard.PDF_MAX_PARALLEL):
@@ -325,7 +325,7 @@ def test_busy_slots_refuse_quickly_instead_of_queueing():
         with pytest.raises(guard.PdfRefused) as err:
             guard.extract_pdf_text(_pdf("x"))
         assert err.value.kind == "busy" and err.value.retry
-        assert time.monotonic() - start < guard.PDF_SLOT_WAIT + 2
+        assert time.monotonic() - start < 1
     finally:
         for _ in range(guard.PDF_MAX_PARALLEL):
             guard._slots.release()

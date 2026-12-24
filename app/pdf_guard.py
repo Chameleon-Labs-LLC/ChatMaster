@@ -47,10 +47,10 @@ MAX_PDF_TEXT_CHARS = 4_000_000
 MAX_REPLY_BYTES = MAX_PDF_TEXT_CHARS * 4 + 1024 * 1024
 # How much of the child's stderr is kept (its tail), for the log.
 STDERR_TAIL_BYTES = 4096
-# How long a caller waits for a free parse slot. Callers wait in a worker
-# thread of the event loop's shared pool, so this stays short: a PDF that
-# finds both slots busy is refused, not queued (PR council).
-PDF_SLOT_WAIT = 2.0
+# A caller never waits for a parse slot: it runs in a worker thread of the
+# event loop's shared pool, and a thread parked on the semaphore is one the
+# rest of the bot cannot use. A PDF that finds both slots busy is refused at
+# once with "try again" (PR review).
 
 _WORKER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pdf_worker.py")
 _EXIT_NO_MEMORY_CAP = 70  # pdf_worker.EXIT_NO_MEMORY_CAP
@@ -141,7 +141,7 @@ def extract_pdf_text(
         "need_chars": need_chars,
         "end_line": end_line,
     }
-    if not _slots.acquire(timeout=PDF_SLOT_WAIT):
+    if not _slots.acquire(blocking=False):
         raise PdfRefused(
             "busy", "the bot is busy reading other PDFs; try again in a minute",
             retry=True,
