@@ -1725,8 +1725,14 @@ def _error_reply(what: str, exc: BaseException) -> str:
     if isinstance(exc, app_commands.CommandInvokeError) and isinstance(original, BaseException):
         exc = original
     if isinstance(exc, _BridgeSafeError):
-        return f"{what}: {exc}"
+        return f"{what}: {_short(str(exc))}"
     return f"{what} ({type(exc).__name__}); details are in the bot log."
+
+
+def _short(text: str, limit: int = 300) -> str:
+    """Cut an echoed value so the reply stays under Discord's 2,000-character
+    message limit (PR 141 CodeRabbit)."""
+    return text if len(text) <= limit else text[:limit] + "…"
 
 
 class _BridgeSafeError(Exception):
@@ -4181,7 +4187,7 @@ class BBSBot(commands.Bot):
         try:
             named_args, positional_args = self._split_bridge_args(remainder)
         except ValueError as exc:
-            await message.reply(f"🤖 Bot command `/{command_name}` parse error: {exc}", mention_author=False)
+            await message.reply(f"🤖 Bot command `/{command_name}` parse error: {_short(str(exc))}", mention_author=False)
             return True
         requester_id = self._extract_bridge_requester_id(named_args)
         # The command runs for the requester: their deletion stops its
@@ -4256,7 +4262,7 @@ class BBSBot(commands.Bot):
                     positional_args=positional_args,
                 )
         except _BridgeArgumentError as exc:
-            await message.reply(f"🤖 Bot command `/{command_name}` parse error: {exc}", mention_author=False)
+            await message.reply(f"🤖 Bot command `/{command_name}` parse error: {_short(str(exc))}", mention_author=False)
             return True
         except Exception as exc:
             log.exception("Bot bridge command failed: command=%s requester_id=%s", command_name, requester_id)

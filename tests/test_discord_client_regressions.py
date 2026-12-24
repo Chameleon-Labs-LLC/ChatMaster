@@ -2283,3 +2283,13 @@ async def test_bridge_command_that_catches_and_replies_uses_the_error_reply():
 
     reply = await _bridge_run_raising(body)
     assert BRIDGE_SECRET not in reply and "Personality error (RuntimeError)" in reply
+
+
+@pytest.mark.asyncio
+async def test_bridge_parse_error_stays_under_the_message_limit():
+    async def body(interaction):
+        raise AssertionError("not reached")
+
+    reply = await _bridge_run_raising(body, content="<@999> cmd be count=" + "x" * 3000 + " requester_id=777")
+    assert "parse error" in reply
+    assert len(reply) < 2000
