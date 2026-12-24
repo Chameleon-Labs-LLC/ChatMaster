@@ -42,7 +42,7 @@ from app import cost_audit
 from app import privacy_gate as _privacy_gate
 from app import mention_guard
 from app import petscii
-from app.config import AppConfig
+from app.config import AppConfig, _DEFAULT_SUSPICIOUS_CALLS_PER_HOUR
 from app.llm_client import LLMClient, LLMBlockedError
 import litellm.exceptions
 from app.llm_classifier import LLMClassifier
@@ -2358,7 +2358,7 @@ class BBSBot(commands.Bot):
     _SUSPICIOUS_SETTINGS_TTL = 60.0
     _SUSPICIOUS_GUARD_SECONDS = 24 * 3600
     _SUSPICIOUS_MEMBER_CALL_SECONDS = 300   # one decision-model call per member per 5 min
-    _SUSPICIOUS_GUILD_CALLS_PER_HOUR = 60   # default; config anti_spam.suspicious_posters
+    _SUSPICIOUS_GUILD_CALLS_PER_HOUR = _DEFAULT_SUSPICIOUS_CALLS_PER_HOUR  # config overrides it
     _SUSPICIOUS_RETENTION_DAYS = 90
 
     def _suspicious_globally_enabled(self) -> bool:
@@ -2600,14 +2600,15 @@ class BBSBot(commands.Bot):
         if val == "off":
             self._suspicious_state()["tracker"].forget_guild(interaction.guild_id)
         else:
-            if await self._suspicious_alert_channel(interaction.guild) is None:
-                msg += (" Set an alert channel in this server with `/antispam channel`; "
-                        "until then, nothing is checked.")
             if not self._suspicious_globally_enabled():
                 msg += (" Suspicious-poster checks are turned off for the whole bot in its "
                         "configuration, so nothing is checked until the bot owner turns them on.")
-            elif not self._decision_model_usable():
-                msg += " The decision model is unavailable, so nothing is checked until it is."
+            else:
+                if await self._suspicious_alert_channel(interaction.guild) is None:
+                    msg += (" Set an alert channel in this server with `/antispam channel`; "
+                            "until then, nothing is checked.")
+                if not self._decision_model_usable():
+                    msg += " The decision model is unavailable, so nothing is checked until it is."
         await interaction.response.send_message(msg, ephemeral=True)
 
     async def _set_suspicious_policy(self, interaction, action: str, offenses: int,
@@ -21554,7 +21555,7 @@ class BBSBot(commands.Bot):
                 act = ("alert only" if sus.action == "none"
                        else f"{sus.action} after {sus.offenses} offenses"
                        + (f" ({sus.duration_hours} h)" if sus.action == "timeout" else ""))
-                lines.append(f"**Suspicious posters:** on, {act}")
+                lines.append(f"**Suspicious posters:** on in this server, {act}")
                 if not self._suspicious_globally_enabled():
                     lines.append("⚠ **Suspicious posters:** turned off for the whole bot in its "
                                  "configuration, so no posts are being checked.")

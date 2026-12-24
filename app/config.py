@@ -334,7 +334,7 @@ class AntiSpamSettings:
     # the most decision-model calls one server may make in a rolling hour
     # (0 = no limit). The per-server /antispam suspicious switch still applies.
     suspicious_enabled: bool = True
-    suspicious_calls_per_hour: int = 60
+    suspicious_calls_per_hour: int = _DEFAULT_SUSPICIOUS_CALLS_PER_HOUR
 
 @dataclass
 class SemanticSearchSettings:

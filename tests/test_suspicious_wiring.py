@@ -650,6 +650,18 @@ async def test_enable_warns_when_the_alert_channel_is_in_another_server(bot):
     assert "Set an alert channel" not in inter.response.send_message.await_args.args[0]
 
 
+async def test_enable_reply_names_the_bot_wide_switch_once(bot):
+    bot._is_moderator = lambda i: True
+    bot.cfg.anti_spam.suspicious_enabled = False
+    bot.alert = FakeChannel(ALERT, guild_id=2)  # no usable channel either
+    inter = _interaction(_guild({}))
+    await bot._set_suspicious_enabled(inter, "on")
+    reply = inter.response.send_message.await_args.args[0]
+    assert "turned off for the whole bot" in reply
+    assert "Set an alert channel" not in reply
+    assert reply.count("nothing is checked") == 1
+
+
 async def test_no_usable_alert_channel_means_no_paid_call(bot):
     bot.alert = FakeChannel(ALERT, guild_id=2)
     g, m = _guild({}), _member()
