@@ -138,6 +138,7 @@
 - An offense counts for 30 days; a dismissed flag does not count. Once a member is at the set number, each further offense acts again, so a kicked member who rejoins can be kicked on their next offense
 - Turning on an automatic timeout or kick needs your own Moderate Members or Kick Members permission; any moderator can set it back to `none`
 - "Never replies to anyone" counts only after the bot has watched the server for 24 hours since it started or alerts were turned on
+- Bot owner settings in `config.yaml` (`anti_spam.suspicious_posters`): `enabled: false` turns the checks off in every server; `calls_per_hour` (default 60) caps decision-model calls per server in a rolling hour, and `0` means no limit. Posts past the cap are skipped, not queued. Each member can still trigger at most one call every 5 minutes
 - Offense records are deleted after 90 days. They are moderation records, so `/privacy delete` does not remove them
 - The same post is checked at most once a day; moderators, admins and trusted bots are never checked
 - `/antispam status` shows the setting, and warns about a missing Kick Members permission when the action is kick

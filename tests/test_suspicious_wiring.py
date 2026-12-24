@@ -280,11 +280,33 @@ async def test_member_call_cap(bot):
 
 
 async def test_guild_call_cap(bot):
-    bot._SUSPICIOUS_GUILD_CALLS_PER_HOUR = 2
+    bot.cfg.anti_spam.suspicious_calls_per_hour = 2
     g = _guild({})
     for uid in (10, 11, 12):
         await _post(bot, g, _member(uid=uid), "Looking for developers, DM me")
     assert bot.decision_model.calls == 2
+
+
+async def test_guild_call_cap_defaults_to_60_without_config(bot):
+    assert bot._suspicious_guild_calls_per_hour() == 60
+
+
+async def test_guild_call_cap_zero_means_no_limit(bot):
+    bot.cfg.anti_spam.suspicious_calls_per_hour = 0
+    g = _guild({})
+    for uid in range(100, 170):  # 42 is a bot admin and is never checked
+        await _post(bot, g, _member(uid=uid), "Looking for developers, DM me")
+    assert bot.decision_model.calls == 70
+
+
+async def test_bot_wide_switch_off_checks_nothing(bot):
+    bot.cfg.anti_spam.suspicious_enabled = False
+    g = _guild({})
+    await _post(bot, g, _member(uid=10), "Looking for developers, DM me")
+    assert bot.decision_model.calls == 0
+    msg = SimpleNamespace(guild=g, author=_member(uid=11), content="x")
+    bot._spawn_suspicious_check(msg)
+    assert not bot._suspicious_state()["tasks"]
 
 
 async def test_model_error_lets_a_later_copy_be_checked(bot):
@@ -738,7 +760,7 @@ async def test_an_unposted_offense_does_not_suppress_after_a_restart(bot):
 
 
 async def test_call_cap_warning_is_logged_once_an_hour(bot, caplog):
-    bot._SUSPICIOUS_GUILD_CALLS_PER_HOUR = 1
+    bot.cfg.anti_spam.suspicious_calls_per_hour = 1
     g = _guild({})
     for uid in (10, 11, 12, 13):
         await _post(bot, g, _member(uid=uid), "Looking for developers, DM me")

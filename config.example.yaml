@@ -573,6 +573,17 @@ anti_spam:
   # Channel for spam reports; 0 = none. A guild can override it.
   alert_channel_id: 0
   trusted_bot_ids: []
+  # Suspicious-poster alerts (/antispam suspicious). Posts that look like
+  # recruiting, or repeat an earlier post, are scored by the decision model.
+  suspicious_posters:
+    # Bot-wide switch. false turns the checks off in every server, whatever
+    # /antispam suspicious says there. Must be true or false (anything else
+    # turns them off, with an ERROR).
+    enabled: true
+    # Most decision-model calls one server may make in a rolling hour;
+    # posts past it are skipped, not queued. 0 = no limit. Each member can
+    # still trigger at most one call every 5 minutes.
+    calls_per_hour: 60
 
 # Extra names for indexed repositories (alias: acronym or repository name).
 # An all-capitals alias of 2-6 characters counts only when written in

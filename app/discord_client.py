@@ -2358,8 +2358,18 @@ class BBSBot(commands.Bot):
     _SUSPICIOUS_SETTINGS_TTL = 60.0
     _SUSPICIOUS_GUARD_SECONDS = 24 * 3600
     _SUSPICIOUS_MEMBER_CALL_SECONDS = 300   # one decision-model call per member per 5 min
-    _SUSPICIOUS_GUILD_CALLS_PER_HOUR = 60
+    _SUSPICIOUS_GUILD_CALLS_PER_HOUR = 60   # default; config anti_spam.suspicious_posters
     _SUSPICIOUS_RETENTION_DAYS = 90
+
+    def _suspicious_globally_enabled(self) -> bool:
+        """The bot-wide switch, anti_spam.suspicious_posters.enabled (on by default)."""
+        asp = getattr(getattr(self, "cfg", None), "anti_spam", None)
+        return bool(getattr(asp, "suspicious_enabled", True))
+
+    def _suspicious_guild_calls_per_hour(self) -> int:
+        """anti_spam.suspicious_posters.calls_per_hour; 0 means no limit."""
+        asp = getattr(getattr(self, "cfg", None), "anti_spam", None)
+        return int(getattr(asp, "suspicious_calls_per_hour", self._SUSPICIOUS_GUILD_CALLS_PER_HOUR))
 
     def _suspicious_state(self) -> dict:
         """Lazily created state, so bots built without __init__ (tests) work too."""
@@ -2406,6 +2416,8 @@ class BBSBot(commands.Bot):
     def _spawn_suspicious_check(self, message) -> None:
         """Run the check in the background: a Jev call must not hold up replies."""
         if getattr(message, "guild", None) is None or getattr(message.author, "bot", False):
+            return
+        if not self._suspicious_globally_enabled():
             return
         st = self._suspicious_state()
         # Off by default, so most servers stop here without starting a task.
@@ -2455,21 +2467,25 @@ class BBSBot(commands.Bot):
         last = st["member_calls"].get((guild_id, user_id))
         if last is not None and now_m - last < self._SUSPICIOUS_MEMBER_CALL_SECONDS:
             return False
-        calls = st["guild_calls"].setdefault(guild_id, deque())
-        while calls and now_m - calls[0] > 3600:
-            calls.popleft()
-        if len(calls) >= self._SUSPICIOUS_GUILD_CALLS_PER_HOUR:
-            self._suspicious_warn(
-                "call_cap", guild_id,
-                "suspicious: guild %s reached %d decision-model calls this hour; skipping",
-                guild_id, self._SUSPICIOUS_GUILD_CALLS_PER_HOUR)
-            return False
-        calls.append(now_m)
+        cap = self._suspicious_guild_calls_per_hour()
+        if cap > 0:
+            calls = st["guild_calls"].setdefault(guild_id, deque())
+            while calls and now_m - calls[0] > 3600:
+                calls.popleft()
+            if len(calls) >= cap:
+                self._suspicious_warn(
+                    "call_cap", guild_id,
+                    "suspicious: guild %s reached %d decision-model calls this hour; skipping",
+                    guild_id, cap)
+                return False
+            calls.append(now_m)
         st["member_calls"][(guild_id, user_id)] = now_m
         return True
 
     async def _check_suspicious_poster_inner(self, message) -> None:
         guild = message.guild
+        if not self._suspicious_globally_enabled():
+            return
         settings = await self._suspicious_settings(guild.id)
         if not settings.enabled or not self._decision_model_usable():
             return
@@ -2587,7 +2603,10 @@ class BBSBot(commands.Bot):
             if await self._suspicious_alert_channel(interaction.guild) is None:
                 msg += (" Set an alert channel in this server with `/antispam channel`; "
                         "until then, nothing is checked.")
-            if not self._decision_model_usable():
+            if not self._suspicious_globally_enabled():
+                msg += (" Suspicious-poster checks are turned off for the whole bot in its "
+                        "configuration, so nothing is checked until the bot owner turns them on.")
+            elif not self._decision_model_usable():
                 msg += " The decision model is unavailable, so nothing is checked until it is."
         await interaction.response.send_message(msg, ephemeral=True)
 
@@ -21536,7 +21555,10 @@ class BBSBot(commands.Bot):
                        else f"{sus.action} after {sus.offenses} offenses"
                        + (f" ({sus.duration_hours} h)" if sus.action == "timeout" else ""))
                 lines.append(f"**Suspicious posters:** on, {act}")
-                if not self._decision_model_usable():
+                if not self._suspicious_globally_enabled():
+                    lines.append("⚠ **Suspicious posters:** turned off for the whole bot in its "
+                                 "configuration, so no posts are being checked.")
+                elif not self._decision_model_usable():
                     lines.append("⚠ **Suspicious posters:** the decision model is unavailable, "
                                  "so no posts are being checked.")
                 if interaction.guild and await self._suspicious_alert_channel(interaction.guild) is None:
