@@ -2417,6 +2417,7 @@ class BBSBot(commands.Bot):
         """Run the check in the background: a Jev call must not hold up replies."""
         if getattr(message, "guild", None) is None or getattr(message.author, "bot", False):
             return
+        self._maybe_prune_suspicious_offenses()
         if not self._suspicious_globally_enabled():
             return
         st = self._suspicious_state()
@@ -2429,6 +2430,23 @@ class BBSBot(commands.Bot):
             task = asyncio.create_task(self._check_suspicious_poster(message))
         except Exception:
             log.exception("suspicious: could not start the check")
+            return
+        st["tasks"].add(task)
+        task.add_done_callback(st["tasks"].discard)
+
+    def _maybe_prune_suspicious_offenses(self) -> None:
+        """Start the daily retention purge of old offenses. It runs on any
+        server message, so it keeps going while checks are off, bot-wide or
+        in every server."""
+        st = self._suspicious_state()
+        now_m = time.monotonic()
+        if now_m - st["last_db_prune"] <= 86400:
+            return
+        st["last_db_prune"] = now_m
+        try:
+            task = asyncio.create_task(self._prune_suspicious_offenses())
+        except Exception:
+            log.exception("suspicious: could not start the offense purge")
             return
         st["tasks"].add(task)
         task.add_done_callback(st["tasks"].discard)
@@ -2499,9 +2517,6 @@ class BBSBot(commands.Bot):
             st["guard"] = {k: v for k, v in st["guard"].items() if v > now_m}
             st["member_calls"] = {k: v for k, v in st["member_calls"].items()
                                   if now_m - v < self._SUSPICIOUS_MEMBER_CALL_SECONDS}
-        if now_m - st["last_db_prune"] > 86400:
-            st["last_db_prune"] = now_m
-            await self._prune_suspicious_offenses()
         author = message.author
         # Engagement: a reply to someone's message counts in both directions.
         # A mention does not: a spam post can mention anyone.

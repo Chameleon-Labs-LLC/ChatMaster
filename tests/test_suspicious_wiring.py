@@ -1,6 +1,7 @@
 """Suspicious-poster wiring in the bot (#22): fakes for Discord and Jev."""
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+import asyncio
 from unittest.mock import AsyncMock, MagicMock
 
 import discord
@@ -307,6 +308,18 @@ async def test_bot_wide_switch_off_checks_nothing(bot):
     msg = SimpleNamespace(guild=g, author=_member(uid=11), content="x")
     bot._spawn_suspicious_check(msg)
     assert not bot._suspicious_state()["tasks"]
+
+
+async def test_daily_offense_purge_runs_with_checks_off(bot):
+    bot.cfg.anti_spam.suspicious_enabled = False
+    bot._prune_suspicious_offenses = AsyncMock()
+    st = bot._suspicious_state()
+    st["last_db_prune"] -= 86401
+    bot._spawn_suspicious_check(SimpleNamespace(guild=_guild({}), author=_member(), content="hi"))
+    await asyncio.gather(*list(st["tasks"]))
+    bot._prune_suspicious_offenses.assert_awaited_once()
+    bot._spawn_suspicious_check(SimpleNamespace(guild=_guild({}), author=_member(), content="hi"))
+    assert bot._prune_suspicious_offenses.await_count == 1  # once a day
 
 
 async def test_model_error_lets_a_later_copy_be_checked(bot):
