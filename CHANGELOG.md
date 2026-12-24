@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.37.1] - 2026-12-24
+
+- Bot bridge failure replies no longer include error details; they name the error type, and the details stay in the bot log.
+- News items can be edited and deleted only in the server that posted them.
+- Pausing semantic search now stops a running `/semantic reindex`.
+
 ## [0.37.0] - 2026-12-24
 
 - Test instances can let an allowlisted bot run admin commands through the command bridge (`bot_command_bridge.allow_admin_commands`, locked to the bot's own id). It is off by default, and production is unchanged.
