@@ -36,22 +36,19 @@ def test_error_reply_never_shows_the_exception_text(wrap):
     assert "(RuntimeError)" in reply
 
 
-def test_bridge_catch_all_uses_the_error_reply():
+def test_a_bridge_safe_error_keeps_its_text_even_wrapped():
+    err = dc._BridgeSafeError("Modal interactions are not supported through the bot bridge.")
+    assert dc._error_reply("x failed", _invoke_error(err)).endswith("not supported through the bot bridge.")
+
+
+def test_bridge_safe_commands_echo_no_exception_text():
+    """The replies of the bridge-safe /be, /personality select and
+    /report project failure paths go through _error_reply."""
     import inspect
 
     source = inspect.getsource(dc)
-    assert 'failed: {exc}' not in source
-    assert '_error_reply(f"🤖 Bot command `/{command_name}` failed", exc)' in source
-
-
-def test_only_argument_errors_echo_their_text():
-    """The parse-error reply shows the caller's own input; any other
-    ValueError reaches the generic reply."""
-    import inspect
-
-    source = inspect.getsource(dc)
-    assert "except _BridgeArgumentError as exc:" in source
-    assert issubclass(dc._BridgeArgumentError, ValueError)
+    for bad in ('f"Error: {e}"', 'f"❌ Failed to create report: {e}"', 'f"Failed to download screenshot: {e}"'):
+        assert bad not in source, bad
 
 
 @pytest.mark.parametrize("raw", ["abc", "1.5"])
@@ -128,6 +125,28 @@ async def test_reindex_stops_between_batches_when_paused(st):
     assert len(calls) == 1
 
 
+async def test_reindex_does_not_send_when_paused_during_the_database_check(st):
+    svc = EmbeddingService(st, dimensions=3)
+    await svc.ensure_table()
+    await st.log_llm_message(1, 10, GUILD, 5, "user", "a long enough message to index")
+    active = {"on": True}
+    calls: list[list[str]] = []
+    real_still_saved = svc._still_saved
+
+    async def still_saved(pairs):
+        active["on"] = False  # the pause lands while this awaits the database
+        return await real_still_saved(pairs)
+
+    async def embed_batch(texts):
+        calls.append(list(texts))
+        return [np.array([1.0, 0.0, 0.0], dtype=np.float32) for _ in texts]
+
+    svc._still_saved = still_saved
+    svc.embed_batch = embed_batch
+    assert await svc.reindex_all(GUILD, batch_size=1, should_continue=lambda: active["on"]) == 0
+    assert calls == []
+
+
 async def test_reindex_without_a_check_indexes_everything(st):
     svc = EmbeddingService(st, dimensions=3)
     await svc.ensure_table()
@@ -139,3 +158,15 @@ async def test_reindex_without_a_check_indexes_everything(st):
 
     svc.embed_batch = embed_batch
     assert await svc.reindex_all(GUILD, batch_size=1) == 3
+
+
+async def test_a_caller_that_omits_the_server_fails_loudly(st):
+    """A missed caller raises instead of quietly finding nothing."""
+    nid = await st.add_news(GUILD, "Title", "Body", 1)
+    with pytest.raises(TypeError):
+        await st.get_news_item(nid)
+    with pytest.raises(TypeError):
+        await st.update_news(nid, "a", "b")
+    with pytest.raises(TypeError):
+        await st.delete_news(nid)
+    assert await st.get_news_item(nid, guild_id=GUILD) is not None

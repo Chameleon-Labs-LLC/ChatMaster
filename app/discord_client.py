@@ -1724,10 +1724,17 @@ def _error_reply(what: str, exc: BaseException) -> str:
     original = getattr(exc, "original", None)
     if isinstance(exc, app_commands.CommandInvokeError) and isinstance(original, BaseException):
         exc = original
+    if isinstance(exc, _BridgeSafeError):
+        return f"{what}: {exc}"
     return f"{what} ({type(exc).__name__}); details are in the bot log."
 
 
-class _BridgeArgumentError(ValueError):
+class _BridgeSafeError(Exception):
+    """An error the bridge raises itself, whose text is written by us and
+    holds no exception detail, so its reply may show it."""
+
+
+class _BridgeArgumentError(_BridgeSafeError, ValueError):
     """A bridge argument the caller typed is wrong. Its text names only the
     parameter and the caller's own input, so the reply may show it; any
     other error gets _error_reply."""
@@ -3537,7 +3544,7 @@ class BBSBot(commands.Bot):
                 return None
 
             async def send_modal(self, *args, **kwargs):
-                raise RuntimeError("Modal interactions are not supported through the bot bridge.")
+                raise _BridgeSafeError("Modal interactions are not supported through the bot bridge.")
 
         class _BridgeFollowup:
             async def send(self, content=None, *, embed=None, embeds=None, file=None, files=None, view=None, **kwargs):
@@ -6386,7 +6393,7 @@ class BBSBot(commands.Bot):
                     except Exception as e:
                         log.error(f"Failed to create report: {e}", exc_info=True)
                         try:
-                            await interaction.followup.send(f"❌ Failed to create report: {e}", ephemeral=True)
+                            await interaction.followup.send(_error_reply("❌ Failed to create report", e), ephemeral=True)
                         except Exception:
                             log.warning("Could not send the report failure reply", exc_info=True)
                         # The view's timer is stopped, so nothing else would
@@ -7881,7 +7888,7 @@ class BBSBot(commands.Bot):
                 except Exception as e:
                     log.warning("Failed to download screenshot: %s", e)
                     await interaction.followup.send(
-                        _ephemeral_msg(f"Failed to download screenshot: {e}"),
+                        _ephemeral_msg(_error_reply("Failed to download screenshot", e)),
                         ephemeral=True
                     )
                     return
@@ -18572,7 +18579,7 @@ class BBSBot(commands.Bot):
                 await interaction.followup.send(embed=emb, ephemeral=True)
             except Exception as e:
                 log.exception("Failed to list/set personalities")
-                await interaction.followup.send(f"Error: {e}", ephemeral=True)
+                await interaction.followup.send(_error_reply("Personality error", e), ephemeral=True)
 
         @self.tree.command(name="be", description="List available personalities or set one (shortcut for /personality select)")
         @app_commands.describe(personality="Optional: Select a personality to adopt")
@@ -21651,12 +21658,20 @@ class BBSBot(commands.Bot):
                 batch_size = 50
                 if self.cfg.semantic_search:
                     batch_size = self.cfg.semantic_search.batch_size
+                stopped: list[bool] = []
+
+                def keep_going() -> bool:
+                    if self._semantic_active():
+                        return True
+                    stopped.append(True)
+                    return False
+
                 count = await self._embedding_service.reindex_all(
                     scope_id=interaction.guild.id,
                     batch_size=batch_size,
-                    should_continue=self._semantic_active,
+                    should_continue=keep_going,
                 )
-                if self._semantic_active():
+                if not stopped:
                     done = f"Reindex complete: indexed **{count:,}** messages."
                 else:
                     done = (f"Reindex stopped: semantic search was paused. "

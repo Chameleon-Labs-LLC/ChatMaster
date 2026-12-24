@@ -333,6 +333,11 @@ class EmbeddingService:
             batch = [r for r in batch if int(r[0]) in kept]
             if not batch:
                 continue
+            # Asked again right before the provider call: a pause can land
+            # while the check above awaits the database.
+            if should_continue is not None and not should_continue():
+                log.info(f"Reindex stopped after {count} messages: semantic search was paused")
+                break
             texts = [r[3] for r in batch]  # content
             embeddings = await self.embed_batch(texts)
 
