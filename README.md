@@ -123,9 +123,9 @@ Commands are organized into groups for easier discovery. Use `/help` for complet
 - **Private Channels** (`/private` group)
   - `/private create <name> [category]`: Create your private channel
   - `/private mine`: Jump to or create your private channel
-  - `/private set_category <category>`: Set default category (admin)
-  - `/private category`: Show current private category (moderator)
-  - `/private transfer <channel> <new_owner>`: Transfer ownership (admin)
+  - `/private set_category <category>`: Set default category (bot admin, Manage Channels or Administrator)
+  - `/private category`: Show current private category (bot admin, Manage Channels or Administrator)
+  - `/private transfer <channel> <new_owner>`: Transfer ownership (bot admin, Manage Channels or Administrator)
   - `/toggleaccess`: Toggle access role on yourself
   - `/invite_server`: Get server invite link
   - `/invite_channel <user> [channel]`: Grant member access to channel

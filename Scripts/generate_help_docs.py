@@ -736,11 +736,12 @@ def build_help_entries() -> tuple[dict, set]:
 
     _add_help(
         name="private transfer",
-        description="[Admin] Transfer channel ownership.",
-        long="Transfer ownership of a private channel to another user.",
+        description="[Mod] Transfer channel ownership.",
+        long=("Transfer ownership of a private channel to another user. "
+              "For bot admins and members with Manage Channels or Administrator."),
         usages=["/private transfer channel:#channel new_owner:@someone"],
         category="Administration",
-        requires_administrator=True,
+        requires_manage_channels=True,
         ephemeral=True,
     )
 
