@@ -185,31 +185,39 @@ def _run_bounded(cmd: List[str], data: bytes, timeout: float, **kwargs) -> _Fini
                 pass
 
     def read_out() -> None:
-        while chunk := proc.stdout.read(65536):
-            if len(out) + len(chunk) > MAX_REPLY_BYTES:
-                overflow.set()
-                proc.kill()
-                return
-            out.extend(chunk)
+        try:
+            while chunk := proc.stdout.read(65536):
+                if len(out) + len(chunk) > MAX_REPLY_BYTES:
+                    overflow.set()
+                    proc.kill()
+                    return
+                out.extend(chunk)
+        finally:
+            proc.stdout.close()
 
     def read_err() -> None:
-        while chunk := proc.stderr.read(4096):
-            tail.extend(chunk)
-            del tail[:-STDERR_TAIL_BYTES]
+        try:
+            while chunk := proc.stderr.read(4096):
+                tail.extend(chunk)
+                del tail[:-STDERR_TAIL_BYTES]
+        finally:
+            proc.stderr.close()
 
     threads = [threading.Thread(target=f, daemon=True) for f in (feed, read_out, read_err)]
-    for t in threads:
-        t.start()
     try:
+        for t in threads:
+            t.start()
         returncode = proc.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
+    except BaseException:
+        # A timeout, or anything else (a thread that would not start, an
+        # interrupt): the child never outlives this call (PR council).
         proc.kill()
         proc.wait()
-        for t in threads:
-            t.join(timeout=5)
         raise
-    for t in threads:
-        t.join(timeout=5)
+    finally:
+        for t in threads:
+            if t.is_alive():
+                t.join(timeout=5)
     if overflow.is_set():
         raise OverflowError("PDF reader reply over the size limit")
     return _Finished(returncode, bytes(out), bytes(tail))
@@ -262,8 +270,8 @@ def _run_worker(header: dict, data: bytes, timeout: float) -> PdfText:
     reply = None
     if proc.returncode == 0:
         try:
-            reply = json.loads(proc.stdout.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError):
+            reply = json.loads(proc.stdout.decode("utf-8", "replace"))
+        except ValueError:
             reply = None
     if not isinstance(reply, dict):
         # A crash, a signal (the kernel's out-of-memory kill included) or

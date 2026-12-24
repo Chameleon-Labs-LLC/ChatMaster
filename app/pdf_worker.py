@@ -136,11 +136,20 @@ def extract(data: bytes, max_pages, max_chars, need_line, need_chars, end_line) 
     pages = []
     stopped_after = 0
     limit_reached = False
-    text_so_far = ""
     chars = 0
+    # The caller joins the pages as "--- Page N ---\n<text>" blocks with a
+    # blank line between them. Its line count and length are kept here as
+    # running totals, so each page costs only its own size (PR council: a
+    # rebuild per page was quadratic on long PDFs).
+    joined_lines = 0
+    joined_len = 0
+    need_offset = None  # where line need_line starts in the joined text
     limit = total_pages if max_pages is None else min(total_pages, max_pages)
     for i in range(limit):
         text = reader.pages[i].extract_text() or ""
+        more = i + 1 < total_pages
+        if not text.strip():
+            continue  # a blank page adds nothing and cannot end the read
         # The text budget holds for every page, the last one included: a
         # page is cut to what is left, never added whole and checked after.
         if len(text) > max_chars - chars:
@@ -149,23 +158,27 @@ def extract(data: bytes, max_pages, max_chars, need_line, need_chars, end_line) 
         if text.strip():
             pages.append([i + 1, text])
             chars += len(text)
-            if need_line is not None:
-                text_so_far = "\n\n".join(f"--- Page {n} ---\n{t}" for n, t in pages)
-        more = i + 1 < total_pages
+            block = f"--- Page {i + 1} ---\n{text}"
+            if joined_lines:
+                joined_lines += 1  # the blank line between blocks
+                joined_len += 2
+            joined_lines += block.count("\n") + 1
+            joined_len += len(block)
+            if need_line is not None and need_offset is None and joined_lines >= need_line:
+                # Once only: find where line need_line starts.
+                joined = "\n\n".join(f"--- Page {n} ---\n{t}" for n, t in pages)
+                need_offset = len(joined) - len(joined.split("\n", need_line - 1)[-1])
         if limit_reached or (more and chars >= max_chars):
             limit_reached = limit_reached or more
+            # The last page whose text was added, not one cut to nothing.
+            stopped_after = pages[-1][0] if pages else i + 1
+            break
+        if need_line is not None and pages and more and need_offset is not None and (
+            (end_line is not None and joined_lines >= end_line)
+            or joined_len - need_offset > need_chars
+        ):
             stopped_after = i + 1
             break
-        if need_line is not None and pages and more:
-            # Stop early only once some text exists: a blank first page
-            # must not end the scan before any text was found.
-            lines = text_so_far.split("\n")
-            if len(lines) >= need_line and (
-                (end_line is not None and len(lines) >= end_line)
-                or len("\n".join(lines[need_line - 1:])) > need_chars
-            ):
-                stopped_after = i + 1
-                break
     return {"ok": True, "total_pages": total_pages, "pages": pages,
             "stopped_after": stopped_after, "limit_reached": limit_reached}
 
@@ -174,7 +187,9 @@ def _write_reply(reply: dict) -> None:
     # UTF-8 bytes, not ASCII escapes: a reply is at most a few bytes a
     # character, which the parent's output cap is sized for.
     out = sys.stdout.buffer
-    out.write(json.dumps(reply, ensure_ascii=False).encode("utf-8"))
+    # "replace": a lone surrogate from a malformed PDF string becomes "?"
+    # rather than failing the whole reply (PR council).
+    out.write(json.dumps(reply, ensure_ascii=False).encode("utf-8", "replace"))
     out.flush()
 
 

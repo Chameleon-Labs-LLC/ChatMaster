@@ -350,3 +350,51 @@ def test_attachment_tool_does_not_promise_text_past_the_limit(monkeypatch):
         total_pages=9, pages=[(1, "x" * 10)], stopped_after=3))
     _, note = _attachment_text("big.pdf", b"%PDF", "application/pdf")
     assert "later start_line" in note
+
+
+def test_a_lone_surrogate_in_the_text_does_not_fail_the_read(tmp_path, monkeypatch):
+    _fake_worker(tmp_path, monkeypatch,
+                 "pdf_worker.extract = lambda *a: {'ok': True, 'total_pages': 1,"
+                 " 'pages': [[1, 'a\\ud800b']], 'stopped_after': 0}\n"
+                 "sys.exit(pdf_worker.main())\n")
+    result = guard.extract_pdf_text(_pdf("x"), timeout=20)
+    assert result.pages == [(1, "a?b")]
+
+
+def test_a_blank_page_never_ends_the_read_on_the_budget():
+    """A whitespace-only page is skipped before the budget is applied, and
+    stopped_after names the last page whose text was added (PR council)."""
+    pdf = _pdf("first", " ", "third")
+    result = guard.extract_pdf_text(pdf, max_chars=8)
+    assert [n for n, _ in result.pages] == [1, 3]
+    assert result.limit_reached and result.stopped_after == 3
+
+
+def test_the_child_is_killed_when_waiting_fails(monkeypatch):
+    """Any exception while waiting, not only a timeout, kills and reaps the
+    child and closes its pipes (PR council)."""
+    import subprocess
+
+    started = []
+    real_popen = subprocess.Popen
+
+    def popen(*a, **k):
+        proc = real_popen(*a, **k)
+        started.append(proc)
+        real_wait = proc.wait
+
+        def wait(timeout=None):
+            if timeout is not None and len(started) == 1 and not getattr(proc, "_failed", False):
+                proc._failed = True
+                raise RuntimeError("wait failed")
+            return real_wait(timeout)
+        proc.wait = wait
+        return proc
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    code = "import sys, time; sys.stdin.buffer.read(); time.sleep(60)"
+    with pytest.raises(RuntimeError):
+        guard._run_bounded([sys.executable, "-I", "-c", code], b"", 30)
+    proc = started[0]
+    assert proc.returncode is not None
+    assert proc.stdout.closed and proc.stderr.closed
