@@ -556,6 +556,8 @@ def create_document_content(
             import io
             try:
                 from pypdf import PdfReader
+                from app import pdf_compat
+                pdf_compat.install()
                 reader = PdfReader(io.BytesIO(file_data))
                 text_parts = []
                 total_pages = len(reader.pages)

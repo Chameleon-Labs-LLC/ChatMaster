@@ -1099,15 +1099,15 @@ jsonschema-specifications==2025.9.1 \
     --hash=sha256:98802fee3a11ee76ecaca44429fda8a41bff98b00a0f2838151b113f210cc6fe \
     --hash=sha256:b540987f239e745613c7a9176f3edb72b832a4ac465cf02712288397832b5e8d
     # via jsonschema
-litellm==1.114.0 \
-    --hash=sha256:28bbf109aa9e9c0a09cb132ef40e5a11e102c915cb23ff60eb8325aa8c844be2 \
-    --hash=sha256:442dd544189f3d4e441246429441d7125a74250acb8c3e24582951d101c7e6aa \
-    --hash=sha256:82b5c7ef0e6d38b234a14f6d326f73b2e2a73518597391bfb3fcf4cd4bb61cbd \
-    --hash=sha256:9ccd16be61040886786eb95623832e1db1f8dcd8f5070061278754e798abec9b \
-    --hash=sha256:c971e89bf488a19392fb6325770372e85de31e3e33f4ad65cb37977762b06e78 \
-    --hash=sha256:cdc1224477eb63a7ac525a17991f022b5b9edc3581bc27494cbf67873cb2b0cf \
-    --hash=sha256:d2c63b0335e707dbecc4418d3f0239fc5388f16d5efcb5f8254d09d61323768a \
-    --hash=sha256:efa0c73f356d59a0fbcb79ae823c843ee1c5d72fc7c485d90f96d646221f1a1c
+litellm==1.114.1 \
+    --hash=sha256:077dfa6737804abb79a6b4adac127874a51acf85ac6be69997b5060c5cf78f08 \
+    --hash=sha256:26276d385217b21098baee50ddea08d0a33ac29b5bf2490767a8fac7ab4e0174 \
+    --hash=sha256:389ccaf03f56ac333f04e49b90eb2cc21779bf719f06522b55943bf3f3e21d53 \
+    --hash=sha256:46bb1bc2e96d9a15ad1b4c17b3063c8c41ee6d08ac407308a6c3fbbcff053161 \
+    --hash=sha256:c5d55f3fe717a7723aaf8a484d88ac2a3d86d563d484e6c685ca3b48748bd7c7 \
+    --hash=sha256:c70c0a59b8d8d6fff0efd44d927f7b3e21cabc33bae349bbf0eb19ffaa0ad96c \
+    --hash=sha256:e3776365882793bc4a9fb0c58fa735c549aead98679d3c46aebf8c686a4886e6 \
+    --hash=sha256:e4c5e4f472847e46b56e81fcbf63124ad3b6cc6b4df1006a133fb450f068fe84
     # via -r requirements.in
 markupsafe==3.0.3 \
     --hash=sha256:0303439a41979d9e74d18ff5e2dd8c43ed6c6001fd40e5bf2e43f7bd9bbc523f \
@@ -1751,9 +1751,9 @@ python-dotenv==1.2.4 \
     #   -r requirements.in
     #   litellm
     #   pydantic-settings
-python-multipart==0.0.34 \
-    --hash=sha256:b998ae90ca6e1e363261ce2e0e230281b8af53867b757970abd69ee9edcd843a \
-    --hash=sha256:ebacd224bd686eee2f9aa1066a657affe07435a185834e05e5235e2e59173e91
+python-multipart==0.0.36 \
+    --hash=sha256:3468d7e9f2d72ccd7d649b99318df3253de0b4c67f2a6db83fd5f40a01d63dcd \
+    --hash=sha256:e6d7a974551954caacf5ac128d33f7908a36c75e703eeb532a2a65184ed17e80
     # via
     #   -r requirements.in
     #   mcp
