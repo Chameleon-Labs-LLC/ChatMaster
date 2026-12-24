@@ -7,7 +7,9 @@
 # Two jobs, so the fast command checks report on their own even when the
 # full suite is slow or one unrelated test fails:
 #   - command-sync: the manifest, coverage and help-parity tests (seconds).
-#   - full-suite:   everything under tests/ (about three minutes).
+#   - full-suite:   everything under tests/ (about six minutes), once on
+#                   Python 3.14 (the image) and once on 3.12 (what the EC2
+#                   bot runs today), from the same hashed lock (#134).
 #
 # Same conventions as security.yml and githooks.yml: actions pinned to a full
 # commit SHA (Dependabot proposes the bumps), `pull_request` never
@@ -66,9 +68,16 @@ jobs:
           tests/test_help_docs_command_coverage.py
 
   full-suite:
-    name: full test suite
+    # The 3.14 run keeps the plain check name it had before (#133), so a
+    # ruleset that requires it keeps matching.
+    name: full test suite${{ matrix.python != '3.14' && format(' (Python {0})', matrix.python) || '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # 3.14: Scripts/Dockerfile. 3.12: the production venv on EC2 (#134).
+        python: ["3.14", "3.12"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -76,7 +85,7 @@ jobs:
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.14"
+          python-version: ${{ matrix.python }}
           cache: pip
           cache-dependency-path: |
             requirements.txt

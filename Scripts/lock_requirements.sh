@@ -14,8 +14,9 @@
 # advisory it is for.
 #
 # One lock serves every platform (--universal: Linux for the image and EC2,
-# Windows and macOS for local runs), for Python 3.12 and later (numpy 2.5
-# needs 3.12). Needs uv: https://docs.astral.sh/uv/
+# Windows and macOS for local runs), for Python 3.12 and later. The EC2 venv
+# runs 3.12, the image 3.14, and CI tests both. numpy 2.5 needs 3.12.
+# Needs uv: https://docs.astral.sh/uv/
 set -eu
 
 cd "$(dirname "$0")/.."
