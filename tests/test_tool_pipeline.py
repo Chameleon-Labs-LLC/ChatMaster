@@ -1511,6 +1511,136 @@ class TestAgentLoopEmptyFinalResponse:
             "empty" in rec.getMessage().lower() and rec.levelno >= _logging.WARNING
             for rec in caplog.records
         ), "AgentLoop must warn when the final LLM response is empty"
+        # A plain empty reply ("stop") is not retried.
+        assert mock_llm.acompletion.call_count == 2
+
+    @pytest.mark.asyncio
+    async def test_length_cut_empty_reply_after_tools_is_retried_with_larger_cap(self):
+        """A thinking model spent the whole 800-token cap on hidden reasoning
+        after many tool rounds and wrote nothing: ask once more, with a larger
+        cap and tools off, and send that answer."""
+        reg = _build_registry_with_echo()
+        mock_llm = MagicMock()
+        mock_llm.acompletion = AsyncMock(
+            side_effect=[
+                _make_litellm_response(
+                    tool_calls=[_make_tool_call("echo", {"text": "hi"}, "call_1")],
+                    finish_reason="tool_calls",
+                ),
+                _make_litellm_response(content=None, finish_reason="length"),
+                _make_litellm_response(content="Here is the answer."),
+            ]
+        )
+
+        loop = AgentLoop(registry=reg, litellm_client=mock_llm)
+        result = await loop.run(
+            messages=[{"role": "user", "content": "echo hi"}],
+            model="gemini/gemini-3.5-flash",
+            max_tokens=800,
+        )
+
+        assert result.text == "Here is the answer."
+        assert mock_llm.acompletion.call_count == 3
+        retry = mock_llm.acompletion.await_args_list[2].kwargs
+        assert retry["max_tokens"] > 800
+        assert retry["tool_choice"] == "none"
+        assert "no more tool calls" in retry["messages"][-1]["content"]
+        # The earlier calls kept the normal cap.
+        assert mock_llm.acompletion.await_args_list[1].kwargs["max_tokens"] == 800
+
+    @pytest.mark.asyncio
+    async def test_length_cut_empty_reply_without_tools_retries_without_note(self):
+        reg = _build_registry_with_echo()
+        mock_llm = MagicMock()
+        mock_llm.acompletion = AsyncMock(
+            side_effect=[
+                _make_litellm_response(content="", finish_reason="length"),
+                _make_litellm_response(content="Answer."),
+            ]
+        )
+
+        loop = AgentLoop(registry=reg, litellm_client=mock_llm)
+        messages = [{"role": "user", "content": "hello"}]
+        result = await loop.run(messages=messages, model="test-model", max_tokens=800)
+
+        assert result.text == "Answer."
+        retry = mock_llm.acompletion.await_args_list[1].kwargs
+        assert retry["max_tokens"] >= 4096
+        assert retry["messages"][-1] == {"role": "user", "content": "hello"}
+
+    @pytest.mark.asyncio
+    async def test_length_retry_uses_max_completion_tokens_when_that_is_the_param(self):
+        reg = _build_registry_with_echo()
+        mock_llm = MagicMock()
+        mock_llm.acompletion = AsyncMock(
+            side_effect=[
+                _make_litellm_response(content=None, finish_reason="length"),
+                _make_litellm_response(content="Answer."),
+            ]
+        )
+
+        loop = AgentLoop(registry=reg, litellm_client=mock_llm)
+        result = await loop.run(
+            messages=[{"role": "user", "content": "hi"}],
+            model="test-model",
+            max_completion_tokens=800,
+        )
+
+        assert result.text == "Answer."
+        retry = mock_llm.acompletion.await_args_list[1].kwargs
+        assert retry["max_completion_tokens"] > 800
+        assert "max_tokens" not in retry
+
+    @pytest.mark.asyncio
+    async def test_length_retry_that_is_also_empty_still_warns_once(self, caplog):
+        import logging as _logging
+
+        reg = _build_registry_with_echo()
+        mock_llm = MagicMock()
+        mock_llm.acompletion = AsyncMock(
+            side_effect=[
+                _make_litellm_response(content=None, finish_reason="length"),
+                _make_litellm_response(content=None, finish_reason="length"),
+            ]
+        )
+
+        loop = AgentLoop(registry=reg, litellm_client=mock_llm)
+        with caplog.at_level(_logging.WARNING):
+            result = await loop.run(
+                messages=[{"role": "user", "content": "hi"}],
+                model="test-model",
+                max_tokens=800,
+            )
+
+        assert result.text == ""
+        assert mock_llm.acompletion.call_count == 2  # one retry, no more
+        assert any(
+            "empty final response" in rec.getMessage() for rec in caplog.records
+        )
+
+    @pytest.mark.asyncio
+    async def test_length_retry_skipped_when_cap_cannot_grow(self, monkeypatch):
+        import app.model_config as model_config
+
+        class _Cfg:
+            max_output_tokens = 800
+
+        monkeypatch.setattr(model_config, "get_model_config", lambda m: _Cfg())
+        reg = _build_registry_with_echo()
+        mock_llm = MagicMock()
+        mock_llm.acompletion = AsyncMock(
+            side_effect=[_make_litellm_response(content=None, finish_reason="length")]
+        )
+
+        loop = AgentLoop(registry=reg, litellm_client=mock_llm)
+        result = await loop.run(
+            messages=[{"role": "user", "content": "hi"}],
+            model="tiny-model",
+            max_tokens=800,
+        )
+
+        assert result.text == ""
+        assert mock_llm.acompletion.call_count == 1
 
 
 # ---- ops #157: a call that failed is not run again in the turn ------------

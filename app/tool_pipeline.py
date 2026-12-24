@@ -236,6 +236,11 @@ _FINAL_ANSWER_NOTE = (
     "check or confirm; do not guess.]"
 )
 
+# A reply that hit its output cap before writing anything is retried once
+# with this larger cap (never more than the model can write).
+_LENGTH_RETRY_FACTOR = 4
+_LENGTH_RETRY_MIN_TOKENS = 4096
+
 
 class AgentLoop:
     """Multi-round LLM + tool execution loop.
@@ -420,6 +425,18 @@ class AgentLoop:
 
             # No tool calls -> we have the final answer
             if not tool_calls:
+                if (not last_text and not deferred_actions
+                        and choice.get("finish_reason") == "length"):
+                    # The output cap ran out before any words, usually on a
+                    # thinking model whose hidden reasoning counts against
+                    # it once many tool results fill the context. Ask once
+                    # more with a larger cap before giving up.
+                    last_text = await self._retry_after_length(
+                        messages, model, llm_kwargs,
+                        after_tools=iteration > 0, before_call=before_call,
+                    )
+                    if last_text:
+                        _replied()
                 if not last_text and not deferred_actions:
                     logger.warning(
                         "AgentLoop got an empty final response from model %s "
@@ -593,30 +610,74 @@ class AgentLoop:
                     "repeat", "I got stuck repeating the same tool request."
                 )
 
+    async def _retry_after_length(
+        self,
+        messages: List[Dict[str, Any]],
+        model: str,
+        llm_kwargs: Dict[str, Any],
+        after_tools: bool,
+        before_call: Optional[Callable[[], Any]] = None,
+    ) -> str:
+        """Ask once more, with a larger output cap and tools switched off,
+        after a reply that hit the cap before writing anything. Returns ""
+        when the cap can't grow or the retry also says nothing."""
+        token_param = (
+            "max_completion_tokens" if "max_completion_tokens" in llm_kwargs
+            else "max_tokens"
+        )
+        current = llm_kwargs.get(token_param)
+        budget = max(_LENGTH_RETRY_MIN_TOKENS, (current or 0) * _LENGTH_RETRY_FACTOR)
+        try:
+            from app.model_config import get_model_config
+            budget = min(budget, get_model_config(model).max_output_tokens)
+        except Exception:  # an unknown model keeps the plain budget
+            pass
+        if current is not None and budget <= current:
+            logger.warning(
+                "AgentLoop reply from %s hit its output cap (%s) with no text, "
+                "and the cap cannot grow; not retrying", model, current,
+            )
+            return ""
+        logger.warning(
+            "AgentLoop reply from %s hit its output cap (%s) with no text; "
+            "retrying once with %d", model, current, budget,
+        )
+        kwargs = dict(llm_kwargs)
+        kwargs[token_param] = budget
+        text = await self._final_answer(
+            messages, model, kwargs, before_call=before_call,
+            note=_FINAL_ANSWER_NOTE if after_tools else None,
+        )
+        logger.info(
+            "AgentLoop retry with a larger output cap %s",
+            "produced a reply" if text else "was empty too",
+        )
+        return text
+
     async def _final_answer(
         self,
         messages: List[Dict[str, Any]],
         model: str,
         llm_kwargs: Dict[str, Any],
         before_call: Optional[Callable[[], Any]] = None,
+        note: Optional[str] = _FINAL_ANSWER_NOTE,
     ) -> str:
         """One last model call, with tools switched off, so the work the tools
         already did reaches the user. Returns "" when the call fails or says
-        nothing; the caller then falls back to the earlier text."""
+        nothing; the caller then falls back to the earlier text. ``note``
+        is the instruction appended for this call; None sends the history
+        as it is."""
         kwargs = dict(llm_kwargs)
         if "tools" in kwargs:
             # Keep the schemas: the history holds tool messages, and some
             # providers reject those when no tools are declared.
             kwargs["tool_choice"] = "none"
-        note = {
-            "role": "user",
-            "content": _FINAL_ANSWER_NOTE,
-        }
+        extra = [{"role": "user", "content": note}] if note else []
         if before_call is not None:
             before_call()
         try:
             resp = await self.litellm.acompletion(
-                model=model, messages=messages + [note], **kwargs
+                model=model, messages=messages + extra, **kwargs
             )
             message = resp["choices"][0].get("message", {})
             if message.get("tool_calls"):
