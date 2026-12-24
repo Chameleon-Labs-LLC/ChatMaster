@@ -449,6 +449,8 @@ def _attachment_text(
     if mime_lower == 'application/pdf':
         try:
             from pypdf import PdfReader
+            from app import pdf_compat
+            pdf_compat.install()
         except ImportError as e:
             log.error("pypdf is not installed; cannot read PDF attachment %s", filename)
             raise ToolExecutionError("PDF reading is not available on this bot.") from e
