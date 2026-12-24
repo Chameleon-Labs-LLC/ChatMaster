@@ -70,8 +70,10 @@ def test_any_reader_reads_them_once_installed(name):
 
 
 def test_without_the_wrapper_pypdf_7_refuses_them():
-    """Why the wrapper exists. When a pypdf release reads /Fl on its own,
-    this fails: then remove app/pdf_compat.py."""
+    """Why the wrapper exists. Once a pypdf release reads /Fl on its own
+    this skips, and says so: remove app/pdf_compat.py when the floor in
+    requirements.txt reaches that release (not before, or an environment
+    still on an older 7.x would refuse these PDFs again)."""
     import pypdf.filters as filters
 
     if int(pypdf.__version__.split(".")[0]) < 7:
@@ -81,8 +83,11 @@ def test_without_the_wrapper_pypdf_7_refuses_them():
     reader = pypdf.PdfReader(io.BytesIO(_pdf(b"/Fl", zlib.compress)))
     stream = reader.get_object(4)  # the raw content stream, not yet decoded
     assert stream["/Filter"] == "/Fl"
-    with pytest.raises(pypdf.errors.DeprecationError):
+    try:
         original(stream)
+    except pypdf.errors.DeprecationError:
+        return
+    pytest.skip(f"pypdf {pypdf.__version__} reads /Fl itself; see app/pdf_compat.py")
 
 
 def test_an_unknown_filter_is_still_refused():
@@ -98,3 +103,84 @@ def test_install_is_idempotent():
     pdf_compat.install()
     assert filters.decode_stream_data is first
     assert not hasattr(first.__wrapped__, "__wrapped__")
+
+
+@pytest.fixture
+def fresh_wrapper(monkeypatch):
+    """pypdf without the wrapper, as in a new process, restored afterwards."""
+    import pypdf.filters as filters
+
+    pdf_compat.install()
+    monkeypatch.setattr(filters, "decode_stream_data", filters.decode_stream_data.__wrapped__)
+    monkeypatch.setattr(pdf_compat, "_installed", False)
+
+
+def test_image_utils_installs_the_wrapper_itself(fresh_wrapper):
+    """create_document_content may run before the attachment tool ever has,
+    so it must install the wrapper on its own (PR 136 council)."""
+    from app.image_utils import create_document_content
+
+    content = create_document_content(
+        _pdf(b"/Fl", zlib.compress), "application/pdf", "check.pdf",
+        provider="openai/gpt-3.5-turbo",
+    )
+    assert TEXT in content["text"]
+
+
+def _stream(filter_value):
+    from pypdf.generic import NameObject, StreamObject
+
+    stream = StreamObject()
+    stream._data = b"x"
+    stream[NameObject("/Filter")] = filter_value
+    return stream
+
+
+def test_only_names_are_rewritten():
+    """Strings, numbers, nulls and references beside a name stay as they
+    were; a string that spells a name is not a name (PR 136 council)."""
+    from pypdf.generic import (ArrayObject, IndirectObject, NameObject, NullObject,
+                               NumberObject, TextStringObject)
+
+    ref = IndirectObject(9, 0, None)
+    stream = _stream(ArrayObject([NameObject("/Fl"), NumberObject(123), NullObject(),
+                                  TextStringObject("/Fl"), ref]))
+    pdf_compat._expand_filter_names(stream)
+    out = stream["/Filter"]
+    assert out[0] == "/FlateDecode" and isinstance(out[0], NameObject)
+    assert out[1] == 123 and isinstance(out[1], NumberObject)
+    assert isinstance(out[2], NullObject)
+    assert out[3] == "/Fl" and isinstance(out[3], TextStringObject)
+    assert out[4] is ref
+
+    single = _stream(TextStringObject("/Fl"))
+    pdf_compat._expand_filter_names(single)
+    assert isinstance(single["/Filter"], TextStringObject)
+
+
+def test_entries_are_never_resolved(monkeypatch):
+    """An array entry is compared as written, never fetched; an array over
+    pypdf's filter limit is left for pypdf to refuse (PR 136 council)."""
+    from pypdf.generic import ArrayObject, IndirectObject, NameObject
+
+    class Boom(IndirectObject):
+        def get_object(self):
+            raise AssertionError("an array entry was resolved")
+
+    limit = pypdf.get_configuration().stream_filters_maximum_length
+    short = _stream(ArrayObject([NameObject("/Fl"), Boom(1, 0, None)]))
+    pdf_compat._expand_filter_names(short)
+    assert short["/Filter"][0] == "/FlateDecode"
+
+    long = _stream(ArrayObject([NameObject("/Fl")] * (limit + 1)))
+    pdf_compat._expand_filter_names(long)
+    assert long["/Filter"][0] == "/Fl"
+
+
+def test_an_empty_stream_is_left_alone():
+    from pypdf.generic import NameObject
+
+    stream = _stream(NameObject("/Fl"))
+    stream._data = b""
+    pdf_compat._expand_filter_names(stream)
+    assert stream["/Filter"] == "/Fl"

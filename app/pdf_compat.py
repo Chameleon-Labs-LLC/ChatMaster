@@ -42,22 +42,39 @@ _installed = False
 
 
 def _expand_filter_names(stream) -> None:
-    """Rewrite abbreviated names in ``stream``'s /Filter, in place."""
-    from pypdf.generic import ArrayObject, NameObject  # noqa: PLC0415
+    """Rewrite abbreviated names in ``stream``'s /Filter, in place.
 
+    Changes only what pypdf itself compares by name, so nothing reaches the
+    decoder that pypdf would not otherwise have decoded:
+    - an empty stream is left alone (pypdf returns it undecoded);
+    - only ``NameObject`` values are rewritten; strings, numbers, nulls
+      and references stay exactly as they were;
+    - array entries are never resolved: pypdf compares them as written, so
+      an indirect entry is not a filter name to it either;
+    - an array longer than pypdf's filter limit is left for pypdf to refuse,
+      before any of its entries is touched (PR 136 council).
+    """
+    from pypdf._configuration import get_configuration  # noqa: PLC0415
+    from pypdf.generic import ArrayObject, IndirectObject, NameObject  # noqa: PLC0415
+
+    if not getattr(stream, "_data", None):
+        return
     key = NameObject("/Filter")
     filters = stream.get(key)
-    if filters is None:
-        return
-    filters = filters.get_object()
-    if isinstance(filters, ArrayObject):
-        names = [f.get_object() for f in filters]
-        if any(str(n) in _FULL_FILTER_NAMES for n in names):
+    if isinstance(filters, IndirectObject):
+        filters = filters.get_object()  # pypdf resolves this one too
+    if isinstance(filters, NameObject):
+        if filters in _FULL_FILTER_NAMES:
+            stream[key] = NameObject(_FULL_FILTER_NAMES[filters])
+    elif isinstance(filters, ArrayObject):
+        if len(filters) > get_configuration().stream_filters_maximum_length:
+            return
+        if any(isinstance(f, NameObject) and f in _FULL_FILTER_NAMES for f in filters):
             stream[key] = ArrayObject(
-                NameObject(_FULL_FILTER_NAMES.get(str(n), str(n))) for n in names
+                NameObject(_FULL_FILTER_NAMES[f])
+                if isinstance(f, NameObject) and f in _FULL_FILTER_NAMES else f
+                for f in filters
             )
-    elif str(filters) in _FULL_FILTER_NAMES:
-        stream[key] = NameObject(_FULL_FILTER_NAMES[str(filters)])
 
 
 def install() -> None:
