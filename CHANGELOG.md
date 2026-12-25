@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.37.3] - 2026-12-24
+
+- When a model runs out of output room before writing anything, ChatMaster now asks once more with more room instead of showing "The model returned an empty response."
+
 ## [0.37.2] - 2026-12-24
 
 - `/private category`, `/private set_category` and `/private transfer` are for bot admins and members with Manage Channels or Administrator. Anyone else is told which permission they need, even where a server opened the command to more members.
