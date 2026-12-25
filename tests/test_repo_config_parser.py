@@ -1,11 +1,11 @@
 """RepoConfigParser: size cap on third-party `.chatmaster.yaml` files.
 
 A repository's `.chatmaster.yaml` is written by whoever owns that repository,
-so it is untrusted input. PyYAML's int resolver is quadratic in the number of
-colon-separated groups of a sexagesimal scalar (SNYK-PYTHON-PYYAML-23352466,
-no fixed release), so an oversized file could hold the GIL for minutes while
-the bot indexes the repository. The parser refuses files above the cap and
-fails closed, like any other unreadable config.
+so it is untrusted input. Before 6.0.5 PyYAML's int resolver was quadratic in
+the number of colon-separated groups of a sexagesimal scalar
+(SNYK-PYTHON-PYYAML-23352466), so an oversized file could hold the GIL for
+minutes while the bot indexes the repository. The parser refuses files above
+the cap and fails closed, like any other unreadable config.
 """
 import logging
 from pathlib import Path
@@ -50,7 +50,7 @@ def test_oversized_config_fails_closed_without_parsing(tmp_path, monkeypatch):
     # swallowed; count calls and assert afterwards instead.
     calls = []
     monkeypatch.setattr(
-        "app.repo_config_parser.yaml.safe_load", lambda *a, **k: calls.append(a) or {}
+        "app.repo_config_parser.yaml.load", lambda *a, **k: calls.append(a) or {}
     )
 
     cfg = RepoConfigParser.load(tmp_path)
@@ -59,6 +59,39 @@ def test_oversized_config_fails_closed_without_parsing(tmp_path, monkeypatch):
     assert cfg.ignore_patterns == ["*"]
     assert cfg.strict_mode is True
     assert cfg.should_ignore("README.md")
+
+
+def test_long_sexagesimal_scalar_under_the_cap_fails_closed(tmp_path):
+    # PyYAML 6.0.5 refuses more than 1000 places; this fails on 6.0.4, which
+    # parses them, so it also guards the requirements floor.
+    _write(tmp_path, "a: " + ":".join(["1"] * 2000) + "\n")
+
+    cfg = RepoConfigParser.load(tmp_path)
+
+    assert cfg.ignore_patterns == ["*"]
+    assert cfg.strict_mode is True
+
+
+_MERGE_SOURCES = "x-a: &a {ignore: ['*.env']}\nx-b: &b {redact: ['secrets/*']}\n"
+
+
+def test_repeated_merge_keys_fail_closed(tmp_path):
+    # PyYAML 6.0.5 would keep only *b and silently drop the ignore list.
+    _write(tmp_path, _MERGE_SOURCES + "security:\n  <<: *a\n  <<: *b\n")
+
+    cfg = RepoConfigParser.load(tmp_path)
+
+    assert cfg.ignore_patterns == ["*"]
+    assert cfg.strict_mode is True
+
+
+def test_one_merge_key_with_several_sources_is_parsed(tmp_path):
+    _write(tmp_path, _MERGE_SOURCES + "security:\n  <<: [*a, *b]\n")
+
+    cfg = RepoConfigParser.load(tmp_path)
+
+    assert cfg.ignore_patterns == ["*.env"]
+    assert cfg.redact_patterns == ["secrets/*"]
 
 
 def test_oversized_yml_variant_also_fails_closed(tmp_path):
@@ -85,7 +118,7 @@ def test_symlinked_config_is_refused_without_reading_target(tmp_path, monkeypatc
     _symlink_or_skip(repo / ".chatmaster.yaml", outside)
     calls = []
     monkeypatch.setattr(
-        "app.repo_config_parser.yaml.safe_load", lambda *a, **k: calls.append(a) or {}
+        "app.repo_config_parser.yaml.load", lambda *a, **k: calls.append(a) or {}
     )
 
     cfg = RepoConfigParser.load(repo)
