@@ -94,6 +94,20 @@ def test_one_merge_key_with_several_sources_is_parsed(tmp_path):
     assert cfg.redact_patterns == ["secrets/*"]
 
 
+def test_first_merge_source_wins_for_a_shared_key(tmp_path):
+    # The YAML merge rule, and what every PyYAML release does except 6.0.4,
+    # where the last source won.
+    _write(
+        tmp_path,
+        "x-a: &a {ignore: ['first/*']}\nx-b: &b {ignore: ['second/*']}\n"
+        "security:\n  <<: [*a, *b]\n",
+    )
+
+    cfg = RepoConfigParser.load(tmp_path)
+
+    assert cfg.ignore_patterns == ["first/*"]
+
+
 def test_oversized_yml_variant_also_fails_closed(tmp_path):
     _write(tmp_path, "#" * (RepoConfigParser.MAX_CONFIG_BYTES + 1), name=".chatmaster.yml")
 
