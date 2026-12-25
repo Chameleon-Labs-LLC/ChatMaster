@@ -41,7 +41,7 @@ from app.storage import MemberDataDeleted, Storage
 from app import cost_audit
 from app import privacy_gate as _privacy_gate
 from app import mention_guard
-from app.bot_status import bot_status_text
+from app.bot_status import BotStatusPublisher, bot_status_text
 from app import petscii
 from app.config import AppConfig, _DEFAULT_SUSPICIOUS_CALLS_PER_HOUR
 from app.llm_client import LLMClient, LLMBlockedError
@@ -1881,6 +1881,9 @@ class BBSBot(commands.Bot):
         self._welcomed_users: set[tuple[int, int]] = set()
         # Track connection errors to log only once per disconnection
         self._connection_error_logged: bool = False
+        # Sends the "Watching ..." status only when it changes (app/bot_status.py)
+        self._bot_status = BotStatusPublisher()
+        self._bot_status_task: asyncio.Task | None = None
         # Track bot start time for uptime calculations
         self._start_time: datetime | None = None
         # One-shot background re-check of unverified repo visibility (#128)
@@ -22368,6 +22371,8 @@ class BBSBot(commands.Bot):
             self._start_time = utcnow()
         # Reset connection error flag since we're connected
         self._connection_error_logged = False
+        # A reconnect can drop the presence, so send the status again
+        self._bot_status.reset()
         # Start background task to clean up inactive chatting roles
         if not self._cleanup_chatting_roles.is_running():
             self._cleanup_chatting_roles.start()
@@ -28685,8 +28690,9 @@ class BBSBot(commands.Bot):
                         member = message.guild.get_member(message.author.id)
                         if member:
                             await self._assign_chatting_role(member)
-                            # Update bot status to reflect new active user
-                            await self._update_bot_status()
+                            # Update bot status to reflect new active user,
+                            # in the background so the reply never waits on it
+                            self._schedule_bot_status_update()
                     except Exception:
                         pass  # Non-critical, continue with chat
     
@@ -31308,8 +31314,26 @@ class BBSBot(commands.Bot):
             log.exception("Failed to remove chatting role from %s", member.id)
             return False
 
-    async def _update_bot_status(self):
-        """Update bot status to show active chatter count."""
+    def _schedule_bot_status_update(self) -> None:
+        """Update the status from the chat path without holding up the reply.
+
+        At most one update runs at a time, and it is throttled; the periodic
+        cleanup loop catches up any change skipped here.
+        """
+        task = getattr(self, "_bot_status_task", None)
+        if task is not None and not task.done():
+            return
+        try:
+            self._bot_status_task = asyncio.create_task(self._update_bot_status(throttled=True))
+        except Exception:
+            log.exception("Could not start the bot status update")
+
+    async def _update_bot_status(self, *, throttled: bool = False):
+        """Update bot status to show active chatter count.
+
+        Skips Discord when the text is unchanged; ``throttled`` (chat path)
+        also limits changes to one per ``BotStatusPublisher.min_interval``.
+        """
         try:
             # Check if bot is ready and websocket is connected
             if not self.is_ready() or self.ws is None or self.ws.socket is None:
@@ -31326,13 +31350,15 @@ class BBSBot(commands.Bot):
 
             # Update presence. A bot has one presence that every server sees,
             # and the count spans every server, so the text names no server.
-            activity = discord.Activity(
-                type=discord.ActivityType.watching,
-                name=bot_status_text(active_count),
-            )
+            async def _send(text: str) -> None:
+                await self.change_presence(activity=discord.Activity(
+                    type=discord.ActivityType.watching,
+                    name=text,
+                ))
 
-            await self.change_presence(activity=activity)
-            log.debug("Updated bot status: %d active chatters", active_count)
+            if await self._bot_status.publish(bot_status_text(active_count), _send,
+                                              throttled=throttled):
+                log.debug("Updated bot status: %d active chatters", active_count)
         except Exception as e:
             # Log connection errors once per disconnection at INFO level to avoid console spam
             if not self._connection_error_logged:
