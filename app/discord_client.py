@@ -41,6 +41,7 @@ from app.storage import MemberDataDeleted, Storage
 from app import cost_audit
 from app import privacy_gate as _privacy_gate
 from app import mention_guard
+from app.bot_status import bot_status_text
 from app import petscii
 from app.config import AppConfig, _DEFAULT_SUSPICIOUS_CALLS_PER_HOUR
 from app.llm_client import LLMClient, LLMBlockedError
@@ -31323,22 +31324,12 @@ class BBSBot(commands.Bot):
                 if now - session.last_active <= timeout_seconds
             )
 
-            # Update presence
-            if active_count == 0:
-                activity = discord.Activity(
-                    type=discord.ActivityType.watching,
-                    name="for @mentions | Chameleon Labs"
-                )
-            elif active_count == 1:
-                activity = discord.Activity(
-                    type=discord.ActivityType.watching,
-                    name="1 user in Chameleon Labs"
-                )
-            else:
-                activity = discord.Activity(
-                    type=discord.ActivityType.watching,
-                    name=f"{active_count} users in Chameleon Labs"
-                )
+            # Update presence. A bot has one presence that every server sees,
+            # and the count spans every server, so the text names no server.
+            activity = discord.Activity(
+                type=discord.ActivityType.watching,
+                name=bot_status_text(active_count),
+            )
 
             await self.change_presence(activity=activity)
             log.debug("Updated bot status: %d active chatters", active_count)
