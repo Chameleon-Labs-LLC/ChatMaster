@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.37.5] - 2026-12-25
+
+### Fixed
+- fix: neutral /help command description that names no server
+
 ## [0.37.4] - 2026-12-25
 
 - The bot's status no longer names a server: "Watching for @mentions", "Watching 1 active chat" or "Watching N active chats".
