@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.37.4] - 2026-12-25
+
+- The bot's status no longer names a server: "Watching for @mentions", "Watching 1 active chat" or "Watching N active chats".
+- Status updates are sent only when the text changes, and at most every 15 seconds from chat, so busy channels don't hit Discord's limit.
+
 ## [0.37.3] - 2026-12-24
 
 - When a model runs out of output room before writing anything, ChatMaster now asks once more with more room instead of showing "The model returned an empty response."
