@@ -125,7 +125,7 @@ USER_COMMANDS: Set[str] = {
 
 # Commands for moderators (includes all user commands)
 MODERATOR_COMMANDS: Set[str] = USER_COMMANDS | {
-    "private category", "invite_channel", "uninvite_channel",
+    "private category", "private set_category", "private transfer", "invite_channel", "uninvite_channel",
     "llm history", "llm export", "llm models_refresh", "llm upgrade",
     "wall", "channel check",
     # BBS Admin commands
@@ -354,7 +354,7 @@ def filter_unauthorized_commands(content: str, is_admin: bool = False, is_modera
             "personality create", "personality edit", "personality delete", "personality restore",
             "personality default",
             "key grant", "key revoke", "asset_upload", "llm cost", "llm cost_export",
-            "private set_category", "private transfer", "multi_llm add", "multi_llm remove",
+            "multi_llm add", "multi_llm remove",
             "multi_llm channels", "multi_llm clear", "news edit", "news delete", "news list",
             "channel list_excluded", "channel list_included", "channel guide_generate",
             "repo remove", "repo access", "repo audit",
@@ -367,7 +367,7 @@ def filter_unauthorized_commands(content: str, is_admin: bool = False, is_modera
     if not is_moderator and not is_admin:
         forbidden.extend([
             "llm history", "llm export", "llm upgrade",
-            "private category", "invite_channel", "uninvite_channel",
+            "private category", "private set_category", "private transfer", "invite_channel", "uninvite_channel",
             "wall", "channel check", "channel exclude", "channel include",
             "channel require_key", "channel remove_key", "channel group_context", "repo index",
         ])
@@ -576,7 +576,7 @@ def get_command_awareness_prompt(is_admin: bool = False, is_moderator: bool = Fa
             "/personality create", "/personality edit", "/personality delete", "/personality restore",
             "/personality default",
             "/key grant", "/key revoke", "/asset_upload", "/llm cost", "/llm cost_export",
-            "/private set_category", "/private transfer", "/multi_llm add", "/multi_llm remove",
+            "/multi_llm add", "/multi_llm remove",
             "/multi_llm channels", "/multi_llm clear", "/news edit", "/news delete", "/news list",
             "/channel list_excluded", "/channel list_included",
             "/repo remove", "/repo access", "/repo audit",
@@ -589,7 +589,7 @@ def get_command_awareness_prompt(is_admin: bool = False, is_moderator: bool = Fa
     if not is_moderator and not is_admin:
         forbidden_commands.extend([
             "/llm history", "/llm export", "/llm upgrade",
-            "/private category", "/invite_channel", "/uninvite_channel",
+            "/private category", "/private set_category", "/private transfer", "/invite_channel", "/uninvite_channel",
             "/wall", "/channel check", "/channel exclude", "/channel include",
             "/channel require_key", "/channel remove_key", "/channel group_context", "/repo index",
         ])
