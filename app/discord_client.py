@@ -17969,7 +17969,7 @@ class BBSBot(commands.Bot):
             return "https://docs.chameleonlabs.ai"
 
         # /help command (added after registry is populated)
-        deco_help = self.tree.command(name="help", description="Show help for Chameleon Labs")
+        deco_help = self.tree.command(name="help", description="Show help for ChatMaster commands")
 
         @deco_help
         @app_commands.describe(
