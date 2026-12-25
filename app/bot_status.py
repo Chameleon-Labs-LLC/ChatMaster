@@ -7,9 +7,12 @@ Discord throttles presence updates, and discord.py's gateway rate limiter can
 sleep inside ``change_presence``. ``BotStatusPublisher`` skips a send when the
 text is unchanged, and limits changes that come from the chat path to one per
 ``min_interval`` seconds; the periodic cleanup loop catches up the count.
+Sends are serialized, so the remembered text is the last one Discord got, and
+``reset()`` wins over a send that was already in flight.
 """
 from __future__ import annotations
 
+import asyncio
 import time
 from typing import Awaitable, Callable, Optional
 
@@ -35,6 +38,9 @@ class BotStatusPublisher:
         self._clock = clock
         self.last_text: Optional[str] = None
         self._last_sent_at: Optional[float] = None
+        self._lock = asyncio.Lock()
+        # Bumped by reset(); a send started before a reset records nothing.
+        self._generation = 0
 
     def should_send(self, text: str, *, throttled: bool) -> bool:
         """True if ``text`` needs sending now."""
@@ -49,17 +55,25 @@ class BotStatusPublisher:
                       *, throttled: bool = False) -> bool:
         """Send ``text`` with ``send`` if needed; True if it was sent.
 
-        The text is remembered only after ``send`` returns, so a failed send
-        is retried on the next call. Exceptions from ``send`` propagate.
+        Calls run one at a time. The text is remembered only after ``send``
+        returns, so a failed send is retried on the next call, and only if no
+        ``reset()`` happened meanwhile. Exceptions from ``send`` propagate.
         """
-        if not self.should_send(text, throttled=throttled):
-            return False
-        await send(text)
-        self.last_text = text
-        self._last_sent_at = self._clock()
-        return True
+        async with self._lock:
+            if not self.should_send(text, throttled=throttled):
+                return False
+            generation = self._generation
+            await send(text)
+            if generation == self._generation:
+                self.last_text = text
+                self._last_sent_at = self._clock()
+            return True
 
     def reset(self) -> None:
-        """Forget the last text, so the next call sends (after a reconnect)."""
+        """Forget the last text, so the next call sends (after a reconnect).
+
+        A send already in flight will not record its text.
+        """
+        self._generation += 1
         self.last_text = None
         self._last_sent_at = None

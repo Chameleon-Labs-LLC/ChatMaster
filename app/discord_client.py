@@ -22606,6 +22606,11 @@ class BBSBot(commands.Bot):
         self._repo_visibility_heal_closed = True
         await self._stop_repo_visibility_heal()
         await self._stop_suspicious_checks()
+        status_task = getattr(self, "_bot_status_task", None)
+        if status_task and not status_task.done():
+            status_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await status_task
         sync_task = getattr(self, "_petscii_sync_task", None)
         if sync_task and not sync_task.done():
             sync_task.cancel()

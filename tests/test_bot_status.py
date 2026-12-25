@@ -152,3 +152,63 @@ async def test_schedule_runs_one_update_at_a_time():
     gate.set()
     await bot._bot_status_task
     assert calls == [True]
+
+
+# --- Concurrency: serialized sends, and reset() wins over an in-flight send ---
+
+async def test_concurrent_publishes_send_once_and_record_what_was_sent():
+    pub = BotStatusPublisher(min_interval=15.0, clock=_Clock())
+    sent = []
+
+    async def yielding_send(text):
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        sent.append(text)
+
+    first, second = await asyncio.gather(
+        pub.publish("1 active chat", yielding_send, throttled=True),
+        pub.publish("1 active chat", yielding_send),
+    )
+    assert sent == ["1 active chat"]
+    assert (first, second) == (True, False)
+    assert pub.last_text == "1 active chat"
+
+
+async def test_concurrent_different_texts_record_the_last_sent():
+    pub = BotStatusPublisher(min_interval=15.0, clock=_Clock())
+    sent = []
+
+    async def yielding_send(text):
+        await asyncio.sleep(0)
+        sent.append(text)
+
+    await asyncio.gather(
+        pub.publish("1 active chat", yielding_send),
+        pub.publish("2 active chats", yielding_send),
+    )
+    assert sent == ["1 active chat", "2 active chats"]
+    assert pub.last_text == sent[-1]
+
+
+async def test_reset_during_send_is_not_overwritten():
+    pub = BotStatusPublisher(min_interval=15.0, clock=_Clock())
+    started = asyncio.Event()
+    release = asyncio.Event()
+    sent = []
+
+    async def slow_send(text):
+        sent.append(text)
+        started.set()
+        await release.wait()
+
+    task = asyncio.create_task(pub.publish("for @mentions", slow_send))
+    await started.wait()
+    pub.reset()  # reconnect while the old send is in flight
+    release.set()
+    assert await task
+    assert pub.last_text is None
+    release.clear()
+    release.set()
+    assert await pub.publish("for @mentions", slow_send)
+    assert sent == ["for @mentions", "for @mentions"]
+    assert pub.last_text == "for @mentions"
