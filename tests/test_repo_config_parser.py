@@ -3,9 +3,10 @@
 A repository's `.chatmaster.yaml` is written by whoever owns that repository,
 so it is untrusted input. PyYAML's int resolver is quadratic in the number of
 colon-separated groups of a sexagesimal scalar (SNYK-PYTHON-PYYAML-23352466,
-no fixed release), so an oversized file could hold the GIL for minutes while
-the bot indexes the repository. The parser refuses files above the cap and
-fails closed, like any other unreadable config.
+fixed in PyYAML >= 6.0.5), so an oversized file could hold the GIL for minutes
+while the bot indexes the repository. The parser refuses files above the cap
+and fails closed, like any other unreadable config; the 64 KiB cap stays as
+defence in depth.
 """
 import logging
 from pathlib import Path

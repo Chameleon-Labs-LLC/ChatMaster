@@ -43,9 +43,10 @@ class RepoConfigParser:
 
     # The config comes from the indexed repository's owner, so it is untrusted.
     # PyYAML's int resolver is quadratic in the colon groups of a sexagesimal
-    # scalar (SNYK-PYTHON-PYYAML-23352466, no fixed release): 64 KiB parses in
-    # ~0.2 s, 256 KiB in ~3 s, and it grows from there. A real config is well
-    # under 1 KiB. Larger files are refused before parsing and fail closed.
+    # scalar (SNYK-PYTHON-PYYAML-23352466, fixed in PyYAML >= 6.0.5): 64 KiB
+    # parses in ~0.2 s, 256 KiB in ~3 s, and it grows from there. A real config
+    # is well under 1 KiB. Larger files are refused before parsing and fail
+    # closed; the cap stays as defence in depth.
     MAX_CONFIG_BYTES = 64 * 1024
 
     @classmethod
