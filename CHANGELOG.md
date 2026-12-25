@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.37.4] - 2026-12-25
+
+- Security: PyYAML raised to 6.0.5, which fixes slow parsing of crafted YAML numbers.
+- A repository's `.chatmaster.yaml` with more than one `<<` merge key in a mapping is now refused, so its ignore and redact rules cannot be dropped silently.
+
 ## [0.37.3] - 2026-12-24
 
 - When a model runs out of output room before writing anything, ChatMaster now asks once more with more room instead of showing "The model returned an empty response."
