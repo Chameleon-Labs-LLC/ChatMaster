@@ -4,10 +4,13 @@
 # ratchet (tests/test_command_manifest.py) and the help-parity tests only
 # failed when someone ran the suite locally.
 #
-# Two jobs, so the fast command checks report on their own even when the
+# Separate jobs, so the fast checks report on their own even when the
 # full suite is slow or one unrelated test fails:
 #   - command-sync: the manifest, coverage and help-parity tests (seconds).
-#   - full-suite:   everything under tests/ (about three minutes).
+#   - lock-check:   the hashed locks match requirements*.in (seconds).
+#   - full-suite:   everything under tests/ (about six minutes), once on
+#                   Python 3.14 (the image) and once on 3.12 (what the EC2
+#                   bot runs today), from the same hashed lock (#134).
 #
 # Same conventions as security.yml and githooks.yml: actions pinned to a full
 # commit SHA (Dependabot proposes the bumps), `pull_request` never
@@ -54,8 +57,10 @@ jobs:
             requirements.txt
             requirements-dev.txt
 
+      # The hashed locks generated from requirements*.in: the same versions
+      # the image installs (#134).
       - name: Install dependencies
-        run: python -m pip install -r requirements.txt -r requirements-dev.txt
+        run: python -m pip install --require-hashes -r requirements.txt -r requirements-dev.txt
 
       - name: Run the command manifest, coverage and help-parity tests
         run: >-
@@ -63,10 +68,39 @@ jobs:
           tests/test_command_manifest.py
           tests/test_help_docs_command_coverage.py
 
+  # requirements*.txt must be exactly what Scripts/lock_requirements.sh makes
+  # from requirements*.in (#134). Catches a lock edited by hand, an .in change
+  # without a relock, and a Dependabot update that resolved for Linux only
+  # and dropped the Windows-only entries.
+  lock-check:
+    name: dependency lock matches requirements.in
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          # The uv the committed locks were made with; bump both together.
+          version: "0.11.32"
+          enable-cache: false
+
+      - name: Check the locks
+        run: sh Scripts/lock_requirements.sh --check
+
   full-suite:
-    name: full test suite
+    # The 3.14 run keeps the plain check name it had before (#133), so a
+    # ruleset that requires it keeps matching.
+    name: full test suite${{ matrix.python != '3.14' && format(' (Python {0})', matrix.python) || '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # 3.14: Scripts/Dockerfile. 3.12: the production venv on EC2 (#134).
+        python: ["3.14", "3.12"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -74,14 +108,16 @@ jobs:
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.14"
+          python-version: ${{ matrix.python }}
           cache: pip
           cache-dependency-path: |
             requirements.txt
             requirements-dev.txt
 
+      # The hashed locks generated from requirements*.in: the same versions
+      # the image installs (#134).
       - name: Install dependencies
-        run: python -m pip install -r requirements.txt -r requirements-dev.txt
+        run: python -m pip install --require-hashes -r requirements.txt -r requirements-dev.txt
 
       # The repo search tests that run ripgrep skip without it, and the
       # deployed bot searches with it when it is there.

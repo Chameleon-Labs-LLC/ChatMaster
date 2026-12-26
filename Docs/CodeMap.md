@@ -144,7 +144,8 @@ ChatMaster/
 ├── Docs/                          # Documentation
 ├── Plans/                         # Planning documents
 ├── config.example.yaml            # Example configuration
-└── requirements.txt               # Python dependencies
+├── requirements.in                # Direct Python dependencies (edit this)
+└── requirements.txt               # Generated hashed lock (Scripts/lock_requirements.sh)
 ```
 
 ## Detailed Component Documentation
@@ -2597,8 +2598,10 @@ Pytest suite (`pytest` + `pytest-asyncio`). Discord APIs are mocked throughout; 
 |------|---------|
 | `config.yaml` | Main configuration (gitignored) |
 | `config.example.yaml` | Example config with all options documented |
-| `requirements.txt` | Python dependencies |
-| `requirements-dev.txt` | Dev/test dependencies |
+| `requirements.in` | Direct Python dependencies and floors (edit this) |
+| `requirements.txt` | Hashed lock generated from `requirements.in` by `Scripts/lock_requirements.sh` |
+| `requirements-dev.in` | Dev/test dependencies (edit this) |
+| `requirements-dev.txt` | Hashed dev lock, consistent with `requirements.txt` |
 | `pytest.ini` | Pytest configuration |
 | `.env` | Environment variables (gitignored) |
 | `.gitignore` | VCS exclusions |
