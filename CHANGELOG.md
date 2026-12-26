@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.37.8] - 2026-12-26
+
+- When a command or tool fails, the bot's reply names only the kind of error, not its details, which could contain server paths or parts of a key.
+- Repository commands and tools no longer repeat a mistyped repository address in their replies.
+
+https://claude.ai/code/session_01XJ1CDV6U4gHBYdyLnXcEtM
+
 ## [0.37.7] - 2026-12-26
 
 - Every dependency is installed from a lock file with exact versions and hashes, and only releases at least 7 days old are locked. tiktoken moves to 0.14.0 and PyYAML to 6.0.5.
