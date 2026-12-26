@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.37.6] - 2026-12-26
+
+- Security: PyYAML raised to 6.0.5, which fixes slow parsing of crafted YAML numbers.
+- A repository's `.chatmaster.yaml` with more than one `<<` merge key in a mapping is now refused, so its ignore and redact rules cannot be dropped silently.
+
 ## [0.37.5] - 2026-12-25
 
 ### Fixed
