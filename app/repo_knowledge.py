@@ -113,8 +113,8 @@ def _same_checkout(a: Path, b: Path) -> bool:
         pass
     return os.path.normcase(str(a.resolve())) == os.path.normcase(str(b.resolve()))
 
-_OWNER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,38}$")
-_REPO_RE = re.compile(r"^(?!\.+$)[A-Za-z0-9._-]{1,100}$")
+_OWNER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,38}\Z")
+_REPO_RE = re.compile(r"^(?!\.+\Z)[A-Za-z0-9._-]{1,100}\Z")
 
 
 def validate_repo_components(owner: str, repo: str) -> None:

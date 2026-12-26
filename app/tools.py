@@ -807,10 +807,14 @@ def validate_repo_url(repo_url: str) -> tuple[str, str]:
     repo = repo.removesuffix('.git')
 
     # Validate owner and repo names
-    if not re.match(r'^[a-zA-Z0-9_.-]+$', owner):
-        raise ToolExecutionError(f"Invalid repository owner: {owner}")
-    if not re.match(r'^[a-zA-Z0-9_.-]+$', repo):
-        raise ToolExecutionError(f"Invalid repository name: {repo}")
+    # The message never repeats the input: it reaches the model and users,
+    # and a pasted URL can carry a token (#142).
+    if not re.fullmatch(r'[a-zA-Z0-9_.-]+', owner):
+        raise ToolExecutionError(
+            "Invalid repository owner: GitHub owner names use letters, digits and hyphens.")
+    if not re.fullmatch(r'[a-zA-Z0-9_.-]+', repo):
+        raise ToolExecutionError(
+            "Invalid repository name: use owner/repo or https://github.com/owner/repo.")
 
     return owner, repo
 

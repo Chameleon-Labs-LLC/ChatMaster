@@ -276,3 +276,60 @@ def test_a_rejected_repository_url_is_not_repeated(url):
     reply = dc._error_reply("❌ Invalid repository", caught.value)
     assert "SECRET-TOKEN" not in reply
     assert reply.startswith("❌ Invalid repository: Invalid repository")
+
+
+# --- The repository argument is never echoed back (#142 review) -------------
+
+_TOKEN_INPUTS = [
+    "SECRET-TOKEN@github.com/repo",
+    "x-access-token:SECRET-TOKEN@owner/repo",
+    "owner/SECRET-TOKEN repo",
+]
+
+
+@pytest.mark.parametrize("repo_url", _TOKEN_INPUTS)
+def test_the_repo_tool_never_repeats_a_rejected_argument(repo_url):
+    from app.tools import ToolExecutionError, validate_repo_url
+
+    with pytest.raises(ToolExecutionError) as caught:
+        validate_repo_url(repo_url)
+    assert "SECRET-TOKEN" not in str(caught.value)
+
+
+@pytest.mark.parametrize("repo_url", ["owner/repo\n", "owner\n/repo"])
+def test_the_repo_tool_rejects_a_trailing_newline(repo_url):
+    from app.tools import ToolExecutionError, validate_repo_url
+
+    with pytest.raises(ToolExecutionError):
+        validate_repo_url(repo_url)
+
+
+@pytest.mark.parametrize("owner,repo", [("owner\n", "repo"), ("owner", "repo\n"), ("owner", "..\n")])
+def test_repository_names_reject_a_trailing_newline(owner, repo):
+    from app.repo_knowledge import validate_repo_components
+
+    with pytest.raises(RepoUserError):
+        validate_repo_components(owner, repo)
+
+
+_REPO_HANDLERS = {"repo_remove_cmd", "repo_status_cmd", "repo_access_cmd", "repo_audit_cmd"}
+
+
+def test_repo_commands_never_format_the_typed_argument():
+    """The /repo replies name the indexed row, never the raw argument."""
+    tree = ast.parse(Path(dc.__file__).read_text(encoding="utf-8"))
+    found = set()
+    hits = []
+    for fn in ast.walk(tree):
+        if not isinstance(fn, ast.AsyncFunctionDef) or fn.name not in _REPO_HANDLERS:
+            continue
+        found.add(fn.name)
+        for node in ast.walk(fn):
+            if not isinstance(node, ast.JoinedStr):
+                continue
+            for part in ast.walk(node):
+                if isinstance(part, ast.Name) and part.id == "repo_url":
+                    hits.append((fn.name, node.lineno))
+    assert found == _REPO_HANDLERS
+    # Log lines may name it; replies may not. None of these handlers logs it.
+    assert hits == []

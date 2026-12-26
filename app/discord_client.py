@@ -17316,7 +17316,8 @@ class BBSBot(commands.Bot):
 
                 if not repo_info:
                     await interaction.followup.send(
-                        f"❌ Repository not found: {repo_url}",
+                        "❌ That repository is not indexed here. Check the name with "
+                        "`/repo list`.",
                         ephemeral=True
                     )
                     return
@@ -17373,8 +17374,8 @@ class BBSBot(commands.Bot):
 
             if not repo_info:
                 await interaction.response.send_message(
-                    f"❌ Repository not found: {repo_url}\n"
-                    f"Use `/repo index` to index it first.",
+                    "❌ That repository is not indexed here.\n"
+                    "Use `/repo index` to index it first.",
                     ephemeral=True
                 )
                 return
@@ -17503,8 +17504,11 @@ class BBSBot(commands.Bot):
             repo_info = await self.storage.get_repository_by_url(repo_url, guild_id)
 
             if not repo_info:
-                await interaction.followup.send(f"❌ Repository `{repo_url}` is not indexed here.", ephemeral=True)
+                await interaction.followup.send("❌ That repository is not indexed here.", ephemeral=True)
                 return
+
+            # Name the indexed row, never the typed argument (#142).
+            repo_label = _sanitize(f"{repo_info['repo_owner']}/{repo_info['repo_name']}")
 
             if repo_info['access_level'] == 'public':
                 await interaction.followup.send("ℹ️ This is a public repository. Access control is not required.", ephemeral=True)
@@ -17561,14 +17565,14 @@ class BBSBot(commands.Bot):
                 )
                 if not revoked:
                     await interaction.followup.send(
-                        f"❌ `{repo_url}` began pointing at a different GitHub repository "
+                        f"❌ `{repo_label}` began pointing at a different GitHub repository "
                         "while access was being revoked. Nothing was changed; check "
                         "`/repo status` and run the command again.",
                         ephemeral=True
                     )
                     return
                 await interaction.followup.send(
-                    f"✅ Revoked {mention}'s access grant to `{repo_url}`",
+                    f"✅ Revoked {mention}'s access grant to `{repo_label}`",
                     ephemeral=True
                 )
             else:
@@ -17583,7 +17587,7 @@ class BBSBot(commands.Bot):
                 )
                 if not granted:
                     await interaction.followup.send(
-                        f"❌ `{repo_url}` changed while access was being granted, has no "
+                        f"❌ `{repo_label}` changed while access was being granted, has no "
                         "confirmed GitHub repository id yet, or is still being cleaned up "
                         "after it began pointing at a different GitHub repository. "
                         "Nothing was granted; run `/repo index` for it again (or check "
@@ -17592,7 +17596,7 @@ class BBSBot(commands.Bot):
                     )
                     return
                 await interaction.followup.send(
-                    f"✅ Granted {mention} **{access_level}** access to `{repo_url}`.{note}",
+                    f"✅ Granted {mention} **{access_level}** access to `{repo_label}`.{note}",
                     ephemeral=True
                 )
 
@@ -17631,7 +17635,7 @@ class BBSBot(commands.Bot):
                     owner, name = validate_repo_url(repo_url.strip().rstrip("/"))
                 except ToolExecutionError:
                     await interaction.followup.send(
-                        f"❌ `{_sanitize(repo_url)[:100]}` is not a GitHub repository "
+                        "❌ That is not a GitHub repository "
                         "(use owner/repo or its URL).",
                         ephemeral=True,
                     )
