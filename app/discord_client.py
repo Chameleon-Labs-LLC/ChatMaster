@@ -37,6 +37,7 @@ def _heal_clock() -> float:
     return time.monotonic()
 
 
+from app.errors import UserFacingError
 from app.storage import MemberDataDeleted, Storage
 from app import cost_audit
 from app import privacy_gate as _privacy_gate
@@ -1730,7 +1731,7 @@ def _error_reply(what: str, exc: BaseException) -> str:
     original = getattr(exc, "original", None)
     if isinstance(exc, app_commands.CommandInvokeError) and isinstance(original, BaseException):
         exc = original
-    if isinstance(exc, _BridgeSafeError):
+    if isinstance(exc, UserFacingError):
         return f"{what}: {_short(str(exc))}"
     return f"{what} ({type(exc).__name__}); details are in the bot log."
 
@@ -1741,7 +1742,7 @@ def _short(text: str, limit: int = 300) -> str:
     return text if len(text) <= limit else text[:limit] + "…"
 
 
-class _BridgeSafeError(Exception):
+class _BridgeSafeError(UserFacingError):
     """An error the bridge raises itself, whose text is written by us and
     holds no exception detail, so its reply may show it."""
 
@@ -13551,8 +13552,8 @@ class BBSBot(commands.Bot):
                     log.debug(f"User {user_id} set full_width={full_width} for guild {guild_id}")
                     await interaction.response.send_message(f"✅ Full-width tables {status}.", ephemeral=True)
                 except Exception as e:
-                    log.error(f"Failed to set full_width option for user {user_id}: {e}")
-                    await interaction.response.send_message(f"❌ Failed to save option: {e}", ephemeral=True)
+                    log.error(f"Failed to set full_width option for user {user_id}: {e}", exc_info=True)
+                    await interaction.response.send_message(_error_reply("❌ Failed to save option", e), ephemeral=True)
                 return
 
             # Otherwise, show current options
@@ -16954,7 +16955,7 @@ class BBSBot(commands.Bot):
                 )
             except Exception as e:
                 log.exception("Failed to export guild data")
-                await interaction.followup.send(f"❌ Export failed: {e}", ephemeral=True)
+                await interaction.followup.send(_error_reply("❌ Export failed", e), ephemeral=True)
 
         _add_help(
             name="data_admin export_guild",
@@ -17238,13 +17239,18 @@ class BBSBot(commands.Bot):
 
                 await interaction.followup.send(embed=embed)
 
+            # Messages repo_knowledge writes itself (invalid URL, "changed
+            # while it was being indexed", clone refused) are UserFacingError
+            # and keep their guidance; any other error names only its type (#142).
             except ValueError as e:
-                await interaction.followup.send(f"❌ Invalid repository: {e}", ephemeral=True)
+                log.warning("Repository index refused: %s", e, exc_info=not isinstance(e, UserFacingError))
+                await interaction.followup.send(_error_reply("❌ Invalid repository", e), ephemeral=True)
             except RuntimeError as e:
-                await interaction.followup.send(f"❌ Indexing failed: {e}", ephemeral=True)
+                log.warning("Repository index failed: %s", e, exc_info=not isinstance(e, UserFacingError))
+                await interaction.followup.send(_error_reply("❌ Indexing failed", e), ephemeral=True)
             except Exception as e:
                 log.error(f"Error indexing repository: {e}", exc_info=True)
-                await interaction.followup.send(f"❌ An error occurred: {e}", ephemeral=True)
+                await interaction.followup.send(_error_reply("❌ An error occurred", e), ephemeral=True)
 
         # Help entry moved to consolidated repo group help below
 
@@ -18235,8 +18241,9 @@ class BBSBot(commands.Bot):
                         ),
                     )
                 except Exception as e:
+                    log.exception("Failed to generate the help document")
                     await interaction.response.send_message(
-                        f"⚠️ Error generating help: {str(e)}\nTry `/help_inline` for inline help.",
+                        _error_reply("⚠️ Error generating help", e) + "\nTry `/help_inline` for inline help.",
                         ephemeral=True
                     )
                 return
@@ -18355,8 +18362,9 @@ class BBSBot(commands.Bot):
                     ),
                 )
             except Exception as e:
+                log.exception("Failed to generate inline help")
                 await interaction.response.send_message(
-                    f"⚠️ Error generating help: {str(e)}\nTry `/help` for online documentation.",
+                    _error_reply("⚠️ Error generating help", e) + "\nTry `/help` for online documentation.",
                     ephemeral=True
                 )
 
@@ -19191,7 +19199,7 @@ class BBSBot(commands.Bot):
 
             except Exception as e:
                 log.exception("Failed to show personality")
-                await interaction.followup.send(f"Error showing personality: {e}", ephemeral=True)
+                await interaction.followup.send(_error_reply("Error showing personality", e), ephemeral=True)
 
         _add_help(
             name="personality show",
@@ -19460,7 +19468,7 @@ class BBSBot(commands.Bot):
 
             except Exception as e:
                 log.exception("Failed to edit personality")
-                await interaction.followup.send(f"Error editing personality: {e}", ephemeral=True)
+                await interaction.followup.send(_error_reply("Error editing personality", e), ephemeral=True)
 
         _add_help(
             name="personality edit",
@@ -19497,7 +19505,7 @@ class BBSBot(commands.Bot):
                 await interaction.followup.send(message, ephemeral=True)
             except Exception as e:
                 log.exception("Failed to delete personality")
-                await interaction.followup.send(f"Error deleting personality: {e}", ephemeral=True)
+                await interaction.followup.send(_error_reply("Error deleting personality", e), ephemeral=True)
 
         _add_help(
             name="personality delete",
@@ -19531,7 +19539,7 @@ class BBSBot(commands.Bot):
                 await interaction.followup.send(message, ephemeral=True)
             except Exception as e:
                 log.exception("Failed to restore personality")
-                await interaction.followup.send(f"Error restoring personality: {e}", ephemeral=True)
+                await interaction.followup.send(_error_reply("Error restoring personality", e), ephemeral=True)
 
         _add_help(
             name="personality restore",
@@ -20387,7 +20395,7 @@ class BBSBot(commands.Bot):
             except Exception as e:
                 log.error(f"Error listing models: {e}", exc_info=True)
                 await interaction.followup.send(
-                    _ephemeral_msg(f"Error listing models: {e}"),
+                    _ephemeral_msg(_error_reply("Error listing models", e)),
                     ephemeral=True
                 )
 
@@ -20449,7 +20457,7 @@ class BBSBot(commands.Bot):
             except Exception as e:
                 log.error(f"Error searching models: {e}", exc_info=True)
                 await interaction.followup.send(
-                    _ephemeral_msg(f"Error searching models: {e}"),
+                    _ephemeral_msg(_error_reply("Error searching models", e)),
                     ephemeral=True
                 )
 
@@ -20547,7 +20555,7 @@ class BBSBot(commands.Bot):
             except Exception as e:
                 log.error(f"Error refreshing models: {e}", exc_info=True)
                 await interaction.followup.send(
-                    _ephemeral_msg(f"Error refreshing models: {e}"),
+                    _ephemeral_msg(_error_reply("Error refreshing models", e)),
                     ephemeral=True
                 )
 
@@ -20627,7 +20635,7 @@ class BBSBot(commands.Bot):
                                 failures.append(f"{item.label}: not found")
                         except Exception as e:
                             log.error(f"/llm upgrade failed for personality {item.label}: {e}", exc_info=True)
-                            failures.append(f"{item.label}: {e}")
+                            failures.append(f"{item.label}: {type(e).__name__}")
 
                     # Multi-LLM: rewrite models_json per channel
                     for channel_id, _label, models_list in multi_llm_configs:
@@ -20638,7 +20646,7 @@ class BBSBot(commands.Bot):
                             applied_channels += 1
                         except Exception as e:
                             log.error(f"/llm upgrade failed for multi-LLM channel {channel_id}: {e}", exc_info=True)
-                            failures.append(f"channel {channel_id}: {e}")
+                            failures.append(f"channel {channel_id}: {type(e).__name__}")
 
                 # Build the report
                 def _fmt(item):
@@ -20697,7 +20705,7 @@ class BBSBot(commands.Bot):
 
             except Exception as e:
                 log.error(f"Error in /llm upgrade: {e}", exc_info=True)
-                await interaction.followup.send(_ephemeral_msg(f"Error running upgrade: {e}"), ephemeral=True)
+                await interaction.followup.send(_ephemeral_msg(_error_reply("Error running upgrade", e)), ephemeral=True)
 
         _add_help(
             name="llm upgrade",
@@ -20758,7 +20766,7 @@ class BBSBot(commands.Bot):
 
             except Exception as e:
                 log.exception("Failed to list preferences")
-                await interaction.followup.send(f"Error retrieving preferences: {e}", ephemeral=True)
+                await interaction.followup.send(_error_reply("Error retrieving preferences", e), ephemeral=True)
 
         _add_help(
             name="memory list",
@@ -20792,7 +20800,7 @@ class BBSBot(commands.Bot):
 
             except Exception as e:
                 log.exception("Failed to delete preference")
-                await interaction.followup.send(f"Error deleting preference: {e}", ephemeral=True)
+                await interaction.followup.send(_error_reply("Error deleting preference", e), ephemeral=True)
 
         _add_help(
             name="memory delete",
@@ -20887,7 +20895,7 @@ class BBSBot(commands.Bot):
 
             except Exception as e:
                 log.exception("Failed to export preferences")
-                await interaction.followup.send(f"Error exporting preferences: {e}", ephemeral=True)
+                await interaction.followup.send(_error_reply("Error exporting preferences", e), ephemeral=True)
 
         _add_help(
             name="memory export",
@@ -21078,7 +21086,7 @@ class BBSBot(commands.Bot):
 
             except Exception as e:
                 log.exception("Failed to export chat")
-                await interaction.followup.send(f"Error exporting chat: {e}", ephemeral=True)
+                await interaction.followup.send(_error_reply("Error exporting chat", e), ephemeral=True)
 
         _add_help(
             name="chat_export",
@@ -21272,7 +21280,7 @@ class BBSBot(commands.Bot):
 
             except Exception as e:
                 log.exception("Failed to add personality to multi-LLM channel")
-                await interaction.followup.send(f"Error adding personality: {e}", ephemeral=True)
+                await interaction.followup.send(_error_reply("Error adding personality", e), ephemeral=True)
 
         _add_help(
             name="multi_llm add",
@@ -21528,7 +21536,7 @@ class BBSBot(commands.Bot):
 
             except Exception as e:
                 log.exception("Failed to show multi-LLM guide")
-                await interaction.response.send_message(f"Error displaying guide: {e}", ephemeral=True)
+                await interaction.response.send_message(_error_reply("Error displaying guide", e), ephemeral=True)
 
         _add_help(
             name="multi_llm guide",
@@ -21563,7 +21571,7 @@ class BBSBot(commands.Bot):
 
             except Exception as e:
                 log.exception("Failed to continue conversation")
-                await interaction.followup.send(f"Error continuing conversation: {e}", ephemeral=True)
+                await interaction.followup.send(_error_reply("Error continuing conversation", e), ephemeral=True)
 
         _add_help(
             name="multi_llm continue",
@@ -21614,7 +21622,7 @@ class BBSBot(commands.Bot):
 
             except Exception as e:
                 log.exception("Failed to stop conversation")
-                await interaction.followup.send(f"Error stopping conversation: {e}", ephemeral=True)
+                await interaction.followup.send(_error_reply("Error stopping conversation", e), ephemeral=True)
 
         _add_help(
             name="multi_llm stop",
@@ -26981,7 +26989,7 @@ class BBSBot(commands.Bot):
                     # Still show the error
                     emb = discord.Embed(
                         title=f"🎭 {name}",
-                        description=f"_Error getting response: {str(e)[:200]}_",
+                        description=f"_Error getting response ({type(e).__name__}); details are in the bot log._",
                         color=discord.Color.red()
                     )
                     emb.set_footer(text=f"Response {idx} of {len(profiles)}")
@@ -26994,7 +27002,7 @@ class BBSBot(commands.Bot):
         except Exception as e:
             log.exception("Failed to handle personality comparison")
             try:
-                await message.reply(f"Sorry, I encountered an error while comparing personalities: {e}")
+                await message.reply(_error_reply("Sorry, I encountered an error while comparing personalities", e))
             except Exception:
                 pass
 
@@ -27229,7 +27237,7 @@ class BBSBot(commands.Bot):
         except Exception as e:
             log.exception("Failed to start multi-LLM conversation")
             try:
-                await message.channel.send(f"❌ Failed to start conversation: {e}")
+                await message.channel.send(_error_reply("❌ Failed to start conversation", e))
             except Exception:
                 pass
 
@@ -29706,7 +29714,7 @@ class BBSBot(commands.Bot):
                                     log.error(f"Report creation failed: {e}", exc_info=True)
                                     s.keep_report_images_for_retry(message.author.id)
                                     s.in_report = False  # keep staged images for a retry
-                                    error_msg = f"Failed to create report: {e}"
+                                    error_msg = _error_reply("Failed to create report", e)
                                     if reply:
                                         reply = f"{reply}\n\n{error_msg}"
                                     else:
@@ -29832,7 +29840,7 @@ class BBSBot(commands.Bot):
                                         search_results.append(result)
                                     except Exception as e:
                                         log.error(f"Channel search failed: {e}", exc_info=True)
-                                        search_results.append(f"Search error: {e}")
+                                        search_results.append(f"Search error ({type(e).__name__})")
     
                                 if search_results:
                                     search_context = "\n\n".join(search_results)
@@ -29954,7 +29962,7 @@ class BBSBot(commands.Bot):
                                         log.error(f"Report creation failed: {e}", exc_info=True)
                                         s.keep_report_images_for_retry(message.author.id)
                                         s.in_report = False  # keep staged images for a retry
-                                        error_msg = f"Failed to create report: {e}"
+                                        error_msg = _error_reply("Failed to create report", e)
                                         if reply:
                                             reply = f"{reply}\n\n{error_msg}"
                                         else:
@@ -30142,7 +30150,7 @@ class BBSBot(commands.Bot):
                                         log.error(f"Failed to execute create_report tool (fallback): {tool_error}", exc_info=True)
                                         s.keep_report_images_for_retry(message.author.id)
                                         s.in_report = False  # keep staged images for a retry
-                                        reply = reply.replace(json_str, f"[Error creating report: {tool_error}]").strip()
+                                        reply = reply.replace(json_str, f"[{_error_reply('Error creating report', tool_error)}]").strip()
                             except json_module.JSONDecodeError:
                                 # Not valid JSON, skip
                                 continue
@@ -30242,7 +30250,7 @@ class BBSBot(commands.Bot):
                 return
             except Exception as e:
                 if thinking_msg:
-                    progress_entries.append(f"⚠️ Error: {str(e)[:120]}")
+                    progress_entries.append(f"⚠️ Error ({type(e).__name__})")
                     await self._update_progress_message(
                         thinking_msg,
                         phrase=thinking_phrase,
@@ -30296,7 +30304,7 @@ class BBSBot(commands.Bot):
                     else:
                         error_msg = (
                             f"I encountered an error processing your file(s): {file_list}\n"
-                            f"Error details: {str(e)[:100]}\n"
+                            f"Error type: {type(e).__name__} (details are in the bot log)\n"
                             "Please try again or use a different file format."
                         )
                 else:

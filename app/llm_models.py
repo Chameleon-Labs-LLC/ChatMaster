@@ -1036,7 +1036,8 @@ def refresh_models_from_registry() -> Dict[str, Any]:
     try:
         registry = get_registry()
     except Exception as e:
-        results["errors"].append(f"model registry unavailable: {e}")
+        log.warning("Model registry unavailable: %s", e, exc_info=True)
+        results["errors"].append(f"model registry unavailable ({type(e).__name__})")
         return results
 
     caps_map = registry.get("capabilities", {}) or {}

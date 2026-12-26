@@ -89,6 +89,7 @@ ChatMaster/
 │   ├── decision_model.py              # 159 lines
 │   ├── discord_client.py              # 21971 lines
 │   ├── embedding_service.py           # 498 lines
+│   ├── errors.py                      # 14 lines
 │   ├── github_issues.py               # 636 lines
 │   ├── help_generator.py              # 1593 lines
 │   ├── html_guide_generator.py        # 573 lines
@@ -1590,6 +1591,10 @@ Feature modules, compliance subsystem, configuration, and utility helpers under 
 | create_document_content | 356 | No | Builds provider-specific document content (PDF native vs. extracted text, token caps, metadata-only mode) |
 
 ### Bot Features & Utilities (`app/`) — part 2
+
+#### errors
+**Path**: `app/errors.py`
+**Purpose**: `UserFacingError`, the marker for an exception whose message we wrote and may be shown. `_error_reply` in `discord_client.py` shows only such messages and names the type of any other exception (#142); `repo_knowledge`'s `RepoUserError` and `RepoIndexError` and the bridge's `_BridgeSafeError` subclass it. `tests/test_no_exception_text_in_replies.py` fails on a new reply that formats exception text.
 
 #### logging_setup
 **Path**: `app/logging_setup.py` - 116 lines

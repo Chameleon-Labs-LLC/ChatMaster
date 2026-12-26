@@ -246,10 +246,10 @@ async def download_attachment(url: str, max_size: int = MAX_IMAGE_SIZE) -> Tuple
 
     except aiohttp.ClientError as e:
         log.error(f"Failed to download attachment: {e}")
-        return None, f"Download error: {str(e)}"
+        return None, f"Download error ({type(e).__name__})"
     except Exception as e:
         log.error(f"Unexpected error downloading attachment: {e}")
-        return None, f"Error: {str(e)}"
+        return None, f"Download failed ({type(e).__name__})"
 
 
 def encode_image_base64(image_data: bytes) -> str:

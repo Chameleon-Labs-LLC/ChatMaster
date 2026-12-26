@@ -181,7 +181,7 @@ class MultiLLMClient:
                 yield (alias, None, f"Content policy violation: {e}")
             except Exception as e:
                 log.error(f"Error with {alias} ({provider}/{model}): {e}", exc_info=True)
-                yield (alias, None, f"Error: {str(e)[:100]}")
+                yield (alias, None, f"Error ({type(e).__name__})")
             finally:
                 # Restore original model
                 client._model = old_model
