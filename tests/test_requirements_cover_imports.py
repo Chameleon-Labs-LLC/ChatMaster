@@ -1,4 +1,8 @@
-"""Every required third-party import in app/ must be listed in requirements.txt.
+"""Every required third-party import in app/ must be listed in requirements.in.
+
+requirements.txt is a generated lock that pins every transitive package too,
+so reading it would let an import of a package that is only pulled in
+indirectly pass without being a declared requirement.
 
 An import outside any ``try`` block is required: if the package is missing,
 the module fails to import. numpy was such an import with no requirement, so
@@ -29,7 +33,7 @@ def _normalize(name: str) -> str:
 
 def _required_dists() -> set[str]:
     dists = set()
-    for line in (ROOT / "requirements.txt").read_text(encoding="utf-8").splitlines():
+    for line in (ROOT / "requirements.in").read_text(encoding="utf-8").splitlines():
         line = line.split("#", 1)[0].strip()
         if not line:
             continue
@@ -96,7 +100,7 @@ def test_unguarded_third_party_imports_are_in_requirements():
         for name, files in _third_party_requirements().items()
         if _normalize(IMPORT_TO_DIST.get(name, name)) not in required
     }
-    assert not missing, f"imported in app/ but missing from requirements.txt: {missing}"
+    assert not missing, f"imported in app/ but missing from requirements.in:{missing}"
 
 
 def test_numpy_is_required():
