@@ -79,9 +79,11 @@ private channels, and multi-provider LLM chat. It runs headless on a server.
 - Dependencies: edit `requirements.in` / `requirements-dev.in`, never the
   generated `requirements*.txt`, then run `sh Scripts/lock_requirements.sh`
   (needs `uv`). It locks only releases at least 7 days old. For a security
-  fix newer than that, raise the floor in `requirements.in` and run it with
-  `--security-fix PACKAGE==VERSION`, VERSION being the lowest fixed release.
-  CI's lock check fails if the committed locks differ from what it makes.
+  fix newer than that, raise the floor in `requirements.in` and add a line
+  `# security-fix: PACKAGE==VERSION ADVISORY-ID` there, VERSION being the
+  lowest fixed release. CI's lock check fails if the committed locks differ
+  from what the script makes, including a pin newer than 7 days with no
+  such line.
 
 ## Pointers
 

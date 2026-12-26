@@ -4,23 +4,25 @@
 #   requirements-dev.in  -> requirements-dev.txt  (tests; consistent with the above)
 #
 # Usage, from anywhere in the repository:
-#   sh Scripts/lock_requirements.sh                    # keep existing pins where they still fit
-#   sh Scripts/lock_requirements.sh --upgrade          # move every package to the newest allowed
-#   sh Scripts/lock_requirements.sh --security-fix urllib3==2.8.0
-#   sh Scripts/lock_requirements.sh --check            # fail if the locks are not what this script makes
+#   sh Scripts/lock_requirements.sh            # keep existing pins where they still fit
+#   sh Scripts/lock_requirements.sh --upgrade  # move every package to the newest allowed
+#   sh Scripts/lock_requirements.sh --check    # fail if the locks are not what this script makes
 #
 # Only releases at least 7 days old are locked (the house package-age floor).
-# --security-fix PACKAGE==VERSION is the exception for a verified security
-# fix: it lifts the floor for that one package and locks exactly VERSION, which
-# should be the lowest release that fixes the advisory. Raise the package's
-# floor in requirements.in to the same version, and name the advisory in the
-# commit. It can be given more than once.
+# The one exception is a verified security fix newer than that. Record it in
+# requirements.in (or requirements-dev.in) as a comment line:
+#   # security-fix: urllib3==2.8.0 GHSA-xxxx-xxxx-xxxx
+# with the lowest release that fixes the advisory, raise the package's floor
+# to the same version, and run the script. It locks exactly that version.
+# Delete the line once the release is more than 7 days old.
 #
 # --check regenerates both locks into a temporary directory, keeping every
-# existing pin, and fails if the result differs from the committed files. CI
-# runs it, so a lock edited by hand or by a bot (Dependabot resolves for Linux
-# only and can drop Windows-only entries) fails before it is merged. It skips
-# the age floor, so a reviewed security bump inside the 7 days still passes.
+# existing pin, with the same age floor and the same recorded exceptions, and
+# fails if the result differs from the committed files or cannot be resolved.
+# CI runs it, so a lock edited by hand or by a bot fails before it is merged:
+# a pin newer than 7 days without a security-fix line, a Dependabot security
+# bump included, or Windows-only entries dropped (Dependabot resolves for Linux
+# only).
 #
 # One lock serves every platform (--universal: Linux for the image and EC2,
 # Windows and macOS for local runs), for Python 3.12 and later. The EC2 venv
@@ -37,26 +39,26 @@ command -v uv >/dev/null 2>&1 || {
 
 upgrade=""
 check=""
-# Space-separated PACKAGE==VERSION words; split on purpose in lock().
-fixes=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --upgrade) upgrade="--upgrade" ;;
         --check) check=1 ;;
         --security-fix)
-            case "${2:-}" in
-                ?*==?*) fixes="$fixes $2" ;;
-                *) echo "--security-fix needs PACKAGE==VERSION" >&2; exit 2 ;;
-            esac
-            shift ;;
+            echo "--security-fix is now a line in requirements.in:" >&2
+            echo "  # security-fix: PACKAGE==VERSION ADVISORY-ID" >&2
+            exit 2 ;;
         *) echo "lock_requirements.sh: unknown argument: $1" >&2; exit 2 ;;
     esac
     shift
 done
-if [ -n "$check" ] && { [ -n "$upgrade" ] || [ -n "$fixes" ]; }; then
+if [ -n "$check" ] && [ -n "$upgrade" ]; then
     echo "--check takes no other option" >&2
     exit 2
 fi
+
+# The recorded exceptions: PACKAGE==VERSION words from "# security-fix:" lines.
+fixes="$(sed -n 's/^#[[:space:]]*security-fix:[[:space:]]*\([^[:space:]]*==[^[:space:]]*\).*/\1/p' \
+    requirements.in requirements-dev.in)"
 
 lock() {
     # $1 input, $2 output, then extra uv arguments.
@@ -65,7 +67,7 @@ lock() {
         set -- "$@" --exclude-newer-package "${f%%==*}=false" --upgrade-package "$f"
     done
     if [ -n "$upgrade" ]; then set -- "$@" --upgrade; fi
-    if [ -z "$check" ]; then set -- "$@" --exclude-newer "7 days"; fi
+    set -- "$@" --exclude-newer "7 days"
     uv pip compile "$in" -o "$out" "$@" \
         --universal --python-version 3.12 --generate-hashes --quiet \
         --custom-compile-command "sh Scripts/lock_requirements.sh"
@@ -76,11 +78,16 @@ if [ -n "$check" ]; then
     trap 'rm -rf "$tmp"' EXIT
     # Same relative names as a normal run, so the annotations match.
     cp requirements.in requirements-dev.in requirements.txt requirements-dev.txt "$tmp/"
-    (
-        cd "$tmp"
-        lock requirements.in requirements.txt
+    if ! (
+        cd "$tmp" &&
+        lock requirements.in requirements.txt &&
         lock requirements-dev.in requirements-dev.txt -c requirements.txt
-    )
+    ); then
+        echo "lock_requirements.sh: the locks cannot be regenerated as committed." >&2
+        echo "A pinned release may be newer than 7 days without a '# security-fix:'" >&2
+        echo "line in requirements.in, or a pin may be below a floor." >&2
+        exit 1
+    fi
     status=0
     for f in requirements.txt requirements-dev.txt; do
         if ! diff -u "$f" "$tmp/$f"; then

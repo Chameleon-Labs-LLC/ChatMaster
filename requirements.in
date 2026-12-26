@@ -4,7 +4,9 @@
 # the same versions (#134). After editing this file, regenerate it with
 #   sh Scripts/lock_requirements.sh
 # which locks only releases at least 7 days old. A security fix newer than
-# that goes in with --security-fix PACKAGE==VERSION (see the script).
+# that goes in as a line such as
+#   # security-fix: PACKAGE==VERSION ADVISORY-ID
+# with the lowest fixed release (see the script).
 discord.py>=2.7.1
 aiosqlite>=0.22.1
 asyncpg>=0.32.0
