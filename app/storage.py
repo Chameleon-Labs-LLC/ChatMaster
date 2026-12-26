@@ -9781,7 +9781,8 @@ class Storage:
                             "count": len(rows),
                         }
                 except Exception as e:
-                    data["tables"][table] = {"error": str(e), "count": 0}
+                    log.warning("Guild export could not read table %s", table, exc_info=True)
+                    data["tables"][table] = {"error": type(e).__name__, "count": 0}
 
         return data
 

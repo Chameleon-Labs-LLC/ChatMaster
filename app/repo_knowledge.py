@@ -124,9 +124,14 @@ def validate_repo_components(owner: str, repo: str) -> None:
         ValueError: If either component is not a valid GitHub name
     """
     if not _OWNER_RE.match(owner):
-        raise RepoUserError(f"Invalid repository owner: {owner!r}")
+        # The reply does not repeat the input: it is shown to users (#142).
+        raise RepoUserError(
+            "Invalid repository owner: GitHub owner names use letters, digits and hyphens."
+        )
     if not _REPO_RE.match(repo):
-        raise RepoUserError(f"Invalid repository name: {repo!r}")
+        raise RepoUserError(
+            "Invalid repository name: use owner/repo or https://github.com/owner/repo."
+        )
 
 
 # Config that git reads from the environment; never inherited, so the
@@ -2800,7 +2805,7 @@ class RepositoryKnowledge:
             return None
         if len(rows) > 1:
             raise RepoUserError(
-                f"Several indexed repositories match {repo_url} in different letter "
+                "Several indexed repositories match this name in different letter "
                 "case; use the exact spelling shown by /repo list."
             )
         return self._row_to_repo_info(rows[0])
@@ -2994,7 +2999,9 @@ class RepositoryKnowledge:
             # Handle owner/repo format
             match = re.match(r"^([^/\s]+)/([^/\s]+)/?$", repo_url)
         if not match:
-            raise RepoUserError(f"Invalid repository URL: {repo_url}")
+            raise RepoUserError(
+                "Invalid repository URL: use owner/repo or https://github.com/owner/repo."
+            )
 
         owner, repo = match.group(1), match.group(2)
         validate_repo_components(owner, repo)

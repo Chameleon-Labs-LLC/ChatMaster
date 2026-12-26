@@ -37,6 +37,8 @@ APP = Path(__file__).resolve().parent.parent / "app"
 # Raising one of these shows its message, so it may not carry exception text.
 USER_FACING = {"UserFacingError", "ToolExecutionError", "RepoIndexError", "RepoUserError",
                "_BridgeSafeError", "_BridgeArgumentError"}
+# Calls whose str(e) argument is passed on as shown text.
+PASSED_TO = {"append", "extend", "send", "reply", "send_message", "edit", "ToolResult"} | USER_FACING
 LOG_METHODS = {"debug", "info", "warning", "warn", "error", "exception", "critical", "log"}
 LOGGER_NAMES = {"log", "logger", "logging", "_log", "_logger"}
 
@@ -47,7 +49,15 @@ REVIEWED = {
     ("llm_auth.py", "check_gemini_auth", 'f"Error checking authentication'):
         "startup auth status, written to the log only",
     ("multi_llm_client.py", "complete_multi", 'f"Content policy violation: {e}"'):
-        "LLMBlockedError text is ours; complete_multi has no caller today",
+        "LLMBlockedError text is ours (llm_client never passes the provider's text on)",
+    ("tools.py", "search_repository", "str(e)"):
+        "re-raises validate_file_pattern's ValueError, whose text our validator writes",
+    ("tools.py", "_repo_tool_result", "str(exc)"):
+        "a caught ToolExecutionError, which is a UserFacingError",
+    ("tools.py", "_web_search_handler", "str(exc)"):
+        "a caught ToolExecutionError, which is a UserFacingError",
+    ("tools.py", "_read_attachment_handler", "str(e)"):
+        "a caught ToolExecutionError, which is a UserFacingError",
     ("screenshot_describer.py", "download_image", 'f"Download failed: {e}"'):
         "its caller only logs it (report screenshots fall back to 'Screenshot attached')",
     ("screenshot_describer.py", "download_image", "str(e)"):
@@ -93,17 +103,25 @@ def _is_log_call(call: ast.Call) -> bool:
 
 
 def _str_is_passed_on(node: ast.Call, parents: dict) -> bool:
-    """str(e) handed on as text: in a tuple, concatenated, returned, or an
-    argument of append/send/reply. Not str(e).lower() in a check."""
+    """str(e) handed on as text: in a tuple, list or dict, concatenated,
+    returned, or an argument (or keyword value) of append/send/reply,
+    ToolResult or a shown error. Not str(e).lower() in a check."""
     parent = parents.get(node)
-    if isinstance(parent, (ast.Tuple, ast.List, ast.Return)):
+    if isinstance(parent, (ast.Tuple, ast.List, ast.Dict, ast.Return)):
         return True
+    if isinstance(parent, ast.keyword):
+        parent = parents.get(parent)
+        if not isinstance(parent, ast.Call):
+            return False
+        func = parent.func
+        name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
+        return name in PASSED_TO
     if isinstance(parent, ast.BinOp) and isinstance(parent.op, ast.Add):
         return True
     if isinstance(parent, ast.Call) and node in parent.args:
         func = parent.func
         name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
-        return name in {"append", "extend", "send", "reply", "send_message", "edit", "ToolResult"}
+        return name in PASSED_TO
     return False
 
 
@@ -203,16 +221,18 @@ def test_the_scan_flags_a_reply_with_the_exception_text(tmp_path):
         "        raise RuntimeError(f'internal: {e}')\n"
         "        raise ToolExecutionError(f'Failed: {e}')\n"
         "        dialog.error(f'shown in a dialog: {e}')\n"
-        "        failed.append((name, str(e)))\n",
+        "        failed.append((name, str(e)))\n"
+        "        return ToolResult(content=str(e), status='error')\n"
+        "        raise ToolExecutionError(str(e))\n",
         encoding="utf-8",
     )
     hits = list(_hits(bad))
-    assert [(function, line) for function, line, _ in hits] == [("f", 7), ("f", 11), ("f", 12), ("f", 13)]
+    assert [(function, line) for function, line, _ in hits] == [("f", 7), ("f", 11), ("f", 12), ("f", 13), ("f", 14), ("f", 15)]
 
 
 @pytest.mark.parametrize("err", [
     RepoIndexError("o/r changed while it was being indexed; run /repo index again"),
-    RepoUserError("Invalid repository URL: https://example.invalid/x"),
+    RepoUserError("Invalid repository URL: use owner/repo or https://github.com/owner/repo."),
     dc._BridgeSafeError("Modal interactions are not supported through the bot bridge."),
 ])
 def test_a_user_facing_error_keeps_its_message(err):
@@ -237,3 +257,22 @@ def test_safe_error_text_hides_a_plain_error_and_keeps_ours():
 
     assert "secret" not in safe_error_text(OSError("/srv/secret/path"))
     assert safe_error_text(ToolExecutionError("start_char must be 0 or more.")) == "start_char must be 0 or more."
+
+
+@pytest.mark.parametrize("url", [
+    "https://user:SECRET-TOKEN@github.com/o/r/extra",
+    "https://github.com/o/r?access_token=SECRET-TOKEN",
+    "user:SECRET-TOKEN@host/repo",
+    "SECRET-TOKEN not a url",
+])
+def test_a_rejected_repository_url_is_not_repeated(url):
+    """A rejected URL's text never reaches the reply: RepoUserError
+    messages are shown, and the input can hold a credential."""
+    from app.repo_knowledge import RepositoryKnowledge
+
+    knowledge = object.__new__(RepositoryKnowledge)
+    with pytest.raises(RepoUserError) as caught:
+        knowledge._parse_repo_url(url)
+    reply = dc._error_reply("❌ Invalid repository", caught.value)
+    assert "SECRET-TOKEN" not in reply
+    assert reply.startswith("❌ Invalid repository: Invalid repository")

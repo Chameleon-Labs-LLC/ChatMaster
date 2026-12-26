@@ -858,7 +858,8 @@ class LLMClient:
                 "danger",
             ]):
                 log.warning("LLM safety block for user %s: %s", user_id, e, exc_info=True)
-                raise LLMBlockedError(str(e))
+                # Not the provider's text: the error may be shown (#142).
+                raise LLMBlockedError(f"The provider blocked this request ({type(e).__name__}).")
             log.error("LLM request failed for user %s: %s", user_id, e, exc_info=True)
             raise
 
