@@ -43,9 +43,11 @@ RUN set -e; \
 
 WORKDIR /app
 
-# Install dependencies first so code changes don't invalidate this layer
+# Install dependencies first so code changes don't invalidate this layer.
+# requirements.txt is the hashed lock generated from requirements.in (#134):
+# --require-hashes makes pip refuse any package the lock doesn't pin and hash.
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir --require-hashes -r requirements.txt
 
 # Application code and runtime data
 COPY main.py .

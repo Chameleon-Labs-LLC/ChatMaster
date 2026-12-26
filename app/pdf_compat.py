@@ -16,7 +16,7 @@ changes: an unknown filter is still refused by pypdf as before, and so is any
 other problem with the file.
 
 Remove this module once a pypdf release at or above the security floor in
-``requirements.txt`` includes the upstream fix.
+``requirements.in`` includes the upstream fix.
 """
 
 from __future__ import annotations

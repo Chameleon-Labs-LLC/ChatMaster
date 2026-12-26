@@ -3,8 +3,8 @@
 litellm 1.106.x imports its MCP gateway handler (``mcp.types``) inside
 ``completion()`` whenever ``tools`` is non-empty. Production ran without the
 ``mcp`` package, so every Gemini/Anthropic chat that carried tool schemas
-failed with ``APIConnectionError: No module named 'mcp'``. requirements.txt
-now installs ``litellm[mcp]``; this test proves the tools path resolves.
+failed with ``APIConnectionError: No module named 'mcp'``. requirements.in
+now declares ``litellm[mcp]``; this test proves the tools path resolves.
 ``mock_response`` keeps the call offline.
 """
 
