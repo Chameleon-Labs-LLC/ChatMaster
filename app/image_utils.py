@@ -660,9 +660,10 @@ def create_document_content(
                 }
             }
         except Exception as e:
+            log.warning("Could not process PDF %s: %s", filename, e, exc_info=True)
             return {
                 "type": "text",
-                "text": f"📄 **PDF: {filename}** - Could not process this PDF file. Error: {str(e)[:100]}"
+                "text": f"📄 **PDF: {filename}** - Could not process this PDF file ({type(e).__name__})."
             }
 
     # For ODT documents: extract text content
@@ -685,7 +686,7 @@ def create_document_content(
             log.warning(f"Failed to extract ODT text from {filename}: {e}")
             return {
                 "type": "text",
-                "text": f"📄 **Document: {filename}** - Could not extract text from this ODT file. Error: {str(e)[:100]}"
+                "text": f"📄 **Document: {filename}** - Could not extract text from this ODT file ({type(e).__name__})."
             }
 
     # For DOCX documents: extract text content
@@ -708,7 +709,7 @@ def create_document_content(
             log.warning(f"Failed to extract DOCX text from {filename}: {e}")
             return {
                 "type": "text",
-                "text": f"📄 **Document: {filename}** - Could not extract text from this DOCX file. Error: {str(e)[:100]}"
+                "text": f"📄 **Document: {filename}** - Could not extract text from this DOCX file ({type(e).__name__})."
             }
 
     # Fallback for other binary files: try as text, otherwise return error message

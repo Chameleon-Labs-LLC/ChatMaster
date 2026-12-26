@@ -8,6 +8,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Coroutine, Dict, List, Literal, Optional
 
+from app.errors import safe_error_text
+
 logger = logging.getLogger(__name__)
 
 
@@ -195,7 +197,7 @@ class ToolRegistry:
         except Exception as e:
             logger.error("Tool %s failed: %s", tool_name, e, exc_info=True)
             return ToolResult(
-                content=f"Tool error: {e}",
+                content=f"Tool error: {safe_error_text(e)}",
                 status="error",
                 retryable=isinstance(e, (TimeoutError, ConnectionError)),
             )

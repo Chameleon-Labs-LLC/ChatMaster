@@ -17243,10 +17243,14 @@ class BBSBot(commands.Bot):
             # while it was being indexed", clone refused) are UserFacingError
             # and keep their guidance; any other error names only its type (#142).
             except ValueError as e:
-                log.warning("Repository index refused: %s", e, exc_info=not isinstance(e, UserFacingError))
+                # Not the message: a rejected URL can hold a token (#142 CodeRabbit).
+                log.warning("Repository index refused (%s)", type(e).__name__,
+                            exc_info=not isinstance(e, UserFacingError))
                 await interaction.followup.send(_error_reply("❌ Invalid repository", e), ephemeral=True)
             except RuntimeError as e:
-                log.warning("Repository index failed: %s", e, exc_info=not isinstance(e, UserFacingError))
+                log.warning("Repository index failed (%s): %s", type(e).__name__,
+                            e if isinstance(e, UserFacingError) else "see traceback",
+                            exc_info=not isinstance(e, UserFacingError))
                 await interaction.followup.send(_error_reply("❌ Indexing failed", e), ephemeral=True)
             except Exception as e:
                 log.error(f"Error indexing repository: {e}", exc_info=True)
@@ -29290,7 +29294,7 @@ class BBSBot(commands.Bot):
                                     # the model call (PR 110 review).
                                     failed_files.append(("a recalled file", "could not be read"))
                                 else:
-                                    failed_files.append((filename, str(e)))
+                                    failed_files.append((filename, f"could not be read ({type(e).__name__})"))
     
                         if memory_attachments:
                             from app.attachment_memory import insert_recalled_note

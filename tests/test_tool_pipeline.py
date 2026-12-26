@@ -269,7 +269,10 @@ class TestToolRegistry:
         ctx = ToolContext()
         result = await reg.execute("broken", {}, ctx)
         assert result.status == "error"
-        assert "kaboom" in result.content
+        # The model can repeat a tool result in a channel reply: only the
+        # error type goes back to it (#142).
+        assert "RuntimeError" in result.content
+        assert "kaboom" not in result.content
 
 
 # ===================================================================
