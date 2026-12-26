@@ -1,7 +1,7 @@
 discord.py>=2.7.1
 aiosqlite>=0.22.1
 asyncpg>=0.32.0
-PyYAML>=6.0.4
+PyYAML>=6.0.5
 pydantic>=2.14.4
 python-dotenv>=1.2.4
 # 1.103.1+ required: the lowest release outside every range that

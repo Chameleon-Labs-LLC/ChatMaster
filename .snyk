@@ -90,14 +90,4 @@ ignore:
           HTTP uses aiohttp. Clears when httpx releases the fix.
         expires: 2027-01-10T00:00:00.000Z
         created: 2026-12-11T09:16:19.054Z
-  SNYK-PYTHON-PYYAML-23352466:
-    - '*':
-        reason: >-
-          Tier 3 (no fix, availability only, reachable). safe_load parses
-          .chatmaster.yaml from indexed third-party repos; mitigated by a 64 KiB
-          cap that fails closed before parsing (app/repo_config_parser.py,
-          tests/test_repo_config_parser.py). The bot's own config file is
-          operator-owned. Clears when PyYAML releases the fix.
-        expires: 2027-01-10T00:00:00.000Z
-        created: 2026-12-11T09:16:25.396Z
 patch: {}
