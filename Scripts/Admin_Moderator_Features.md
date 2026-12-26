@@ -164,6 +164,17 @@
 - Needs the bot's **Create Expressions** permission; the bot never edits or deletes existing emoji
 - Admins only (Administrator or Manage Expressions). ChatMaster draws with its own copy of every tile whether or not a server installs any
 
+### 1.5 Restarting or Stopping the Bot (admin)
+```
+/admin_restart
+/admin_fast_restart
+/admin_shutdown
+```
+- `/admin_restart` saves state, closes connections and restarts; `/admin_fast_restart` restarts without the graceful steps; `/admin_shutdown` stops the bot
+- Each replies first, then exits about two seconds later. Through the bot bridge it waits until the bridge has posted its reply (at most 10 seconds)
+- Only one restart or shutdown runs at a time: while one is pending, another is refused with "A restart or shutdown is already in progress."
+- Admins only
+
 ---
 
 ## SECTION 2: KEY MANAGEMENT SYSTEM (4 minutes)
