@@ -7,6 +7,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.37.6] - 2026-12-26
+
+- Security: PyYAML raised to 6.0.5, which fixes slow parsing of crafted YAML numbers.
+- A repository's `.chatmaster.yaml` with more than one `<<` merge key in a mapping is now refused, so its ignore and redact rules cannot be dropped silently.
+
+## [0.37.5] - 2026-12-25
+
+### Fixed
+- fix: neutral /help command description that names no server
+
+## [0.37.4] - 2026-12-25
+
+- The bot's status no longer names a server: "Watching for @mentions", "Watching 1 active chat" or "Watching N active chats".
+- Status updates are sent only when the text changes, and at most every 15 seconds from chat, so busy channels don't hit Discord's limit.
+
+## [0.37.3] - 2026-12-24
+
+- When a model runs out of output room before writing anything, ChatMaster now asks once more with more room instead of showing "The model returned an empty response."
+
+## [0.37.2] - 2026-12-24
+
+- `/private category`, `/private set_category` and `/private transfer` are for bot admins and members with Manage Channels or Administrator. Anyone else is told which permission they need, even where a server opened the command to more members.
+- `/help` lists these three commands for exactly those members.
+- `/private transfer` works only on private channels the bot created.
+
+## [0.37.1] - 2026-12-24
+
+- Bot bridge failure replies no longer include error details; they name the error type, and the details stay in the bot log.
+- News items can be edited and deleted only in the server that posted them.
+- Pausing semantic search now stops a running `/semantic reindex`.
+
+## [0.37.0] - 2026-12-24
+
+- Test instances can let an allowlisted bot run admin commands through the command bridge (`bot_command_bridge.allow_admin_commands`, locked to the bot's own id). It is off by default, and production is unchanged.
+- Bridged number arguments must fall inside the command's declared range.
+
+https://claude.ai/code/session_01XJ1CDTKmCik4WaYD3gDUrE
+
+## [0.36.0] - 2026-12-24
+
+- Bot owners can turn suspicious-poster checks off for the whole bot, and set how many decision-model calls one server may make an hour (0 = no limit), under `anti_spam.suspicious_posters`.
+- Old offense records are now purged daily even while the checks are off.
+
 ## [0.35.25] - 2026-12-23
 
 - PDF attachments are read in a separate process with memory, time and size limits, so a heavy PDF can't slow down the bot.

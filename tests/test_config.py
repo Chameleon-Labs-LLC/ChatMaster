@@ -458,3 +458,27 @@ def test_decision_model_valid_timeout_is_kept(tmp_path, value, expected):
         _MINIMAL + f"\ndecision_model:\n  enabled: true\n  timeout_s: {value}\n", encoding="utf-8",
     )
     assert AppConfig.load(str(cfg_path)).decision_model.timeout_s == expected
+
+
+def test_bridge_admin_mode_defaults_off(tmp_path):
+    cfg_path = tmp_path / "cfg.yaml"
+    cfg_path.write_text(_MINIMAL, encoding="utf-8")
+    bridge = AppConfig.load(str(cfg_path)).discord.bot_command_bridge
+    assert bridge.allow_admin_commands is False
+    assert bridge.admin_commands_bot_id == 0
+
+
+@pytest.mark.parametrize("value,expected", [("true", True), ("false", False), ('"true"', False), ("1", False)])
+def test_bridge_admin_mode_needs_a_real_true(tmp_path, value, expected):
+    cfg_path = tmp_path / "cfg.yaml"
+    text = _MINIMAL.replace(
+        "  board_channel_ids: []\n",
+        "  board_channel_ids: []\n  bot_command_bridge:\n"
+        f"    allow_admin_commands: {value}\n    admin_commands_bot_id: \"123\"\n",
+        1,
+    )
+    assert text != _MINIMAL
+    cfg_path.write_text(text, encoding="utf-8")
+    bridge = AppConfig.load(str(cfg_path)).discord.bot_command_bridge
+    assert bridge.allow_admin_commands is expected
+    assert bridge.admin_commands_bot_id == 123

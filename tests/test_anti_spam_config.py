@@ -94,3 +94,54 @@ def test_blank_discord_ids_do_not_stop_startup(tmp_path):
     assert _optional_id(" 123 ") == 123
     with pytest.raises(ValueError):
         _optional_id("abc")
+
+
+def _load(tmp_path, extra=""):
+    cfg_file = tmp_path / "config.yaml"
+    cfg_file.write_text(
+        "discord:\n  token: x\n  guild_id: 1\n"
+        "app:\n  theme: {font_mono: a, base_bg: b, base_fg: c, accent1: d, accent2: e}\n"
+        "llm: {}\n" + extra,
+        encoding="utf-8",
+    )
+    return AppConfig.load(str(cfg_file))
+
+
+def test_suspicious_posters_defaults(tmp_path):
+    cfg = _load(tmp_path)
+    assert cfg.anti_spam.suspicious_enabled is True
+    assert cfg.anti_spam.suspicious_calls_per_hour == 60
+
+
+def test_suspicious_posters_overrides(tmp_path):
+    cfg = _load(tmp_path, "anti_spam:\n  suspicious_posters:\n    enabled: false\n"
+                          "    calls_per_hour: 0\n")
+    assert cfg.anti_spam.suspicious_enabled is False
+    assert cfg.anti_spam.suspicious_calls_per_hour == 0
+
+
+def test_suspicious_posters_invalid_values(tmp_path, caplog):
+    cfg = _load(tmp_path, "anti_spam:\n  suspicious_posters:\n    enabled: \"yes\"\n"
+                          "    calls_per_hour: -5\n")
+    assert cfg.anti_spam.suspicious_enabled is False
+    assert cfg.anti_spam.suspicious_calls_per_hour == 60
+    assert "suspicious_posters.enabled" in caplog.text
+    assert "suspicious_posters.calls_per_hour" in caplog.text
+
+
+@pytest.mark.parametrize("value", ["[1, 2]", "false", "0", '""', "[]", '"off"', "true"])
+def test_suspicious_posters_not_a_mapping_turns_the_checks_off(tmp_path, caplog, value):
+    """Any non-mapping value fails closed with an ERROR, so writing
+    "suspicious_posters: false" never leaves the checks on (PR council)."""
+    cfg = _load(tmp_path, f"anti_spam:\n  suspicious_posters: {value}\n")
+    assert cfg.anti_spam.suspicious_enabled is False
+    assert cfg.anti_spam.suspicious_calls_per_hour == 60
+    assert "not a mapping" in caplog.text
+
+
+@pytest.mark.parametrize("value", ["", "null", "{}"])
+def test_suspicious_posters_empty_keeps_the_defaults(tmp_path, caplog, value):
+    cfg = _load(tmp_path, f"anti_spam:\n  suspicious_posters: {value}\n")
+    assert cfg.anti_spam.suspicious_enabled is True
+    assert cfg.anti_spam.suspicious_calls_per_hour == 60
+    assert "not a mapping" not in caplog.text

@@ -175,6 +175,22 @@ def command_functions(tree: ast.Module) -> dict[str, ast.FunctionDef | ast.Async
     return found
 
 
+def _opens_modal(func) -> bool:
+    """Whether a callback calls send_modal in its own body (nested functions
+    and classes, such as a modal's own handlers, are not followed). The
+    bridge cannot open a modal, so such a command fails there."""
+    stack = list(func.body)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            continue
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "send_modal"):
+            return True
+        stack.extend(ast.iter_child_nodes(node))
+    return False
+
+
 def _tier(name: str, entry: dict, user: set[str], moderator: set[str]) -> str:
     if entry.get("requires_administrator"):
         return "admin"
@@ -185,6 +201,25 @@ def _tier(name: str, entry: dict, user: set[str], moderator: set[str]) -> str:
     if name in user:
         return "moderator"  # a user-tier name with a permission flag
     return "admin"
+
+
+# Mirrors app.discord_client.BRIDGE_ADMIN_MODE_EXCLUDED (kept here so the
+# script needn't import the bot).
+ADMIN_MODE_EXCLUDED = frozenset({
+    "llm cost", "llm cost_export",
+    # Private repository names, other members' ids and query text, report
+    # contents or exported member data (PR 139 CodeRabbit and audit).
+    "repo audit", "repo access",
+    "report_admin add_repo", "report_admin edit_repo", "report_admin list_repos",
+    "report_admin remove_repo",  # its refusal names private repositories
+    "reports resolve",
+    "data_admin export_guild",
+    # Look up or change a record by its global id, with no server check.
+    "news delete", "news edit",
+    # Cannot finish through the bridge, or change bot-wide relay settings
+    # (#140): a modal or an Install button, the relay mode, the news list.
+    "bbs_admin petscii_install", "relay", "news list",
+})
 
 
 def build_manifest(source: str | None = None) -> dict:
@@ -214,6 +249,15 @@ def build_manifest(source: str | None = None) -> dict:
             "bridge_reachable": (bridge_safe and func is not None
                                  and not entry.get("requires_administrator")
                                  and all(o["bridge_coercible"] for o in options if o["required"])),
+            # With bot_command_bridge.allow_admin_commands on a test bot, an
+            # admin command needs no bot_bridge_safe flag. One that opens a
+            # modal still cannot run there (PR 139 council).
+            "bridge_reachable_admin_mode": ((bridge_safe or (tier == "admin"
+                                                             and name not in ADMIN_MODE_EXCLUDED))
+                                            and func is not None
+                                            and not (tier == "admin" and _opens_modal(func))
+                                            and all(o["bridge_coercible"] for o in options
+                                                    if o["required"])),
             "options": options,
         })
     return {"version": 1, "commands": commands}
@@ -225,7 +269,9 @@ def summary(manifest: dict) -> str:
     lines = [f"{len(cmds)} commands: "
              + ", ".join(f"{n} {t}" for t, n in tiers.items()),
              f"{sum(c['bot_bridge_safe'] for c in cmds)} bridge-safe, "
-             f"{sum(c['bridge_reachable'] for c in cmds)} reachable through the bridge"]
+             f"{sum(c['bridge_reachable'] for c in cmds)} reachable through the bridge",
+             f"{sum(c['bridge_reachable_admin_mode'] for c in cmds)} reachable in test admin mode "
+             f"({sum(c['bridge_reachable_admin_mode'] and c['tier'] == 'admin' for c in cmds)} admin)"]
     return "\n".join(lines)
 
 

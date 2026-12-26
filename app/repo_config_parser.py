@@ -15,7 +15,23 @@ log = logging.getLogger("llm.repo_config")
 
 
 class _ConfigRefused(Exception):
-    """The config file was refused before parsing; the message is safe to log."""
+    """The config file was refused; the message is safe to log."""
+
+
+class _ConfigLoader(yaml.SafeLoader):
+    """SafeLoader that refuses a mapping with more than one ``<<`` merge key.
+
+    PyYAML up to 6.0.4 applied every one; 6.0.5 silently keeps the last. A
+    config that merges its ignore and redact lists from two sources would lose
+    one of them without a word, so refuse it (load() then fails closed). One
+    ``<<`` with a list of sources (``<<: [*a, *b]``) works in every release.
+    """
+
+    def flatten_mapping(self, node):
+        merges = sum(key.tag == "tag:yaml.org,2002:merge" for key, _ in node.value)
+        if merges > 1:
+            raise _ConfigRefused("a mapping has more than one '<<' merge key")
+        super().flatten_mapping(node)
 
 
 @dataclass
@@ -42,10 +58,11 @@ class RepoConfigParser:
     CONFIG_FILENAMES = [".chatmaster.yaml", ".chatmaster.yml"]
 
     # The config comes from the indexed repository's owner, so it is untrusted.
-    # PyYAML's int resolver is quadratic in the colon groups of a sexagesimal
-    # scalar (SNYK-PYTHON-PYYAML-23352466, no fixed release): 64 KiB parses in
-    # ~0.2 s, 256 KiB in ~3 s, and it grows from there. A real config is well
-    # under 1 KiB. Larger files are refused before parsing and fail closed.
+    # Before 6.0.5 PyYAML's int resolver was quadratic in the colon groups of a
+    # sexagesimal scalar (SNYK-PYTHON-PYYAML-23352466): 64 KiB parsed in ~0.2 s,
+    # 256 KiB in ~3 s. The requirements floor has the fix; the cap stays as
+    # defence in depth. A real config is well under 1 KiB. Larger files are
+    # refused before parsing and fail closed.
     MAX_CONFIG_BYTES = 64 * 1024
 
     @classmethod
@@ -71,8 +88,8 @@ class RepoConfigParser:
                 raise _ConfigRefused(
                     f"it exceeds the {cls.MAX_CONFIG_BYTES}-byte limit"
                 )
-            # Use safe_load for security
-            data = yaml.safe_load(raw.decode('utf-8')) or {}
+            # A SafeLoader subclass, so as safe as yaml.safe_load
+            data = yaml.load(raw.decode('utf-8'), Loader=_ConfigLoader) or {}
 
             return cls._parse_config_data(data)
         except Exception as e:

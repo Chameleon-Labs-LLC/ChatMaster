@@ -131,6 +131,7 @@
 /antispam suspicious_action action:none
 ```
 - Off by default; it needs an alert channel (`/antispam channel`) and a working decision model
+- If the decision model's API key (`TYPESAFE_API_KEY`) is missing, the checks are off in every server; `/antispam status` says so
 - Posts that pass the local check are sent to the decision model provider to be scored, the same service report visibility uses; most messages never leave the bot
 - Alerts go only to an alert channel in the same server; an offense whose alert could not be posted does not count and never triggers an action
 - The buttons need the matching permission: Timeout needs Moderate Members, Kick needs Kick Members. Dismiss stays available after an action, so a false positive can still be cleared
@@ -138,6 +139,7 @@
 - An offense counts for 30 days; a dismissed flag does not count. Once a member is at the set number, each further offense acts again, so a kicked member who rejoins can be kicked on their next offense
 - Turning on an automatic timeout or kick needs your own Moderate Members or Kick Members permission; any moderator can set it back to `none`
 - "Never replies to anyone" counts only after the bot has watched the server for 24 hours since it started or alerts were turned on
+- Bot owner settings in `config.yaml` (`anti_spam.suspicious_posters`): `enabled: false` turns the checks off in every server; `calls_per_hour` (default 60) caps decision-model calls per server in a rolling hour, and `0` means no limit. Posts past the cap are skipped, not queued. Each member can still trigger at most one call every 5 minutes
 - Offense records are deleted after 90 days. They are moderation records, so `/privacy delete` does not remove them
 - The same post is checked at most once a day; moderators, admins and trusted bots are never checked
 - `/antispam status` shows the setting, and warns about a missing Kick Members permission when the action is kick
@@ -378,7 +380,7 @@
 ```
 /news_edit news_id:1
 ```
-- Edit existing news item
+- Edit existing news item (only items posted in this server; another server's id answers "not found")
 
 ```
 /news
@@ -388,7 +390,7 @@
 ```
 /news_delete news_id:2
 ```
-- Remove a news item
+- Remove a news item (only items posted in this server)
 
 ---
 
@@ -529,6 +531,16 @@ model fails this rule chats on the bot's default model instead.
 - Transfer channel ownership
 - Show new owner gains full permissions
 
+### 9.2 Default Private Category and Transfers (bot administrator, or Manage Channels / Administrator)
+**Commands to demonstrate:**
+```
+/private category
+/private set_category category:#Private
+/private transfer channel:#private-olduser new_owner:@NewUser
+```
+- Show, then set, the category where new private channels are created; transfer a private channel's ownership
+- Members without Manage Channels or Administrator (and not bot administrators) are refused with a message naming the permission, even where a server opened the command to them in Server Settings → Integrations
+
 ---
 
 ## SECTION 10: UTILITY COMMANDS (1 minute)
@@ -609,3 +621,10 @@ model fails this rule chats on the bot's default model instead.
 23:30 - Utility Commands
 24:30 - Conclusion
 ```
+
+### Semantic search reindex (admin)
+```
+/semantic reindex
+```
+- Indexes this server's messages that have no search vector yet.
+- If an admin pauses semantic search (`/semantic toggle enabled:false`) while it runs, the reindex stops before its next batch and replies that it stopped, with the count indexed so far.

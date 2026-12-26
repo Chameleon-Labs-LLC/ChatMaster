@@ -41,8 +41,9 @@ from app.storage import MemberDataDeleted, Storage
 from app import cost_audit
 from app import privacy_gate as _privacy_gate
 from app import mention_guard
+from app.bot_status import BotStatusPublisher, bot_status_text
 from app import petscii
-from app.config import AppConfig
+from app.config import AppConfig, _DEFAULT_SUSPICIOUS_CALLS_PER_HOUR
 from app.llm_client import LLMClient, LLMBlockedError
 import litellm.exceptions
 from app.llm_classifier import LLMClassifier
@@ -1713,6 +1714,66 @@ class CopyGlobalPersonalityView(discord.ui.View):
             await interaction.followup.send(message, ephemeral=True)
 
 
+# Bot admins, or Manage Channels / Administrator holders: checked in each
+# callback and used by /help (BBSBot._user_may_manage_private_area).
+PRIVATE_AREA_MANAGE_COMMANDS = frozenset({"private category", "private set_category", "private transfer"})
+
+
+def _error_reply(what: str, exc: BaseException) -> str:
+    """A failure reply that names only the error type. Bridge replies post
+    in the channel, and a provider or git error can carry part of a key or a
+    URL with a token; the log keeps the full exception (PR 139).
+
+    discord.py wraps an exception a command callback raises in
+    CommandInvokeError, whose text repeats the original message, so the
+    reply names the original exception's type instead."""
+    original = getattr(exc, "original", None)
+    if isinstance(exc, app_commands.CommandInvokeError) and isinstance(original, BaseException):
+        exc = original
+    if isinstance(exc, _BridgeSafeError):
+        return f"{what}: {_short(str(exc))}"
+    return f"{what} ({type(exc).__name__}); details are in the bot log."
+
+
+def _short(text: str, limit: int = 300) -> str:
+    """Cut an echoed value so the reply stays under Discord's 2,000-character
+    message limit (PR 141 CodeRabbit)."""
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
+class _BridgeSafeError(Exception):
+    """An error the bridge raises itself, whose text is written by us and
+    holds no exception detail, so its reply may show it."""
+
+
+class _BridgeArgumentError(_BridgeSafeError, ValueError):
+    """A bridge argument the caller typed is wrong. Its text names only the
+    parameter and the caller's own input, so the reply may show it; any
+    other error gets _error_reply."""
+
+
+# Admin commands test admin mode still refuses: their slash reply is shown
+# only to the requester and holds data an admin channel should not see, but
+# the bridge posts in the channel (PR 139 CodeRabbit). Every other command
+# admin mode opens was read: its private reply is a confirmation, the bot's
+# own settings or status, counts, or channel and news lists.
+BRIDGE_ADMIN_MODE_EXCLUDED = frozenset({
+    "llm cost", "llm cost_export",
+    # Private repository names, other members' ids and query text, report
+    # contents or exported member data (PR 139 CodeRabbit and audit).
+    "repo audit", "repo access",
+    "report_admin add_repo", "report_admin edit_repo", "report_admin list_repos",
+    "report_admin remove_repo",  # its refusal names private repositories
+    "reports resolve",
+    "data_admin export_guild",
+    # Look up or change a record by its global id, with no server check.
+    "news delete", "news edit",
+    # Cannot finish through the bridge, or change bot-wide relay settings
+    # (#140): a modal or an Install button, the relay mode, the news list.
+    "bbs_admin petscii_install", "relay", "news list",
+})
+
+
 class BBSBot(commands.Bot):
     def __init__(self, cfg: AppConfig, storage: Storage):
         intents = discord.Intents.default()
@@ -1820,6 +1881,9 @@ class BBSBot(commands.Bot):
         self._welcomed_users: set[tuple[int, int]] = set()
         # Track connection errors to log only once per disconnection
         self._connection_error_logged: bool = False
+        # Sends the "Watching ..." status only when it changes (app/bot_status.py)
+        self._bot_status = BotStatusPublisher()
+        self._bot_status_task: asyncio.Task | None = None
         # Track bot start time for uptime calculations
         self._start_time: datetime | None = None
         # One-shot background re-check of unverified repo visibility (#128)
@@ -2114,6 +2178,9 @@ class BBSBot(commands.Bot):
         cmd_name = self._normalize_command_name(entry.get("name"))
         if cmd_name == "emulate" and interaction is not None:
             return self._is_admin_user_real(interaction.user) or self._is_moderator_real(interaction)
+        if cmd_name in PRIVATE_AREA_MANAGE_COMMANDS:
+            # Listed for exactly who the callback lets run it (ops #187).
+            return self._user_may_manage_private_area(user)
 
         requires_administrator = bool(entry.get("requires_administrator"))
         requires_moderator = bool(entry.get("requires_moderator"))
@@ -2358,8 +2425,18 @@ class BBSBot(commands.Bot):
     _SUSPICIOUS_SETTINGS_TTL = 60.0
     _SUSPICIOUS_GUARD_SECONDS = 24 * 3600
     _SUSPICIOUS_MEMBER_CALL_SECONDS = 300   # one decision-model call per member per 5 min
-    _SUSPICIOUS_GUILD_CALLS_PER_HOUR = 60
+    _SUSPICIOUS_GUILD_CALLS_PER_HOUR = _DEFAULT_SUSPICIOUS_CALLS_PER_HOUR  # config overrides it
     _SUSPICIOUS_RETENTION_DAYS = 90
+
+    def _suspicious_globally_enabled(self) -> bool:
+        """The bot-wide switch, anti_spam.suspicious_posters.enabled (on by default)."""
+        asp = getattr(getattr(self, "cfg", None), "anti_spam", None)
+        return bool(getattr(asp, "suspicious_enabled", True))
+
+    def _suspicious_guild_calls_per_hour(self) -> int:
+        """anti_spam.suspicious_posters.calls_per_hour; 0 means no limit."""
+        asp = getattr(getattr(self, "cfg", None), "anti_spam", None)
+        return int(getattr(asp, "suspicious_calls_per_hour", self._SUSPICIOUS_GUILD_CALLS_PER_HOUR))
 
     def _suspicious_state(self) -> dict:
         """Lazily created state, so bots built without __init__ (tests) work too."""
@@ -2407,6 +2484,9 @@ class BBSBot(commands.Bot):
         """Run the check in the background: a Jev call must not hold up replies."""
         if getattr(message, "guild", None) is None or getattr(message.author, "bot", False):
             return
+        self._maybe_prune_suspicious_offenses()
+        if not self._suspicious_globally_enabled():
+            return
         st = self._suspicious_state()
         # Off by default, so most servers stop here without starting a task.
         cached = st["settings"].get(message.guild.id)
@@ -2417,6 +2497,23 @@ class BBSBot(commands.Bot):
             task = asyncio.create_task(self._check_suspicious_poster(message))
         except Exception:
             log.exception("suspicious: could not start the check")
+            return
+        st["tasks"].add(task)
+        task.add_done_callback(st["tasks"].discard)
+
+    def _maybe_prune_suspicious_offenses(self) -> None:
+        """Start the daily retention purge of old offenses. It runs on any
+        server message, so it keeps going while checks are off, bot-wide or
+        in every server."""
+        st = self._suspicious_state()
+        now_m = time.monotonic()
+        if now_m - st["last_db_prune"] <= 86400:
+            return
+        st["last_db_prune"] = now_m
+        try:
+            task = asyncio.create_task(self._prune_suspicious_offenses())
+        except Exception:
+            log.exception("suspicious: could not start the offense purge")
             return
         st["tasks"].add(task)
         task.add_done_callback(st["tasks"].discard)
@@ -2455,21 +2552,25 @@ class BBSBot(commands.Bot):
         last = st["member_calls"].get((guild_id, user_id))
         if last is not None and now_m - last < self._SUSPICIOUS_MEMBER_CALL_SECONDS:
             return False
-        calls = st["guild_calls"].setdefault(guild_id, deque())
-        while calls and now_m - calls[0] > 3600:
-            calls.popleft()
-        if len(calls) >= self._SUSPICIOUS_GUILD_CALLS_PER_HOUR:
-            self._suspicious_warn(
-                "call_cap", guild_id,
-                "suspicious: guild %s reached %d decision-model calls this hour; skipping",
-                guild_id, self._SUSPICIOUS_GUILD_CALLS_PER_HOUR)
-            return False
-        calls.append(now_m)
+        cap = self._suspicious_guild_calls_per_hour()
+        if cap > 0:
+            calls = st["guild_calls"].setdefault(guild_id, deque())
+            while calls and now_m - calls[0] > 3600:
+                calls.popleft()
+            if len(calls) >= cap:
+                self._suspicious_warn(
+                    "call_cap", guild_id,
+                    "suspicious: guild %s reached %d decision-model calls this hour; skipping",
+                    guild_id, cap)
+                return False
+            calls.append(now_m)
         st["member_calls"][(guild_id, user_id)] = now_m
         return True
 
     async def _check_suspicious_poster_inner(self, message) -> None:
         guild = message.guild
+        if not self._suspicious_globally_enabled():
+            return
         settings = await self._suspicious_settings(guild.id)
         if not settings.enabled or not self._decision_model_usable():
             return
@@ -2483,9 +2584,6 @@ class BBSBot(commands.Bot):
             st["guard"] = {k: v for k, v in st["guard"].items() if v > now_m}
             st["member_calls"] = {k: v for k, v in st["member_calls"].items()
                                   if now_m - v < self._SUSPICIOUS_MEMBER_CALL_SECONDS}
-        if now_m - st["last_db_prune"] > 86400:
-            st["last_db_prune"] = now_m
-            await self._prune_suspicious_offenses()
         author = message.author
         # Engagement: a reply to someone's message counts in both directions.
         # A mention does not: a spam post can mention anyone.
@@ -2584,11 +2682,15 @@ class BBSBot(commands.Bot):
         if val == "off":
             self._suspicious_state()["tracker"].forget_guild(interaction.guild_id)
         else:
-            if await self._suspicious_alert_channel(interaction.guild) is None:
-                msg += (" Set an alert channel in this server with `/antispam channel`; "
-                        "until then, nothing is checked.")
-            if not self._decision_model_usable():
-                msg += " The decision model is unavailable, so nothing is checked until it is."
+            if not self._suspicious_globally_enabled():
+                msg += (" Suspicious-poster checks are turned off for the whole bot in its "
+                        "configuration, so nothing is checked until the bot owner turns them on.")
+            else:
+                if await self._suspicious_alert_channel(interaction.guild) is None:
+                    msg += (" Set an alert channel in this server with `/antispam channel`; "
+                            "until then, nothing is checked.")
+                if not self._decision_model_usable():
+                    msg += " The decision model is unavailable, so nothing is checked until it is."
         await interaction.response.send_message(msg, ephemeral=True)
 
     async def _set_suspicious_policy(self, interaction, action: str, offenses: int,
@@ -3202,6 +3304,8 @@ class BBSBot(commands.Bot):
                 return int(raw)
         return None
 
+    _BRIDGE_IDENTITY_KEYS = frozenset({"requester_id", "approved_user_id", "user_id"})
+
     def _split_bridge_args(self, tokens: list[str]) -> tuple[dict[str, str], list[str]]:
         args: dict[str, str] = {}
         positional: list[str] = []
@@ -3215,7 +3319,13 @@ class BBSBot(commands.Bot):
                 positional.append(token)
                 continue
             key, value = token.split(separator, 1)
-            args[key.strip().lower()] = value.strip()
+            key = key.strip().lower()
+            # A repeated identity key is refused, not "last one wins": with
+            # requester_id:bad requester_id:123 the checks would read one
+            # value and a reader of the message another (PR 139 CodeRabbit).
+            if key in self._BRIDGE_IDENTITY_KEYS and key in args:
+                raise _BridgeArgumentError(f"'{key}' is given more than once.")
+            args[key] = value.strip()
         return args, positional
 
     async def _resolve_bridge_requester(
@@ -3251,33 +3361,75 @@ class BBSBot(commands.Bot):
             guild_permissions=SimpleNamespace(administrator=False, manage_roles=False, manage_channels=False),
         )
 
-    def _coerce_bridge_parameter_value(self, param: app_commands.Parameter, raw_value: str):
-        # A parameter with choices takes an app_commands.Choice (discord.py
-        # converts only real interactions), matched by value or name.
+    @staticmethod
+    def _bridge_callback_wants_choice(command: Any, param_name: str) -> bool:
+        """Whether a command's callback takes ``app_commands.Choice`` for this
+        parameter, as discord.py hands it, rather than the plain value (a
+        ``mode: str`` with choices gets the value; PR 139 CodeRabbit)."""
+        callback = getattr(command, "callback", None)
+        annotations = getattr(callback, "__annotations__", None) or {}
+        if param_name not in annotations:
+            return True  # unknown: keep the long-standing Choice behaviour
+        annotation = annotations[param_name]
+        if isinstance(annotation, str):
+            return "Choice" in annotation
+        import types
+        import typing
+
+        def is_choice(a: Any) -> bool:
+            return a is app_commands.Choice or typing.get_origin(a) is app_commands.Choice
+
+        if is_choice(annotation):
+            return True
+        # Optional[Choice[str]] / Choice[str] | None, when annotations are
+        # evaluated rather than strings (PR 139 council).
+        if typing.get_origin(annotation) in (typing.Union, types.UnionType):
+            return any(is_choice(a) for a in typing.get_args(annotation))
+        return False
+
+    def _coerce_bridge_parameter_value(self, param: app_commands.Parameter, raw_value: str,
+                                       *, command: Any = None):
+        # A parameter with choices is matched by value or name. The callback
+        # gets an app_commands.Choice when it asks for one, else the value
+        # (discord.py converts only real interactions).
         choices = list(getattr(param, "choices", None) or [])
         if choices:
             wanted = str(raw_value).strip().lower()
             for choice in choices:
                 if wanted in (str(choice.value).strip().lower(), str(choice.name).strip().lower()):
+                    if command is not None and not self._bridge_callback_wants_choice(command, param.name):
+                        return choice.value
                     return choice
             options = ", ".join(str(c.value) for c in choices)
-            raise ValueError(f"Invalid value for '{param.name}': {raw_value}. Use one of: {options}")
+            raise _BridgeArgumentError(f"Invalid value for '{param.name}': {raw_value}. Use one of: {options}")
         option_type = getattr(param, "type", None)
         if option_type == discord.AppCommandOptionType.string:
             return str(raw_value)
-        if option_type == discord.AppCommandOptionType.integer:
-            return int(raw_value)
-        if option_type == discord.AppCommandOptionType.number:
-            return float(raw_value)
+        if option_type in (discord.AppCommandOptionType.integer, discord.AppCommandOptionType.number):
+            try:
+                value = int(raw_value) if option_type == discord.AppCommandOptionType.integer else float(raw_value)
+            except ValueError:
+                kind = "a whole number" if option_type == discord.AppCommandOptionType.integer else "a number"
+                raise _BridgeArgumentError(f"'{param.name}' must be {kind}, not {raw_value}.") from None
+            if value != value or value in (float("inf"), float("-inf")):
+                raise _BridgeArgumentError(f"'{param.name}' must be a finite number, not {raw_value}.")
+            # Discord enforces a declared range on real input; the bridge must
+            # too (PR 139 CodeRabbit: report_admin caps per_user:-1).
+            low = getattr(param, "min_value", None)
+            high = getattr(param, "max_value", None)
+            if (low is not None and value < low) or (high is not None and value > high):
+                bounds = f"{low if low is not None else '…'} to {high if high is not None else '…'}"
+                raise _BridgeArgumentError(f"'{param.name}' must be {bounds}, not {raw_value}.")
+            return value
         if option_type == discord.AppCommandOptionType.boolean:
             lowered = str(raw_value).strip().lower()
             if lowered in {"1", "true", "yes", "on"}:
                 return True
             if lowered in {"0", "false", "no", "off"}:
                 return False
-            raise ValueError(f"Invalid boolean for '{param.name}': {raw_value}")
+            raise _BridgeArgumentError(f"Invalid boolean for '{param.name}': {raw_value}")
         option_name = getattr(option_type, "name", str(option_type))
-        raise ValueError(f"Parameter '{param.name}' uses unsupported bridge type '{option_name}'.")
+        raise _BridgeArgumentError(f"Parameter '{param.name}' uses unsupported bridge type '{option_name}'.")
 
     def _build_bridge_command_kwargs(
         self,
@@ -3304,16 +3456,16 @@ class BBSBot(commands.Bot):
                 else:
                     raw_value = remaining.pop(0)
             elif getattr(param, "required", False):
-                raise ValueError(f"Missing required argument '{param.name}'.")
+                raise _BridgeArgumentError(f"Missing required argument '{param.name}'.")
             if raw_value is None:
                 continue
-            kwargs[param.name] = self._coerce_bridge_parameter_value(param, raw_value)
+            kwargs[param.name] = self._coerce_bridge_parameter_value(param, raw_value, command=command)
 
         unknown_named = sorted(set(named_args) - used_named - bridge_meta_args)
         if unknown_named:
-            raise ValueError(f"Unknown arguments: {', '.join(unknown_named)}")
+            raise _BridgeArgumentError(f"Unknown arguments: {', '.join(unknown_named)}")
         if remaining:
-            raise ValueError(f"Too many positional arguments: {' '.join(remaining)}")
+            raise _BridgeArgumentError(f"Too many positional arguments: {' '.join(remaining)}")
         return kwargs
 
     def _resolve_generic_bridge_command(
@@ -3410,7 +3562,7 @@ class BBSBot(commands.Bot):
                 return None
 
             async def send_modal(self, *args, **kwargs):
-                raise RuntimeError("Modal interactions are not supported through the bot bridge.")
+                raise _BridgeSafeError("Modal interactions are not supported through the bot bridge.")
 
         class _BridgeFollowup:
             async def send(self, content=None, *, embed=None, embeds=None, file=None, files=None, view=None, **kwargs):
@@ -3487,6 +3639,73 @@ class BBSBot(commands.Bot):
         await command._do_call(interaction, bridge_kwargs)
         rendered_text = "\n\n".join(part for part in rendered_parts if part).strip()
         return rendered_text or "Command completed."
+
+    def _bridge_entry_requires_admin(self, entry: dict, command_name: str) -> bool:
+        """Whether a help entry is an admin command, by its flag or, for an
+        entry with no permission flags, the legacy admin list."""
+        if entry.get("requires_administrator"):
+            return True
+        if any(entry.get(flag) for flag in ("requires_moderator", "requires_manage_channels",
+                                             "requires_manage_roles")):
+            return False
+        overrides = self._legacy_help_entry_permission_overrides(entry.get("name") or command_name)
+        return bool(overrides.get("requires_administrator"))
+
+    def _bridge_admin_mode_active(self, cfg) -> bool:
+        """Admin commands through the bridge: on only when the config turns it
+        on AND names this very bot. A config copied to another bot, such as
+        production, names the wrong id and leaves admin commands blocked."""
+        if getattr(cfg, "allow_admin_commands", False) is not True:
+            return False
+        try:
+            locked_id = int(getattr(cfg, "admin_commands_bot_id", 0) or 0)
+        except (TypeError, ValueError):
+            locked_id = 0
+        own_id = self.user.id if self.user else 0
+        if not locked_id or not own_id or locked_id != own_id:
+            if not getattr(self, "_bridge_admin_mismatch_logged", False):
+                self._bridge_admin_mismatch_logged = True
+                log.warning(
+                    "bot_command_bridge.allow_admin_commands is on, but admin_commands_bot_id "
+                    "does not name this bot (id %s); admin commands stay blocked",
+                    own_id,
+                )
+            return False
+        return True
+
+    @staticmethod
+    def _strict_bridge_admin_requester(args: dict[str, str]) -> int | None:
+        """The requester of an admin command: exactly one well-formed
+        requester_id, and no user_id / approved_user_id alias beside it. The
+        ordinary extraction skips a malformed requester_id and falls back to
+        the aliases, which an admin command must not do (PR 139 council)."""
+        if any(key in args for key in ("approved_user_id", "user_id")):
+            return None
+        raw = (args.get("requester_id") or "").strip()
+        return int(raw) if raw.isdigit() else None
+
+    def _bridge_admin_denial_reason(self, cfg, requester_id: int | None,
+                                    args: dict[str, str] | None = None) -> str | None:
+        """Extra limits on an admin command in admin mode, or None if it may
+        run. The bridge's own defaults (any channel, any requester, no
+        requester at all) are too loose for admin commands, so each must be
+        set explicitly. The requester's own admin standing is checked after."""
+        if not (getattr(cfg, "allowed_channel_ids", None) or []):
+            return "admin mode needs allowed_channel_ids"
+        allowed_requesters = set(getattr(cfg, "allowed_requester_ids", None) or [])
+        if not allowed_requesters:
+            return "admin mode needs allowed_requester_ids"
+        if requester_id is None or (args is not None
+                                    and self._strict_bridge_admin_requester(args) != requester_id):
+            return "admin commands need exactly one valid requester_id and no user_id alias"
+        if requester_id not in allowed_requesters:
+            return "requester_id is not in allowed_requester_ids"
+        # Checked here, not left to the visibility check, which also lets
+        # cost viewers see /llm cost (PR 139 CodeRabbit).
+        admin_ids = set(getattr(getattr(self.cfg, "llm", None), "admin_user_ids", None) or [])
+        if requester_id not in admin_ids:
+            return "requester_id is not a bot admin (llm.admin_user_ids)"
+        return None
 
     def _is_bridge_requester_allowed(
         self,
@@ -3977,7 +4196,11 @@ class BBSBot(commands.Bot):
         if not command_name:
             return False
 
-        named_args, positional_args = self._split_bridge_args(remainder)
+        try:
+            named_args, positional_args = self._split_bridge_args(remainder)
+        except ValueError as exc:
+            await message.reply(f"🤖 Bot command `/{command_name}` parse error: {_short(str(exc))}", mention_author=False)
+            return True
         requester_id = self._extract_bridge_requester_id(named_args)
         # The command runs for the requester: their deletion stops its
         # writes too (PR 119 council).
@@ -3996,18 +4219,34 @@ class BBSBot(commands.Bot):
 
         requester = await self._resolve_bridge_requester(message, requester_id)
         entry = self._get_help_entry(command_name)
-        if not entry or not entry.get("bot_bridge_safe"):
+        is_admin_command = bool(entry) and self._bridge_entry_requires_admin(entry, command_name)
+        # Test-instance admin mode (rb-0153): an admin command needs no
+        # bot_bridge_safe flag there, since no admin command was ever vetted
+        # for the bridge. Every other gate below still applies.
+        admin_mode = (is_admin_command
+                      and self._normalize_command_name(command_name) not in BRIDGE_ADMIN_MODE_EXCLUDED
+                      and self._bridge_admin_mode_active(cfg))
+        if not entry or not (entry.get("bot_bridge_safe") or admin_mode):
             await message.reply(f"🤖 Bot command `/{command_name}` is not bridge-enabled.", mention_author=False)
             return True
         if not allow_all_commands and self._normalize_command_name(command_name) not in normalized_allowlist:
             await message.reply(f"🤖 Bot command `/{command_name}` is disabled by config.", mention_author=False)
             return True
-        if entry.get("requires_administrator"):
-            await message.reply(
-                f"🤖 Bot command `/{command_name}` is not available through bot bridge.",
-                mention_author=False,
+        if is_admin_command:
+            denial = (
+                self._bridge_admin_denial_reason(cfg, requester_id, named_args)
+                if admin_mode else "admin commands are blocked on this bot"
             )
-            return True
+            if denial:
+                log.info(
+                    "Bot bridge denied admin command for bot_id=%s command=%s requester_id=%s: %s",
+                    getattr(message.author, "id", None), command_name, requester_id, denial,
+                )
+                await message.reply(
+                    f"🤖 Bot command `/{command_name}` is not available through bot bridge.",
+                    mention_author=False,
+                )
+                return True
         if self._bridge_settings_unknown(requester, getattr(message, "guild", None)):
             await message.reply(
                 f"🤖 Access denied for `/{command_name}`: this server's command settings "
@@ -4034,12 +4273,12 @@ class BBSBot(commands.Bot):
                     named_args=named_args,
                     positional_args=positional_args,
                 )
-        except ValueError as exc:
-            await message.reply(f"🤖 Bot command `/{command_name}` parse error: {exc}", mention_author=False)
+        except _BridgeArgumentError as exc:
+            await message.reply(f"🤖 Bot command `/{command_name}` parse error: {_short(str(exc))}", mention_author=False)
             return True
         except Exception as exc:
             log.exception("Bot bridge command failed: command=%s requester_id=%s", command_name, requester_id)
-            await message.reply(f"🤖 Bot command `/{command_name}` failed: {exc}", mention_author=False)
+            await message.reply(_error_reply(f"🤖 Bot command `/{command_name}` failed", exc), mention_author=False)
             return True
 
         requester_label = getattr(requester, "display_name", None) or getattr(requester, "name", None)
@@ -6172,7 +6411,7 @@ class BBSBot(commands.Bot):
                     except Exception as e:
                         log.error(f"Failed to create report: {e}", exc_info=True)
                         try:
-                            await interaction.followup.send(f"❌ Failed to create report: {e}", ephemeral=True)
+                            await interaction.followup.send(_error_reply("❌ Failed to create report", e), ephemeral=True)
                         except Exception:
                             log.warning("Could not send the report failure reply", exc_info=True)
                         # The view's timer is stopped, so nothing else would
@@ -7138,7 +7377,7 @@ class BBSBot(commands.Bot):
 
             except Exception as e:
                 log.exception("Failed to resync commands")
-                result_text = f"Error resyncing commands: {e}"
+                result_text = _error_reply("Error resyncing commands", e)
                 await interaction.followup.send(result_text, ephemeral=True)
                 await self._maybe_mirror_for_hermes(
                     interaction=interaction,
@@ -7427,7 +7666,11 @@ class BBSBot(commands.Bot):
                     'real_is_admin': real_is_admin,
                     'real_is_moderator': real_is_mod,
                     'emulated_is_admin': target_is_admin,
-                    'emulated_is_moderator': target_is_mod
+                    'emulated_is_moderator': target_is_mod,
+                    # The /private manage rule leaves out Manage Roles.
+                    'emulated_may_manage_private': bool(
+                        target_is_admin or target.guild_permissions.administrator
+                        or target.guild_permissions.manage_channels),
                 }
                 log.info(f"Emulation enabled ({target.display_name}) for {interaction.user} ({interaction.user.id})")
                 response_text = _ephemeral_msg(f"✅ Now emulating: **{target.display_name}**\n"
@@ -7667,7 +7910,7 @@ class BBSBot(commands.Bot):
                 except Exception as e:
                     log.warning("Failed to download screenshot: %s", e)
                     await interaction.followup.send(
-                        _ephemeral_msg(f"Failed to download screenshot: {e}"),
+                        _ephemeral_msg(_error_reply("Failed to download screenshot", e)),
                         ephemeral=True
                     )
                     return
@@ -13664,12 +13907,15 @@ class BBSBot(commands.Bot):
 
                     if self.news_id_to_edit:
                         # Edit existing
-                        existing = await storage_ref.get_news_item(self.news_id_to_edit)
+                        existing = await storage_ref.get_news_item(
+                            self.news_id_to_edit, guild_id=modal_interaction.guild.id)
                         if not existing:
                             await modal_interaction.response.send_message(f"News item #{self.news_id_to_edit} not found.", ephemeral=True)
                             return
 
-                        success = await storage_ref.update_news(self.news_id_to_edit, clean_title, clean_content)
+                        success = await storage_ref.update_news(
+                            self.news_id_to_edit, clean_title, clean_content,
+                            guild_id=modal_interaction.guild.id)
                         if success:
                             await modal_interaction.response.send_message(
                                 f"✅ News item #{self.news_id_to_edit} updated: **{clean_title}**",
@@ -13692,7 +13938,7 @@ class BBSBot(commands.Bot):
 
             # If editing, pre-fill the modal with existing content
             if news_id:
-                existing = await self.storage.get_news_item(news_id)
+                existing = await self.storage.get_news_item(news_id, guild_id=interaction.guild.id)
                 if existing:
                     _, title, content, _, _ = existing
                     modal = NewsModal(news_id_to_edit=news_id, existing_title=title, existing_content=content)
@@ -13731,12 +13977,12 @@ class BBSBot(commands.Bot):
                     return
 
             # Get news item to confirm it exists
-            existing = await self.storage.get_news_item(news_id)
+            existing = await self.storage.get_news_item(news_id, guild_id=interaction.guild.id)
             if not existing:
                 await interaction.response.send_message(_ephemeral_msg(f"News item #{news_id} not found."), ephemeral=True)
                 return
 
-            success = await self.storage.delete_news(news_id)
+            success = await self.storage.delete_news(news_id, guild_id=interaction.guild.id)
             if success:
                 _, title, _, _, _ = existing
                 await interaction.response.send_message(
@@ -14742,6 +14988,11 @@ class BBSBot(commands.Bot):
         @app_commands.default_permissions(manage_channels=True)
         @app_commands.describe(category="Category channel to use by default")
         async def set_private_category(interaction: discord.Interaction, category: discord.CategoryChannel):
+            if not interaction.guild:
+                await interaction.response.send_message(_ephemeral_msg("This command requires a guild."), ephemeral=True)
+                return
+            if await self._refuse_unless_private_manager(interaction, "set the private category"):
+                return
             # Check bot permissions before attempting to use this category
             has_perms, error_msg = await check_bot_permissions(
                 interaction.guild, ['manage_channels'], interaction
@@ -14764,26 +15015,31 @@ class BBSBot(commands.Bot):
         _add_help(
             name="private set_category",
             description="Set the default category for private channels.",
-            long="Admins pick the category where new private channels are created by default.",
+            long=("Pick the category where new private channels are created by default. "
+                  "For bot admins and members with Manage Channels or Administrator."),
             usages=["/private set_category category:#Private"],
             category="Administration",
             requires_manage_channels=True,
-            requires_administrator=True,
         )
 
         @private_group.command(name="category", description="Show default private category id")
         @app_commands.default_permissions(manage_channels=True)
         async def get_private_category(interaction: discord.Interaction):
+            if not interaction.guild:
+                await interaction.response.send_message(_ephemeral_msg("This command requires a guild."), ephemeral=True)
+                return
+            if await self._refuse_unless_private_manager(interaction, "view the private category"):
+                return
             v = await self.storage.get_setting(interaction.guild.id, "private_category_id")
             await interaction.response.send_message(_ephemeral_msg(f"Current default private category: {v or self.cfg.discord.private_category_id or 'not set'}."), ephemeral=True)
         _add_help(
             name="private category",
             description="Show the current default private category.",
-            long="Displays which category new private channels will use by default.",
+            long=("Displays which category new private channels will use by default. "
+                  "For bot admins and members with Manage Channels or Administrator."),
             usages=["/private category"],
             category="Administration",
             requires_manage_channels=True,
-            requires_administrator=True,
         )
 
         # ========== Channel Command Group ==========
@@ -15287,6 +15543,13 @@ class BBSBot(commands.Bot):
             if guild is None:
                 await interaction.response.send_message(_ephemeral_msg("Run this in a server."), ephemeral=True)
                 return
+            if await self._refuse_unless_private_manager(interaction, "transfer a private channel"):
+                return
+            if not await self._is_private_channel_of(guild, channel):
+                await interaction.response.send_message(_ephemeral_msg(
+                    f"{channel.mention} is not a private channel created by the bot, so it can't be transferred."),
+                    ephemeral=True)
+                return
 
             # Check bot permissions before attempting to modify channel
             has_perms, error_msg = await check_bot_permissions(
@@ -15344,12 +15607,11 @@ class BBSBot(commands.Bot):
             description="Transfer ownership of a private channel.",
             long=(
                 "Grants the new owner permissions on the channel and removes explicit permissions for the old owner. "
-                "Requires Manage Channels."
+                "For bot admins and members with Manage Channels or Administrator."
             ),
             usages=["/private transfer channel:#private-foo new_owner:@user"],
             category="Administration",
             requires_manage_channels=True,
-            requires_administrator=True,
         )
 
         # ========== Key Command Group ==========
@@ -16068,7 +16330,8 @@ class BBSBot(commands.Bot):
                 log.exception("channel guide_generate failed for guild %s",
                               getattr(interaction.guild, "id", "?"))
                 await interaction.followup.send(
-                    _ephemeral_msg(f"Guide generation failed: {e}"), ephemeral=True)
+                    _ephemeral_msg(_error_reply("Guide generation failed", e)),
+                    ephemeral=True)
 
         _add_help(
             name="channel guide_generate",
@@ -17086,7 +17349,9 @@ class BBSBot(commands.Bot):
 
             except Exception as e:
                 log.error(f"Error removing repository: {e}", exc_info=True)
-                await interaction.followup.send(f"❌ Error: {e}", ephemeral=True)
+                await interaction.followup.send(
+                    _error_reply("❌ Error removing the repository", e),
+                    ephemeral=True)
 
         # Help entry moved to consolidated repo group help below
 
@@ -17704,7 +17969,7 @@ class BBSBot(commands.Bot):
             return "https://docs.chameleonlabs.ai"
 
         # /help command (added after registry is populated)
-        deco_help = self.tree.command(name="help", description="Show help for Chameleon Labs")
+        deco_help = self.tree.command(name="help", description="Show help for ChatMaster commands")
 
         @deco_help
         @app_commands.describe(
@@ -18352,7 +18617,7 @@ class BBSBot(commands.Bot):
                 await interaction.followup.send(embed=emb, ephemeral=True)
             except Exception as e:
                 log.exception("Failed to list/set personalities")
-                await interaction.followup.send(f"Error: {e}", ephemeral=True)
+                await interaction.followup.send(_error_reply("Personality error", e), ephemeral=True)
 
         @self.tree.command(name="be", description="List available personalities or set one (shortcut for /personality select)")
         @app_commands.describe(personality="Optional: Select a personality to adopt")
@@ -18673,7 +18938,8 @@ class BBSBot(commands.Bot):
 
             except Exception as e:
                 log.exception("Failed to create personality")
-                await interaction.followup.send(f"Error creating personality: {e}", ephemeral=True)
+                await interaction.followup.send(
+                    _error_reply("Error creating personality", e), ephemeral=True)
 
         _add_help(
             name="personality create",
@@ -19330,7 +19596,9 @@ class BBSBot(commands.Bot):
 
             except Exception as e:
                 log.exception("Failed to set default personality")
-                await interaction.followup.send(f"Error setting default personality: {e}", ephemeral=True)
+                await interaction.followup.send(
+                    _error_reply("Error setting default personality", e),
+                    ephemeral=True)
 
         _add_help(
             name="personality default",
@@ -21428,17 +21696,29 @@ class BBSBot(commands.Bot):
                 batch_size = 50
                 if self.cfg.semantic_search:
                     batch_size = self.cfg.semantic_search.batch_size
+                stopped: list[bool] = []
+
+                def keep_going() -> bool:
+                    if self._semantic_active():
+                        return True
+                    stopped.append(True)
+                    return False
+
                 count = await self._embedding_service.reindex_all(
                     scope_id=interaction.guild.id,
                     batch_size=batch_size,
+                    should_continue=keep_going,
                 )
-                await interaction.followup.send(
-                    f"Reindex complete: indexed **{count:,}** messages.",
-                    ephemeral=True
-                )
+                if not stopped:
+                    done = f"Reindex complete: indexed **{count:,}** messages."
+                else:
+                    done = (f"Reindex stopped: semantic search was paused. "
+                            f"Indexed **{count:,}** messages before it stopped.")
+                await interaction.followup.send(done, ephemeral=True)
             except Exception as e:
                 log.error(f"Reindex failed: {e}", exc_info=True)
-                await interaction.followup.send(f"Reindex failed: {e}", ephemeral=True)
+                await interaction.followup.send(
+                    _error_reply("Reindex failed", e), ephemeral=True)
 
         _add_help(
             name="semantic reindex",
@@ -21535,8 +21815,11 @@ class BBSBot(commands.Bot):
                 act = ("alert only" if sus.action == "none"
                        else f"{sus.action} after {sus.offenses} offenses"
                        + (f" ({sus.duration_hours} h)" if sus.action == "timeout" else ""))
-                lines.append(f"**Suspicious posters:** on, {act}")
-                if not self._decision_model_usable():
+                lines.append(f"**Suspicious posters:** on in this server, {act}")
+                if not self._suspicious_globally_enabled():
+                    lines.append("⚠ **Suspicious posters:** turned off for the whole bot in its "
+                                 "configuration, so no posts are being checked.")
+                elif not self._decision_model_usable():
                     lines.append("⚠ **Suspicious posters:** the decision model is unavailable, "
                                  "so no posts are being checked.")
                 if interaction.guild and await self._suspicious_alert_channel(interaction.guild) is None:
@@ -22078,11 +22361,18 @@ class BBSBot(commands.Bot):
 
     async def on_ready(self):
         log.info("Bot connected as %s (ChatMaster v%s)", self.user, CHATMASTER_VERSION)
+        bridge_cfg = getattr(self.cfg.discord, "bot_command_bridge", None)
+        if bridge_cfg is not None and getattr(bridge_cfg, "enabled", False) \
+                and self._bridge_admin_mode_active(bridge_cfg):
+            log.warning("Bot bridge admin mode is ON for this bot: allowlisted bots may run "
+                        "admin commands for allowed requesters. Test instances only.")
         # Track bot start time for uptime calculations
         if self._start_time is None:
             self._start_time = utcnow()
         # Reset connection error flag since we're connected
         self._connection_error_logged = False
+        # A reconnect can drop the presence, so send the status again
+        self._bot_status.reset()
         # Start background task to clean up inactive chatting roles
         if not self._cleanup_chatting_roles.is_running():
             self._cleanup_chatting_roles.start()
@@ -22316,6 +22606,11 @@ class BBSBot(commands.Bot):
         self._repo_visibility_heal_closed = True
         await self._stop_repo_visibility_heal()
         await self._stop_suspicious_checks()
+        status_task = getattr(self, "_bot_status_task", None)
+        if status_task and not status_task.done():
+            status_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await status_task
         sync_task = getattr(self, "_petscii_sync_task", None)
         if sync_task and not sync_task.done():
             sync_task.cancel()
@@ -28400,8 +28695,9 @@ class BBSBot(commands.Bot):
                         member = message.guild.get_member(message.author.id)
                         if member:
                             await self._assign_chatting_role(member)
-                            # Update bot status to reflect new active user
-                            await self._update_bot_status()
+                            # Update bot status to reflect new active user,
+                            # in the background so the reply never waits on it
+                            self._schedule_bot_status_update()
                     except Exception:
                         pass  # Non-critical, continue with chat
     
@@ -31023,8 +31319,26 @@ class BBSBot(commands.Bot):
             log.exception("Failed to remove chatting role from %s", member.id)
             return False
 
-    async def _update_bot_status(self):
-        """Update bot status to show active chatter count."""
+    def _schedule_bot_status_update(self) -> None:
+        """Update the status from the chat path without holding up the reply.
+
+        At most one update runs at a time, and it is throttled; the periodic
+        cleanup loop catches up any change skipped here.
+        """
+        task = getattr(self, "_bot_status_task", None)
+        if task is not None and not task.done():
+            return
+        try:
+            self._bot_status_task = asyncio.create_task(self._update_bot_status(throttled=True))
+        except Exception:
+            log.exception("Could not start the bot status update")
+
+    async def _update_bot_status(self, *, throttled: bool = False):
+        """Update bot status to show active chatter count.
+
+        Skips Discord when the text is unchanged; ``throttled`` (chat path)
+        also limits changes to one per ``BotStatusPublisher.min_interval``.
+        """
         try:
             # Check if bot is ready and websocket is connected
             if not self.is_ready() or self.ws is None or self.ws.socket is None:
@@ -31039,25 +31353,17 @@ class BBSBot(commands.Bot):
                 if now - session.last_active <= timeout_seconds
             )
 
-            # Update presence
-            if active_count == 0:
-                activity = discord.Activity(
+            # Update presence. A bot has one presence that every server sees,
+            # and the count spans every server, so the text names no server.
+            async def _send(text: str) -> None:
+                await self.change_presence(activity=discord.Activity(
                     type=discord.ActivityType.watching,
-                    name="for @mentions | Chameleon Labs"
-                )
-            elif active_count == 1:
-                activity = discord.Activity(
-                    type=discord.ActivityType.watching,
-                    name="1 user in Chameleon Labs"
-                )
-            else:
-                activity = discord.Activity(
-                    type=discord.ActivityType.watching,
-                    name=f"{active_count} users in Chameleon Labs"
-                )
+                    name=text,
+                ))
 
-            await self.change_presence(activity=activity)
-            log.debug("Updated bot status: %d active chatters", active_count)
+            if await self._bot_status.publish(bot_status_text(active_count), _send,
+                                              throttled=throttled):
+                log.debug("Updated bot status: %d active chatters", active_count)
         except Exception as e:
             # Log connection errors once per disconnection at INFO level to avoid console spam
             if not self._connection_error_logged:
@@ -31577,6 +31883,61 @@ class BBSBot(commands.Bot):
             return bool(user and (user.id in (getattr(self.cfg.llm, "admin_user_ids", []) or [])))
         except Exception:
             return False
+
+    def _may_manage_private_category(self, interaction: discord.Interaction) -> bool:
+        """For /private category, set_category and transfer: a bot admin, or a
+        member with Manage Channels or Administrator in this server. Checked
+        in the callback: a server can widen a command's default permission
+        in Integrations (ops #187)."""
+        return self._user_may_manage_private_area(getattr(interaction, "user", None))
+
+    async def _refuse_unless_private_manager(self, interaction: discord.Interaction, action: str) -> bool:
+        """Send the refusal and return True when the user may not run a
+        PRIVATE_AREA_MANAGE_COMMANDS command; the callback then returns."""
+        if self._may_manage_private_category(interaction):
+            return False
+        await interaction.response.send_message(_ephemeral_msg(
+            f"Only administrators or members with Manage Channels can {action}."), ephemeral=True)
+        return True
+
+    async def _is_private_channel_of(self, guild, channel) -> bool:
+        """True only for a channel of this server that the bot recorded as a
+        private channel. /private transfer changes permissions and the
+        stored owner, so it must never act on another channel. The
+        private_channels table is keyed by channel id; the server is checked
+        on the channel itself."""
+        if guild is None or channel is None:
+            return False
+        if getattr(getattr(channel, "guild", None), "id", None) != getattr(guild, "id", None):
+            return False
+        # Older versions recorded any channel transfer was pointed at, so a
+        # row alone is not proof: a private channel is also hidden from
+        # @everyone, as /private create makes it.
+        everyone = getattr(guild, "default_role", None)
+        try:
+            if everyone is None or channel.permissions_for(everyone).view_channel:
+                return False
+        except Exception:
+            return False
+        return await self.storage.get_private_owner(channel.id) is not None
+
+    def _user_may_manage_private_area(self, user) -> bool:
+        if user is None:
+            return False
+        state = (getattr(self, "emulation_state", None) or {}).get(getattr(user, "id", None))
+        if state:
+            # /emulate: an admin testing as another role gets that role's
+            # answer, as everywhere else. Emulating a member gets that
+            # member's answer under this rule (Manage Roles is not enough).
+            if state.get("mode") == "specific_user":
+                return bool(state.get("emulated_may_manage_private",
+                                      state.get("emulated_is_admin", False)))
+            is_admin, is_mod = self.get_effective_permissions(user.id, None)
+            return bool(is_admin or is_mod)
+        if self._is_admin_user_real(user):
+            return True
+        perms = getattr(user, "guild_permissions", None)
+        return bool(perms and (perms.administrator or perms.manage_channels))
 
     def _is_moderator_real(self, interaction: discord.Interaction) -> bool:
         """Check if user is moderator (ignores emulation state).
