@@ -1774,6 +1774,11 @@ BRIDGE_ADMIN_MODE_EXCLUDED = frozenset({
     "bbs_admin petscii_install", "relay", "news list",
 })
 
+# Seconds the restart and shutdown commands wait before the process exits,
+# so a reply still being sent, such as the bot bridge's confirmation, goes
+# out first (#140).
+EXIT_REPLY_GRACE_SECONDS = 1.5
+
 
 class BBSBot(commands.Bot):
     def __init__(self, cfg: AppConfig, storage: Storage):
@@ -7160,6 +7165,8 @@ class BBSBot(commands.Bot):
                 pass
 
             async def _do_restart():
+                # Let the reply go out first (#140).
+                await asyncio.sleep(EXIT_REPLY_GRACE_SECONDS)
                 try:
                     await self._save_runtime_state()
                 except Exception:
@@ -7241,7 +7248,7 @@ class BBSBot(commands.Bot):
                     # Fallback: ensure exit so a supervisor can restart if supervised
                     os._exit(0)
 
-            asyncio.create_task(_do_restart())
+            self._exit_task = asyncio.create_task(_do_restart())
         _add_help(
             name="admin_restart",
             description="Restart the ChatMaster process (admin only).",
@@ -7269,16 +7276,22 @@ class BBSBot(commands.Bot):
                 pass
             supervised = os.environ.get("CHATMASTER_SUPERVISED") == "1"
             code = 101 if supervised else 0
-            try:
-                import logging as _logging
-                _logging.shutdown()
-            except Exception:
-                pass
-            os._exit(code)
+
+            async def _do_fast_exit():
+                # Let the reply go out first (#140).
+                await asyncio.sleep(EXIT_REPLY_GRACE_SECONDS)
+                try:
+                    import logging as _logging
+                    _logging.shutdown()
+                except Exception:
+                    pass
+                os._exit(code)
+
+            self._exit_task = asyncio.create_task(_do_fast_exit())
         _add_help(
             name="admin_fast_restart",
             description="Immediate restart without graceful shutdown (admin only).",
-            long="Exits the process immediately. In supervised mode, exits with code 101 to trigger an instant restart.",
+            long="Exits the process about a second and a half later, without a graceful shutdown. In supervised mode, exits with code 101 to trigger an instant restart.",
             usages=["/admin_fast_restart"],
             category="Administration",
             requires_administrator=True,
@@ -7301,6 +7314,8 @@ class BBSBot(commands.Bot):
                 pass
 
             async def _do_shutdown():
+                # Let the reply go out first (#140).
+                await asyncio.sleep(EXIT_REPLY_GRACE_SECONDS)
                 try:
                     await self._stop_repo_visibility_heal()
                 except Exception:
@@ -7337,7 +7352,7 @@ class BBSBot(commands.Bot):
                     pass
                 os._exit(0)
 
-            asyncio.create_task(_do_shutdown())
+            self._exit_task = asyncio.create_task(_do_shutdown())
         _add_help(
             name="admin_shutdown",
             description="Stop the ChatMaster process (admin only).",

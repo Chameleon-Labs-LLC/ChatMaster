@@ -281,3 +281,37 @@ def test_opens_modal_ignores_nested_handlers():
         "    await i.response.send_message('ok')\n").body[0]
     assert _opens_modal(direct) is True
     assert _opens_modal(nested) is False
+
+
+def test_opens_modal_follows_helper_calls():
+    """A modal opened from a helper the callback calls counts too (#140)."""
+    import ast
+    from Scripts.generate_command_manifest import _opens_modal, function_index
+
+    tree = ast.parse(
+        "class Bot:\n"
+        "    async def _ask(self, i):\n"
+        "        await i.response.send_modal(m)\n"
+        "    async def _deeper(self, i):\n"
+        "        await self._ask(i)\n"
+        "    async def _plain(self, i):\n"
+        "        await i.response.send_message('ok')\n"
+        "    def setup(self):\n"
+        "        async def via_method(i):\n"
+        "            await self._deeper(i)\n"
+        "        async def via_function(i):\n"
+        "            await open_form(i)\n"
+        "        async def plain(i):\n"
+        "            await self._plain(i)\n"
+        "        async def recursive(i):\n"
+        "            await recursive(i)\n"
+        "async def open_form(i):\n"
+        "    await i.response.send_modal(m)\n")
+    index = function_index(tree)
+    callbacks = {name: index[name][0] for name in ("via_method", "via_function", "plain", "recursive")}
+    assert _opens_modal(callbacks["via_method"], index) is True
+    assert _opens_modal(callbacks["via_function"], index) is True
+    assert _opens_modal(callbacks["plain"], index) is False
+    assert _opens_modal(callbacks["recursive"], index) is False
+    # Without the index only the callback's own body is read.
+    assert _opens_modal(callbacks["via_method"]) is False

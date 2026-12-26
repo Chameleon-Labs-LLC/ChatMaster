@@ -175,18 +175,47 @@ def command_functions(tree: ast.Module) -> dict[str, ast.FunctionDef | ast.Async
     return found
 
 
-def _opens_modal(func) -> bool:
-    """Whether a callback calls send_modal in its own body (nested functions
-    and classes, such as a modal's own handlers, are not followed). The
-    bridge cannot open a modal, so such a command fails there."""
+def function_index(tree: ast.Module) -> dict[str, list]:
+    """Every function and method in the module, by name (several may share
+    one), so a callback's helper calls can be followed."""
+    index: dict[str, list] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            index.setdefault(node.name, []).append(node)
+    return index
+
+
+def _called_name(call: ast.Call) -> str | None:
+    """The name a call reaches: ``helper(...)`` or ``self.helper(...)``."""
+    if isinstance(call.func, ast.Name):
+        return call.func.id
+    if (isinstance(call.func, ast.Attribute) and isinstance(call.func.value, ast.Name)
+            and call.func.value.id == "self"):
+        return call.func.attr
+    return None
+
+
+def _opens_modal(func, index: dict[str, list] | None = None, _seen: set | None = None) -> bool:
+    """Whether a callback calls send_modal, in its own body or in a helper it
+    calls by name or as ``self.<name>`` (#140). Nested functions and classes,
+    such as a modal's own handlers, are not followed. When several functions
+    share a helper's name, any of them opening a modal counts, so a command
+    is never reported reachable by mistake. The bridge cannot open a modal,
+    so such a command fails there."""
+    seen = _seen if _seen is not None else set()
+    seen.add(id(func))
     stack = list(func.body)
     while stack:
         node = stack.pop()
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
             continue
-        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-                and node.func.attr == "send_modal"):
-            return True
+        if isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Attribute) and node.func.attr == "send_modal":
+                return True
+            name = _called_name(node) if index else None
+            for helper in (index or {}).get(name or "", ()):
+                if id(helper) not in seen and _opens_modal(helper, index, seen):
+                    return True
         stack.extend(ast.iter_child_nodes(node))
     return False
 
@@ -230,6 +259,7 @@ def build_manifest(source: str | None = None) -> dict:
                      else DISCORD_CLIENT_PATH.read_text(encoding="utf-8"))
     entries = help_entries(tree)
     funcs = command_functions(tree)
+    index = function_index(tree)
     commands = []
     for name in sorted(entries):
         entry = entries[name]
@@ -255,7 +285,7 @@ def build_manifest(source: str | None = None) -> dict:
             "bridge_reachable_admin_mode": ((bridge_safe or (tier == "admin"
                                                              and name not in ADMIN_MODE_EXCLUDED))
                                             and func is not None
-                                            and not (tier == "admin" and _opens_modal(func))
+                                            and not (tier == "admin" and _opens_modal(func, index))
                                             and all(o["bridge_coercible"] for o in options
                                                     if o["required"])),
             "options": options,
