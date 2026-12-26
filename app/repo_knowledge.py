@@ -32,6 +32,7 @@ from typing import Any, AsyncIterator, Awaitable, Callable, Dict, List, Optional
 
 import aiosqlite
 
+from app.errors import UserFacingError
 from app.repo_cache import RepoCacheManager
 from app.repo_metadata import (
     PUBLIC_PROOF_KEY, PUBLIC_PROOF_VALUE, metadata_dict, parse_metadata_json,
@@ -68,6 +69,17 @@ CLONE_FAILED_UNQUEUED = "failed_unqueued"
 # In the clone root: index checkouts whose deletion failed after /repo remove
 # deleted their row, retried later (no owner name starts with a dot).
 PENDING_CLONE_DELETIONS_FILE = ".pending-clone-deletions.json"
+# Starts the clone error that carries raw git output: not shown in replies.
+_CLONE_FAILED_PREFIX = "Git clone failed: "
+
+
+class RepoUserError(UserFacingError, ValueError):
+    """A repository request we refuse, with a message we wrote (#142)."""
+
+
+class RepoIndexError(UserFacingError, RuntimeError):
+    """An index run that stopped, with a message we wrote that tells the
+    user what to do next (#142). Its reply shows the message."""
 
 
 def _flatten_symbols(symbols: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -101,8 +113,8 @@ def _same_checkout(a: Path, b: Path) -> bool:
         pass
     return os.path.normcase(str(a.resolve())) == os.path.normcase(str(b.resolve()))
 
-_OWNER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,38}$")
-_REPO_RE = re.compile(r"^(?!\.+$)[A-Za-z0-9._-]{1,100}$")
+_OWNER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,38}\Z")
+_REPO_RE = re.compile(r"^(?!\.+\Z)[A-Za-z0-9._-]{1,100}\Z")
 
 
 def validate_repo_components(owner: str, repo: str) -> None:
@@ -112,9 +124,14 @@ def validate_repo_components(owner: str, repo: str) -> None:
         ValueError: If either component is not a valid GitHub name
     """
     if not _OWNER_RE.match(owner):
-        raise ValueError(f"Invalid repository owner: {owner!r}")
+        # The reply does not repeat the input: it is shown to users (#142).
+        raise RepoUserError(
+            "Invalid repository owner: GitHub owner names use letters, digits and hyphens."
+        )
     if not _REPO_RE.match(repo):
-        raise ValueError(f"Invalid repository name: {repo!r}")
+        raise RepoUserError(
+            "Invalid repository name: use owner/repo or https://github.com/owner/repo."
+        )
 
 
 # Config that git reads from the environment; never inherited, so the
@@ -351,7 +368,7 @@ def _clone_failure_message(owner: str, repo: str, stderr: str, had_token: bool) 
             f"GitHub refused access to {owner}/{repo}. It is private or does not exist, "
             "and no GitHub token is set up for it."
         )
-    return f"Git clone failed: {stderr.strip()[:300]}"
+    return f"{_CLONE_FAILED_PREFIX}{stderr.strip()[:300]}"
 
 
 @dataclass
@@ -924,7 +941,7 @@ class RepositoryKnowledge:
                 if refresh_status == -1:
                     # Removed (/repo remove) after the lookup above: what is
                     # left is the old row, not an indexed repository.
-                    raise RuntimeError(
+                    raise RepoIndexError(
                         f"{owner}/{repo} was removed while it was being checked. "
                         "Run the index command again to index it."
                     )
@@ -934,7 +951,7 @@ class RepositoryKnowledge:
                     # success in a mode the moderator did not ask for. Run
                     # again, the explicit mode then differs from the stored
                     # one and rebuilds the index in it (#132 review).
-                    raise RuntimeError(
+                    raise RepoIndexError(
                         f"{owner}/{repo} was re-indexed in {existing.indexing_mode} mode "
                         "while it was being checked. Run the index command again to "
                         f"index it in {requested_mode} mode."
@@ -1003,7 +1020,7 @@ class RepositoryKnowledge:
                 # in case): rebuilding it would change a row the moderator
                 # did not select, so this is a retryable conflict, before any
                 # checkout is touched (#132 review).
-                raise RuntimeError(
+                raise RepoIndexError(
                     f"{owner}/{repo} was removed or replaced while it waited to be "
                     "indexed. Run the index command again."
                 )
@@ -1029,7 +1046,7 @@ class RepositoryKnowledge:
             async def checkout_commit(path: Path) -> str:
                 sha = (await self._get_commit_sha(path)).strip()
                 if not re.fullmatch(r"[0-9a-fA-F]{7,64}", sha):
-                    raise RuntimeError(
+                    raise RepoIndexError(
                         f"Could not read the cloned commit of {owner}/{repo}; nothing was indexed"
                     )
                 # The collectors read the working tree, not git objects, and the
@@ -1150,7 +1167,7 @@ class RepositoryKnowledge:
                 async with self._write_lock:
                     existing = await self._resolve_repository(normalized_url, guild_id)
                 if _row_identity(existing) != baseline:
-                    raise RuntimeError(
+                    raise RepoIndexError(
                         f"{owner}/{repo} changed while it was being indexed; run /repo index again"
                     )
                 if requested_mode is None:
@@ -1273,7 +1290,7 @@ class RepositoryKnowledge:
                     if _row_identity(
                         await self._resolve_repository(normalized_url, guild_id)
                     ) != seen:
-                        raise RuntimeError(
+                        raise RepoIndexError(
                             f"{owner}/{repo} changed while it was being indexed; run /repo index again"
                         )
                     if existing:
@@ -1288,7 +1305,7 @@ class RepositoryKnowledge:
                         ):
                             # Grants were issued for one GitHub repository; without
                             # a fresh lookup this checkout may be another one.
-                            raise RuntimeError(
+                            raise RepoIndexError(
                                 f"Could not confirm that {owner}/{repo} is still the GitHub "
                                 "repository its access grants were issued for; nothing was "
                                 "re-indexed. Run /repo index again later."
@@ -1387,7 +1404,7 @@ class RepositoryKnowledge:
         """
         repo_info = await self.get_repository_by_id(repo_id)
         if not repo_info:
-            raise ValueError(f"Repository ID {repo_id} not found")
+            raise RepoUserError(f"Repository ID {repo_id} not found")
 
         log.info(f"Updating repository: {repo_info.repo_url}")
 
@@ -1605,7 +1622,7 @@ class RepositoryKnowledge:
                         )
         except Exception as e:
             log.warning(f"Commit check of {sha} in GitHub repository {gh_id} failed: {e}")
-            return False, self._failure_record(0, f"{reason} failed: {e}")
+            return False, self._failure_record(0, f"{reason} failed: {type(e).__name__}")
         returned = data.get("sha") if isinstance(data, dict) else None
         if not isinstance(returned, str) or not re.fullmatch(r"[0-9a-fA-F]{40,64}", returned):
             # HTTP 200 without a readable commit SHA ({} or {"sha": null}):
@@ -2787,8 +2804,8 @@ class RepositoryKnowledge:
         if not rows:
             return None
         if len(rows) > 1:
-            raise ValueError(
-                f"Several indexed repositories match {repo_url} in different letter "
+            raise RepoUserError(
+                "Several indexed repositories match this name in different letter "
                 "case; use the exact spelling shown by /repo list."
             )
         return self._row_to_repo_info(rows[0])
@@ -2982,7 +2999,9 @@ class RepositoryKnowledge:
             # Handle owner/repo format
             match = re.match(r"^([^/\s]+)/([^/\s]+)/?$", repo_url)
         if not match:
-            raise ValueError(f"Invalid repository URL: {repo_url}")
+            raise RepoUserError(
+                "Invalid repository URL: use owner/repo or https://github.com/owner/repo."
+            )
 
         owner, repo = match.group(1), match.group(2)
         validate_repo_components(owner, repo)
@@ -3154,7 +3173,12 @@ class RepositoryKnowledge:
         if rc != 0:
             err = _redact(err, token)
             log.error(f"Git clone of {owner}/{repo} failed: {err.strip()[:500]}")
-            raise RuntimeError(_clone_failure_message(owner, repo, err, bool(token)))
+            message = _clone_failure_message(owner, repo, err, bool(token))
+            if message.startswith(_CLONE_FAILED_PREFIX):
+                # Raw git output can name a server path: the reply names
+                # only the type, and the log keeps the detail (#142).
+                raise RuntimeError(message)
+            raise RepoIndexError(message)
 
     async def _reclone_replacing(
         self, owner: str, repo: str, token: Optional[str] = None
@@ -3229,7 +3253,7 @@ class RepositoryKnowledge:
             )
             if rc != 0:
                 log.error(f"git {args[0]} in the {owner}/{repo} checkout failed: {err.strip()[:500]}")
-                raise RuntimeError(
+                raise RepoIndexError(
                     f"Could not reset the checkout of {owner}/{repo}; nothing was indexed"
                 )
             outputs.append(out)
@@ -3251,7 +3275,7 @@ class RepositoryKnowledge:
                 # Includes a path this OS cannot represent: fail closed
                 # rather than skip a submodule that may hold files.
                 log.error(f"Could not empty submodule {rel!r} of the {owner}/{repo} checkout: {e}")
-                raise RuntimeError(
+                raise RepoIndexError(
                     f"Could not reset the checkout of {owner}/{repo}; nothing was indexed"
                 ) from e
 
@@ -3270,7 +3294,7 @@ class RepositoryKnowledge:
         except asyncio.TimeoutError:
             await _to_thread_drained(_remove_partial_clone, clone_path)
             log.error(f"Git clone of {owner}/{repo} timed out (300s)")
-            raise RuntimeError("Git clone timed out (300s)")
+            raise RepoIndexError("Git clone timed out (300s)")
         except BaseException:
             await _to_thread_drained(_remove_partial_clone, clone_path)
             raise
@@ -3346,7 +3370,7 @@ class RepositoryKnowledge:
             )
         except asyncio.TimeoutError:
             log.error(f"Git pull timed out (60s): {clone_path}")
-            raise RuntimeError("Git pull timed out (60s)")
+            raise RepoIndexError("Git pull timed out (60s)")
         return rc, err
 
     async def _get_commit_sha(self, clone_path: Path) -> str:
@@ -3822,7 +3846,7 @@ class RepositoryKnowledge:
         if unreadable:
             shown = ", ".join(sorted(unreadable)[:5])
             more = f" and {len(unreadable) - 5} more" if len(unreadable) > 5 else ""
-            raise RuntimeError(
+            raise RepoIndexError(
                 f"{len(unreadable)} file(s) in the checkout could not be read "
                 f"({shown}{more}). The previous index was kept; try again, or "
                 "re-index with rebuild:True for a fresh checkout."

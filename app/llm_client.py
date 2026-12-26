@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from app.config import LLMSettings
+from app.errors import safe_error_text
 
 # Model ids that 400'd on function tools + reasoning_effort (GPT-5.6+ on
 # chat/completions). Learned at runtime so subsequent calls send an explicit
@@ -787,7 +788,7 @@ class LLMClient:
                     except Exception as e:
                         log.error(f"Tool execution failed: {tool_name}: {e}", exc_info=True)
                         # Continue with other tools or return error to user
-                        tool_results.append(f"Error: {e}")
+                        tool_results.append(f"Error: {safe_error_text(e)}")
 
                 # Separate special request types from text results
                 files = [r for r in tool_results if isinstance(r, FileGenerationRequest)]
@@ -857,7 +858,8 @@ class LLMClient:
                 "danger",
             ]):
                 log.warning("LLM safety block for user %s: %s", user_id, e, exc_info=True)
-                raise LLMBlockedError(str(e))
+                # Not the provider's text: the error may be shown (#142).
+                raise LLMBlockedError(f"The provider blocked this request ({type(e).__name__}).")
             log.error("LLM request failed for user %s: %s", user_id, e, exc_info=True)
             raise
 

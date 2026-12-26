@@ -16,6 +16,7 @@ import re
 import time
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
+from app.errors import UserFacingError, safe_error_text
 from app.repo_cache import RepoCacheManager
 from app.repo_security import RepoSecurityFilter
 from app.retrieval_service import RetrievalService, RetrievalContext, SearchResult
@@ -674,8 +675,10 @@ async def read_cached_attachment_text(
     return f"📄 **Full content of {filename}**{line_info}:\n{fence}\n{content}\n{fence}{note}"
 
 
-class ToolExecutionError(Exception):
-    """Raised when a tool fails to execute."""
+class ToolExecutionError(UserFacingError):
+    """Raised when a tool fails to execute. Its message goes back to the
+    model, which may repeat it in a reply, so it never carries another
+    exception's text (#142)."""
 
 
 class FileGenerationRequest:
@@ -767,7 +770,7 @@ async def web_search(query: str, max_results: int = 3) -> List[str]:
         return snippets
     except Exception as e:
         log.error("Web search failed: %s", e, exc_info=True)
-        raise ToolExecutionError(f"Search failed: {e}")
+        raise ToolExecutionError(f"Search failed ({type(e).__name__}).")
 
 
 def validate_repo_url(repo_url: str) -> tuple[str, str]:
@@ -804,10 +807,14 @@ def validate_repo_url(repo_url: str) -> tuple[str, str]:
     repo = repo.removesuffix('.git')
 
     # Validate owner and repo names
-    if not re.match(r'^[a-zA-Z0-9_.-]+$', owner):
-        raise ToolExecutionError(f"Invalid repository owner: {owner}")
-    if not re.match(r'^[a-zA-Z0-9_.-]+$', repo):
-        raise ToolExecutionError(f"Invalid repository name: {repo}")
+    # The message never repeats the input: it reaches the model and users,
+    # and a pasted URL can carry a token (#142).
+    if not re.fullmatch(r'[a-zA-Z0-9_.-]+', owner):
+        raise ToolExecutionError(
+            "Invalid repository owner: GitHub owner names use letters, digits and hyphens.")
+    if not re.fullmatch(r'[a-zA-Z0-9_.-]+', repo):
+        raise ToolExecutionError(
+            "Invalid repository name: use owner/repo or https://github.com/owner/repo.")
 
     return owner, repo
 
@@ -2030,7 +2037,7 @@ async def fetch_github_info(
         raise
     except Exception as e:
         log.error("GitHub fetch failed: %s", e, exc_info=True)
-        raise ToolExecutionError(f"Failed to fetch repository: {e}")
+        raise ToolExecutionError(f"Failed to fetch repository ({type(e).__name__}).")
 
 
 async def get_github_file_content(
@@ -2207,7 +2214,7 @@ async def get_github_file_content(
         raise
     except Exception as e:
         log.error("GitHub file fetch failed: %s", e, exc_info=True)
-        raise ToolExecutionError(f"Failed to fetch file: {e}")
+        raise ToolExecutionError(f"Failed to fetch file ({type(e).__name__}).")
 
 
 async def search_repository(
@@ -2414,7 +2421,7 @@ async def search_repository(
     except Exception as e:
         log.error("Repository search failed: %s", e, exc_info=True)
         # Chained, so a timeout or lost connection stays retryable (ops #157).
-        raise ToolExecutionError(f"Failed to search repository: {e}") from e
+        raise ToolExecutionError(f"Failed to search repository ({type(e).__name__}).") from e
 
 
 # ============================================================================
@@ -2659,7 +2666,7 @@ def get_pipeline_registry() -> ToolRegistry:
         except Exception as exc:
             log.error("search_channel_messages failed: %s", exc, exc_info=True)
             return ToolResult(
-                content=f"Failed to search channel: {exc}", status="error"
+                content=f"Failed to search channel: {safe_error_text(exc)}", status="error"
             )
 
         if not matches:
@@ -2968,7 +2975,7 @@ def get_pipeline_registry() -> ToolRegistry:
             return ToolResult(content="\n".join(lines), status="success")
         except Exception as exc:
             log.error("search_thread_messages failed: %s", exc, exc_info=True)
-            return ToolResult(content=f"Search failed: {exc}", status="error")
+            return ToolResult(content=f"Search failed: {safe_error_text(exc)}", status="error")
 
     # ------------------------------------------------------------------
     # 7. search_support_history (inline) — Support Modernization
@@ -3058,7 +3065,7 @@ def get_pipeline_registry() -> ToolRegistry:
             return ToolResult(content="\n\n".join(lines), status="success")
         except Exception as exc:
             log.error("search_support_history failed: %s", exc, exc_info=True)
-            return ToolResult(content=f"Search failed: {exc}", status="error")
+            return ToolResult(content=f"Search failed: {safe_error_text(exc)}", status="error")
 
     # ------------------------------------------------------------------
     # 8. update_thread_status (inline) — Support Modernization
@@ -3114,7 +3121,7 @@ def get_pipeline_registry() -> ToolRegistry:
             thread_record = await ctx.storage.get_support_thread(thread_id)
         except Exception as exc:
             log.error("update_thread_status lookup failed: %s", exc, exc_info=True)
-            return ToolResult(content=f"Update failed: {exc}", status="error")
+            return ToolResult(content=f"Update failed: {safe_error_text(exc)}", status="error")
 
         if not thread_record or str(thread_record.get("guild_id")) != str(ctx.guild_id):
             return ToolResult(
@@ -3150,7 +3157,7 @@ def get_pipeline_registry() -> ToolRegistry:
             )
         except Exception as exc:
             log.error("update_thread_status failed: %s", exc, exc_info=True)
-            return ToolResult(content=f"Update failed: {exc}", status="error")
+            return ToolResult(content=f"Update failed: {safe_error_text(exc)}", status="error")
 
     # ------------------------------------------------------------------
     # 9. fetch_github_repo (inline) — repository tools bind authorization
@@ -3530,7 +3537,7 @@ async def list_repository_symbols(
         raise
     except Exception as e:
         log.error(f"Error listing symbols: {e}", exc_info=True)
-        raise ToolExecutionError(f"Failed to list symbols: {e}")
+        raise ToolExecutionError(f"Failed to list symbols ({type(e).__name__}).")
 
 
 async def _list_symbols_with(
