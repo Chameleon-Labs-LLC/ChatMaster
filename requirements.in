@@ -31,11 +31,12 @@ pypdf>=7.2.0
 boto3>=1.44.23
 # app/embedding_service.py imports numpy at module level; without it the
 # embedding service fails at startup and semantic search is disabled.
-# No OSV advisory affects 2.x. The low floor keeps Python 3.10 installable
-# (numpy 2.3+ needs 3.11, 2.5+ needs 3.12); pip picks the newest that fits.
+# No OSV advisory affects 2.x. numpy 2.5+ needs Python 3.12, the lowest
+# version the lock supports.
 numpy>=2.5.5
-# Transitive (requests, aiohttp, boto3). 2.7.0 is the lowest release outside every range of
-# SNYK-PYTHON-URLLIB3-14192442, -14192443, -14896210 and -16642024 (all high).
+# Transitive (requests, aiohttp, boto3). 2.7.0 was the lowest release outside every range of
+# SNYK-PYTHON-URLLIB3-14192442, -14192443, -14896210 and -16642024 (all high);
+# the floor has since been raised to 2.8.0.
 urllib3>=2.8.0
 # Transitive (litellm[mcp] -> mcp). 0.0.36 is the lowest release outside every
 # OSV range for python-multipart (GHSA-v2qr-c7qm-5hwr last; 0.0.35 fixed

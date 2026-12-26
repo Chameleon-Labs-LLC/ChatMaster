@@ -11,9 +11,10 @@
 A Discord bot that combines retro BBS features, private channel management, and an AI chatbot with multiple personalities.
 
 ## Quick Start
-- Python 3.10+. Create a venv and install:
+- Python 3.12+. Create a venv and install:
   - Linux/macOS: `python -m venv .venv && source .venv/bin/activate && pip install -r requirements.txt`
   - Windows (PS): `python -m venv .venv; .\\.venv\\Scripts\\Activate.ps1; pip install -r requirements.txt`
+  - `requirements.txt` is a hashed lock, so pip checks every file's hash. Install it on its own: adding another package to the same `pip install` fails. To change dependencies, edit `requirements.in` and run `sh Scripts/lock_requirements.sh`.
 - Configure ChatMaster in `config.yaml` (copy from `config.example.yaml`): set `discord.token`, `discord.guild_id`, `discord.access_role_id`, optional `discord.private_category_id`, and `discord.command_scope` (guild|global).
 - For the chatbot, configure `llm` in `config.yaml` (model + API key). Supported via [litellm]: OpenAI (e.g. `gpt-5-latest`), Anthropic (`claude-3-5-sonnet-latest`), and Gemini (`gemini-1.5-pro-latest`). Set `OPENAI_API_KEY`/`ANTHROPIC_API_KEY`/`GEMINI_API_KEY` env or place keys in `config.yaml`.
 - Run the ChatMaster bot: `python main.py [--scope guild|global]`

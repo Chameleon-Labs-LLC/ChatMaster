@@ -17,9 +17,9 @@ try {
         $major = [int]$matches[1]
         $minor = [int]$matches[2]
 
-        if ($major -lt 3 -or ($major -eq 3 -and $minor -lt 10)) {
-            Write-Host "Error: Python $major.$minor found, but Python 3.10+ is required." -ForegroundColor Red
-            Write-Host "Please install Python 3.10 or higher from python.org" -ForegroundColor Red
+        if ($major -lt 3 -or ($major -eq 3 -and $minor -lt 12)) {
+            Write-Host "Error: Python $major.$minor found, but Python 3.12+ is required." -ForegroundColor Red
+            Write-Host "Please install Python 3.12 or higher from python.org" -ForegroundColor Red
             exit 1
         }
 
@@ -27,7 +27,7 @@ try {
     }
 } catch {
     Write-Host "Error: Python is not installed or not in PATH." -ForegroundColor Red
-    Write-Host "Please install Python 3.10+ from https://python.org" -ForegroundColor Red
+    Write-Host "Please install Python 3.12+ from https://python.org" -ForegroundColor Red
     exit 1
 }
 
@@ -52,6 +52,12 @@ Write-Host ""
 Write-Host "Installing dependencies..." -ForegroundColor Yellow
 pip install --upgrade pip --quiet
 pip install -r requirements.txt --quiet
+if ($LASTEXITCODE -ne 0) {
+    # requirements.txt is a hashed lock (#134): pip refuses any file whose
+    # hash does not match. Do not start the bot from a half-installed venv.
+    Write-Host "Error: installing dependencies failed (see the pip output above)." -ForegroundColor Red
+    exit 1
+}
 Write-Host "✓ Dependencies installed" -ForegroundColor Green
 Write-Host ""
 

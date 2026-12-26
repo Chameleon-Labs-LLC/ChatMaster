@@ -72,7 +72,7 @@ def test_any_reader_reads_them_once_installed(name):
 def test_without_the_wrapper_pypdf_7_refuses_them():
     """Why the wrapper exists. Once a pypdf release reads /Fl on its own
     this skips, and says so: remove app/pdf_compat.py when the floor in
-    requirements.txt reaches that release (not before, or an environment
+    requirements.in reaches that release (not before, or an environment
     still on an older 7.x would refuse these PDFs again)."""
     import pypdf.filters as filters
 

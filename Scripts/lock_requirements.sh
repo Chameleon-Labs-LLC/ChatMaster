@@ -24,6 +24,10 @@
 # bump included, or Windows-only entries dropped (Dependabot resolves for Linux
 # only).
 #
+# --check resolves against the live index, so it can start failing on main
+# with no change here: a pinned release yanked, or a new file uploaded for a
+# pinned version. Then relock with the script and commit the result.
+#
 # One lock serves every platform (--universal: Linux for the image and EC2,
 # Windows and macOS for local runs), for Python 3.12 and later. The EC2 venv
 # runs 3.12, the image 3.14, and CI tests both. numpy 2.5 needs 3.12.
@@ -64,7 +68,9 @@ lock() {
     # $1 input, $2 output, then extra uv arguments.
     in="$1"; out="$2"; shift 2
     for f in $fixes; do
-        set -- "$@" --exclude-newer-package "${f%%==*}=false" --upgrade-package "$f"
+        # An extra is not part of the name: litellm[mcp]==X -> litellm.
+        name="${f%%==*}"; name="${name%%\[*}"
+        set -- "$@" --exclude-newer-package "$name=false" --upgrade-package "$name==${f#*==}"
     done
     if [ -n "$upgrade" ]; then set -- "$@" --upgrade; fi
     set -- "$@" --exclude-newer "7 days"
