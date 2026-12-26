@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.37.7] - 2026-12-26
+
+- Every dependency is installed from a lock file with exact versions and hashes, and only releases at least 7 days old are locked. tiktoken moves to 0.14.0 and PyYAML to 6.0.5.
+
 ## [0.37.6] - 2026-12-26
 
 - Security: PyYAML raised to 6.0.5, which fixes slow parsing of crafted YAML numbers.
