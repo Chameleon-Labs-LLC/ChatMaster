@@ -284,14 +284,16 @@ def _mask_preview_urls(text: str) -> str:
 
 
 # A host with no scheme followed by a path, query or fragment ("host.com/path",
-# "1.2.3.4/path", "localhost/path", "[::1]/path", "\\\\host\\path"): the part after
+# "1.2.3.4/path", "localhost/path", "[::1]/path", "\\\\host\\path", "\\\\files\\share"): the part after
 # the host is hidden like a URL's (ops #194). Host names may be any case and
 # hold any letters (an IDN such as "münchen.de"). A file name such as
 # "readme.md/x" loses its tail too; the progress line accepts that.
 _PREVIEW_BARE_HOST_PATH_RE = re.compile(
     r"(?i)(?<![\w./-])("
     r"(?:(?:[\w-]+\.)+(?:[^\W\d_]{2,}|xn--[\w-]+)"
-    r"|\d{1,3}(?:\.\d{1,3}){3}|localhost|\[[^\]\s]*\])\.?)"
+    r"|\d{1,3}(?:\.\d{1,3}){3}|localhost|\[[^\]\s]*\]"
+    # A UNC server name may be a single label: \\files\share.
+    r"|(?<=\\\\)[\w-]+)\.?)"
     r"(:[^/\\?#\s]*)?[/\\?#]\S*"
 )
 _PREVIEW_PORT_RE = re.compile(r":\d{1,5}")

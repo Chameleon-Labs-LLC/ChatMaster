@@ -301,8 +301,9 @@ def test_a_bare_host_of_any_shape_shows_without_its_path():
         "[::1]:8080/SECRETPATH1234": "[::1]:8080",
         "\\\\files.example.com\\share\\SECRETPATH1234": "\\\\files.example.com",
         "m\u00fcnchen.de/SECRETPATH1234": "m\u00fcnchen.de",
+        "\\\\files\\share\\SECRETPATH1234": "\\\\files",
     }
     for value, expected in cases.items():
         assert _mask_preview_secrets(value) == expected, (value, expected)
-    for value in ("what is 3.14/2?", "v1.2.3.4/notes", "e.g./x", "a@b.com"):
+    for value in ("what is 3.14/2?", "v1.2.3.4/notes", "e.g./x", "a@b.com", "a/b/c", "a\\b\\c"):
         assert _mask_preview_secrets(value) == value
