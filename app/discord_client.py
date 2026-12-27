@@ -239,6 +239,10 @@ def _preview_arg_value(key: str, value: object) -> str:
     has credential shapes replaced with ``***`` here, before it is shortened:
     a cut made first could leave half a secret that no pattern matches."""
     raw = str(value)
+    if len(raw) > _PREVIEW_SCAN_LIMIT:
+        # The cut may fall inside a credential whose "@" lies past it, so no
+        # pattern would match: show nothing of the value.
+        return "<long value>"
     text = raw[:_PREVIEW_SCAN_LIMIT].replace("\n", " ").strip()
     if key in _PREVIEW_REPO_ARGS:
         try:
@@ -247,10 +251,6 @@ def _preview_arg_value(key: str, value: object) -> str:
             return "<invalid repo>"
         # A valid name can still be token-shaped: masked the same way.
         return _TOKEN_RE.sub("***", f"{owner}/{repo}")
-    if len(raw) > _PREVIEW_SCAN_LIMIT:
-        # The cut may fall inside a credential whose "@" lies past it, so no
-        # pattern would match: show nothing of the value.
-        return "<long value>"
     return _mask_preview_secrets(text)
 
 

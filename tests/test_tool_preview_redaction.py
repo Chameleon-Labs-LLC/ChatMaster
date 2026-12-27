@@ -99,6 +99,9 @@ def test_a_value_longer_than_the_scan_limit_shows_a_placeholder():
     text = preview("web_fetch", {"url": "https://u:" + "P" * 1991 + "@example.org"})
     assert "PPP" not in text and "u:" not in text, text
     assert "<long value>" in text, text
+    # A repository argument too: a cut prefix can pass owner/name validation.
+    text = preview("index_repository", {"repo_url": "owner/" + "P" * 1995 + "@github.com"})
+    assert "PPP" not in text and "<long value>" in text, text
 
 
 def test_userinfo_is_masked_before_query_values():
