@@ -478,3 +478,16 @@ async def test_a_read_is_refused_when_its_audit_record_cannot_be_saved(env, monk
         call = inter.followup.send.await_args
         assert "audit log" in call.args[0]
         assert "embed" not in call.kwargs and "file" not in call.kwargs
+
+
+async def test_privacy_info_says_search_indexes_are_compacted_later(env):
+    # Ops #183, Leland's choice: say so and accept the residue. Nothing in
+    # the text may claim that every copy is gone.
+    env.bot._dpo_email = lambda: None
+    inter = _interaction(MEMBER)
+    await _privacy("info").callback(inter)
+    fields = {f.name: f.value for f in inter.response.send_message.await_args.kwargs["embed"].fields}
+    retention = fields["⏰ Data Retention"]
+    assert "compacted later" in retention and "No bot command can reach them" in retention
+    assert len(retention) <= 1024
+    assert "backup" not in retention.lower()

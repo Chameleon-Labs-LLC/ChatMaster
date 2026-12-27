@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.37.11] - 2026-12-27
+
+- `/privacy info`, `/privacy delete` and the help say that search indexes are compacted later, at no set time, so words from deleted messages can stay in the database file's internal index data until then. No bot command can reach them.
+
 ## [0.37.10] - 2026-12-26
 
 - The tool progress line hides passwords, tokens and keys in tool arguments, and shows a repository only as a checked owner/name.
