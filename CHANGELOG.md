@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.37.10] - 2026-12-26
+
+- The tool progress line hides passwords, tokens and keys in tool arguments, and shows a repository only as a checked owner/name.
+- `/report_admin` checks repository values and never repeats one it refuses.
+
+https://claude.ai/code/session_01XJ1CDV6U4gHBYdyLnXcEtM
+
 ## [0.37.9] - 2026-12-26
 
 - `/admin_restart`, `/admin_fast_restart` and `/admin_shutdown` let their reply go out before the bot exits, and only one runs at a time. A stalled restart or shutdown is forced to finish within 30 seconds.
