@@ -51,8 +51,40 @@ def test_github_token_shapes_are_hidden_anywhere():
 
 
 def test_an_at_sign_in_the_query_or_fragment_is_not_userinfo():
-    assert "example.org?q=a@b" in preview("web_search", {"query": "https://example.org?q=a@b.co"})
+    # The host stays; the query value is masked as every query value is.
+    assert "example.org?q=***" in preview("web_search", {"query": "https://example.org?q=a@b.co"})
     assert "example.org#a@b" in preview("web_search", {"query": "https://example.org#a@b.co"})
+
+
+SECRET = "hunter2pass"
+
+
+def test_userinfo_that_is_not_a_github_token_is_hidden_for_any_host():
+    # PR 155 security council: these fail if the userinfo patterns go.
+    for value in (f"https://admin:{SECRET}@db.example.com/x",
+                  f"https://{SECRET}@example.com/",
+                  f"//admin:{SECRET}@db.example.com/x",
+                  f"see admin:{SECRET}@db.example.com now",
+                  f"{SECRET}@github.com/o/r"):
+        text = preview("web_search", {"query": value})
+        assert "hunter2" not in text, (value, text)
+
+
+def test_every_query_value_is_hidden():
+    text = preview("fetch_url", {"url": f"x.io/a?key={SECRET}&b=1"})
+    assert "hunter2" not in text and "key=***" in text, text
+
+
+def test_common_token_shapes_and_bearer_values_are_hidden():
+    for value in ("sk-" + "D" * 40, "sk-ant-api03-" + "E" * 40, "xoxb-" + "1" * 12 + "-" + "F" * 20,
+                  "AKIA" + "G" * 16, f"Authorization: Bearer {SECRET}"):
+        text = preview("web_search", {"query": f"x {value}"})
+        assert not any(ch * 6 in text for ch in "DEFG") and "hunter2" not in text, (value, text)
+
+
+def test_a_very_long_value_is_masked_from_a_capped_copy():
+    text = preview("web_search", {"query": "a" * 50000 + "@"})
+    assert text.endswith("...)")
 
 
 def test_a_token_after_a_word_character_or_in_a_repo_name_is_hidden():

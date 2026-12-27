@@ -1531,3 +1531,10 @@ async def test_add_and_edit_refuse_a_git_suffix_and_dot_segments(env):
         interaction = await env.edit(repo=bad)
         assert "owner/repo format" in text_of(interaction), bad
         assert (await env.store.get_report_repo(GUILD, NAME))[2] == PUBLIC_REPO
+
+
+async def test_a_private_repo_with_a_git_suffix_or_dot_segment_is_refused(env):
+    for bad in ("your-org/your-bot-private.git", "your-org/.."):
+        interaction = await env.add(public=True, private_repo=bad)
+        assert "not in owner/name format" in text_of(interaction), bad
+        assert await env.store.get_report_repo(GUILD, NAME) is None

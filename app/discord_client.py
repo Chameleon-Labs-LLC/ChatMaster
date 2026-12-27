@@ -186,17 +186,44 @@ _OWNER_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 # edit_repo `private_repo:none` clears the stored private repository.
 CLEAR_PRIVATE_REPO_VALUE = "none"
 
-# Credentials in a URL's userinfo ("scheme://user:token@host", or a bare
-# "token@github.com"), hidden in the shared tool progress message (ops #193).
-# The whole userinfo is masked, up to the last "@" before the path, query or
-# fragment: a parser takes that one as the separator, so a password may
-# itself hold an "@".
+# Secrets hidden in the shared tool progress message (ops #193). The model
+# fills tool arguments and may copy a secret it read anywhere, so these cover
+# common shapes, not GitHub alone, and run before the value is shortened.
+#
+# URL userinfo, up to the last "@" before the path, query or fragment (a
+# parser takes that one as the separator, so a password may hold an "@").
 _URL_USERINFO_RE = re.compile(r"(?i)([a-z][a-z0-9+.-]*://)[^/?#\s]*@")
+# Scheme-relative userinfo ("//user:pass@host"), any host.
+_SCHEMELESS_USERINFO_RE = re.compile(r"(?<![\w:])//[^/?#\s]*@")
+# Bare "user:pass@host", any host. A plain e-mail address (no ":") is kept.
+_BARE_PASSWORD_USERINFO_RE = re.compile(r"(?<![\w.:-])[^/\s@:?#]+:[^/\s?#]+@")
+# Bare "token@github.com" (no password).
 _BARE_USERINFO_RE = re.compile(r"(?i)(?<!\w)[^/\s@:]+(?::[^/\s]+)?@(github\.com)")
-# GitHub token shapes, masked wherever they appear in a shown value.
-_GITHUB_TOKEN_RE = re.compile(r"(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,})")
+# Every query value.
+_QUERY_VALUE_RE = re.compile(r"([?&][^=&#\s]+=)[^&#\s]+")
+# Token shapes, masked wherever they appear: GitHub, OpenAI/Anthropic style
+# "sk-", Slack, AWS access key ids.
+_TOKEN_RE = re.compile(
+    r"(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|sk-[A-Za-z0-9_-]{16,}"
+    r"|xox[abposr]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})"
+)
+_BEARER_RE = re.compile(r"(?i)\b(bearer)\s+\S+")
+# Only 32 characters are shown: masking a capped copy keeps the patterns
+# above from backtracking over a very long value.
+_PREVIEW_SCAN_LIMIT = 2000
 # Tool arguments that name a repository: shown only as a validated owner/name.
 _PREVIEW_REPO_ARGS = frozenset({"repo_url"})
+
+
+def _mask_preview_secrets(text: str) -> str:
+    """``text`` with the credential shapes above replaced by ``***``."""
+    text = _QUERY_VALUE_RE.sub(r"\1***", text)
+    text = _URL_USERINFO_RE.sub(r"\1***@", text)
+    text = _SCHEMELESS_USERINFO_RE.sub("//***@", text)
+    text = _BARE_PASSWORD_USERINFO_RE.sub("***@", text)
+    text = _BARE_USERINFO_RE.sub(r"***@\1", text)
+    text = _TOKEN_RE.sub("***", text)
+    return _BEARER_RE.sub(r"\1 ***", text)
 
 
 def _preview_arg_value(key: str, value: object) -> str:
@@ -204,19 +231,17 @@ def _preview_arg_value(key: str, value: object) -> str:
 
     A repository argument is shown only as the owner/name that
     ``validate_repo_url`` accepts, or as a fixed placeholder. Any other value
-    has URL credentials replaced with ``***`` here, before it is shortened:
-    a cut made first could leave half a token that no pattern matches."""
-    text = str(value).replace("\n", " ").strip()
+    has credential shapes replaced with ``***`` here, before it is shortened:
+    a cut made first could leave half a secret that no pattern matches."""
+    text = str(value)[:_PREVIEW_SCAN_LIMIT].replace("\n", " ").strip()
     if key in _PREVIEW_REPO_ARGS:
         try:
             owner, repo = validate_repo_url(text)
         except Exception:
             return "<invalid repo>"
         # A valid name can still be token-shaped: masked the same way.
-        return _GITHUB_TOKEN_RE.sub("***", f"{owner}/{repo}")
-    text = _URL_USERINFO_RE.sub(r"\1***@", text)
-    text = _BARE_USERINFO_RE.sub(r"***@\1", text)
-    return _GITHUB_TOKEN_RE.sub("***", text)
+        return _TOKEN_RE.sub("***", f"{owner}/{repo}")
+    return _mask_preview_secrets(text)
 
 
 def _valid_report_repo(value: str) -> bool:
@@ -23948,11 +23973,12 @@ class BBSBot(commands.Bot):
                 "it must be in owner/name format."
             )
         if effective:
-            if not _OWNER_NAME_RE.match(effective):
+            if not _valid_report_repo(effective):
                 # The value is not repeated: it is not known to be a name.
                 return (
                     f"Not saved: the private repository given for `{repo}` is not in "
-                    "owner/name format (e.g. 'your-org/your-bot-private')."
+                    "owner/name format (e.g. 'your-org/your-bot-private'), without a URL "
+                    "or .git suffix."
                 )
             if effective.lower() == repo.lower():
                 return (
@@ -30243,7 +30269,10 @@ class BBSBot(commands.Bot):
                                     except Exception as tool_error:
                                         log.error(f"Failed to execute GitHub repo tool (fallback): {tool_error}", exc_info=True)
                                         # Remove the JSON but don't replace with result
-                                        reply = reply.replace(json_str, f"[Error fetching repo info: {repo_url}]").strip()
+                                        reply = reply.replace(
+                                            json_str,
+                                            f"[Error fetching repo info: {_preview_arg_value('repo_url', repo_url)}]",
+                                        ).strip()
                             except json_module.JSONDecodeError:
                                 # Not valid JSON, skip
                                 continue
