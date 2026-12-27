@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.37.13] - 2026-12-27
+
+- Security updates for the HTTP and PDF libraries.
+
+Dependency manifests only, so no council review (local review in a comment). gitleaks ran in the pre-commit hook.
+
+AI-Model: claude-opus-5-6
+
 ## [0.37.12] - 2026-12-27
 
 - The tool progress line shows a web address only as its scheme and host, and hides any value that may hold login details.
