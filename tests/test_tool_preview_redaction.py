@@ -51,12 +51,13 @@ def test_github_token_shapes_are_hidden_anywhere():
 
 
 def test_an_at_sign_in_the_query_or_fragment_fails_safe():
-    # The userinfo masks run to the last "@" before the path, so a query or
-    # fragment "@" with no path before it hides the host too: nothing leaks.
-    text = preview("web_search", {"query": "https://example.org?q=a@b.co"})
-    assert "q=a" not in text, text
-    text = preview("web_search", {"query": "https://example.org/p?q=a@b.co"})
-    assert "example.org/p?q=***" in text, text
+    # An "@" in a query or fragment could as well be in a password, so the
+    # whole URL fails closed: nothing leaks.
+    for value in ("https://example.org?q=a@b.co", "https://example.org/p?q=a@b.co"):
+        text = preview("web_search", {"query": value})
+        assert "q=a" not in text and "b.co" not in text and "example" not in text, text
+    text = preview("web_search", {"query": "https://example.org/p?q=1"})
+    assert "https://example.org" in text and "q=1" not in text, text
 
 
 SECRET = "hunter2pass"
@@ -91,7 +92,7 @@ def test_bearer_values_are_masked_before_query_values():
     from app.discord_client import _mask_preview_secrets
     assert SECRET not in _mask_preview_secrets(f"Authorization: Bearer {SECRET}")
     masked = _mask_preview_secrets(f"https://x.io/a?auth=Bearer {SECRET}&b=1")
-    assert SECRET not in masked and masked.endswith("auth=*** ***"), masked
+    assert SECRET not in masked and masked.startswith("https://x.io "), masked
 
 
 def test_a_value_longer_than_the_scan_limit_shows_a_placeholder():
@@ -139,3 +140,116 @@ def test_a_token_after_a_word_character_or_in_a_repo_name_is_hidden():
 def test_ordinary_values_are_unchanged():
     assert "query=weather" in preview("web_search", {"query": "weather"})
     assert "query=a@b.com" in preview("web_search", {"query": "a@b.com"})
+
+
+def test_a_url_shows_only_its_scheme_and_host():
+    # Ops #194: a path, query or fragment can hold a credential no pattern
+    # knows, so none of them is shown.
+    from app.discord_client import _mask_preview_secrets
+    cases = {
+        "https://u:pw@x.io/tok/opaquesecret1?a=1": "***",
+        "https://x.io/tok/opaquesecret1?a=1": "https://x.io",
+        "http://[::1]:8080/opaquesecret1": "http://[::1]:8080",
+        "see https://x.io/a/opaquesecret1 and //h.io/p?q=1": "see https://x.io and //h.io",
+        "http://localhost:8080/opaquesecret1#frag": "http://localhost:8080",
+        "https://u:p4?ss@example.org/opaquesecret1": "***",
+    }
+    for value, expected in cases.items():
+        assert _mask_preview_secrets(value) == expected
+
+
+def test_a_path_credential_does_not_reach_the_preview():
+    long_userinfo = "a" * 20
+    text = preview("web_search", {"query": f"https://{long_userinfo}:pw@x.io/opaquesecret1"})
+    assert "opaq" not in text and long_userinfo not in text, text
+
+
+def test_urls_whose_host_is_unclear_fail_closed():
+    # Ops #194 security council, all rounds: each of these showed a secret,
+    # a password or a path before the host allowlist. A value with an "@"
+    # is hidden whole.
+    from app.discord_client import _mask_preview_secrets
+    cases = {
+        "https://example.com?q=a@SECRETTOKEN1234": "***",
+        "https://example.com#x@SECRETTOKEN1234": "***",
+        "https://u:pa/ss@host.com/p": "***",
+        "https://host.com\\x@SECRETTOKEN1234": "***",
+        "https://u:a/b/c@host.com/p": "***",
+        "https://host.com:99999999/p": "https://***",
+        "https://ho_st.com/p": "https://***",
+    }
+    for value, expected in cases.items():
+        assert _mask_preview_secrets(value) == expected, (value, expected)
+
+
+def test_a_scheme_without_two_slashes_shows_no_more_than_its_name():
+    from app.discord_client import _mask_preview_secrets
+    cases = {
+        "https:/host/SECRETPATH1234": "https:***",
+        "https:\\\\host\\SECRETPATH1234": "https:***",
+        "https:\\host\\SECRETPATH1234": "https:***",
+        "https:host.com/SECRETPATH1234": "https:***",
+        # The whole word before ":" is matched, "_" included (ops #194).
+        "_https:/host.com/SECRETPATH1234": "***:***",
+    }
+    for value, expected in cases.items():
+        assert _mask_preview_secrets(value) == expected, (value, expected)
+
+
+def test_a_value_with_an_at_sign_and_a_url_is_hidden_whole():
+    # Ops #194 council: a password can hold spaces, so no word of it is shown.
+    from app.discord_client import _mask_preview_secrets
+    for value in (
+        "https://u:pa ss@host.com/p",
+        "https://u:a b c@host.com",
+        "SECRETTOKENabc:xyz@host",
+        "user:pass@host.com",
+        "see https://x.io and mail a@b.com",
+    ):
+        assert _mask_preview_secrets(value) == "***", value
+
+
+def test_only_known_scheme_names_are_shown():
+    from app.discord_client import _mask_preview_secrets
+    cases = {
+        "id:secret": "***:***",
+        "SECRETTOKENabc:xyz": "***:***",
+        "https:SECRETPATH//host.com/x": "https:***",
+        "token:SECRETVALUE//x": "***:***",
+        "token://host.com/x": "***",
+        "mailto:someone": "mailto:***",
+        "ssh://host.com:22/x": "ssh://host.com:22",
+    }
+    for value, expected in cases.items():
+        assert _mask_preview_secrets(value) == expected, (value, expected)
+
+
+def test_text_without_a_url_keeps_its_at_signs_and_colons():
+    from app.discord_client import _mask_preview_secrets
+    for value in ("a@b.com", "10:30 meeting", "weather today"):
+        assert _mask_preview_secrets(value) == value
+
+
+def test_report_repo_helpers_accept_a_non_string_stored_value():
+    from app.discord_client import _public_target_note, _valid_report_repo
+    assert _valid_report_repo(123) is False and _valid_report_repo(None) is False
+    note = _public_target_note(123)
+    assert "not in owner/name format" in note and "123" not in note
+
+
+def test_a_key_with_underscores_or_digits_before_a_colon_is_hidden_whole():
+    # The word before ":" may start with "_" or a digit: none of it is shown
+    # (ops #194).
+    from app.discord_client import _mask_preview_secrets
+    cases = {
+        "AbCd_EfGh1234_xyz:secret": "***:***",
+        "SECRET_TOKEN_abc:https://host.com": "***:***",
+        "1SECRETTOKEN:xyz": "***:***",
+        "AbCd_EfGh://host.com/x": "***:***",
+        "10:30https://u:pw@host.com": "***",
+    }
+    for value, expected in cases.items():
+        shown = _mask_preview_secrets(value)
+        assert shown == expected, (value, shown)
+    for value in ("10:30 meeting", "v1.2.3", "3:2 ratio"):
+        assert _mask_preview_secrets(value) == value

@@ -215,11 +215,82 @@ _PREVIEW_SCAN_LIMIT = 2000
 _PREVIEW_REPO_ARGS = frozenset({"repo_url"})
 
 
+# A URL ("scheme://...", "//...") or anything else shaped "word:..."
+# (ops #194). The word may start with any word character, so no part of a key
+# such as "AbCd_EfGh1234_xyz:secret" is left in front of the match. Each match
+# is shown only through an allowlist: a "//" form whose authority is a plain
+# host[:port], and nothing else.
+_PREVIEW_URL_RE = re.compile(
+    r"(?:[\w+.-]*:)?//[^\s]*"
+    r"|[\w+.-]+:[^\s]+"
+)
+# A "word:value" made only of digits and separators (a time, a ratio, a
+# version) is not URL-like and stays as it is.
+_PREVIEW_NUMERIC_RE = re.compile(r"[\d:.+-]+")
+
+
+def _url_like(match: "re.Match[str]") -> bool:
+    """Whether a ``_PREVIEW_URL_RE`` match is masked: everything except a
+    plain number such as "10:30"."""
+    return not _PREVIEW_NUMERIC_RE.fullmatch(match.group(0))
+_PREVIEW_HOST_RE = re.compile(
+    r"(?:[A-Za-z0-9-]+\.)*[A-Za-z0-9-]+(?::\d{1,5})?"
+    r"|\[[0-9A-Fa-f:.]+\](?::\d{1,5})?"
+)
+
+
+# Scheme names a preview may show. Any other "word:" may be a user name or a
+# token id, so it shows as "***".
+_PREVIEW_KNOWN_SCHEMES = frozenset(
+    {"http", "https", "ftp", "ftps", "ssh", "sftp", "git", "ws", "wss", "mailto", "file"}
+)
+_PREVIEW_SLASH_URL_RE = re.compile(r"(?i)(?:([a-z][a-z0-9+.-]*):)?//(.*)", re.S)
+
+
+def _url_to_host(url: str) -> str:
+    """A URL-like match shown as ``scheme://host``, or as a placeholder.
+
+    Path, query and fragment are never shown. A scheme name is shown only
+    from ``_PREVIEW_KNOWN_SCHEMES``. A ``scheme://`` or ``//`` form shows its
+    authority only when it fully matches ``_PREVIEW_HOST_RE``; a known
+    ``scheme:`` with no ``//`` shows as ``scheme:***``. Every other shape
+    shows as ``***`` or ``***:***``, so a new shape cannot leak by default.
+    Values holding an "@" never get here: ``_mask_preview_urls`` hides them
+    whole."""
+    slash = _PREVIEW_SLASH_URL_RE.fullmatch(url)
+    if not slash:
+        name = url.split(":", 1)[0]
+        return f"{name}:***" if name.lower() in _PREVIEW_KNOWN_SCHEMES else "***:***"
+    name, rest = slash.groups()
+    if name and name.lower() not in _PREVIEW_KNOWN_SCHEMES:
+        return "***"
+    prefix = f"{name}://" if name else "//"
+    authority = re.split(r"[/\\?#]", rest, maxsplit=1)[0]
+    if _PREVIEW_HOST_RE.fullmatch(authority):
+        return f"{prefix}{authority}"
+    return f"{prefix}***"
+
+
+def _mask_preview_urls(text: str) -> str:
+    """Every URL-like part of ``text`` through ``_url_to_host``. A value that
+    holds an "@" and any URL-like part is hidden whole: an "@" may close
+    userinfo that holds any character, spaces included."""
+    if not any(_url_like(m) for m in _PREVIEW_URL_RE.finditer(text)):
+        return text
+    if "@" in text:
+        return "***"
+    return _PREVIEW_URL_RE.sub(
+        lambda m: _url_to_host(m.group(0)) if _url_like(m) else m.group(0), text)
+
+
 def _mask_preview_secrets(text: str) -> str:
     """``text`` with the credential shapes above replaced by ``***``."""
     # Bearer first: a query value of "Bearer <token>" is two words, and the
     # query mask covers only the first.
     text = _BEARER_RE.sub(r"\1 ***", text)
+    # A URL shows only its scheme and host. The masks below still cover
+    # credentials outside a URL.
+    text = _mask_preview_urls(text)
     # Userinfo before query values: a password can hold "&k=v", and the
     # query mask would remove its "@" first. The userinfo masks run to the
     # last "@" before the path, so "?", "&" and "#" in a password are covered.
@@ -260,7 +331,7 @@ def _valid_report_repo(value: str) -> bool:
     Replies name the value once it passes, so anything else is refused
     without being repeated (ops #193): a full URL, a ".git" suffix, or a "."
     or ".." segment."""
-    text = (value or "").strip()
+    text = str(value or "").strip()
     if not _OWNER_NAME_RE.match(text) or text.lower().endswith(".git"):
         return False
     return all(part not in (".", "..") for part in text.split("/"))
@@ -280,10 +351,19 @@ def _bridge_bot_reports_as_itself(interaction: Any) -> bool:
 
 def _public_target_note(private_repo: str | None) -> str:
     """What an admin is told when a report target is public (admins may see the
-    private repository's name; reporters never do)."""
+    private repository's name; reporters never do). A stored value that is
+    not a plain owner/name, saved before that check, is not repeated (ops
+    #194)."""
+    if _valid_report_repo(private_repo):
+        where = f"the private repository `{str(private_repo).strip()}`"
+    else:
+        where = (
+            "the stored private repository, which is not in owner/name format; give "
+            "`private_repo:owner/name` to replace it"
+        )
     return (
         "Reports to this project may be posted publicly in redacted form after the reporter "
-        f"agrees. Everything else goes to the private repository `{private_repo}`."
+        f"agrees. Everything else goes to {where}."
     )
 
 
@@ -24000,10 +24080,18 @@ class BBSBot(commands.Bot):
         if effective:
             if not _valid_report_repo(effective):
                 # The value is not repeated: it is not known to be a name.
+                if given:
+                    return (
+                        f"Not saved: the private repository given for `{repo}` is not in "
+                        "owner/name format (e.g. 'your-org/your-bot-private'), without a URL "
+                        "or .git suffix."
+                    )
+                # A value saved before the owner/name check: the admin did not
+                # give it in this command, so say how to replace it.
                 return (
-                    f"Not saved: the private repository given for `{repo}` is not in "
-                    "owner/name format (e.g. 'your-org/your-bot-private'), without a URL "
-                    "or .git suffix."
+                    f"Not saved: the stored private repository for `{repo}` is not in "
+                    "owner/name format. Give `private_repo:owner/name` to replace it, or "
+                    "`private_repo:none` to clear it."
                 )
             if effective.lower() == repo.lower():
                 return (
@@ -30270,39 +30358,6 @@ class BBSBot(commands.Bot):
                                 continue
                             except Exception as e:
                                 log.error(f"Unexpected error parsing potential JSON: {e}", exc_info=True)
-                                continue
-    
-                        # Also check for GitHub repo tool JSON (fallback for when LLM returns JSON as text)
-                        for json_str in potential_jsons:
-                            try:
-                                # Try to parse as JSON
-                                tool_data = json_module.loads(json_str)
-    
-                                # Check if it's a GitHub repo tool call
-                                if isinstance(tool_data, dict) and "repo_url" in tool_data:
-                                    from app.tools import fetch_github_repo_info
-                                    repo_url = tool_data.get("repo_url", "")
-    
-                                    log.info(f"Detected GitHub repo tool JSON in text response (fallback parser): {repo_url}")
-    
-                                    # Call the tool manually
-                                    try:
-                                        repo_info = fetch_github_repo_info(repo_url)
-                                        # Remove the JSON and replace with tool result
-                                        reply = reply.replace(json_str, repo_info).strip()
-                                        log.info(f"Successfully executed fallback GitHub repo tool for: {repo_url}")
-                                    except Exception as tool_error:
-                                        log.error(f"Failed to execute GitHub repo tool (fallback): {tool_error}", exc_info=True)
-                                        # Remove the JSON but don't replace with result
-                                        reply = reply.replace(
-                                            json_str,
-                                            f"[Error fetching repo info: {_preview_arg_value('repo_url', repo_url)}]",
-                                        ).strip()
-                            except json_module.JSONDecodeError:
-                                # Not valid JSON, skip
-                                continue
-                            except Exception as e:
-                                log.error(f"Unexpected error parsing GitHub tool JSON: {e}", exc_info=True)
                                 continue
     
                         # Also check for create_report tool JSON (fallback for when LLM returns JSON as text)

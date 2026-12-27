@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.37.12] - 2026-12-27
+
+- The tool progress line shows a web address only as its scheme and host, and hides any value that may hold login details.
+- `/report_admin` describes an older saved private repository without repeating it, and says how to replace it.
+
+https://claude.ai/code/session_01XJ1CDWYWzjQyW5ah5gjZr8
+
 ## [0.37.11] - 2026-12-27
 
 - `/privacy info`, `/privacy delete` and the help say that search indexes are compacted later, at no set time, so words from deleted messages can stay in the database file's internal index data until then. No bot command can reach them.
