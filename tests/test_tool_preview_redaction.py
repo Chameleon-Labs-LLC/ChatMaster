@@ -269,3 +269,22 @@ def test_a_host_with_no_scheme_shows_without_its_path():
     }
     for value, expected in cases.items():
         assert _mask_preview_secrets(value) == expected, (value, expected)
+
+
+def test_a_bare_host_of_any_shape_shows_without_its_path():
+    # User name, underscore, trailing dot, IPv4, localhost and IPv6 hosts
+    # (ops #194).
+    from app.discord_client import _mask_preview_secrets
+    cases = {
+        "example.com?token=SECRETTOKEN1234": "example.com",
+        "user@example.com/SECRETPATH1234": "user@example.com",
+        "_dmarc.example.com/SECRETPATH1234": "_dmarc.example.com",
+        "example.com./SECRETPATH1234": "example.com.",
+        "1.2.3.4/SECRETPATH1234": "1.2.3.4",
+        "localhost/SECRETPATH1234": "localhost",
+        "[::1]/SECRETPATH1234": "[::1]",
+    }
+    for value, expected in cases.items():
+        assert _mask_preview_secrets(value) == expected, (value, expected)
+    for value in ("what is 3.14/2?", "v1.2.3.4/notes", "e.g./x", "a@b.com"):
+        assert _mask_preview_secrets(value) == value

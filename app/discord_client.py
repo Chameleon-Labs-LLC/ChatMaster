@@ -283,10 +283,15 @@ def _mask_preview_urls(text: str) -> str:
         lambda m: _url_to_host(m.group(0)) if _url_like(m) else m.group(0), text)
 
 
-# A host name with no scheme followed by a path, query or fragment
-# ("host.com/path"): the part after the host is hidden like a URL's (ops #194).
+# A host with no scheme followed by a path, query or fragment ("host.com/path",
+# "user@host.com/path", "1.2.3.4/path", "localhost/path", "[::1]/path"): the
+# part after the host is hidden like a URL's (ops #194). A file name such as
+# "readme.md/x" loses its tail too; the progress line accepts that.
 _PREVIEW_BARE_HOST_PATH_RE = re.compile(
-    r"(?<![\w@.:/\\-])((?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}(?::\d{1,5})?)[/\\?#]\S*"
+    r"(?<![\w.:/\\-])("
+    r"(?:(?:[A-Za-z0-9_-]+\.)+[A-Za-z]{2,}\.?"
+    r"|\d{1,3}(?:\.\d{1,3}){3}|localhost|\[[0-9A-Fa-f:.]+\])"
+    r"(?::\d{1,5})?)[/\\?#]\S*"
 )
 
 
