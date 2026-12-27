@@ -16743,7 +16743,12 @@ class BBSBot(commands.Bot):
                     "• **Messages**: Automatically deleted after **30 days**\n"
                     "• **Session logs**: Deleted after **30 days**\n"
                     "• **Crisis events**: Personal details anonymized after **7 days**\n"
-                    "• **User profiles**: Retained while you use the service"
+                    "• **User profiles**: Retained while you use the service\n"
+                    # Ops #183, Leland's choice (runbook rb-0150): say so and
+                    # accept the residue.
+                    "• **Search indexes**: After messages are deleted, search indexes are "
+                    "compacted later, so their words can stay in the database file's internal "
+                    "index data for a while. No bot command can reach them."
                 ),
                 inline=False
             )
@@ -16812,6 +16817,9 @@ class BBSBot(commands.Bot):
                 "(server, channel, time, model, tokens; no message text), kept 365 days "
                 "unless the bot's settings say otherwise\n"
                 "• You can export or delete your data anytime\n"
+                "• Search indexes are compacted later, so words from deleted messages can "
+                "stay in the database file's internal index data for a while (no bot command "
+                "can reach them)\n"
                 "• No sale or sharing of personal data"
             ),
             usages=["/privacy info"],
@@ -16950,7 +16958,10 @@ class BBSBot(commands.Bot):
                     f"• **{deleted_counts['interactions']}** command logs deleted\n"
                     f"• **{deleted_counts.get('drafts', 0)}** unfiled report drafts deleted\n"
                     f"• Profile and settings cleared\n"
-                    "• Model usage records kept for cost totals no longer name you or your channel\n\n"
+                    "• Model usage records kept for cost totals no longer name you or your channel\n"
+                    "• Search indexes are compacted later, so words from these messages can stay "
+                    "in the database file's internal index data for a while (no bot command can "
+                    "reach them)\n\n"
                     "⚠️ **Note:** This action cannot be undone. Your conversation history and preferences are now permanently removed.\n\n"
                     "You can continue using Chameleon Labs, and new data will be stored according to our privacy policy.",
                     ephemeral=True
