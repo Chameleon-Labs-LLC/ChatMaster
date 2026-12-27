@@ -1,0 +1,141 @@
+"""ops #193: the shared tool progress message never shows URL credentials."""
+from types import SimpleNamespace
+
+from app.discord_client import BBSBot
+
+TOKEN = "ghp_" + "A" * 36
+
+
+def preview(tool, args):
+    fake = SimpleNamespace(_PRIVATE_TOOL_ARGS=BBSBot._PRIVATE_TOOL_ARGS)
+    return BBSBot._format_tool_call_preview(fake, tool, args)
+
+
+def test_repo_url_with_a_token_is_not_shown():
+    text = preview("index_repository", {"repo_url": f"https://{TOKEN}@github.com/o/r"})
+    assert "ghp_" not in text and "@" not in text
+    assert "repo_url=<invalid repo>" in text
+
+
+def test_a_plain_repo_url_shows_its_owner_and_name():
+    assert "repo_url=owner/repo" in preview("index_repository", {"repo_url": "owner/repo"})
+    assert "repo_url=owner/repo" in preview(
+        "index_repository", {"repo_url": "https://github.com/owner/repo"})
+
+
+def test_userinfo_in_other_values_is_hidden_before_the_cut():
+    # The "@" falls past the 29-character cut: redaction must come first.
+    for value in (f"https://user:{TOKEN}@example.com/x", f"see {TOKEN}@github.com/o/r"):
+        text = preview("web_search", {"query": value})
+        assert "ghp_" not in text and "AAAA" not in text, text
+
+
+def test_the_whole_userinfo_is_hidden_when_the_password_holds_an_at_sign():
+    text = preview("web_search", {"query": "https://u:p@SECRETPART@example.com"})
+    assert "SECRET" not in text and "p@" not in text, text
+
+
+def test_credentials_after_a_slash_or_word_character_are_hidden():
+    # PR 155 review: a scheme-relative URL, a path before the token, and a
+    # word character right before the scheme.
+    for value in (f"//{TOKEN}@github.com/o/r", f"foo/{TOKEN}@github.com",
+                  f"_https://{TOKEN}@github.com/o/r", f"1https://{TOKEN}@example.com/"):
+        text = preview("web_search", {"query": value})
+        assert "ghp_" not in text and "AAAA" not in text, (value, text)
+
+
+def test_github_token_shapes_are_hidden_anywhere():
+    for token in (TOKEN, "github_pat_" + "B" * 30, "gho_" + "C" * 30):
+        text = preview("web_search", {"query": f"token {token}"})
+        assert token[:8] not in text, text
+
+
+def test_an_at_sign_in_the_query_or_fragment_fails_safe():
+    # The userinfo masks run to the last "@" before the path, so a query or
+    # fragment "@" with no path before it hides the host too: nothing leaks.
+    text = preview("web_search", {"query": "https://example.org?q=a@b.co"})
+    assert "q=a" not in text, text
+    text = preview("web_search", {"query": "https://example.org/p?q=a@b.co"})
+    assert "example.org/p?q=***" in text, text
+
+
+SECRET = "hunter2pass"
+
+
+def test_userinfo_that_is_not_a_github_token_is_hidden_for_any_host():
+    # PR 155 security council: these fail if the userinfo patterns go.
+    for value in (f"https://admin:{SECRET}@db.example.com/x",
+                  f"https://{SECRET}@example.com/",
+                  f"//admin:{SECRET}@db.example.com/x",
+                  f"see admin:{SECRET}@db.example.com now",
+                  f"{SECRET}@github.com/o/r"):
+        text = preview("web_search", {"query": value})
+        assert "hunter2" not in text, (value, text)
+
+
+def test_every_query_value_is_hidden():
+    text = preview("fetch_url", {"url": f"x.io/a?key={SECRET}&b=1"})
+    assert "hunter2" not in text and "key=***" in text, text
+
+
+def test_common_token_shapes_and_bearer_values_are_hidden():
+    for value in ("sk-" + "D" * 40, "sk-ant-api03-" + "E" * 40, "xoxb-" + "1" * 12 + "-" + "F" * 20,
+                  "AKIA" + "G" * 16, f"Authorization: Bearer {SECRET}"):
+        text = preview("web_search", {"query": f"x {value}"})
+        assert not any(ch * 6 in text for ch in "DEFG") and "hunter2" not in text, (value, text)
+
+
+def test_bearer_values_are_masked_before_query_values():
+    # Checked on the masking step itself: the 32-character cut would hide a
+    # missed value anyway.
+    from app.discord_client import _mask_preview_secrets
+    assert SECRET not in _mask_preview_secrets(f"Authorization: Bearer {SECRET}")
+    masked = _mask_preview_secrets(f"https://x.io/a?auth=Bearer {SECRET}&b=1")
+    assert SECRET not in masked and masked.endswith("auth=*** ***"), masked
+
+
+def test_a_value_longer_than_the_scan_limit_shows_a_placeholder():
+    # PR 155 CodeRabbit review: the cut can drop the "@" of a long password.
+    text = preview("web_fetch", {"url": "https://u:" + "P" * 1991 + "@example.org"})
+    assert "PPP" not in text and "u:" not in text, text
+    assert "<long value>" in text, text
+    # A repository argument too: a cut prefix can pass owner/name validation.
+    text = preview("index_repository", {"repo_url": "owner/" + "P" * 1995 + "@github.com"})
+    assert "PPP" not in text and "<long value>" in text, text
+
+
+def test_userinfo_is_masked_before_query_values():
+    from app.discord_client import _mask_preview_secrets
+    # PR 155 CodeRabbit review: "&k=v" inside a password.
+    for value in (
+        "https://u:p4ss&k=v@example.org",
+        "//u:p4ss&k=v@example.org",
+        "u:p4ss&k=v@example.org",
+    ):
+        masked = _mask_preview_secrets(value)
+        assert "p4ss" not in masked, masked
+
+
+def test_a_password_with_question_mark_or_hash_is_masked():
+    from app.discord_client import _mask_preview_secrets
+    for value in (
+        "https://u:p4?ss@example.org/x",
+        "https://u:p4#ss@example.org",
+        "//u:p4?ss@example.org",
+        "u:p4?ss@example.org",
+    ):
+        masked = _mask_preview_secrets(value)
+        assert "p4" not in masked and "ss@" not in masked, masked
+
+
+def test_a_token_after_a_word_character_or_in_a_repo_name_is_hidden():
+    # PR 155 CodeRabbit review.
+    text = preview("web_search", {"query": "xghp_" + "A" * 40})
+    assert "AAAA" not in text, text
+    text = preview("index_repository", {"repo_url": f"https://github.com/owner/{TOKEN}"})
+    assert "ghp_" not in text and "AAAA" not in text, text
+
+
+def test_ordinary_values_are_unchanged():
+    assert "query=weather" in preview("web_search", {"query": "weather"})
+    assert "query=a@b.com" in preview("web_search", {"query": "a@b.com"})

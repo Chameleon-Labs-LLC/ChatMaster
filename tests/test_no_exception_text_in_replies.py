@@ -36,7 +36,7 @@ from app.repo_knowledge import RepoIndexError, RepoUserError
 APP = Path(__file__).resolve().parent.parent / "app"
 # Raising one of these shows its message, so it may not carry exception text.
 USER_FACING = {"UserFacingError", "ToolExecutionError", "RepoIndexError", "RepoUserError",
-               "_BridgeSafeError", "_BridgeArgumentError"}
+               "_BridgeSafeError", "_BridgeArgumentError", "LLMBlockedError"}
 # Calls whose str(e) argument is passed on as shown text.
 PASSED_TO = {"append", "extend", "send", "reply", "send_message", "edit", "ToolResult"} | USER_FACING
 LOG_METHODS = {"debug", "info", "warning", "warn", "error", "exception", "critical", "log"}

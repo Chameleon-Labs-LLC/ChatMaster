@@ -1487,3 +1487,54 @@ async def test_a_project_whose_name_differs_only_by_case_is_another_project(env)
     interaction = await env.add(name=NAME.lower(), repo=THIRD_REPO, private_repo=PUBLIC_REPO)
     assert "public repository of project" in text_of(interaction)
     assert await env.store.get_report_repo(GUILD, NAME.lower()) is None
+
+
+# --- ops #193: values that are not owner/name are never repeated --------------
+
+SECRET_REPO = "ghp_SECRETvalue@github.com/x"
+
+
+async def test_add_repo_refuses_a_repo_that_is_not_owner_name_without_repeating_it(env):
+    interaction = await env.add(repo=SECRET_REPO)
+    text = text_of(interaction)
+    assert "owner/repo format" in text and "ghp_SECRET" not in text
+    assert await env.store.get_report_repo(GUILD, NAME) is None
+
+
+async def test_edit_repo_refuses_a_repo_that_is_not_owner_name_without_repeating_it(env):
+    await env.add()
+    interaction = await env.edit(repo=SECRET_REPO)
+    text = text_of(interaction)
+    assert "owner/repo format" in text and "ghp_SECRET" not in text
+    assert (await env.store.get_report_repo(GUILD, NAME))[2] == PUBLIC_REPO
+
+
+async def test_an_invalid_private_repo_is_refused_without_repeating_it(env):
+    interaction = await env.add(public=True, private_repo="ghp_SECRETvalue@github.com")
+    text = text_of(interaction)
+    assert "not in owner/name format" in text and "ghp_SECRET" not in text
+    assert await env.store.get_report_repo(GUILD, NAME) is None
+
+
+async def test_add_repo_reply_names_the_trimmed_repo(env):
+    interaction = await env.add(repo=f"  {PUBLIC_REPO}  ")
+    assert f"(`{PUBLIC_REPO}`)" in text_of(interaction)
+
+
+async def test_add_and_edit_refuse_a_git_suffix_and_dot_segments(env):
+    for bad in ("your-org/your-bot.git", "../x", "your-org/.."):
+        interaction = await env.add(repo=bad)
+        assert "owner/repo format" in text_of(interaction), bad
+        assert await env.store.get_report_repo(GUILD, NAME) is None
+    await env.add()
+    for bad in ("your-org/your-bot.GIT", "./x"):
+        interaction = await env.edit(repo=bad)
+        assert "owner/repo format" in text_of(interaction), bad
+        assert (await env.store.get_report_repo(GUILD, NAME))[2] == PUBLIC_REPO
+
+
+async def test_a_private_repo_with_a_git_suffix_or_dot_segment_is_refused(env):
+    for bad in ("your-org/your-bot-private.git", "your-org/.."):
+        interaction = await env.add(public=True, private_repo=bad)
+        assert "not in owner/name format" in text_of(interaction), bad
+        assert await env.store.get_report_repo(GUILD, NAME) is None

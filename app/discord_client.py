@@ -146,6 +146,7 @@ from app.tools import (
     redact_marked_rows,
     restricted_marks_named_in,
     track_restricted_reads,
+    validate_repo_url,
 )
 from app.repo_access import decode_restricted_marks, encode_restricted_marks, viewer_requester
 from app.intent_classifier import IntentClassifier, IntentResult
@@ -184,6 +185,85 @@ REPORT_CHOSE_PRIVATE_NOTE = "Your report was filed privately."
 _OWNER_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 # edit_repo `private_repo:none` clears the stored private repository.
 CLEAR_PRIVATE_REPO_VALUE = "none"
+
+# Secrets hidden in the shared tool progress message (ops #193). The model
+# fills tool arguments and may copy a secret it read anywhere, so these cover
+# common shapes, not GitHub alone, and run before the value is shortened.
+#
+# URL userinfo, up to the last "@" before the path, query or fragment (a
+# parser takes that one as the separator, so a password may hold an "@").
+_URL_USERINFO_RE = re.compile(r"(?i)([a-z][a-z0-9+.-]*://)[^/\s]*@")
+# Scheme-relative userinfo ("//user:pass@host"), any host.
+_SCHEMELESS_USERINFO_RE = re.compile(r"(?<![\w:])//[^/\s]*@")
+# Bare "user:pass@host", any host. A plain e-mail address (no ":") is kept.
+_BARE_PASSWORD_USERINFO_RE = re.compile(r"(?<![\w.:-])[^/\s@:?#]+:[^/\s]*@")
+# Bare "token@github.com" (no password).
+_BARE_USERINFO_RE = re.compile(r"(?i)(?<!\w)[^/\s@:]+(?::[^/\s]+)?@(github\.com)")
+# Every query value.
+_QUERY_VALUE_RE = re.compile(r"([?&][^=&#\s]+=)[^&#\s]+")
+# Token shapes, masked wherever they appear: GitHub, OpenAI/Anthropic style
+# "sk-", Slack, AWS access key ids.
+_TOKEN_RE = re.compile(
+    r"(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|sk-[A-Za-z0-9_-]{16,}"
+    r"|xox[abposr]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})"
+)
+_BEARER_RE = re.compile(r"(?i)\b(bearer)\s+\S+")
+# Only 32 characters are shown: masking a capped copy keeps the patterns
+# above from backtracking over a very long value.
+_PREVIEW_SCAN_LIMIT = 2000
+# Tool arguments that name a repository: shown only as a validated owner/name.
+_PREVIEW_REPO_ARGS = frozenset({"repo_url"})
+
+
+def _mask_preview_secrets(text: str) -> str:
+    """``text`` with the credential shapes above replaced by ``***``."""
+    # Bearer first: a query value of "Bearer <token>" is two words, and the
+    # query mask covers only the first.
+    text = _BEARER_RE.sub(r"\1 ***", text)
+    # Userinfo before query values: a password can hold "&k=v", and the
+    # query mask would remove its "@" first. The userinfo masks run to the
+    # last "@" before the path, so "?", "&" and "#" in a password are covered.
+    text = _URL_USERINFO_RE.sub(r"\1***@", text)
+    text = _SCHEMELESS_USERINFO_RE.sub("//***@", text)
+    text = _BARE_PASSWORD_USERINFO_RE.sub("***@", text)
+    text = _BARE_USERINFO_RE.sub(r"***@\1", text)
+    text = _QUERY_VALUE_RE.sub(r"\1***", text)
+    return _TOKEN_RE.sub("***", text)
+
+
+def _preview_arg_value(key: str, value: object) -> str:
+    """One tool argument as the shared progress message shows it.
+
+    A repository argument is shown only as the owner/name that
+    ``validate_repo_url`` accepts, or as a fixed placeholder. Any other value
+    has credential shapes replaced with ``***`` here, before it is shortened:
+    a cut made first could leave half a secret that no pattern matches."""
+    raw = str(value)
+    if len(raw) > _PREVIEW_SCAN_LIMIT:
+        # The cut may fall inside a credential whose "@" lies past it, so no
+        # pattern would match: show nothing of the value.
+        return "<long value>"
+    text = raw[:_PREVIEW_SCAN_LIMIT].replace("\n", " ").strip()
+    if key in _PREVIEW_REPO_ARGS:
+        try:
+            owner, repo = validate_repo_url(text)
+        except Exception:
+            return "<invalid repo>"
+        # A valid name can still be token-shaped: masked the same way.
+        return _TOKEN_RE.sub("***", f"{owner}/{repo}")
+    return _mask_preview_secrets(text)
+
+
+def _valid_report_repo(value: str) -> bool:
+    """Whether a /report_admin repository value is a plain GitHub owner/name.
+
+    Replies name the value once it passes, so anything else is refused
+    without being repeated (ops #193): a full URL, a ".git" suffix, or a "."
+    or ".." segment."""
+    text = (value or "").strip()
+    if not _OWNER_NAME_RE.match(text) or text.lower().endswith(".git"):
+        return False
+    return all(part not in (".", "..") for part in text.split("/"))
 
 
 def _bridge_bot_reports_as_itself(interaction: Any) -> bool:
@@ -5028,7 +5108,7 @@ class BBSBot(commands.Bot):
                 # there (ops #180).
                 preview_bits.append(f"{key}=…")
                 continue
-            value_text = str(value).replace("\n", " ").strip()
+            value_text = _preview_arg_value(key, value)
             if len(value_text) > 32:
                 value_text = value_text[:29] + "..."
             preview_bits.append(f"{key}={value_text}")
@@ -9960,10 +10040,10 @@ class BBSBot(commands.Bot):
             else:
                 cat_list = ["error", "suggestion"]
 
-            # Validate repo format
-            if "/" not in repo or repo.count("/") != 1:
+            # Validate repo format: replies below name it (ops #193).
+            if not _valid_report_repo(repo):
                 await interaction.response.send_message(
-                    _ephemeral_msg("Repo must be in owner/repo format (e.g., 'lelandg/ImageAI')"),
+                    _ephemeral_msg("Repo must be in owner/repo format (e.g., 'lelandg/ImageAI'), without a URL or .git suffix."),
                     ephemeral=True
                 )
                 return
@@ -10043,7 +10123,7 @@ class BBSBot(commands.Bot):
             if changed:
                 await reply(changed)
                 return
-            message = f"Added repo **{name}** (`{repo}`) for categories: {', '.join(cat_list)}"
+            message = f"Added repo **{clean_name}** (`{clean_repo}`) for categories: {', '.join(cat_list)}"
             if will_be_public is True:
                 message += "\n" + _public_target_note(given_private or stored_private)
             await reply(message)
@@ -10245,9 +10325,9 @@ class BBSBot(commands.Bot):
                     return
 
             # Validate repo format if provided
-            if repo and ("/" not in repo or repo.count("/") != 1):
+            if repo and not _valid_report_repo(repo):
                 await interaction.response.send_message(
-                    _ephemeral_msg("Repo must be in owner/repo format (e.g., 'lelandg/ImageAI')"),
+                    _ephemeral_msg("Repo must be in owner/repo format (e.g., 'lelandg/ImageAI'), without a URL or .git suffix."),
                     ephemeral=True
                 )
                 return
@@ -10371,7 +10451,7 @@ class BBSBot(commands.Bot):
             name="report_admin edit_repo",
             description="Edit a repo's configuration",
             long=(
-                "Modify a GitHub repository configuration including name, repo URL, categories, or enabled status. "
+                "Modify a GitHub repository configuration including name, repo (owner/name), categories, or enabled status. "
                 "`investigate:False` marks new issues filed to this repo with [skip-agent] so automatic "
                 "investigation ignores them (default on). Every project name pointing at the same repo is affected. "
                 "`public:True` lets reports be posted publicly in redacted form after the reporter agrees; it needs a "
@@ -23903,10 +23983,12 @@ class BBSBot(commands.Bot):
                 "it must be in owner/name format."
             )
         if effective:
-            if not _OWNER_NAME_RE.match(effective):
+            if not _valid_report_repo(effective):
+                # The value is not repeated: it is not known to be a name.
                 return (
-                    f"Not saved: private repository `{effective}` for `{repo}` is not in "
-                    "owner/name format (e.g. 'your-org/your-bot-private')."
+                    f"Not saved: the private repository given for `{repo}` is not in "
+                    "owner/name format (e.g. 'your-org/your-bot-private'), without a URL "
+                    "or .git suffix."
                 )
             if effective.lower() == repo.lower():
                 return (
@@ -30197,7 +30279,10 @@ class BBSBot(commands.Bot):
                                     except Exception as tool_error:
                                         log.error(f"Failed to execute GitHub repo tool (fallback): {tool_error}", exc_info=True)
                                         # Remove the JSON but don't replace with result
-                                        reply = reply.replace(json_str, f"[Error fetching repo info: {repo_url}]").strip()
+                                        reply = reply.replace(
+                                            json_str,
+                                            f"[Error fetching repo info: {_preview_arg_value('repo_url', repo_url)}]",
+                                        ).strip()
                             except json_module.JSONDecodeError:
                                 # Not valid JSON, skip
                                 continue
