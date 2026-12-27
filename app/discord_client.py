@@ -229,41 +229,47 @@ _PREVIEW_HOST_RE = re.compile(
 )
 
 
-def _url_to_host(url: str, has_at: bool) -> str:
+# Scheme names a preview may show. Any other "word:" may be a user name or a
+# token id, so it shows as "***".
+_PREVIEW_KNOWN_SCHEMES = frozenset(
+    {"http", "https", "ftp", "ftps", "ssh", "sftp", "git", "ws", "wss", "mailto", "file"}
+)
+_PREVIEW_SLASH_URL_RE = re.compile(r"(?i)(?:([a-z][a-z0-9+.-]*):)?//(.*)", re.S)
+
+
+def _url_to_host(url: str) -> str:
     """A URL-like match shown as ``scheme://host``, or as a placeholder.
 
-    Path, query and fragment are never shown. The host is shown only when the
-    value has no "@" anywhere (an "@" may close userinfo that holds any
-    character, spaces included) and the authority fully matches
-    ``_PREVIEW_HOST_RE``. A "scheme:" with no "//" shows as ``scheme:***``.
-    Every other shape fails closed, so a new shape cannot leak by default."""
-    scheme, sep, rest = url.partition("//")
-    if not sep:
-        return f"{url.split(':', 1)[0]}:***"
-    if has_at:
-        return f"{scheme}//***"
+    Path, query and fragment are never shown. A scheme name is shown only
+    from ``_PREVIEW_KNOWN_SCHEMES``. A ``scheme://`` or ``//`` form shows its
+    authority only when it fully matches ``_PREVIEW_HOST_RE``; a known
+    ``scheme:`` with no ``//`` shows as ``scheme:***``. Every other shape
+    shows as ``***`` or ``***:***``, so a new shape cannot leak by default.
+    Values holding an "@" never get here: ``_mask_preview_urls`` hides them
+    whole."""
+    slash = _PREVIEW_SLASH_URL_RE.fullmatch(url)
+    if not slash:
+        name = url.split(":", 1)[0]
+        return f"{name}:***" if name.lower() in _PREVIEW_KNOWN_SCHEMES else "***:***"
+    name, rest = slash.groups()
+    if name and name.lower() not in _PREVIEW_KNOWN_SCHEMES:
+        return "***"
+    prefix = f"{name}://" if name else "//"
     authority = re.split(r"[/\\?#]", rest, maxsplit=1)[0]
     if _PREVIEW_HOST_RE.fullmatch(authority):
-        return f"{scheme}//{authority}"
-    return f"{scheme}//***"
+        return f"{prefix}{authority}"
+    return f"{prefix}***"
 
 
 def _mask_preview_urls(text: str) -> str:
-    """Every URL-like part of ``text`` through ``_url_to_host``. When the
-    value has an "@" and any URL-like part, each whitespace-separated word
-    holding an "@" is hidden too: the rest of a password that held a space."""
-    has_at = "@" in text
-    found = False
-
-    def replace(match: "re.Match[str]") -> str:
-        nonlocal found
-        found = True
-        return _url_to_host(match.group(0), has_at)
-
-    text = _PREVIEW_URL_RE.sub(replace, text)
-    if found and has_at:
-        text = re.sub(r"\S*@\S*", "***", text)
-    return text
+    """Every URL-like part of ``text`` through ``_url_to_host``. A value that
+    holds an "@" and any URL-like part is hidden whole: an "@" may close
+    userinfo that holds any character, spaces included."""
+    if not _PREVIEW_URL_RE.search(text):
+        return text
+    if "@" in text:
+        return "***"
+    return _PREVIEW_URL_RE.sub(lambda m: _url_to_host(m.group(0)), text)
 
 
 def _mask_preview_secrets(text: str) -> str:

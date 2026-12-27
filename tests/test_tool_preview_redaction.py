@@ -55,7 +55,7 @@ def test_an_at_sign_in_the_query_or_fragment_fails_safe():
     # whole URL fails closed: nothing leaks.
     for value in ("https://example.org?q=a@b.co", "https://example.org/p?q=a@b.co"):
         text = preview("web_search", {"query": value})
-        assert "q=a" not in text and "b.co" not in text and "https://***" in text, text
+        assert "q=a" not in text and "b.co" not in text and "example" not in text, text
     text = preview("web_search", {"query": "https://example.org/p?q=1"})
     assert "https://example.org" in text and "q=1" not in text, text
 
@@ -147,12 +147,12 @@ def test_a_url_shows_only_its_scheme_and_host():
     # knows, so none of them is shown.
     from app.discord_client import _mask_preview_secrets
     cases = {
-        "https://u:pw@x.io/tok/opaquesecret1?a=1": "https://***",
+        "https://u:pw@x.io/tok/opaquesecret1?a=1": "***",
         "https://x.io/tok/opaquesecret1?a=1": "https://x.io",
         "http://[::1]:8080/opaquesecret1": "http://[::1]:8080",
         "see https://x.io/a/opaquesecret1 and //h.io/p?q=1": "see https://x.io and //h.io",
         "http://localhost:8080/opaquesecret1#frag": "http://localhost:8080",
-        "https://u:p4?ss@example.org/opaquesecret1": "https://***",
+        "https://u:p4?ss@example.org/opaquesecret1": "***",
     }
     for value, expected in cases.items():
         assert _mask_preview_secrets(value) == expected
@@ -166,19 +166,20 @@ def test_a_path_credential_does_not_reach_the_preview():
 
 def test_urls_whose_host_is_unclear_fail_closed():
     # Ops #194 security council, all rounds: each of these showed a secret,
-    # a password or a path before the host allowlist.
+    # a password or a path before the host allowlist. A value with an "@"
+    # is hidden whole.
     from app.discord_client import _mask_preview_secrets
-    for value in (
-        "https://example.com?q=a@SECRETTOKEN1234",
-        "https://example.com#x@SECRETTOKEN1234",
-        "https://u:pa/ss@host.com/p",
-        "https://host.com\\x@SECRETTOKEN1234",
-        "https://u:a/b/c@host.com/p",
-        "https://host.com:99999999/p",
-        "https://ho_st.com/p",
-    ):
-        masked = _mask_preview_secrets(value)
-        assert masked == "https://***", (value, masked)
+    cases = {
+        "https://example.com?q=a@SECRETTOKEN1234": "***",
+        "https://example.com#x@SECRETTOKEN1234": "***",
+        "https://u:pa/ss@host.com/p": "***",
+        "https://host.com\\x@SECRETTOKEN1234": "***",
+        "https://u:a/b/c@host.com/p": "***",
+        "https://host.com:99999999/p": "https://***",
+        "https://ho_st.com/p": "https://***",
+    }
+    for value, expected in cases.items():
+        assert _mask_preview_secrets(value) == expected, (value, expected)
 
 
 def test_a_scheme_without_two_slashes_shows_no_more_than_its_name():
@@ -194,10 +195,32 @@ def test_a_scheme_without_two_slashes_shows_no_more_than_its_name():
         assert _mask_preview_secrets(value) == expected, (value, expected)
 
 
-def test_a_password_with_a_space_is_hidden_whole():
+def test_a_value_with_an_at_sign_and_a_url_is_hidden_whole():
+    # Ops #194 council: a password can hold spaces, so no word of it is shown.
     from app.discord_client import _mask_preview_secrets
-    masked = _mask_preview_secrets("https://u:pa ss@host.com/p")
-    assert "pa" not in masked and "ss" not in masked and "host" not in masked, masked
+    for value in (
+        "https://u:pa ss@host.com/p",
+        "https://u:a b c@host.com",
+        "SECRETTOKENabc:xyz@host",
+        "user:pass@host.com",
+        "see https://x.io and mail a@b.com",
+    ):
+        assert _mask_preview_secrets(value) == "***", value
+
+
+def test_only_known_scheme_names_are_shown():
+    from app.discord_client import _mask_preview_secrets
+    cases = {
+        "id:secret": "***:***",
+        "SECRETTOKENabc:xyz": "***:***",
+        "https:SECRETPATH//host.com/x": "https:***",
+        "token:SECRETVALUE//x": "***:***",
+        "token://host.com/x": "***",
+        "mailto:someone": "mailto:***",
+        "ssh://host.com:22/x": "ssh://host.com:22",
+    }
+    for value, expected in cases.items():
+        assert _mask_preview_secrets(value) == expected, (value, expected)
 
 
 def test_text_without_a_url_keeps_its_at_signs_and_colons():
