@@ -2127,6 +2127,10 @@ class BBSBot(commands.Bot):
         self._exit_task = task
 
         def _release(done: asyncio.Task) -> None:
+            # A crashed exit is logged, not silent (#140 council).
+            if not done.cancelled() and done.exception() is not None:
+                log.error("Restart or shutdown task failed before the process exited",
+                          exc_info=done.exception())
             if getattr(self, "_exit_task", None) is done:
                 self._exit_reserved = False
 

@@ -192,7 +192,7 @@ def test_the_watchdog_forces_the_exit_code(monkeypatch):
     assert dc.EXIT_WATCHDOG_SECONDS > dc.EXIT_BRIDGE_REPLY_TIMEOUT_SECONDS
 
 
-def test_a_failed_exit_task_releases_the_reservation():
+def test_a_failed_exit_task_releases_the_reservation(caplog):
     """An exit task that dies without exiting does not block later exits
     (#140 council)."""
     import asyncio
@@ -214,4 +214,8 @@ def test_a_failed_exit_task_releases_the_reservation():
         assert bot._exit_reserved is False
         assert bot._exit_pending() is False
 
-    asyncio.run(run())
+    import logging
+    with caplog.at_level(logging.ERROR, logger=dc.log.name):
+        asyncio.run(run())
+    failed = [r for r in caplog.records if "task failed before the process exited" in r.getMessage()]
+    assert failed and failed[0].exc_info[0] is RuntimeError
