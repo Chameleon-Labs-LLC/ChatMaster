@@ -217,13 +217,15 @@ _PREVIEW_REPO_ARGS = frozenset({"repo_url"})
 
 def _mask_preview_secrets(text: str) -> str:
     """``text`` with the credential shapes above replaced by ``***``."""
+    # Bearer first: a query value of "Bearer <token>" is two words, and the
+    # query mask covers only the first.
+    text = _BEARER_RE.sub(r"\1 ***", text)
     text = _QUERY_VALUE_RE.sub(r"\1***", text)
     text = _URL_USERINFO_RE.sub(r"\1***@", text)
     text = _SCHEMELESS_USERINFO_RE.sub("//***@", text)
     text = _BARE_PASSWORD_USERINFO_RE.sub("***@", text)
     text = _BARE_USERINFO_RE.sub(r"***@\1", text)
-    text = _TOKEN_RE.sub("***", text)
-    return _BEARER_RE.sub(r"\1 ***", text)
+    return _TOKEN_RE.sub("***", text)
 
 
 def _preview_arg_value(key: str, value: object) -> str:

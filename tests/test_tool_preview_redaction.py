@@ -82,6 +82,15 @@ def test_common_token_shapes_and_bearer_values_are_hidden():
         assert not any(ch * 6 in text for ch in "DEFG") and "hunter2" not in text, (value, text)
 
 
+def test_bearer_values_are_masked_before_query_values():
+    # Checked on the masking step itself: the 32-character cut would hide a
+    # missed value anyway.
+    from app.discord_client import _mask_preview_secrets
+    assert SECRET not in _mask_preview_secrets(f"Authorization: Bearer {SECRET}")
+    masked = _mask_preview_secrets(f"https://x.io/a?auth=Bearer {SECRET}&b=1")
+    assert SECRET not in masked and masked.endswith("auth=*** ***"), masked
+
+
 def test_a_very_long_value_is_masked_from_a_capped_copy():
     text = preview("web_search", {"query": "a" * 50000 + "@"})
     assert text.endswith("...)")
