@@ -188,9 +188,10 @@ CLEAR_PRIVATE_REPO_VALUE = "none"
 
 # Credentials in a URL's userinfo ("scheme://user:token@host", or a bare
 # "token@github.com"), hidden in the shared tool progress message (ops #193).
-# The whole userinfo is masked, up to the last "@" before the path: a parser
-# takes that one as the separator, so a password may itself hold an "@".
-_URL_USERINFO_RE = re.compile(r"(?i)([a-z][a-z0-9+.-]*://)[^/\s]*@")
+# The whole userinfo is masked, up to the last "@" before the path, query or
+# fragment: a parser takes that one as the separator, so a password may
+# itself hold an "@".
+_URL_USERINFO_RE = re.compile(r"(?i)([a-z][a-z0-9+.-]*://)[^/?#\s]*@")
 _BARE_USERINFO_RE = re.compile(r"(?i)(?<!\w)[^/\s@:]+(?::[^/\s]+)?@(github\.com)")
 # GitHub token shapes, masked wherever they appear in a shown value.
 _GITHUB_TOKEN_RE = re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,})")

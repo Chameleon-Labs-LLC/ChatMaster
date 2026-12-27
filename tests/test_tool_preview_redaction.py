@@ -50,6 +50,11 @@ def test_github_token_shapes_are_hidden_anywhere():
         assert token[:8] not in text, text
 
 
+def test_an_at_sign_in_the_query_or_fragment_is_not_userinfo():
+    assert "example.org?q=a@b" in preview("web_search", {"query": "https://example.org?q=a@b.co"})
+    assert "example.org#a@b" in preview("web_search", {"query": "https://example.org#a@b.co"})
+
+
 def test_ordinary_values_are_unchanged():
     assert "query=weather" in preview("web_search", {"query": "weather"})
     assert "query=a@b.com" in preview("web_search", {"query": "a@b.com"})
