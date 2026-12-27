@@ -215,20 +215,38 @@ _PREVIEW_SCAN_LIMIT = 2000
 _PREVIEW_REPO_ARGS = frozenset({"repo_url"})
 
 
-# A URL, with or without a scheme name: "scheme://..." or "//...".
-_PREVIEW_URL_RE = re.compile(r"(?i)(?:\b[a-z][a-z0-9+.-]*:)?//[^\s]*")
+# A URL, with or without a scheme name: "scheme://..." or "//...". The
+# second form catches near-URLs ("https:/host", "https:\\host") so that they
+# fail closed instead of showing their path.
+_PREVIEW_URL_RE = re.compile(
+    r"(?i)(?:\b[a-z][a-z0-9+.-]*:)?//[^\s]*"
+    r"|\b[a-z][a-z0-9+.-]+:(?:/(?!/)|\\)[^\s]*"
+)
+_PREVIEW_URL_PARTS_RE = re.compile(r"(?i)((?:[a-z][a-z0-9+.-]*:)?)([/\\]+)(.*)", re.S)
 
 
 def _url_to_host(match: "re.Match[str]") -> str:
     """A URL cut down to its scheme and host (ops #194).
 
     Path, query and fragment can each hold a credential that no pattern
-    knows, so none of them is shown. The host is what follows the last "@"
-    before the path; any "?" or "#" after it ends the host."""
-    url = match.group(0)
-    scheme, _, rest = url.partition("//")
-    authority = rest.split("/", 1)[0]
-    host = re.split(r"[?#]", authority.rsplit("@", 1)[-1], maxsplit=1)[0]
+    knows, so none of them is shown. Anything whose host can't be told apart
+    from a credential shows as ``scheme://***``: a URL that is not
+    ``scheme://authority``, an authority holding "@" together with "?" or
+    "#" (a password with "?" or a query with "@"), or an "@" in the first
+    path segment (a password with an unencoded "/")."""
+    parts = _PREVIEW_URL_PARTS_RE.match(match.group(0))
+    if not parts:
+        return "***"
+    scheme, sep, rest = parts.groups()
+    closed = f"{scheme}//***"
+    if sep != "//":
+        return closed
+    authority, slash, after = rest.partition("/")
+    if slash and "@" in after.split("/", 1)[0]:
+        return closed
+    if "@" in authority and re.search(r"[?#]", authority):
+        return closed
+    host = re.split(r"[?#\\]", authority.rsplit("@", 1)[-1], maxsplit=1)[0]
     return f"{scheme}//{host}" if host else f"{scheme}//"
 
 
@@ -280,7 +298,7 @@ def _valid_report_repo(value: str) -> bool:
     Replies name the value once it passes, so anything else is refused
     without being repeated (ops #193): a full URL, a ".git" suffix, or a "."
     or ".." segment."""
-    text = (value or "").strip()
+    text = str(value or "").strip()
     if not _OWNER_NAME_RE.match(text) or text.lower().endswith(".git"):
         return False
     return all(part not in (".", "..") for part in text.split("/"))
@@ -303,8 +321,8 @@ def _public_target_note(private_repo: str | None) -> str:
     private repository's name; reporters never do). A stored value that is
     not a plain owner/name, saved before that check, is not repeated (ops
     #194)."""
-    if _valid_report_repo(private_repo or ""):
-        where = f"the private repository `{private_repo.strip()}`"
+    if _valid_report_repo(private_repo):
+        where = f"the private repository `{str(private_repo).strip()}`"
     else:
         where = (
             "the stored private repository, which is not in owner/name format; give "

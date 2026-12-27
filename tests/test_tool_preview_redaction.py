@@ -51,12 +51,13 @@ def test_github_token_shapes_are_hidden_anywhere():
 
 
 def test_an_at_sign_in_the_query_or_fragment_fails_safe():
-    # The userinfo masks run to the last "@" before the path, so a query or
-    # fragment "@" with no path before it hides the host too: nothing leaks.
-    text = preview("web_search", {"query": "https://example.org?q=a@b.co"})
-    assert "q=a" not in text, text
-    text = preview("web_search", {"query": "https://example.org/p?q=a@b.co"})
-    assert "q=a" not in text and "example.org" in text, text
+    # An "@" in a query or fragment could as well be in a password, so the
+    # whole URL fails closed: nothing leaks.
+    for value in ("https://example.org?q=a@b.co", "https://example.org/p?q=a@b.co"):
+        text = preview("web_search", {"query": value})
+        assert "q=a" not in text and "b.co" not in text and "https://***" in text, text
+    text = preview("web_search", {"query": "https://example.org/p?q=1"})
+    assert "https://example.org" in text and "q=1" not in text, text
 
 
 SECRET = "hunter2pass"
@@ -149,7 +150,7 @@ def test_a_url_shows_only_its_scheme_and_host():
         "https://u:pw@x.io/tok/opaquesecret1?a=1": "https://x.io",
         "see https://x.io/a/opaquesecret1 and //h.io/p?q=1": "see https://x.io and //h.io",
         "http://localhost:8080/opaquesecret1#frag": "http://localhost:8080",
-        "https://u:p4?ss@example.org/opaquesecret1": "https://example.org",
+        "https://u:p4?ss@example.org/opaquesecret1": "https://***",
     }
     for value, expected in cases.items():
         assert _mask_preview_secrets(value) == expected
@@ -159,3 +160,25 @@ def test_a_path_credential_does_not_reach_the_preview():
     long_userinfo = "a" * 20
     text = preview("web_search", {"query": f"https://{long_userinfo}:pw@x.io/opaquesecret1"})
     assert "opaq" not in text and long_userinfo not in text, text
+
+
+def test_urls_whose_host_is_unclear_fail_closed():
+    # Ops #194 security council: each of these showed a secret or a path.
+    from app.discord_client import _mask_preview_secrets
+    for value in (
+        "https://example.com?q=a@SECRETTOKEN1234",
+        "https://example.com#x@SECRETTOKEN1234",
+        "https://u:pa/ss@host.com/p",
+        "https:/host/SECRETPATH1234",
+        "https:\\\\host\\SECRETPATH1234",
+        "https:\\host\\SECRETPATH1234",
+    ):
+        masked = _mask_preview_secrets(value)
+        assert masked == "https://***", (value, masked)
+
+
+def test_report_repo_helpers_accept_a_non_string_stored_value():
+    from app.discord_client import _public_target_note, _valid_report_repo
+    assert _valid_report_repo(123) is False and _valid_report_repo(None) is False
+    note = _public_target_note(123)
+    assert "not in owner/name format" in note and "123" not in note
