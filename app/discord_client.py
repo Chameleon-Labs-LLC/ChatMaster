@@ -194,7 +194,7 @@ CLEAR_PRIVATE_REPO_VALUE = "none"
 _URL_USERINFO_RE = re.compile(r"(?i)([a-z][a-z0-9+.-]*://)[^/?#\s]*@")
 _BARE_USERINFO_RE = re.compile(r"(?i)(?<!\w)[^/\s@:]+(?::[^/\s]+)?@(github\.com)")
 # GitHub token shapes, masked wherever they appear in a shown value.
-_GITHUB_TOKEN_RE = re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,})")
+_GITHUB_TOKEN_RE = re.compile(r"(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,})")
 # Tool arguments that name a repository: shown only as a validated owner/name.
 _PREVIEW_REPO_ARGS = frozenset({"repo_url"})
 
@@ -212,7 +212,8 @@ def _preview_arg_value(key: str, value: object) -> str:
             owner, repo = validate_repo_url(text)
         except Exception:
             return "<invalid repo>"
-        return f"{owner}/{repo}"
+        # A valid name can still be token-shaped: masked the same way.
+        return _GITHUB_TOKEN_RE.sub("***", f"{owner}/{repo}")
     text = _URL_USERINFO_RE.sub(r"\1***@", text)
     text = _BARE_USERINFO_RE.sub(r"***@\1", text)
     return _GITHUB_TOKEN_RE.sub("***", text)
