@@ -1519,3 +1519,15 @@ async def test_an_invalid_private_repo_is_refused_without_repeating_it(env):
 async def test_add_repo_reply_names_the_trimmed_repo(env):
     interaction = await env.add(repo=f"  {PUBLIC_REPO}  ")
     assert f"(`{PUBLIC_REPO}`)" in text_of(interaction)
+
+
+async def test_add_and_edit_refuse_a_git_suffix_and_dot_segments(env):
+    for bad in ("your-org/your-bot.git", "../x", "your-org/.."):
+        interaction = await env.add(repo=bad)
+        assert "owner/repo format" in text_of(interaction), bad
+        assert await env.store.get_report_repo(GUILD, NAME) is None
+    await env.add()
+    for bad in ("your-org/your-bot.GIT", "./x"):
+        interaction = await env.edit(repo=bad)
+        assert "owner/repo format" in text_of(interaction), bad
+        assert (await env.store.get_report_repo(GUILD, NAME))[2] == PUBLIC_REPO

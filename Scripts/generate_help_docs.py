@@ -1234,7 +1234,7 @@ def build_help_entries() -> tuple[dict, set]:
         name="report_admin edit_repo",
         description="[Admin] Edit a GitHub repo configuration.",
         long=(
-            "Modify the settings of a configured report repository (name, repo path, categories, enabled state). "
+            "Modify the settings of a configured report repository (name, repo as owner/name, categories, enabled state). "
             "investigate:false marks new GitHub issues for that repo with [skip-agent] so automatic "
             "investigation ignores them (default on). Every project name pointing at the same repo is affected. "
             "public:true lets reports be posted publicly in redacted form after the reporter agrees; it needs a "

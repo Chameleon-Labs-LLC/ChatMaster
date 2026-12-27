@@ -188,8 +188,12 @@ CLEAR_PRIVATE_REPO_VALUE = "none"
 
 # Credentials in a URL's userinfo ("scheme://user:token@host", or a bare
 # "token@github.com"), hidden in the shared tool progress message (ops #193).
-_URL_USERINFO_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/\s@]+@")
-_BARE_USERINFO_RE = re.compile(r"(?i)(?<![/\w])[^/\s@:]+(?::[^/\s@]+)?@(github\.com)")
+# The whole userinfo is masked, up to the last "@" before the path: a parser
+# takes that one as the separator, so a password may itself hold an "@".
+_URL_USERINFO_RE = re.compile(r"(?i)([a-z][a-z0-9+.-]*://)[^/\s]*@")
+_BARE_USERINFO_RE = re.compile(r"(?i)(?<!\w)[^/\s@:]+(?::[^/\s]+)?@(github\.com)")
+# GitHub token shapes, masked wherever they appear in a shown value.
+_GITHUB_TOKEN_RE = re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,})")
 # Tool arguments that name a repository: shown only as a validated owner/name.
 _PREVIEW_REPO_ARGS = frozenset({"repo_url"})
 
@@ -209,7 +213,20 @@ def _preview_arg_value(key: str, value: object) -> str:
             return "<invalid repo>"
         return f"{owner}/{repo}"
     text = _URL_USERINFO_RE.sub(r"\1***@", text)
-    return _BARE_USERINFO_RE.sub(r"***@\1", text)
+    text = _BARE_USERINFO_RE.sub(r"***@\1", text)
+    return _GITHUB_TOKEN_RE.sub("***", text)
+
+
+def _valid_report_repo(value: str) -> bool:
+    """Whether a /report_admin repository value is a plain GitHub owner/name.
+
+    Replies name the value once it passes, so anything else is refused
+    without being repeated (ops #193): a full URL, a ".git" suffix, or a "."
+    or ".." segment."""
+    text = (value or "").strip()
+    if not _OWNER_NAME_RE.match(text) or text.lower().endswith(".git"):
+        return False
+    return all(part not in (".", "..") for part in text.split("/"))
 
 
 def _bridge_bot_reports_as_itself(interaction: Any) -> bool:
@@ -9987,9 +10004,9 @@ class BBSBot(commands.Bot):
                 cat_list = ["error", "suggestion"]
 
             # Validate repo format: replies below name it (ops #193).
-            if not _OWNER_NAME_RE.match(repo.strip()):
+            if not _valid_report_repo(repo):
                 await interaction.response.send_message(
-                    _ephemeral_msg("Repo must be in owner/repo format (e.g., 'lelandg/ImageAI')"),
+                    _ephemeral_msg("Repo must be in owner/repo format (e.g., 'lelandg/ImageAI'), without a URL or .git suffix."),
                     ephemeral=True
                 )
                 return
@@ -10271,9 +10288,9 @@ class BBSBot(commands.Bot):
                     return
 
             # Validate repo format if provided
-            if repo and not _OWNER_NAME_RE.match(repo.strip()):
+            if repo and not _valid_report_repo(repo):
                 await interaction.response.send_message(
-                    _ephemeral_msg("Repo must be in owner/repo format (e.g., 'lelandg/ImageAI')"),
+                    _ephemeral_msg("Repo must be in owner/repo format (e.g., 'lelandg/ImageAI'), without a URL or .git suffix."),
                     ephemeral=True
                 )
                 return
@@ -10397,7 +10414,7 @@ class BBSBot(commands.Bot):
             name="report_admin edit_repo",
             description="Edit a repo's configuration",
             long=(
-                "Modify a GitHub repository configuration including name, repo URL, categories, or enabled status. "
+                "Modify a GitHub repository configuration including name, repo (owner/name), categories, or enabled status. "
                 "`investigate:False` marks new issues filed to this repo with [skip-agent] so automatic "
                 "investigation ignores them (default on). Every project name pointing at the same repo is affected. "
                 "`public:True` lets reports be posted publicly in redacted form after the reporter agrees; it needs a "

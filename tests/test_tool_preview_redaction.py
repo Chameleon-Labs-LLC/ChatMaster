@@ -30,6 +30,26 @@ def test_userinfo_in_other_values_is_hidden_before_the_cut():
         assert "ghp_" not in text and "AAAA" not in text, text
 
 
+def test_the_whole_userinfo_is_hidden_when_the_password_holds_an_at_sign():
+    text = preview("web_search", {"query": "https://u:p@SECRETPART@example.com"})
+    assert "SECRET" not in text and "p@" not in text, text
+
+
+def test_credentials_after_a_slash_or_word_character_are_hidden():
+    # PR 155 review: a scheme-relative URL, a path before the token, and a
+    # word character right before the scheme.
+    for value in (f"//{TOKEN}@github.com/o/r", f"foo/{TOKEN}@github.com",
+                  f"_https://{TOKEN}@github.com/o/r", f"1https://{TOKEN}@example.com/"):
+        text = preview("web_search", {"query": value})
+        assert "ghp_" not in text and "AAAA" not in text, (value, text)
+
+
+def test_github_token_shapes_are_hidden_anywhere():
+    for token in (TOKEN, "github_pat_" + "B" * 30, "gho_" + "C" * 30):
+        text = preview("web_search", {"query": f"token {token}"})
+        assert token[:8] not in text, text
+
+
 def test_ordinary_values_are_unchanged():
     assert "query=weather" in preview("web_search", {"query": "weather"})
     assert "query=a@b.com" in preview("web_search", {"query": "a@b.com"})
