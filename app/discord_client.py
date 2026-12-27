@@ -215,39 +215,55 @@ _PREVIEW_SCAN_LIMIT = 2000
 _PREVIEW_REPO_ARGS = frozenset({"repo_url"})
 
 
-# A URL, with or without a scheme name: "scheme://..." or "//...". The
-# second form catches near-URLs ("https:/host", "https:\\host") so that they
-# fail closed instead of showing their path.
+# A URL ("scheme://...", "//...") or anything else shaped "scheme:..."
+# (ops #194). No word boundary is required, so "_https:/x" and "xhttps://x"
+# match too. Each match is shown only through an allowlist: a "//" form whose
+# authority is a plain host[:port], and nothing else.
 _PREVIEW_URL_RE = re.compile(
-    r"(?i)(?:\b[a-z][a-z0-9+.-]*:)?//[^\s]*"
-    r"|\b[a-z][a-z0-9+.-]+:(?:/(?!/)|\\)[^\s]*"
+    r"(?i)(?:[a-z][a-z0-9+.-]*:)?//[^\s]*"
+    r"|[a-z][a-z0-9+.-]*:[^\s]+"
 )
-_PREVIEW_URL_PARTS_RE = re.compile(r"(?i)((?:[a-z][a-z0-9+.-]*:)?)([/\\]+)(.*)", re.S)
+_PREVIEW_HOST_RE = re.compile(
+    r"(?:[A-Za-z0-9-]+\.)*[A-Za-z0-9-]+(?::\d{1,5})?"
+    r"|\[[0-9A-Fa-f:.]+\](?::\d{1,5})?"
+)
 
 
-def _url_to_host(match: "re.Match[str]") -> str:
-    """A URL cut down to its scheme and host (ops #194).
+def _url_to_host(url: str, has_at: bool) -> str:
+    """A URL-like match shown as ``scheme://host``, or as a placeholder.
 
-    Path, query and fragment can each hold a credential that no pattern
-    knows, so none of them is shown. Anything whose host can't be told apart
-    from a credential shows as ``scheme://***``: a URL that is not
-    ``scheme://authority``, an authority holding "@" together with "?" or
-    "#" (a password with "?" or a query with "@"), or an "@" in the first
-    path segment (a password with an unencoded "/")."""
-    parts = _PREVIEW_URL_PARTS_RE.match(match.group(0))
-    if not parts:
-        return "***"
-    scheme, sep, rest = parts.groups()
-    closed = f"{scheme}//***"
-    if sep != "//":
-        return closed
-    authority, slash, after = rest.partition("/")
-    if slash and "@" in after.split("/", 1)[0]:
-        return closed
-    if "@" in authority and re.search(r"[?#]", authority):
-        return closed
-    host = re.split(r"[?#\\]", authority.rsplit("@", 1)[-1], maxsplit=1)[0]
-    return f"{scheme}//{host}" if host else f"{scheme}//"
+    Path, query and fragment are never shown. The host is shown only when the
+    value has no "@" anywhere (an "@" may close userinfo that holds any
+    character, spaces included) and the authority fully matches
+    ``_PREVIEW_HOST_RE``. A "scheme:" with no "//" shows as ``scheme:***``.
+    Every other shape fails closed, so a new shape cannot leak by default."""
+    scheme, sep, rest = url.partition("//")
+    if not sep:
+        return f"{url.split(':', 1)[0]}:***"
+    if has_at:
+        return f"{scheme}//***"
+    authority = re.split(r"[/\\?#]", rest, maxsplit=1)[0]
+    if _PREVIEW_HOST_RE.fullmatch(authority):
+        return f"{scheme}//{authority}"
+    return f"{scheme}//***"
+
+
+def _mask_preview_urls(text: str) -> str:
+    """Every URL-like part of ``text`` through ``_url_to_host``. When the
+    value has an "@" and any URL-like part, each whitespace-separated word
+    holding an "@" is hidden too: the rest of a password that held a space."""
+    has_at = "@" in text
+    found = False
+
+    def replace(match: "re.Match[str]") -> str:
+        nonlocal found
+        found = True
+        return _url_to_host(match.group(0), has_at)
+
+    text = _PREVIEW_URL_RE.sub(replace, text)
+    if found and has_at:
+        text = re.sub(r"\S*@\S*", "***", text)
+    return text
 
 
 def _mask_preview_secrets(text: str) -> str:
@@ -257,7 +273,7 @@ def _mask_preview_secrets(text: str) -> str:
     text = _BEARER_RE.sub(r"\1 ***", text)
     # A URL shows only its scheme and host. The masks below still cover
     # credentials outside a URL.
-    text = _PREVIEW_URL_RE.sub(_url_to_host, text)
+    text = _mask_preview_urls(text)
     # Userinfo before query values: a password can hold "&k=v", and the
     # query mask would remove its "@" first. The userinfo masks run to the
     # last "@" before the path, so "?", "&" and "#" in a password are covered.
