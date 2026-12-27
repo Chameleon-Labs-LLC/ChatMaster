@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.37.9] - 2026-12-26
+
+- `/admin_restart`, `/admin_fast_restart` and `/admin_shutdown` let their reply go out before the bot exits, and only one runs at a time. A stalled restart or shutdown is forced to finish within 30 seconds.
+
+https://claude.ai/code/session_01XJ1CDV6U4gHBYdyLnXcEtM
+
 ## [0.37.8] - 2026-12-26
 
 - When a command or tool fails, the bot's reply names only the kind of error, not its details, which could contain server paths or parts of a key.

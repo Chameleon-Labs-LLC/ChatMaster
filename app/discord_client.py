@@ -1,6 +1,7 @@
 from __future__ import annotations
 import asyncio
 import contextlib
+import contextvars
 import json
 import logging
 import math
@@ -1774,6 +1775,43 @@ BRIDGE_ADMIN_MODE_EXCLUDED = frozenset({
     "bbs_admin petscii_install", "relay", "news list",
 })
 
+# Before the process exits, the restart and shutdown commands let their
+# reply go out (#140). A slash command's reply is already sent when its
+# callback returns, so a short grace is enough. Through the bot bridge the
+# reply is posted after the callback returns, so the exit waits until the
+# bridge says it is sent, or until the timeout if sending stalls or fails.
+EXIT_REPLY_GRACE_SECONDS = 1.5
+EXIT_BRIDGE_REPLY_TIMEOUT_SECONDS = 10.0
+# A graceful restart or shutdown that stalls (storage close, Discord close)
+# still ends: this watchdog, armed when the exit task starts, forces the exit.
+# While an exit is pending, /admin_fast_restart is refused, so this bound is
+# what keeps a stuck bot recoverable without host access (#140 review).
+EXIT_WATCHDOG_SECONDS = 30.0
+
+
+def _arm_exit_watchdog(code: int) -> None:
+    """Force the process to exit with ``code`` after EXIT_WATCHDOG_SECONDS."""
+    timer = threading.Timer(EXIT_WATCHDOG_SECONDS, lambda: os._exit(code))
+    timer.daemon = True
+    timer.start()
+# Set by the bot bridge while it runs a command; a task the command starts
+# inherits it, and the bridge sets the event once its reply is sent.
+_bridge_reply_sent: contextvars.ContextVar[Optional[asyncio.Event]] = contextvars.ContextVar(
+    "bridge_reply_sent", default=None)
+
+
+async def _wait_before_exit() -> None:
+    """Wait until the command's reply has been sent, then return (#140)."""
+    sent = _bridge_reply_sent.get()
+    if sent is None:
+        await asyncio.sleep(EXIT_REPLY_GRACE_SECONDS)
+        return
+    try:
+        await asyncio.wait_for(sent.wait(), EXIT_BRIDGE_REPLY_TIMEOUT_SECONDS)
+    except asyncio.TimeoutError:
+        log.warning("Bridge reply not sent within %ss; exiting anyway",
+                    EXIT_BRIDGE_REPLY_TIMEOUT_SECONDS)
+
 
 class BBSBot(commands.Bot):
     def __init__(self, cfg: AppConfig, storage: Storage):
@@ -2080,6 +2118,35 @@ class BBSBot(commands.Bot):
                 self.crisis_protocol = None
                 self.health_filter = None
                 self.compliance_metrics = None
+
+    def _start_exit_task(self, coro) -> None:
+        """Run a restart or shutdown. If the task ends without the process
+        exiting (it raised or was cancelled), the reservation is released so
+        a later request can try again (#140 council)."""
+        task = asyncio.create_task(coro)
+        self._exit_task = task
+
+        def _release(done: asyncio.Task) -> None:
+            # A crashed exit is logged, not silent (#140 council).
+            if not done.cancelled() and done.exception() is not None:
+                log.error("Restart or shutdown task failed before the process exited",
+                          exc_info=done.exception())
+            if getattr(self, "_exit_task", None) is done:
+                self._exit_reserved = False
+
+        task.add_done_callback(_release)
+
+    def _exit_pending(self) -> bool:
+        """Whether a restart or shutdown is reserved or its task is running.
+
+        A handler reserves the exit right after this check, with no await
+        between, so a request that overlaps its confirmation is refused
+        (#140 review). It is released if the confirmation fails, or if the
+        exit task ends without the process exiting."""
+        if getattr(self, "_exit_reserved", False):
+            return True
+        task = getattr(self, "_exit_task", None)
+        return task is not None and not task.done()
 
     def _normalize_command_name(self, command_name: str | None) -> str:
         return re.sub(r"\s+", " ", (command_name or "").strip().lower())
@@ -4260,36 +4327,43 @@ class BBSBot(commands.Bot):
             await message.reply(f"🤖 Access denied for `/{command_name}`.", mention_author=False)
             return True
 
+        # A restart or shutdown the command starts waits for this reply (#140).
+        reply_sent = asyncio.Event()
+        reply_token = _bridge_reply_sent.set(reply_sent)
         try:
-            if command_name in handlers:
-                rendered = await handlers[command_name](message, named_args, requester=requester)
-            else:
-                if generic_command is None:
-                    return False
-                rendered = await self._invoke_generic_bridge_command(
-                    command_name=command_name,
-                    command=generic_command,
-                    message=message,
-                    requester=requester,
-                    named_args=named_args,
-                    positional_args=positional_args,
-                )
-        except _BridgeArgumentError as exc:
-            await message.reply(f"🤖 Bot command `/{command_name}` parse error: {_short(str(exc))}", mention_author=False)
-            return True
-        except Exception as exc:
-            log.exception("Bot bridge command failed: command=%s requester_id=%s", command_name, requester_id)
-            await message.reply(_error_reply(f"🤖 Bot command `/{command_name}` failed", exc), mention_author=False)
-            return True
+            try:
+                if command_name in handlers:
+                    rendered = await handlers[command_name](message, named_args, requester=requester)
+                else:
+                    if generic_command is None:
+                        return False
+                    rendered = await self._invoke_generic_bridge_command(
+                        command_name=command_name,
+                        command=generic_command,
+                        message=message,
+                        requester=requester,
+                        named_args=named_args,
+                        positional_args=positional_args,
+                    )
+            except _BridgeArgumentError as exc:
+                await message.reply(f"🤖 Bot command `/{command_name}` parse error: {_short(str(exc))}", mention_author=False)
+                return True
+            except Exception as exc:
+                log.exception("Bot bridge command failed: command=%s requester_id=%s", command_name, requester_id)
+                await message.reply(_error_reply(f"🤖 Bot command `/{command_name}` failed", exc), mention_author=False)
+                return True
 
-        requester_label = getattr(requester, "display_name", None) or getattr(requester, "name", None)
-        await self._send_bot_bridge_response(
-            message,
-            command_name,
-            rendered,
-            requester_id=requester_id,
-            requester_label=requester_label,
-        )
+            requester_label = getattr(requester, "display_name", None) or getattr(requester, "name", None)
+            await self._send_bot_bridge_response(
+                message,
+                command_name,
+                rendered,
+                requester_id=requester_id,
+                requester_label=requester_label,
+            )
+        finally:
+            reply_sent.set()
+            _bridge_reply_sent.reset(reply_token)
         log.info(
             "Bot bridge executed for bot_id=%s command=%s channel_id=%s requester_id=%s",
             message.author.id,
@@ -7153,13 +7227,27 @@ class BBSBot(commands.Bot):
             if not _is_admin_user(interaction.user):
                 await interaction.response.send_message(_ephemeral_msg("Admins only."), ephemeral=True)
                 return
-            await interaction.response.send_message(_ephemeral_msg("Restarting in 2 seconds…"), ephemeral=True)
+            if self._exit_pending():
+                # One exit at a time: a second would close storage twice (#140 review).
+                await interaction.response.send_message(
+                    _ephemeral_msg("A restart or shutdown is already in progress."), ephemeral=True)
+                return
+            self._exit_reserved = True
+            try:
+                await interaction.response.send_message(_ephemeral_msg("Restarting in about 2 seconds…"), ephemeral=True)
+            except BaseException:
+                self._exit_reserved = False
+                raise
             try:
                 log.info("Admin requested restart by user_id=%s", getattr(interaction.user, 'id', None))
             except Exception:
                 pass
 
             async def _do_restart():
+                # A stalled restart still ends, restarting when supervised.
+                _arm_exit_watchdog(101 if os.environ.get("CHATMASTER_SUPERVISED") == "1" else 0)
+                # Let the reply go out first (#140).
+                await _wait_before_exit()
                 try:
                     await self._save_runtime_state()
                 except Exception:
@@ -7241,7 +7329,7 @@ class BBSBot(commands.Bot):
                     # Fallback: ensure exit so a supervisor can restart if supervised
                     os._exit(0)
 
-            asyncio.create_task(_do_restart())
+            self._start_exit_task(_do_restart())
         _add_help(
             name="admin_restart",
             description="Restart the ChatMaster process (admin only).",
@@ -7262,23 +7350,39 @@ class BBSBot(commands.Bot):
             if not _is_admin_user(interaction.user):
                 await interaction.response.send_message(_ephemeral_msg("Admins only."), ephemeral=True)
                 return
-            await interaction.response.send_message(_ephemeral_msg("Fast restarting now…"), ephemeral=True)
+            if self._exit_pending():
+                # One exit at a time: a second would close storage twice (#140 review).
+                await interaction.response.send_message(
+                    _ephemeral_msg("A restart or shutdown is already in progress."), ephemeral=True)
+                return
+            self._exit_reserved = True
+            try:
+                await interaction.response.send_message(_ephemeral_msg("Fast restarting in about 2 seconds…"), ephemeral=True)
+            except BaseException:
+                self._exit_reserved = False
+                raise
             try:
                 log.info("Admin requested FAST restart by user_id=%s", getattr(interaction.user, 'id', None))
             except Exception:
                 pass
             supervised = os.environ.get("CHATMASTER_SUPERVISED") == "1"
             code = 101 if supervised else 0
-            try:
-                import logging as _logging
-                _logging.shutdown()
-            except Exception:
-                pass
-            os._exit(code)
+
+            async def _do_fast_exit():
+                # Let the reply go out first (#140).
+                await _wait_before_exit()
+                try:
+                    import logging as _logging
+                    _logging.shutdown()
+                except Exception:
+                    pass
+                os._exit(code)
+
+            self._start_exit_task(_do_fast_exit())
         _add_help(
             name="admin_fast_restart",
             description="Immediate restart without graceful shutdown (admin only).",
-            long="Exits the process immediately. In supervised mode, exits with code 101 to trigger an instant restart.",
+            long="Exits the process about a second and a half later, without a graceful shutdown. In supervised mode, exits with code 101 to trigger an instant restart.",
             usages=["/admin_fast_restart"],
             category="Administration",
             requires_administrator=True,
@@ -7294,13 +7398,27 @@ class BBSBot(commands.Bot):
             if not _is_admin_user(interaction.user):
                 await interaction.response.send_message(_ephemeral_msg("Admins only."), ephemeral=True)
                 return
-            await interaction.response.send_message(_ephemeral_msg("Shutting down…"), ephemeral=True)
+            if self._exit_pending():
+                # One exit at a time: a second would close storage twice (#140 review).
+                await interaction.response.send_message(
+                    _ephemeral_msg("A restart or shutdown is already in progress."), ephemeral=True)
+                return
+            self._exit_reserved = True
+            try:
+                await interaction.response.send_message(_ephemeral_msg("Shutting down…"), ephemeral=True)
+            except BaseException:
+                self._exit_reserved = False
+                raise
             try:
                 log.info("Admin requested shutdown by user_id=%s", getattr(interaction.user, 'id', None))
             except Exception:
                 pass
 
             async def _do_shutdown():
+                # A stalled shutdown still ends.
+                _arm_exit_watchdog(0)
+                # Let the reply go out first (#140).
+                await _wait_before_exit()
                 try:
                     await self._stop_repo_visibility_heal()
                 except Exception:
@@ -7337,7 +7455,7 @@ class BBSBot(commands.Bot):
                     pass
                 os._exit(0)
 
-            asyncio.create_task(_do_shutdown())
+            self._start_exit_task(_do_shutdown())
         _add_help(
             name="admin_shutdown",
             description="Stop the ChatMaster process (admin only).",

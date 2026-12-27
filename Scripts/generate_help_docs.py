@@ -1632,7 +1632,7 @@ def build_help_entries() -> tuple[dict, set]:
     _add_help(
         name="admin_fast_restart",
         description="Immediate restart without graceful shutdown (admin only).",
-        long="Exits the process immediately. In supervised mode, exits with code 101 to trigger an instant restart.",
+        long="Exits the process about a second and a half later, without a graceful shutdown. In supervised mode, exits with code 101 to trigger an instant restart.",
         usages=["/admin_fast_restart"],
         category="Administration",
     )
