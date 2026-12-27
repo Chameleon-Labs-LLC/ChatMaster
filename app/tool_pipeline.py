@@ -270,6 +270,19 @@ class AgentLoop:
         self._on_tool_start = on_tool_start
         self._on_tool_end = on_tool_end
 
+    def _preview_call(self, tool_name: str, tool_args: dict) -> tuple[str, dict]:
+        """The tool name and arguments the progress callbacks may show.
+
+        The model writes both, so neither is shown unless the registry knows
+        it (ops #194): an unregistered tool name shows as "unknown_tool" with
+        no arguments, and an argument key the tool's schema does not declare
+        is left out."""
+        tool_def = self.registry.tools.get(tool_name)
+        if tool_def is None:
+            return "unknown_tool", {}
+        declared = (tool_def.parameters or {}).get("properties") or {}
+        return tool_name, {k: v for k, v in tool_args.items() if k in declared}
+
     async def run(
         self,
         messages: List[Dict[str, Any]],
@@ -522,7 +535,7 @@ class AgentLoop:
 
                 # Callback: tool starting
                 if self._on_tool_start:
-                    await self._on_tool_start(tool_name, tool_args)
+                    await self._on_tool_start(*self._preview_call(tool_name, tool_args))
 
                 tool_start = time.monotonic()
                 call_key = None if bad_args else tool_call_key(tool_name, tool_args)
@@ -577,7 +590,7 @@ class AgentLoop:
 
                 # Callback: tool finished
                 if self._on_tool_end:
-                    await self._on_tool_end(tool_name, tool_args, result)
+                    await self._on_tool_end(*self._preview_call(tool_name, tool_args), result)
 
                 # Feed tool output back to the LLM conversation
                 messages.append(

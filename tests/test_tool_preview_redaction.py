@@ -76,6 +76,8 @@ def test_userinfo_that_is_not_a_github_token_is_hidden_for_any_host():
 
 def test_every_query_value_is_hidden():
     text = preview("fetch_url", {"url": f"x.io/a?key={SECRET}&b=1"})
+    assert "hunter2" not in text and text.endswith("url=x.io)"), text
+    text = preview("web_search", {"query": f"a?key={SECRET}&b=1"})
     assert "hunter2" not in text and "key=***" in text, text
 
 
@@ -252,4 +254,56 @@ def test_a_key_with_underscores_or_digits_before_a_colon_is_hidden_whole():
         shown = _mask_preview_secrets(value)
         assert shown == expected, (value, shown)
     for value in ("10:30 meeting", "v1.2.3", "3:2 ratio"):
+        assert _mask_preview_secrets(value) == value
+
+
+def test_a_host_with_no_scheme_shows_without_its_path():
+    # Ops #194, Greptile on PR 157.
+    from app.discord_client import _mask_preview_secrets
+    cases = {
+        "example.com/tok/SECRETPATH1234": "example.com",
+        "look at github.com/owner/repo?x=1 please": "look at github.com please",
+        "api.example.co.uk:8443/v1#SECRET": "***:***",
+        "see example.com and v1.2/notes": "see example.com and v1.2/notes",
+        "a/b/c": "a/b/c",
+    }
+    for value, expected in cases.items():
+        assert _mask_preview_secrets(value) == expected, (value, expected)
+
+
+def test_a_bare_host_of_any_shape_shows_without_its_path():
+    # User name, underscore, trailing dot, IPv4, localhost and IPv6 hosts
+    # (ops #194).
+    from app.discord_client import _mask_preview_secrets
+    cases = {
+        "example.com?token=SECRETTOKEN1234": "example.com",
+        "user@example.com/SECRETPATH1234": "***",
+        "_dmarc.example.com/SECRETPATH1234": "_dmarc.example.com",
+        "example.com./SECRETPATH1234": "example.com.",
+        "1.2.3.4/SECRETPATH1234": "1.2.3.4",
+        "localhost/SECRETPATH1234": "localhost",
+        "[::1]/SECRETPATH1234": "[::1]",
+        "x.xn--p1ai/SECRETPATH1234": "x.xn--p1ai",
+        "a :example.com/SECRETPATH1234": "a :example.com",
+        "example.com#SECRETFRAG1234": "example.com",
+        "example.com\\SECRETPATH1234": "example.com",
+        # An "@" after the host: the "host" may be login details.
+        "Synthetic.Key?piece@github.com": "***@github.com",
+        "Synthetic.Key/piece@github.com": "***",
+        "Synthetic.Key/part one@github.com": "***",
+        "glpat-FAKEnotreal1234@gitlab.com/org/repo": "***",
+        # Any case, a root dot, an IPv6 zone or odd port, a UNC path, an IDN.
+        "LOCALHOST/SECRETPATH1234": "LOCALHOST",
+        "x.XN--p1ai#SECRETFRAG1234": "x.XN--p1ai",
+        "localhost./SECRETPATH1234": "localhost.",
+        "[::1%eth0]/SECRETPATH1234": "[::1%eth0]",
+        "[::1]:SECRETPORT/SECRETPATH1234": "[::1]:***",
+        "[::1]:8080/SECRETPATH1234": "[::1]:8080",
+        "\\\\files.example.com\\share\\SECRETPATH1234": "\\\\files.example.com",
+        "m\u00fcnchen.de/SECRETPATH1234": "m\u00fcnchen.de",
+        "\\\\files\\share\\SECRETPATH1234": "\\\\files",
+    }
+    for value, expected in cases.items():
+        assert _mask_preview_secrets(value) == expected, (value, expected)
+    for value in ("what is 3.14/2?", "v1.2.3.4/notes", "e.g./x", "a@b.com", "a/b/c", "a\\b\\c"):
         assert _mask_preview_secrets(value) == value

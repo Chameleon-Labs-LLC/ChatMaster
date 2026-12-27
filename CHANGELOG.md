@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.37.14] - 2026-12-27
+
+- The tool progress line shows only registered tool names and their declared settings, and shows a web address written without `https://` as its host alone.
+
+https://claude.ai/code/session_01XJ1CDWYWzjQyW5ah5gjZr8
+
 ## [0.37.13] - 2026-12-27
 
 - Security updates for the HTTP and PDF libraries.
