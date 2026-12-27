@@ -300,10 +300,19 @@ def _bridge_bot_reports_as_itself(interaction: Any) -> bool:
 
 def _public_target_note(private_repo: str | None) -> str:
     """What an admin is told when a report target is public (admins may see the
-    private repository's name; reporters never do)."""
+    private repository's name; reporters never do). A stored value that is
+    not a plain owner/name, saved before that check, is not repeated (ops
+    #194)."""
+    if _valid_report_repo(private_repo or ""):
+        where = f"the private repository `{private_repo.strip()}`"
+    else:
+        where = (
+            "the stored private repository, which is not in owner/name format; give "
+            "`private_repo:owner/name` to replace it"
+        )
     return (
         "Reports to this project may be posted publicly in redacted form after the reporter "
-        f"agrees. Everything else goes to the private repository `{private_repo}`."
+        f"agrees. Everything else goes to {where}."
     )
 
 
@@ -24005,10 +24014,18 @@ class BBSBot(commands.Bot):
         if effective:
             if not _valid_report_repo(effective):
                 # The value is not repeated: it is not known to be a name.
+                if given:
+                    return (
+                        f"Not saved: the private repository given for `{repo}` is not in "
+                        "owner/name format (e.g. 'your-org/your-bot-private'), without a URL "
+                        "or .git suffix."
+                    )
+                # A value saved before the owner/name check: the admin did not
+                # give it in this command, so say how to replace it.
                 return (
-                    f"Not saved: the private repository given for `{repo}` is not in "
-                    "owner/name format (e.g. 'your-org/your-bot-private'), without a URL "
-                    "or .git suffix."
+                    f"Not saved: the stored private repository for `{repo}` is not in "
+                    "owner/name format. Give `private_repo:owner/name` to replace it, or "
+                    "`private_repo:none` to clear it."
                 )
             if effective.lower() == repo.lower():
                 return (
@@ -30275,39 +30292,6 @@ class BBSBot(commands.Bot):
                                 continue
                             except Exception as e:
                                 log.error(f"Unexpected error parsing potential JSON: {e}", exc_info=True)
-                                continue
-    
-                        # Also check for GitHub repo tool JSON (fallback for when LLM returns JSON as text)
-                        for json_str in potential_jsons:
-                            try:
-                                # Try to parse as JSON
-                                tool_data = json_module.loads(json_str)
-    
-                                # Check if it's a GitHub repo tool call
-                                if isinstance(tool_data, dict) and "repo_url" in tool_data:
-                                    from app.tools import fetch_github_repo_info
-                                    repo_url = tool_data.get("repo_url", "")
-    
-                                    log.info(f"Detected GitHub repo tool JSON in text response (fallback parser): {repo_url}")
-    
-                                    # Call the tool manually
-                                    try:
-                                        repo_info = fetch_github_repo_info(repo_url)
-                                        # Remove the JSON and replace with tool result
-                                        reply = reply.replace(json_str, repo_info).strip()
-                                        log.info(f"Successfully executed fallback GitHub repo tool for: {repo_url}")
-                                    except Exception as tool_error:
-                                        log.error(f"Failed to execute GitHub repo tool (fallback): {tool_error}", exc_info=True)
-                                        # Remove the JSON but don't replace with result
-                                        reply = reply.replace(
-                                            json_str,
-                                            f"[Error fetching repo info: {_preview_arg_value('repo_url', repo_url)}]",
-                                        ).strip()
-                            except json_module.JSONDecodeError:
-                                # Not valid JSON, skip
-                                continue
-                            except Exception as e:
-                                log.error(f"Unexpected error parsing GitHub tool JSON: {e}", exc_info=True)
                                 continue
     
                         # Also check for create_report tool JSON (fallback for when LLM returns JSON as text)

@@ -1538,3 +1538,21 @@ async def test_a_private_repo_with_a_git_suffix_or_dot_segment_is_refused(env):
         interaction = await env.add(public=True, private_repo=bad)
         assert "not in owner/name format" in text_of(interaction), bad
         assert await env.store.get_report_repo(GUILD, NAME) is None
+
+
+async def test_an_old_stored_private_repo_is_named_as_stored_not_given(env):
+    # Ops #194: a value saved before the owner/name check blocks an unrelated
+    # edit; the refusal says it is the stored value and how to replace it.
+    await env.add(public=True, private_repo=PRIVATE_REPO)
+    await env.store.update_report_repo(GUILD, NAME, private_repo="https://ghp_SECRETold@github.com/o/r")
+    # An edit that does not touch the target still succeeds, and its reply
+    # does not repeat the stored value.
+    interaction = await env.edit(enabled=False)
+    text = text_of(interaction)
+    assert "Updated repo" in text and "ghp_SECRET" not in text, text
+    assert "private_repo:owner/name" in text, text
+    # An edit of the target is refused, naming the stored value as stored.
+    interaction = await env.edit(repo="your-org/your-bot-two")
+    text = text_of(interaction)
+    assert "stored private repository" in text and "private_repo:owner/name" in text, text
+    assert "ghp_SECRET" not in text and "given" not in text, text
