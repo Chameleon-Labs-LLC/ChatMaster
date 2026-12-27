@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.37.15] - 2026-12-27
+
+### Fixed
+- fix: /help and the generated help pages are titled "ChatMaster Help"
+
 ## [0.37.14] - 2026-12-27
 
 - The tool progress line shows only registered tool names and their declared settings, and shows a web address written without `https://` as its host alone.

@@ -18261,7 +18261,7 @@ class BBSBot(commands.Bot):
             # Now paginate into multiple embeds if needed (max ~5800 chars per embed to be safe)
             embeds: list[discord.Embed] = []
             current_embed = discord.Embed(
-                title="Chameleon Labs Help",
+                title="ChatMaster Help",
                 description=description,
                 color=discord.Color.blurple(),
             )
@@ -18281,7 +18281,7 @@ class BBSBot(commands.Bot):
 
                     # Start new embed (no description on continuation pages)
                     current_embed = discord.Embed(
-                        title="Chameleon Labs Help (continued)",
+                        title="ChatMaster Help (continued)",
                         color=discord.Color.blurple(),
                     )
                     current_size = len(current_embed.title or "")
@@ -18299,7 +18299,7 @@ class BBSBot(commands.Bot):
                 embeds.append(current_embed)
 
             return embeds if embeds else [discord.Embed(
-                title="Chameleon Labs Help",
+                title="ChatMaster Help",
                 description="No commands available." if not filter_category else f"No commands in category '{filter_category}'.",
                 color=discord.Color.blurple(),
             )]
@@ -18586,7 +18586,7 @@ class BBSBot(commands.Bot):
             # Default: show links to hosted documentation
             base_url = _get_help_docs_url()
             emb = discord.Embed(
-                title="Chameleon Labs Help",
+                title="ChatMaster Help",
                 description=(
                     "Full documentation is available online with search, "
                     "theme toggle, and detailed command reference."
