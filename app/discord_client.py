@@ -215,11 +215,31 @@ _PREVIEW_SCAN_LIMIT = 2000
 _PREVIEW_REPO_ARGS = frozenset({"repo_url"})
 
 
+# A URL, with or without a scheme name: "scheme://..." or "//...".
+_PREVIEW_URL_RE = re.compile(r"(?i)(?:\b[a-z][a-z0-9+.-]*:)?//[^\s]*")
+
+
+def _url_to_host(match: "re.Match[str]") -> str:
+    """A URL cut down to its scheme and host (ops #194).
+
+    Path, query and fragment can each hold a credential that no pattern
+    knows, so none of them is shown. The host is what follows the last "@"
+    before the path; any "?" or "#" after it ends the host."""
+    url = match.group(0)
+    scheme, _, rest = url.partition("//")
+    authority = rest.split("/", 1)[0]
+    host = re.split(r"[?#]", authority.rsplit("@", 1)[-1], maxsplit=1)[0]
+    return f"{scheme}//{host}" if host else f"{scheme}//"
+
+
 def _mask_preview_secrets(text: str) -> str:
     """``text`` with the credential shapes above replaced by ``***``."""
     # Bearer first: a query value of "Bearer <token>" is two words, and the
     # query mask covers only the first.
     text = _BEARER_RE.sub(r"\1 ***", text)
+    # A URL shows only its scheme and host. The masks below still cover
+    # credentials outside a URL.
+    text = _PREVIEW_URL_RE.sub(_url_to_host, text)
     # Userinfo before query values: a password can hold "&k=v", and the
     # query mask would remove its "@" first. The userinfo masks run to the
     # last "@" before the path, so "?", "&" and "#" in a password are covered.

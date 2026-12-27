@@ -56,7 +56,7 @@ def test_an_at_sign_in_the_query_or_fragment_fails_safe():
     text = preview("web_search", {"query": "https://example.org?q=a@b.co"})
     assert "q=a" not in text, text
     text = preview("web_search", {"query": "https://example.org/p?q=a@b.co"})
-    assert "example.org/p?q=***" in text, text
+    assert "q=a" not in text and "example.org" in text, text
 
 
 SECRET = "hunter2pass"
@@ -91,7 +91,7 @@ def test_bearer_values_are_masked_before_query_values():
     from app.discord_client import _mask_preview_secrets
     assert SECRET not in _mask_preview_secrets(f"Authorization: Bearer {SECRET}")
     masked = _mask_preview_secrets(f"https://x.io/a?auth=Bearer {SECRET}&b=1")
-    assert SECRET not in masked and masked.endswith("auth=*** ***"), masked
+    assert SECRET not in masked and masked.startswith("https://x.io "), masked
 
 
 def test_a_value_longer_than_the_scan_limit_shows_a_placeholder():
@@ -139,3 +139,23 @@ def test_a_token_after_a_word_character_or_in_a_repo_name_is_hidden():
 def test_ordinary_values_are_unchanged():
     assert "query=weather" in preview("web_search", {"query": "weather"})
     assert "query=a@b.com" in preview("web_search", {"query": "a@b.com"})
+
+
+def test_a_url_shows_only_its_scheme_and_host():
+    # Ops #194: a path, query or fragment can hold a credential no pattern
+    # knows, so none of them is shown.
+    from app.discord_client import _mask_preview_secrets
+    cases = {
+        "https://u:pw@x.io/tok/opaquesecret1?a=1": "https://x.io",
+        "see https://x.io/a/opaquesecret1 and //h.io/p?q=1": "see https://x.io and //h.io",
+        "http://localhost:8080/opaquesecret1#frag": "http://localhost:8080",
+        "https://u:p4?ss@example.org/opaquesecret1": "https://example.org",
+    }
+    for value, expected in cases.items():
+        assert _mask_preview_secrets(value) == expected
+
+
+def test_a_path_credential_does_not_reach_the_preview():
+    long_userinfo = "a" * 20
+    text = preview("web_search", {"query": f"https://{long_userinfo}:pw@x.io/opaquesecret1"})
+    assert "opaq" not in text and long_userinfo not in text, text
