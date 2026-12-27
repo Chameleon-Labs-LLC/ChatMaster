@@ -192,11 +192,11 @@ CLEAR_PRIVATE_REPO_VALUE = "none"
 #
 # URL userinfo, up to the last "@" before the path, query or fragment (a
 # parser takes that one as the separator, so a password may hold an "@").
-_URL_USERINFO_RE = re.compile(r"(?i)([a-z][a-z0-9+.-]*://)[^/?#\s]*@")
+_URL_USERINFO_RE = re.compile(r"(?i)([a-z][a-z0-9+.-]*://)[^/\s]*@")
 # Scheme-relative userinfo ("//user:pass@host"), any host.
-_SCHEMELESS_USERINFO_RE = re.compile(r"(?<![\w:])//[^/?#\s]*@")
+_SCHEMELESS_USERINFO_RE = re.compile(r"(?<![\w:])//[^/\s]*@")
 # Bare "user:pass@host", any host. A plain e-mail address (no ":") is kept.
-_BARE_PASSWORD_USERINFO_RE = re.compile(r"(?<![\w.:-])[^/\s@:?#]+:[^/\s?#]+@")
+_BARE_PASSWORD_USERINFO_RE = re.compile(r"(?<![\w.:-])[^/\s@:?#]+:[^/\s]*@")
 # Bare "token@github.com" (no password).
 _BARE_USERINFO_RE = re.compile(r"(?i)(?<!\w)[^/\s@:]+(?::[^/\s]+)?@(github\.com)")
 # Every query value.
@@ -220,11 +220,14 @@ def _mask_preview_secrets(text: str) -> str:
     # Bearer first: a query value of "Bearer <token>" is two words, and the
     # query mask covers only the first.
     text = _BEARER_RE.sub(r"\1 ***", text)
-    text = _QUERY_VALUE_RE.sub(r"\1***", text)
+    # Userinfo before query values: a password can hold "&k=v", and the
+    # query mask would remove its "@" first. The userinfo masks run to the
+    # last "@" before the path, so "?", "&" and "#" in a password are covered.
     text = _URL_USERINFO_RE.sub(r"\1***@", text)
     text = _SCHEMELESS_USERINFO_RE.sub("//***@", text)
     text = _BARE_PASSWORD_USERINFO_RE.sub("***@", text)
     text = _BARE_USERINFO_RE.sub(r"***@\1", text)
+    text = _QUERY_VALUE_RE.sub(r"\1***", text)
     return _TOKEN_RE.sub("***", text)
 
 
@@ -235,7 +238,8 @@ def _preview_arg_value(key: str, value: object) -> str:
     ``validate_repo_url`` accepts, or as a fixed placeholder. Any other value
     has credential shapes replaced with ``***`` here, before it is shortened:
     a cut made first could leave half a secret that no pattern matches."""
-    text = str(value)[:_PREVIEW_SCAN_LIMIT].replace("\n", " ").strip()
+    raw = str(value)
+    text = raw[:_PREVIEW_SCAN_LIMIT].replace("\n", " ").strip()
     if key in _PREVIEW_REPO_ARGS:
         try:
             owner, repo = validate_repo_url(text)
@@ -243,6 +247,10 @@ def _preview_arg_value(key: str, value: object) -> str:
             return "<invalid repo>"
         # A valid name can still be token-shaped: masked the same way.
         return _TOKEN_RE.sub("***", f"{owner}/{repo}")
+    if len(raw) > _PREVIEW_SCAN_LIMIT:
+        # The cut may fall inside a credential whose "@" lies past it, so no
+        # pattern would match: show nothing of the value.
+        return "<long value>"
     return _mask_preview_secrets(text)
 
 

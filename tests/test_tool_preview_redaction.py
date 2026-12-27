@@ -50,10 +50,13 @@ def test_github_token_shapes_are_hidden_anywhere():
         assert token[:8] not in text, text
 
 
-def test_an_at_sign_in_the_query_or_fragment_is_not_userinfo():
-    # The host stays; the query value is masked as every query value is.
-    assert "example.org?q=***" in preview("web_search", {"query": "https://example.org?q=a@b.co"})
-    assert "example.org#a@b" in preview("web_search", {"query": "https://example.org#a@b.co"})
+def test_an_at_sign_in_the_query_or_fragment_fails_safe():
+    # The userinfo masks run to the last "@" before the path, so a query or
+    # fragment "@" with no path before it hides the host too: nothing leaks.
+    text = preview("web_search", {"query": "https://example.org?q=a@b.co"})
+    assert "q=a" not in text, text
+    text = preview("web_search", {"query": "https://example.org/p?q=a@b.co"})
+    assert "example.org/p?q=***" in text, text
 
 
 SECRET = "hunter2pass"
@@ -91,9 +94,35 @@ def test_bearer_values_are_masked_before_query_values():
     assert SECRET not in masked and masked.endswith("auth=*** ***"), masked
 
 
-def test_a_very_long_value_is_masked_from_a_capped_copy():
-    text = preview("web_search", {"query": "a" * 50000 + "@"})
-    assert text.endswith("...)")
+def test_a_value_longer_than_the_scan_limit_shows_a_placeholder():
+    # PR 155 CodeRabbit review: the cut can drop the "@" of a long password.
+    text = preview("web_fetch", {"url": "https://u:" + "P" * 1991 + "@example.org"})
+    assert "PPP" not in text and "u:" not in text, text
+    assert "<long value>" in text, text
+
+
+def test_userinfo_is_masked_before_query_values():
+    from app.discord_client import _mask_preview_secrets
+    # PR 155 CodeRabbit review: "&k=v" inside a password.
+    for value in (
+        "https://u:p4ss&k=v@example.org",
+        "//u:p4ss&k=v@example.org",
+        "u:p4ss&k=v@example.org",
+    ):
+        masked = _mask_preview_secrets(value)
+        assert "p4ss" not in masked, masked
+
+
+def test_a_password_with_question_mark_or_hash_is_masked():
+    from app.discord_client import _mask_preview_secrets
+    for value in (
+        "https://u:p4?ss@example.org/x",
+        "https://u:p4#ss@example.org",
+        "//u:p4?ss@example.org",
+        "u:p4?ss@example.org",
+    ):
+        masked = _mask_preview_secrets(value)
+        assert "p4" not in masked and "ss@" not in masked, masked
 
 
 def test_a_token_after_a_word_character_or_in_a_repo_name_is_hidden():
