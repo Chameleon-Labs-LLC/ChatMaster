@@ -288,11 +288,18 @@ def _mask_preview_urls(text: str) -> str:
 # part after the host is hidden like a URL's (ops #194). A file name such as
 # "readme.md/x" loses its tail too; the progress line accepts that.
 _PREVIEW_BARE_HOST_PATH_RE = re.compile(
-    r"(?<![\w.:/\\-])("
-    r"(?:(?:[A-Za-z0-9_-]+\.)+[A-Za-z]{2,}\.?"
+    r"(?<![\w./\\-])("
+    r"(?:(?:[A-Za-z0-9_-]+\.)+(?:[A-Za-z]{2,}|xn--[A-Za-z0-9-]+)\.?"
     r"|\d{1,3}(?:\.\d{1,3}){3}|localhost|\[[0-9A-Fa-f:.]+\])"
     r"(?::\d{1,5})?)[/\\?#]\S*"
 )
+
+
+def _bare_host_only(match: "re.Match[str]") -> str:
+    """A ``_PREVIEW_BARE_HOST_PATH_RE`` match shown as its host. An "@" after
+    the host means the "host" may be part of login details: hidden whole."""
+    host = match.group(1)
+    return "***" if "@" in match.group(0)[len(host):] else host
 
 
 def _mask_preview_secrets(text: str) -> str:
@@ -303,7 +310,6 @@ def _mask_preview_secrets(text: str) -> str:
     # A URL shows only its scheme and host. The masks below still cover
     # credentials outside a URL.
     text = _mask_preview_urls(text)
-    text = _PREVIEW_BARE_HOST_PATH_RE.sub(r"\1", text)
     # Userinfo before query values: a password can hold "&k=v", and the
     # query mask would remove its "@" first. The userinfo masks run to the
     # last "@" before the path, so "?", "&" and "#" in a password are covered.
@@ -311,6 +317,9 @@ def _mask_preview_secrets(text: str) -> str:
     text = _SCHEMELESS_USERINFO_RE.sub("//***@", text)
     text = _BARE_PASSWORD_USERINFO_RE.sub("***@", text)
     text = _BARE_USERINFO_RE.sub(r"***@\1", text)
+    # After the userinfo masks, which need the "@" and the path: a host with
+    # no scheme shows without its path, query or fragment.
+    text = _PREVIEW_BARE_HOST_PATH_RE.sub(_bare_host_only, text)
     text = _QUERY_VALUE_RE.sub(r"\1***", text)
     return _TOKEN_RE.sub("***", text)
 

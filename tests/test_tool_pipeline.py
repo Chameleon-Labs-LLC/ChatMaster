@@ -700,9 +700,14 @@ class TestAgentLoop:
         )
         on_start = AsyncMock()
         on_end = AsyncMock()
+        reg.execute = AsyncMock(wraps=reg.execute)
         loop = AgentLoop(registry=reg, litellm_client=mock_llm,
                          on_tool_start=on_start, on_tool_end=on_end)
         await loop.run(messages=[{"role": "user", "content": "test"}], model="gpt-4")
+
+        # The real calls still get the model's name and every argument.
+        assert [c.args[:2] for c in reg.execute.await_args_list] == [
+            ("echo", {"text": "cb", "SECRETKEY1234": "x"}), ("SECRETNAME1234", {"k": "v"})]
 
         assert [c.args for c in on_start.await_args_list] == [
             ("echo", {"text": "cb"}), ("unknown_tool", {})]

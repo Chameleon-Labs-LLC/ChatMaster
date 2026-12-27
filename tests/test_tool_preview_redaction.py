@@ -283,6 +283,13 @@ def test_a_bare_host_of_any_shape_shows_without_its_path():
         "1.2.3.4/SECRETPATH1234": "1.2.3.4",
         "localhost/SECRETPATH1234": "localhost",
         "[::1]/SECRETPATH1234": "[::1]",
+        "x.xn--p1ai/SECRETPATH1234": "x.xn--p1ai",
+        "a :example.com/SECRETPATH1234": "a :example.com",
+        "example.com#SECRETFRAG1234": "example.com",
+        "example.com\\SECRETPATH1234": "example.com",
+        # An "@" after the host: the "host" may be login details.
+        "Synthetic.Key?piece@github.com": "***@github.com",
+        "Synthetic.Key/piece@github.com": "***",
     }
     for value, expected in cases.items():
         assert _mask_preview_secrets(value) == expected, (value, expected)
