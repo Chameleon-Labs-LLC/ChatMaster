@@ -76,6 +76,8 @@ def test_userinfo_that_is_not_a_github_token_is_hidden_for_any_host():
 
 def test_every_query_value_is_hidden():
     text = preview("fetch_url", {"url": f"x.io/a?key={SECRET}&b=1"})
+    assert "hunter2" not in text and text.endswith("url=x.io)"), text
+    text = preview("web_search", {"query": f"a?key={SECRET}&b=1"})
     assert "hunter2" not in text and "key=***" in text, text
 
 
@@ -253,3 +255,17 @@ def test_a_key_with_underscores_or_digits_before_a_colon_is_hidden_whole():
         assert shown == expected, (value, shown)
     for value in ("10:30 meeting", "v1.2.3", "3:2 ratio"):
         assert _mask_preview_secrets(value) == value
+
+
+def test_a_host_with_no_scheme_shows_without_its_path():
+    # Ops #194, Greptile on PR 157.
+    from app.discord_client import _mask_preview_secrets
+    cases = {
+        "example.com/tok/SECRETPATH1234": "example.com",
+        "look at github.com/owner/repo?x=1 please": "look at github.com please",
+        "api.example.co.uk:8443/v1#SECRET": "***:***",
+        "see example.com and v1.2/notes": "see example.com and v1.2/notes",
+        "a/b/c": "a/b/c",
+    }
+    for value, expected in cases.items():
+        assert _mask_preview_secrets(value) == expected, (value, expected)

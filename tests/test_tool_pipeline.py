@@ -681,6 +681,35 @@ class TestAgentLoop:
         assert end_call_args[0][2].status == "success"
 
     @pytest.mark.asyncio
+    async def test_callbacks_show_only_registered_names_and_declared_keys(self):
+        """The model writes tool names and argument keys, so the progress
+        callbacks get only what the registry knows (ops #194)."""
+        reg = _build_registry_with_echo()
+        mock_llm = MagicMock()
+        mock_llm.acompletion = AsyncMock(
+            side_effect=[
+                _make_litellm_response(
+                    tool_calls=[
+                        _make_tool_call("echo", {"text": "cb", "SECRETKEY1234": "x"}, "c1"),
+                        _make_tool_call("SECRETNAME1234", {"k": "v"}, "c2"),
+                    ],
+                    finish_reason="tool_calls",
+                ),
+                _make_litellm_response(content="ok"),
+            ]
+        )
+        on_start = AsyncMock()
+        on_end = AsyncMock()
+        loop = AgentLoop(registry=reg, litellm_client=mock_llm,
+                         on_tool_start=on_start, on_tool_end=on_end)
+        await loop.run(messages=[{"role": "user", "content": "test"}], model="gpt-4")
+
+        assert [c.args for c in on_start.await_args_list] == [
+            ("echo", {"text": "cb"}), ("unknown_tool", {})]
+        assert [c.args[:2] for c in on_end.await_args_list] == [
+            ("echo", {"text": "cb"}), ("unknown_tool", {})]
+
+    @pytest.mark.asyncio
     async def test_agent_loop_tool_error_continues(self):
         """When a tool returns an error, the error is fed back to LLM and loop continues."""
         reg = ToolRegistry()

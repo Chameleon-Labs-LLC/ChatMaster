@@ -283,6 +283,13 @@ def _mask_preview_urls(text: str) -> str:
         lambda m: _url_to_host(m.group(0)) if _url_like(m) else m.group(0), text)
 
 
+# A host name with no scheme followed by a path, query or fragment
+# ("host.com/path"): the part after the host is hidden like a URL's (ops #194).
+_PREVIEW_BARE_HOST_PATH_RE = re.compile(
+    r"(?<![\w@.:/\\-])((?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}(?::\d{1,5})?)[/\\?#]\S*"
+)
+
+
 def _mask_preview_secrets(text: str) -> str:
     """``text`` with the credential shapes above replaced by ``***``."""
     # Bearer first: a query value of "Bearer <token>" is two words, and the
@@ -291,6 +298,7 @@ def _mask_preview_secrets(text: str) -> str:
     # A URL shows only its scheme and host. The masks below still cover
     # credentials outside a URL.
     text = _mask_preview_urls(text)
+    text = _PREVIEW_BARE_HOST_PATH_RE.sub(r"\1", text)
     # Userinfo before query values: a password can hold "&k=v", and the
     # query mask would remove its "@" first. The userinfo masks run to the
     # last "@" before the path, so "?", "&" and "#" in a password are covered.
