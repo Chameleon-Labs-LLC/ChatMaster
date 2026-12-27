@@ -1554,5 +1554,7 @@ async def test_an_old_stored_private_repo_is_named_as_stored_not_given(env):
     # An edit of the target is refused, naming the stored value as stored.
     interaction = await env.edit(repo="your-org/your-bot-two")
     text = text_of(interaction)
+    assert "Not saved" in text, text
     assert "stored private repository" in text and "private_repo:owner/name" in text, text
     assert "ghp_SECRET" not in text and "given" not in text, text
+    assert (await env.store.get_report_repo(GUILD, NAME))[2] == PUBLIC_REPO
