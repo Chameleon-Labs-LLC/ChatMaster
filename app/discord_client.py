@@ -146,6 +146,7 @@ from app.tools import (
     redact_marked_rows,
     restricted_marks_named_in,
     track_restricted_reads,
+    validate_repo_url,
 )
 from app.repo_access import decode_restricted_marks, encode_restricted_marks, viewer_requester
 from app.intent_classifier import IntentClassifier, IntentResult
@@ -184,6 +185,31 @@ REPORT_CHOSE_PRIVATE_NOTE = "Your report was filed privately."
 _OWNER_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 # edit_repo `private_repo:none` clears the stored private repository.
 CLEAR_PRIVATE_REPO_VALUE = "none"
+
+# Credentials in a URL's userinfo ("scheme://user:token@host", or a bare
+# "token@github.com"), hidden in the shared tool progress message (ops #193).
+_URL_USERINFO_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/\s@]+@")
+_BARE_USERINFO_RE = re.compile(r"(?i)(?<![/\w])[^/\s@:]+(?::[^/\s@]+)?@(github\.com)")
+# Tool arguments that name a repository: shown only as a validated owner/name.
+_PREVIEW_REPO_ARGS = frozenset({"repo_url"})
+
+
+def _preview_arg_value(key: str, value: object) -> str:
+    """One tool argument as the shared progress message shows it.
+
+    A repository argument is shown only as the owner/name that
+    ``validate_repo_url`` accepts, or as a fixed placeholder. Any other value
+    has URL credentials replaced with ``***`` here, before it is shortened:
+    a cut made first could leave half a token that no pattern matches."""
+    text = str(value).replace("\n", " ").strip()
+    if key in _PREVIEW_REPO_ARGS:
+        try:
+            owner, repo = validate_repo_url(text)
+        except Exception:
+            return "<invalid repo>"
+        return f"{owner}/{repo}"
+    text = _URL_USERINFO_RE.sub(r"\1***@", text)
+    return _BARE_USERINFO_RE.sub(r"***@\1", text)
 
 
 def _bridge_bot_reports_as_itself(interaction: Any) -> bool:
@@ -5028,7 +5054,7 @@ class BBSBot(commands.Bot):
                 # there (ops #180).
                 preview_bits.append(f"{key}=…")
                 continue
-            value_text = str(value).replace("\n", " ").strip()
+            value_text = _preview_arg_value(key, value)
             if len(value_text) > 32:
                 value_text = value_text[:29] + "..."
             preview_bits.append(f"{key}={value_text}")
@@ -9960,8 +9986,8 @@ class BBSBot(commands.Bot):
             else:
                 cat_list = ["error", "suggestion"]
 
-            # Validate repo format
-            if "/" not in repo or repo.count("/") != 1:
+            # Validate repo format: replies below name it (ops #193).
+            if not _OWNER_NAME_RE.match(repo.strip()):
                 await interaction.response.send_message(
                     _ephemeral_msg("Repo must be in owner/repo format (e.g., 'lelandg/ImageAI')"),
                     ephemeral=True
@@ -10043,7 +10069,7 @@ class BBSBot(commands.Bot):
             if changed:
                 await reply(changed)
                 return
-            message = f"Added repo **{name}** (`{repo}`) for categories: {', '.join(cat_list)}"
+            message = f"Added repo **{clean_name}** (`{clean_repo}`) for categories: {', '.join(cat_list)}"
             if will_be_public is True:
                 message += "\n" + _public_target_note(given_private or stored_private)
             await reply(message)
@@ -10245,7 +10271,7 @@ class BBSBot(commands.Bot):
                     return
 
             # Validate repo format if provided
-            if repo and ("/" not in repo or repo.count("/") != 1):
+            if repo and not _OWNER_NAME_RE.match(repo.strip()):
                 await interaction.response.send_message(
                     _ephemeral_msg("Repo must be in owner/repo format (e.g., 'lelandg/ImageAI')"),
                     ephemeral=True
@@ -23904,8 +23930,9 @@ class BBSBot(commands.Bot):
             )
         if effective:
             if not _OWNER_NAME_RE.match(effective):
+                # The value is not repeated: it is not known to be a name.
                 return (
-                    f"Not saved: private repository `{effective}` for `{repo}` is not in "
+                    f"Not saved: the private repository given for `{repo}` is not in "
                     "owner/name format (e.g. 'your-org/your-bot-private')."
                 )
             if effective.lower() == repo.lower():
