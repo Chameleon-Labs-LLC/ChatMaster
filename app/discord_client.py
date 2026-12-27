@@ -284,22 +284,26 @@ def _mask_preview_urls(text: str) -> str:
 
 
 # A host with no scheme followed by a path, query or fragment ("host.com/path",
-# "user@host.com/path", "1.2.3.4/path", "localhost/path", "[::1]/path"): the
-# part after the host is hidden like a URL's (ops #194). A file name such as
+# "1.2.3.4/path", "localhost/path", "[::1]/path", "\\\\host\\path"): the part after
+# the host is hidden like a URL's (ops #194). Host names may be any case and
+# hold any letters (an IDN such as "münchen.de"). A file name such as
 # "readme.md/x" loses its tail too; the progress line accepts that.
 _PREVIEW_BARE_HOST_PATH_RE = re.compile(
-    r"(?<![\w./\\-])("
-    r"(?:(?:[A-Za-z0-9_-]+\.)+(?:[A-Za-z]{2,}|xn--[A-Za-z0-9-]+)\.?"
-    r"|\d{1,3}(?:\.\d{1,3}){3}|localhost|\[[0-9A-Fa-f:.]+\])"
-    r"(?::\d{1,5})?)[/\\?#]\S*"
+    r"(?i)(?<![\w./-])("
+    r"(?:(?:[\w-]+\.)+(?:[^\W\d_]{2,}|xn--[\w-]+)"
+    r"|\d{1,3}(?:\.\d{1,3}){3}|localhost|\[[^\]\s]*\])\.?)"
+    r"(:[^/\\?#\s]*)?[/\\?#]\S*"
 )
+_PREVIEW_PORT_RE = re.compile(r":\d{1,5}")
 
 
 def _bare_host_only(match: "re.Match[str]") -> str:
-    """A ``_PREVIEW_BARE_HOST_PATH_RE`` match shown as its host. An "@" after
-    the host means the "host" may be part of login details: hidden whole."""
-    host = match.group(1)
-    return "***" if "@" in match.group(0)[len(host):] else host
+    """A ``_PREVIEW_BARE_HOST_PATH_RE`` match shown as its host, with its port
+    only when that is a plain number."""
+    port = match.group(2) or ""
+    if port and not _PREVIEW_PORT_RE.fullmatch(port):
+        port = ":***"
+    return match.group(1) + port
 
 
 def _mask_preview_secrets(text: str) -> str:
@@ -319,7 +323,13 @@ def _mask_preview_secrets(text: str) -> str:
     text = _BARE_USERINFO_RE.sub(r"***@\1", text)
     # After the userinfo masks, which need the "@" and the path: a host with
     # no scheme shows without its path, query or fragment.
-    text = _PREVIEW_BARE_HOST_PATH_RE.sub(_bare_host_only, text)
+    if _PREVIEW_BARE_HOST_PATH_RE.search(text):
+        # As with a URL: an "@" anywhere may close login details that hold
+        # any character, the host or spaces included, so the value is
+        # hidden whole.
+        if "@" in text:
+            return "***"
+        text = _PREVIEW_BARE_HOST_PATH_RE.sub(_bare_host_only, text)
     text = _QUERY_VALUE_RE.sub(r"\1***", text)
     return _TOKEN_RE.sub("***", text)
 

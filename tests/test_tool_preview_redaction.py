@@ -277,7 +277,7 @@ def test_a_bare_host_of_any_shape_shows_without_its_path():
     from app.discord_client import _mask_preview_secrets
     cases = {
         "example.com?token=SECRETTOKEN1234": "example.com",
-        "user@example.com/SECRETPATH1234": "user@example.com",
+        "user@example.com/SECRETPATH1234": "***",
         "_dmarc.example.com/SECRETPATH1234": "_dmarc.example.com",
         "example.com./SECRETPATH1234": "example.com.",
         "1.2.3.4/SECRETPATH1234": "1.2.3.4",
@@ -290,6 +290,17 @@ def test_a_bare_host_of_any_shape_shows_without_its_path():
         # An "@" after the host: the "host" may be login details.
         "Synthetic.Key?piece@github.com": "***@github.com",
         "Synthetic.Key/piece@github.com": "***",
+        "Synthetic.Key/part one@github.com": "***",
+        "glpat-FAKEnotreal1234@gitlab.com/org/repo": "***",
+        # Any case, a root dot, an IPv6 zone or odd port, a UNC path, an IDN.
+        "LOCALHOST/SECRETPATH1234": "LOCALHOST",
+        "x.XN--p1ai#SECRETFRAG1234": "x.XN--p1ai",
+        "localhost./SECRETPATH1234": "localhost.",
+        "[::1%eth0]/SECRETPATH1234": "[::1%eth0]",
+        "[::1]:SECRETPORT/SECRETPATH1234": "[::1]:***",
+        "[::1]:8080/SECRETPATH1234": "[::1]:8080",
+        "\\\\files.example.com\\share\\SECRETPATH1234": "\\\\files.example.com",
+        "m\u00fcnchen.de/SECRETPATH1234": "m\u00fcnchen.de",
     }
     for value, expected in cases.items():
         assert _mask_preview_secrets(value) == expected, (value, expected)
