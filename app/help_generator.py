@@ -675,26 +675,26 @@ class HelpGenerator:
 
         # Generate user docs
         self.generate_markdown(
-            user_cmds, "Chameleon Labs Help - User Commands", "chatmaster-user.md",
+            user_cmds, "ChatMaster Help - User Commands", "chatmaster-user.md",
             header_note=header_note_md)
         self.generate_html_interactive(
-            user_cmds, "Chameleon Labs Help - User Commands", "chatmaster-user.html",
+            user_cmds, "ChatMaster Help - User Commands", "chatmaster-user.html",
             header_note=header_note_html)
 
         # Generate moderator docs
         self.generate_markdown(
-            mod_cmds, "Chameleon Labs Help - Moderator Commands", "chatmaster-moderator.md",
+            mod_cmds, "ChatMaster Help - Moderator Commands", "chatmaster-moderator.md",
             access_note=mod_access_note, header_note=header_note_md)
         self.generate_html_interactive(
-            mod_cmds, "Chameleon Labs Help - Moderator Commands", "chatmaster-moderator.html",
+            mod_cmds, "ChatMaster Help - Moderator Commands", "chatmaster-moderator.html",
             access_note=mod_access_note, header_note=header_note_html)
 
         # Generate admin docs
         self.generate_markdown(
-            admin_cmds, "Chameleon Labs Help - Administrator Commands", "chatmaster-admin.md",
+            admin_cmds, "ChatMaster Help - Administrator Commands", "chatmaster-admin.md",
             access_note=admin_access_note, header_note=header_note_md)
         self.generate_html_interactive(
-            admin_cmds, "Chameleon Labs Help - Administrator Commands", "chatmaster-admin.html",
+            admin_cmds, "ChatMaster Help - Administrator Commands", "chatmaster-admin.html",
             access_note=admin_access_note, header_note=header_note_html)
 
         log.info(f"Help documentation generated in {self.output_dir}")
