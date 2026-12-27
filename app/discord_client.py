@@ -16747,8 +16747,9 @@ class BBSBot(commands.Bot):
                     # Ops #183, Leland's choice (runbook rb-0150): say so and
                     # accept the residue.
                     "• **Search indexes**: After messages are deleted, search indexes are "
-                    "compacted later, so their words can stay in the database file's internal "
-                    "index data for a while. No bot command can reach them."
+                    "compacted later, at no set time, so the deleted messages' words can stay in "
+                    "the database file's internal index data until then. No bot command can "
+                    "reach them."
                 ),
                 inline=False
             )
@@ -16817,9 +16818,9 @@ class BBSBot(commands.Bot):
                 "(server, channel, time, model, tokens; no message text), kept 365 days "
                 "unless the bot's settings say otherwise\n"
                 "• You can export or delete your data anytime\n"
-                "• Search indexes are compacted later, so words from deleted messages can "
-                "stay in the database file's internal index data for a while (no bot command "
-                "can reach them)\n"
+                "• Search indexes are compacted later, at no set time, so words from deleted "
+                "messages can stay in the database file's internal index data until then (no "
+                "bot command can reach them)\n"
                 "• No sale or sharing of personal data"
             ),
             usages=["/privacy info"],
@@ -16952,17 +16953,17 @@ class BBSBot(commands.Bot):
 
                 await interaction.followup.send(
                     "✅ **Data Deletion Complete**\n\n"
-                    "Your personal data has been permanently deleted:\n"
+                    "Your personal data has been deleted:\n"
                     f"• **{deleted_counts['messages']}** messages deleted\n"
                     f"• **{deleted_counts['sessions']}** conversation sessions deleted\n"
                     f"• **{deleted_counts['interactions']}** command logs deleted\n"
                     f"• **{deleted_counts.get('drafts', 0)}** unfiled report drafts deleted\n"
                     f"• Profile and settings cleared\n"
                     "• Model usage records kept for cost totals no longer name you or your channel\n"
-                    "• Search indexes are compacted later, so words from these messages can stay "
-                    "in the database file's internal index data for a while (no bot command can "
-                    "reach them)\n\n"
-                    "⚠️ **Note:** This action cannot be undone. Your conversation history and preferences are now permanently removed.\n\n"
+                    "• Search indexes are compacted later, at no set time, so words from these "
+                    "messages can stay in the database file's internal index data until then "
+                    "(no bot command can reach them)\n\n"
+                    "⚠️ **Note:** This action cannot be undone. Your conversation history and preferences are now removed from everything the bot can read.\n\n"
                     "You can continue using Chameleon Labs, and new data will be stored according to our privacy policy.",
                     ephemeral=True
                 )
@@ -16978,7 +16979,7 @@ class BBSBot(commands.Bot):
             name="privacy delete",
             description="Request deletion of your personal data (GDPR right to erasure).",
             long=(
-                "Permanently deletes all your personal data from Chameleon Labs database.\n\n"
+                "Deletes your personal data from everything the bot can read.\n\n"
                 "**What Gets Deleted:**\n"
                 "• All conversation messages\n"
                 "• All session history\n"
@@ -16989,6 +16990,9 @@ class BBSBot(commands.Bot):
                 "• Report drafts you have not filed\n\n"
                 "**Important:**\n"
                 "• This action is **permanent** and cannot be undone\n"
+                "• Search indexes are compacted later, at no set time, so words from the "
+                "deleted messages can stay in the database file's internal index data until "
+                "then (no bot command can reach them)\n"
                 "• You can continue using Chameleon Labs after deletion\n"
                 "• New data will be stored according to privacy policy\n\n"
                 "This fulfills your GDPR 'Right to Erasure' and CCPA deletion rights."
