@@ -74,6 +74,8 @@ def test_a_second_exit_is_refused_while_one_is_pending():
         gate.set()
         await bot._exit_task
         assert bot._exit_pending() is False
+        bot._exit_reserved = True
+        assert bot._exit_pending() is True
 
     asyncio.run(run())
 
@@ -139,3 +141,19 @@ def test_the_bridge_signals_once_its_reply_is_sent():
     src = ast.unparse(funcs["_maybe_handle_bot_command_bridge"])
     assert src.index("_bridge_reply_sent.set(reply_sent)") < src.index("_send_bot_bridge_response(")
     assert src.index("_send_bot_bridge_response(") < src.index("reply_sent.set()")
+
+
+def test_each_handler_reserves_the_exit_before_it_awaits():
+    """No await between the pending check and the reservation (#140 review)."""
+    funcs = _functions()
+    for handler in HANDLERS:
+        body = funcs[handler].body
+        for i, stmt in enumerate(body):
+            if "self._exit_pending()" in ast.unparse(stmt):
+                break
+        else:
+            raise AssertionError(handler)
+        nxt = body[i + 1]
+        assert ast.unparse(nxt) == "self._exit_reserved = True", handler
+        # The reservation is released if the confirmation fails.
+        assert "self._exit_reserved = False" in ast.unparse(body[i + 2]), handler

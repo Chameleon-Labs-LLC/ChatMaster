@@ -2108,7 +2108,14 @@ class BBSBot(commands.Bot):
                 self.compliance_metrics = None
 
     def _exit_pending(self) -> bool:
-        """Whether a restart or shutdown task has started and not finished."""
+        """Whether a restart or shutdown is reserved or its task is running.
+
+        A handler reserves the exit right after this check, with no await
+        between, so a request that overlaps its confirmation is refused
+        (#140 review). The reservation stays until the process exits; it is
+        released only if the confirmation fails."""
+        if getattr(self, "_exit_reserved", False):
+            return True
         task = getattr(self, "_exit_task", None)
         return task is not None and not task.done()
 
@@ -7196,7 +7203,12 @@ class BBSBot(commands.Bot):
                 await interaction.response.send_message(
                     _ephemeral_msg("A restart or shutdown is already in progress."), ephemeral=True)
                 return
-            await interaction.response.send_message(_ephemeral_msg("Restarting in about 2 seconds…"), ephemeral=True)
+            self._exit_reserved = True
+            try:
+                await interaction.response.send_message(_ephemeral_msg("Restarting in about 2 seconds…"), ephemeral=True)
+            except BaseException:
+                self._exit_reserved = False
+                raise
             try:
                 log.info("Admin requested restart by user_id=%s", getattr(interaction.user, 'id', None))
             except Exception:
@@ -7312,7 +7324,12 @@ class BBSBot(commands.Bot):
                 await interaction.response.send_message(
                     _ephemeral_msg("A restart or shutdown is already in progress."), ephemeral=True)
                 return
-            await interaction.response.send_message(_ephemeral_msg("Fast restarting in about 2 seconds…"), ephemeral=True)
+            self._exit_reserved = True
+            try:
+                await interaction.response.send_message(_ephemeral_msg("Fast restarting in about 2 seconds…"), ephemeral=True)
+            except BaseException:
+                self._exit_reserved = False
+                raise
             try:
                 log.info("Admin requested FAST restart by user_id=%s", getattr(interaction.user, 'id', None))
             except Exception:
@@ -7355,7 +7372,12 @@ class BBSBot(commands.Bot):
                 await interaction.response.send_message(
                     _ephemeral_msg("A restart or shutdown is already in progress."), ephemeral=True)
                 return
-            await interaction.response.send_message(_ephemeral_msg("Shutting down…"), ephemeral=True)
+            self._exit_reserved = True
+            try:
+                await interaction.response.send_message(_ephemeral_msg("Shutting down…"), ephemeral=True)
+            except BaseException:
+                self._exit_reserved = False
+                raise
             try:
                 log.info("Admin requested shutdown by user_id=%s", getattr(interaction.user, 'id', None))
             except Exception:
