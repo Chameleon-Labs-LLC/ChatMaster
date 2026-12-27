@@ -173,6 +173,7 @@
 - `/admin_restart` saves state, closes connections and restarts; `/admin_fast_restart` restarts without the graceful steps; `/admin_shutdown` stops the bot
 - Each replies first, then exits about two seconds later. Through the bot bridge it waits until the bridge has posted its reply (at most 10 seconds)
 - Only one restart or shutdown runs at a time: while one is pending, another is refused with "A restart or shutdown is already in progress."
+- A restart or shutdown that stalls is forced to finish after 30 seconds (a restart still restarts when the bot runs under its supervisor), so a stuck bot recovers without host access
 - Admins only
 
 ---

@@ -1782,6 +1782,18 @@ BRIDGE_ADMIN_MODE_EXCLUDED = frozenset({
 # bridge says it is sent, or until the timeout if sending stalls or fails.
 EXIT_REPLY_GRACE_SECONDS = 1.5
 EXIT_BRIDGE_REPLY_TIMEOUT_SECONDS = 10.0
+# A graceful restart or shutdown that stalls (storage close, Discord close)
+# still ends: this watchdog, armed when the exit task starts, forces the exit.
+# While an exit is pending, /admin_fast_restart is refused, so this bound is
+# what keeps a stuck bot recoverable without host access (#140 review).
+EXIT_WATCHDOG_SECONDS = 30.0
+
+
+def _arm_exit_watchdog(code: int) -> None:
+    """Force the process to exit with ``code`` after EXIT_WATCHDOG_SECONDS."""
+    timer = threading.Timer(EXIT_WATCHDOG_SECONDS, lambda: os._exit(code))
+    timer.daemon = True
+    timer.start()
 # Set by the bot bridge while it runs a command; a task the command starts
 # inherits it, and the bridge sets the event once its reply is sent.
 _bridge_reply_sent: contextvars.ContextVar[Optional[asyncio.Event]] = contextvars.ContextVar(
@@ -2107,13 +2119,26 @@ class BBSBot(commands.Bot):
                 self.health_filter = None
                 self.compliance_metrics = None
 
+    def _start_exit_task(self, coro) -> None:
+        """Run a restart or shutdown. If the task ends without the process
+        exiting (it raised or was cancelled), the reservation is released so
+        a later request can try again (#140 council)."""
+        task = asyncio.create_task(coro)
+        self._exit_task = task
+
+        def _release(done: asyncio.Task) -> None:
+            if getattr(self, "_exit_task", None) is done:
+                self._exit_reserved = False
+
+        task.add_done_callback(_release)
+
     def _exit_pending(self) -> bool:
         """Whether a restart or shutdown is reserved or its task is running.
 
         A handler reserves the exit right after this check, with no await
         between, so a request that overlaps its confirmation is refused
-        (#140 review). The reservation stays until the process exits; it is
-        released only if the confirmation fails."""
+        (#140 review). It is released if the confirmation fails, or if the
+        exit task ends without the process exiting."""
         if getattr(self, "_exit_reserved", False):
             return True
         task = getattr(self, "_exit_task", None)
@@ -7215,6 +7240,8 @@ class BBSBot(commands.Bot):
                 pass
 
             async def _do_restart():
+                # A stalled restart still ends, restarting when supervised.
+                _arm_exit_watchdog(101 if os.environ.get("CHATMASTER_SUPERVISED") == "1" else 0)
                 # Let the reply go out first (#140).
                 await _wait_before_exit()
                 try:
@@ -7298,7 +7325,7 @@ class BBSBot(commands.Bot):
                     # Fallback: ensure exit so a supervisor can restart if supervised
                     os._exit(0)
 
-            self._exit_task = asyncio.create_task(_do_restart())
+            self._start_exit_task(_do_restart())
         _add_help(
             name="admin_restart",
             description="Restart the ChatMaster process (admin only).",
@@ -7347,7 +7374,7 @@ class BBSBot(commands.Bot):
                     pass
                 os._exit(code)
 
-            self._exit_task = asyncio.create_task(_do_fast_exit())
+            self._start_exit_task(_do_fast_exit())
         _add_help(
             name="admin_fast_restart",
             description="Immediate restart without graceful shutdown (admin only).",
@@ -7384,6 +7411,8 @@ class BBSBot(commands.Bot):
                 pass
 
             async def _do_shutdown():
+                # A stalled shutdown still ends.
+                _arm_exit_watchdog(0)
                 # Let the reply go out first (#140).
                 await _wait_before_exit()
                 try:
@@ -7422,7 +7451,7 @@ class BBSBot(commands.Bot):
                     pass
                 os._exit(0)
 
-            self._exit_task = asyncio.create_task(_do_shutdown())
+            self._start_exit_task(_do_shutdown())
         _add_help(
             name="admin_shutdown",
             description="Stop the ChatMaster process (admin only).",

@@ -52,7 +52,9 @@ def test_no_handler_exits_before_it_returns():
 def test_each_exit_task_waits_first():
     funcs = _functions()
     for exit_fn in HANDLERS.values():
-        first = funcs[exit_fn].body[0]
+        body = funcs[exit_fn].body
+        # A graceful exit arms its watchdog first, then waits.
+        first = body[1] if exit_fn != "_do_fast_exit" else body[0]
         assert isinstance(first, ast.Expr) and isinstance(first.value, ast.Await), exit_fn
         call = first.value.value
         assert ast.unparse(call) == "_wait_before_exit()", exit_fn
@@ -84,7 +86,7 @@ def test_each_handler_checks_for_a_pending_exit_first():
     funcs = _functions()
     for handler in HANDLERS:
         body = ast.unparse(funcs[handler])
-        assert body.index("self._exit_pending()") < body.index("asyncio.create_task("), handler
+        assert body.index("self._exit_pending()") < body.index("self._start_exit_task("), handler
 
 
 def test_without_the_bridge_the_exit_waits_the_grace(monkeypatch):
@@ -157,3 +159,59 @@ def test_each_handler_reserves_the_exit_before_it_awaits():
         assert ast.unparse(nxt) == "self._exit_reserved = True", handler
         # The reservation is released if the confirmation fails.
         assert "self._exit_reserved = False" in ast.unparse(body[i + 2]), handler
+
+
+def test_graceful_exits_arm_the_watchdog_before_anything_else():
+    """A stalled restart or shutdown still ends (#140 review)."""
+    funcs = _functions()
+    assert ast.unparse(funcs["_do_shutdown"].body[0]) == "_arm_exit_watchdog(0)"
+    restart_first = ast.unparse(funcs["_do_restart"].body[0])
+    assert restart_first.startswith("_arm_exit_watchdog(101 if ")
+
+
+def test_the_watchdog_forces_the_exit_code(monkeypatch):
+    started = []
+
+    class FakeTimer:
+        def __init__(self, seconds, fn):
+            self.seconds, self.fn, self.daemon = seconds, fn, False
+
+        def start(self):
+            started.append(self)
+
+    exited = []
+    monkeypatch.setattr(dc.threading, "Timer", FakeTimer)
+    monkeypatch.setattr(dc.os, "_exit", exited.append)
+    dc._arm_exit_watchdog(101)
+    (timer,) = started
+    assert timer.seconds == dc.EXIT_WATCHDOG_SECONDS
+    assert timer.daemon is True
+    timer.fn()
+    assert exited == [101]
+    # The watchdog outlasts the longest wait for the bridge reply.
+    assert dc.EXIT_WATCHDOG_SECONDS > dc.EXIT_BRIDGE_REPLY_TIMEOUT_SECONDS
+
+
+def test_a_failed_exit_task_releases_the_reservation():
+    """An exit task that dies without exiting does not block later exits
+    (#140 council)."""
+    import asyncio
+
+    class _Bot:
+        _exit_pending = dc.BBSBot._exit_pending
+        _start_exit_task = dc.BBSBot._start_exit_task
+
+    async def boom():
+        raise RuntimeError("cleanup failed")
+
+    async def run():
+        bot = _Bot()
+        bot._exit_reserved = True
+        bot._start_exit_task(boom())
+        assert bot._exit_pending() is True
+        await asyncio.gather(bot._exit_task, return_exceptions=True)
+        await asyncio.sleep(0)  # let the done callback run
+        assert bot._exit_reserved is False
+        assert bot._exit_pending() is False
+
+    asyncio.run(run())
