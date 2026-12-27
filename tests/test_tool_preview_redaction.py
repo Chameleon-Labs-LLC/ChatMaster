@@ -189,7 +189,8 @@ def test_a_scheme_without_two_slashes_shows_no_more_than_its_name():
         "https:\\\\host\\SECRETPATH1234": "https:***",
         "https:\\host\\SECRETPATH1234": "https:***",
         "https:host.com/SECRETPATH1234": "https:***",
-        "_https:/host.com/SECRETPATH1234": "_https:***",
+        # The whole word before ":" is matched, "_" included (ops #194).
+        "_https:/host.com/SECRETPATH1234": "***:***",
     }
     for value, expected in cases.items():
         assert _mask_preview_secrets(value) == expected, (value, expected)
@@ -234,3 +235,21 @@ def test_report_repo_helpers_accept_a_non_string_stored_value():
     assert _valid_report_repo(123) is False and _valid_report_repo(None) is False
     note = _public_target_note(123)
     assert "not in owner/name format" in note and "123" not in note
+
+
+def test_a_key_with_underscores_or_digits_before_a_colon_is_hidden_whole():
+    # The word before ":" may start with "_" or a digit: none of it is shown
+    # (ops #194).
+    from app.discord_client import _mask_preview_secrets
+    cases = {
+        "AbCd_EfGh1234_xyz:secret": "***:***",
+        "SECRET_TOKEN_abc:https://host.com": "***:***",
+        "1SECRETTOKEN:xyz": "***:***",
+        "AbCd_EfGh://host.com/x": "***:***",
+        "10:30https://u:pw@host.com": "***",
+    }
+    for value, expected in cases.items():
+        shown = _mask_preview_secrets(value)
+        assert shown == expected, (value, shown)
+    for value in ("10:30 meeting", "v1.2.3", "3:2 ratio"):
+        assert _mask_preview_secrets(value) == value

@@ -215,14 +215,24 @@ _PREVIEW_SCAN_LIMIT = 2000
 _PREVIEW_REPO_ARGS = frozenset({"repo_url"})
 
 
-# A URL ("scheme://...", "//...") or anything else shaped "scheme:..."
-# (ops #194). No word boundary is required, so "_https:/x" and "xhttps://x"
-# match too. Each match is shown only through an allowlist: a "//" form whose
-# authority is a plain host[:port], and nothing else.
+# A URL ("scheme://...", "//...") or anything else shaped "word:..."
+# (ops #194). The word may start with any word character, so no part of a key
+# such as "AbCd_EfGh1234_xyz:secret" is left in front of the match. Each match
+# is shown only through an allowlist: a "//" form whose authority is a plain
+# host[:port], and nothing else.
 _PREVIEW_URL_RE = re.compile(
-    r"(?i)(?:[a-z][a-z0-9+.-]*:)?//[^\s]*"
-    r"|[a-z][a-z0-9+.-]*:[^\s]+"
+    r"(?:[\w+.-]*:)?//[^\s]*"
+    r"|[\w+.-]+:[^\s]+"
 )
+# A "word:value" made only of digits and separators (a time, a ratio, a
+# version) is not URL-like and stays as it is.
+_PREVIEW_NUMERIC_RE = re.compile(r"[\d:.+-]+")
+
+
+def _url_like(match: "re.Match[str]") -> bool:
+    """Whether a ``_PREVIEW_URL_RE`` match is masked: everything except a
+    plain number such as "10:30"."""
+    return not _PREVIEW_NUMERIC_RE.fullmatch(match.group(0))
 _PREVIEW_HOST_RE = re.compile(
     r"(?:[A-Za-z0-9-]+\.)*[A-Za-z0-9-]+(?::\d{1,5})?"
     r"|\[[0-9A-Fa-f:.]+\](?::\d{1,5})?"
@@ -265,11 +275,12 @@ def _mask_preview_urls(text: str) -> str:
     """Every URL-like part of ``text`` through ``_url_to_host``. A value that
     holds an "@" and any URL-like part is hidden whole: an "@" may close
     userinfo that holds any character, spaces included."""
-    if not _PREVIEW_URL_RE.search(text):
+    if not any(_url_like(m) for m in _PREVIEW_URL_RE.finditer(text)):
         return text
     if "@" in text:
         return "***"
-    return _PREVIEW_URL_RE.sub(lambda m: _url_to_host(m.group(0)), text)
+    return _PREVIEW_URL_RE.sub(
+        lambda m: _url_to_host(m.group(0)) if _url_like(m) else m.group(0), text)
 
 
 def _mask_preview_secrets(text: str) -> str:
