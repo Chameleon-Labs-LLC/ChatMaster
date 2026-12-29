@@ -4,11 +4,18 @@ with a running count of lookups instead of a line per tool call and result."""
 from __future__ import annotations
 
 import logging
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 import yaml
 
+import app.discord_client as discord_client_module
 from app.config import AppConfig
+from app.discord_client import BBSBot
+from app.storage import Storage
+from app.tool_pipeline import AgentLoopResult, ToolResult
 from app.tool_progress import record_tool_lookup, tool_progress_summary
 
 
@@ -46,6 +53,48 @@ def test_an_index_that_no_longer_fits_appends_instead_of_raising():
     index = record_tool_lookup(entries, 5, 2)
     assert index == 1
     assert entries[-1] == "🔎 Looking things up (2 lookups)"
+
+
+# ── finished message ──────────────────────────────────────────────────────
+
+
+def _bot(show_tool_progress):
+    bot = object.__new__(BBSBot)
+    bot.cfg = SimpleNamespace(llm=SimpleNamespace(show_tool_progress=show_tool_progress))
+    return bot
+
+
+def test_false_leaves_out_the_finished_title_and_keeps_elapsed():
+    message = _bot(False)._build_progress_message(
+        phrase="💻 Give me a moment...",
+        entries=["🔎 Looking things up (3 lookups)"],
+        done=True,
+        elapsed_seconds=4.2,
+    )
+    assert message.splitlines() == [
+        "💻 Give me a moment...",
+        "**Progress**",
+        "• 🔎 Looking things up (3 lookups)",
+        "Elapsed: 4.20s",
+    ]
+
+
+def test_false_still_shows_why_a_run_stopped():
+    message = _bot(False)._build_progress_message(
+        phrase=None, entries=["⏱️ Timed out while waiting for the model"], done=True
+    )
+    assert message.splitlines() == ["**Progress**", "• ⏱️ Timed out while waiting for the model"]
+
+
+@pytest.mark.parametrize("show, count", [(True, 1), (False, 0)])
+def test_finished_title_follows_the_setting_when_the_message_is_trimmed(show, count):
+    entries = [f"step {i} " + "x" * 300 for i in range(12)]
+    message = _bot(show)._build_progress_message(
+        phrase="💻 Thinking...", entries=entries, done=True, elapsed_seconds=4.2
+    )
+    assert len(message) <= 1900
+    assert message.count("finished this run") == count
+    assert message.endswith("Elapsed: 4.20s")
 
 
 # ── config loading ────────────────────────────────────────────────────────
@@ -96,3 +145,78 @@ def test_example_config_documents_the_key():
     with open("config.example.yaml", encoding="utf-8") as fh:
         llm = yaml.safe_load(fh)["llm"]
     assert llm["show_tool_progress"] is True
+
+
+# ── a whole chat turn through on_message ──────────────────────────────────
+
+
+async def _progress_after_a_turn(tmp_path, monkeypatch, setting, *, fail=False):
+    """Run one turn with two tool calls; return the last progress message."""
+    # A turn reads the model catalog; don't let it sync (network, tracked file).
+    monkeypatch.setattr("app.llm_models._auto_sync_attempted", True)
+    st = Storage(str(tmp_path / "t.db"))
+    await st.init()
+    bot = BBSBot(
+        _load(tmp_path, f"  show_tool_progress: {setting}\n  thinking_delay_seconds: 0\n"), st
+    )
+    bot._connection.user = SimpleNamespace(
+        id=999, display_name="CM", name="CM", mention="<@999>", bot=True
+    )
+    bot.help_entries = {}
+    progress = SimpleNamespace(id=9001, content="💻 Working on it...", edit=AsyncMock(), delete=AsyncMock())
+    monkeypatch.setattr(bot, "_send_thinking_message", AsyncMock(return_value=progress))
+
+    class _Loop:
+        def __init__(self, *, on_tool_start, on_tool_end, **_kwargs):
+            self.start, self.end = on_tool_start, on_tool_end
+
+        async def run(self, **_kwargs):
+            for query in ("one", "two"):
+                await self.start("search_codebase", {"query": query})
+                await self.end("search_codebase", {"query": query}, ToolResult(content="found", status="success"))
+            if fail:
+                raise RuntimeError("model down")
+            return AgentLoopResult(
+                text="the reply", deferred_actions=[], iterations=1, tool_calls_made=[]
+            )
+
+    monkeypatch.setattr(discord_client_module, "AgentLoop", _Loop)
+
+    @asynccontextmanager
+    async def typing():
+        yield
+
+    channel = SimpleNamespace(
+        id=555, name="dm", typing=typing,
+        send=AsyncMock(return_value=SimpleNamespace(id=9002, edit=AsyncMock(), delete=AsyncMock())),
+    )
+    author = SimpleNamespace(id=200, bot=False, name="m", display_name="m", mention="<@200>")
+    message = SimpleNamespace(
+        id=7001, author=author, mentions=[bot._connection.user], guild=None, channel=channel,
+        content="<@999> where is the parser?", attachments=[], reference=None, stickers=[],
+        embeds=[], reply=AsyncMock(), jump_url="x", created_at=None, type=None,
+    )
+    try:
+        await bot.on_message(message)
+    finally:
+        await st.close_all_connections(checkpoint=False)
+    return progress.edit.await_args.kwargs["content"]
+
+
+async def test_a_turn_with_false_ends_on_the_lookup_line_and_elapsed(tmp_path, monkeypatch):
+    content = await _progress_after_a_turn(tmp_path, monkeypatch, "false")
+    lines = content.splitlines()
+    assert lines[:3] == ["💻 Working on it...", "**Progress**", "• 🔎 Looking things up (2 lookups)"]
+    assert len(lines) == 4 and lines[3].startswith("Elapsed: ")
+
+
+async def test_a_turn_with_true_keeps_every_line(tmp_path, monkeypatch):
+    content = await _progress_after_a_turn(tmp_path, monkeypatch, "true")
+    assert content.count("Tool call:") == 2 and content.count("Tool result:") == 2
+    assert "• ✍️ Finalizing response" in content
+    assert "✅ **ChatMaster finished this run.**" in content
+
+
+async def test_a_failed_turn_with_false_ends_on_the_error(tmp_path, monkeypatch):
+    content = await _progress_after_a_turn(tmp_path, monkeypatch, "false", fail=True)
+    assert content.splitlines()[-1] == "• ⚠️ Error (RuntimeError)"

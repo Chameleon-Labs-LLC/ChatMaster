@@ -5447,6 +5447,11 @@ class BBSBot(commands.Bot):
             s.report_start_turn = None
             log.info("Left report mode after %s (user %s)", why, user_id)
 
+    def _show_tool_progress(self) -> bool:
+        """``llm.show_tool_progress``: False keeps the progress message short."""
+        llm = getattr(getattr(self, "cfg", None), "llm", None)
+        return getattr(llm, "show_tool_progress", True)
+
     def _build_progress_message(
         self,
         *,
@@ -5455,8 +5460,12 @@ class BBSBot(commands.Bot):
         done: bool = False,
         elapsed_seconds: float | None = None,
     ) -> str:
-        """Build the editable progress message shown during LLM work."""
+        """Build the editable progress message shown during LLM work.
+
+        With ``llm.show_tool_progress`` false the finished title is left out.
+        """
         title = "✅ **ChatMaster finished this run.**"
+        show_title = done and self._show_tool_progress()
         lines: list[str] = []
         normalized_phrase = self._normalize_progress_phrase(phrase)
         if normalized_phrase:
@@ -5467,7 +5476,7 @@ class BBSBot(commands.Bot):
             lines.append("**Progress**")
             lines.extend(f"• {entry}" for entry in shown_entries)
 
-        if done:
+        if show_title:
             lines.append(title)
 
         if elapsed_seconds is not None:
@@ -5486,7 +5495,7 @@ class BBSBot(commands.Bot):
             if trimmed_entries:
                 lines.append("**Progress**")
                 lines.extend(f"• {entry}" for entry in trimmed_entries)
-            if done:
+            if show_title:
                 lines.append(title)
             if elapsed_seconds is not None:
                 lines.append(f"Elapsed: {elapsed_seconds:.2f}s")
@@ -29834,7 +29843,7 @@ class BBSBot(commands.Bot):
     
                         # llm.show_tool_progress false: one line with a running
                         # count instead of a line per tool call and result.
-                        show_tool_progress = getattr(self.cfg.llm, "show_tool_progress", True)
+                        show_tool_progress = self._show_tool_progress()
                         tool_summary_index: int | None = None
                         tool_call_count = 0
 
@@ -30787,7 +30796,8 @@ class BBSBot(commands.Bot):
                 try:
                     # Finalize the editable progress message, then send a separate final answer message
                     if thinking_msg:
-                        progress_entries.append("✍️ Finalizing response")
+                        if self._show_tool_progress():
+                            progress_entries.append("✍️ Finalizing response")
                         await self._update_progress_message(
                             thinking_msg,
                             phrase=thinking_phrase,

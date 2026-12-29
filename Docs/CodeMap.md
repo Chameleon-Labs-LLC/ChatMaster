@@ -1933,7 +1933,7 @@ Constants: `THINKING_PHRASES` (19, general), `DB_THINKING_PHRASES` (75), `FILE_T
 
 #### tool_progress
 **Path**: `app/tool_progress.py` - 31 lines
-**Purpose**: Compact tool progress for `llm.show_tool_progress: false`: one progress-message line with a running count of lookups, rewritten in place, instead of a line per tool call and result. Pure; used by `BBSBot.on_message`.
+**Purpose**: Compact tool progress for `llm.show_tool_progress: false`: one progress-message line with a running count of lookups, rewritten in place, instead of a line per tool call and result. Pure; used by `BBSBot.on_message`. The same setting leaves the two closing lines out (`BBSBot._show_tool_progress`).
 **Language**: Python
 
 | Function | Line | Description |

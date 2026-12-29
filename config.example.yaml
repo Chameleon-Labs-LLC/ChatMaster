@@ -204,7 +204,8 @@ llm:
   max_tool_iterations: 5
 
   # Progress message while the bot works: true lists every tool call and
-  # result; false shows one line with a running count of lookups instead.
+  # result; false shows one line with a running count of lookups instead, and
+  # leaves out the closing "Finalizing response" and "finished this run" lines.
   show_tool_progress: true
 
   # ─────────────────────────────────────────────────────────────────────
