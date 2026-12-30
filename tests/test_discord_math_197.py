@@ -108,9 +108,11 @@ def test_council_round_two_cases():
     from app.discord_math import convert_latex_math as c
     assert c(r"$\frac{1}{2}\frac{3}{4}$") == "`(1/2)(3/4)`"
     assert c(r"$2\frac{1}{2}$") == "`2(1/2)`"
+    assert c(r"$2 \frac{1}{2}$") == "`2 (1/2)`"
+    assert c(r"$\frac{1}{2} \frac{3}{4}$") == "`(1/2) (3/4)`"
     for text in (r"\[1\]", r"see \[-\] here", "$$5 - $$10", "echo $$ + $$", "$x${y}"):
         assert c(text) == text, text
     assert "```" in c(r"\[a + b\]")
     start = time.monotonic()
-    c("](" * 20000)
+    c("](" * 20000 + "$x$")
     assert time.monotonic() - start < 1.0

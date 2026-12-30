@@ -110,10 +110,11 @@ def _fraction(m: re.Match) -> str:
     frac = f"{_group(m.group(1))}/{_group(m.group(2))}"
     # A script after it applies to the whole fraction: (1/2)², not 1/2².
     # So does a number, letter or another fraction right next to it:
-    # (1/2)(3/4) and 2(1/2), not 1/23/4 and 21/2.
-    after = m.string[m.end():]
-    before = m.string[:m.start()]
-    if (after.lstrip()[:1] in ("^", "_") or re.match(r"[\\\w(]", after)
+    # (1/2)(3/4) and 2(1/2), not 1/23/4 and 21/2. TeX ignores the spaces
+    # between them, so "2 \frac{1}{2}" is 2 (1/2), not the mixed number 2 1/2.
+    after = m.string[m.end():].lstrip()
+    before = m.string[:m.start()].rstrip()
+    if (after[:1] in ("^", "_") or re.match(r"[\\\w(]", after)
             or re.search(r"[\w)}]$", before)):
         return f"({frac})"
     return frac
