@@ -328,35 +328,49 @@ async def decide_report_visibility(
     if not valid_max_probability(max_probability):
         logger.error("Report visibility threshold is invalid; filing privately")
         return private("bad_threshold")
-    # Two fixed rules keep the text from the decision model, an outside
+    # Fixed rules that keep the text from the decision model, an outside
     # service: a credential is never sent there, and text written to steer
     # the model is not asked about.
     if _matches(_SECRET_PATTERNS, text):
         return private("secret_pattern")
     if _matches(_INJECTION_PATTERNS, text):
         return private("injection_pattern")
+    # Nor does the reporter's identity, other personal details the fixed
+    # rules spot, or a restricted repository's name: those stay local.
+    if _matches(_PERSONAL_PATTERNS, text):
+        return private("personal_pattern")
+    if names_reporter("\n".join([text, *(t for t in posted_text if t)]), reporter_names):
+        return private("reporter_name")
+    if restricted_names is not None and restricted_names.found_in(
+        "\n".join(t for t in (text, posted_title) if t)
+    ):
+        return private("restricted_repo")
 
     # Every other report is evaluated by the decision model (Leland,
     # 2026-12-30), before the fixed rules below: its scores are kept with
     # the decision whichever rule then keeps the report private.
     probabilities: dict[str, float] = {}
     model_failure: str | None = None
+    failure_log = ""
     if decision_model is None:
         model_failure = "model_unavailable"
     else:
         try:
             result = await decision_model.decide(report_model_state(text), REPORT_QUESTIONS)
         except Exception as exc:  # fail closed on any model failure
-            logger.error("Decision model failed for a report (%s)", type(exc).__name__)
+            failure_log = f"Decision model failed for a report ({type(exc).__name__})"
             model_failure = "model_error"
         else:
             if _valid_probabilities(result):
                 probabilities = {name: float(result[name]) for name in REPORT_QUESTIONS}
             else:
-                logger.error("Decision model gave an unusable answer for a report")
+                failure_log = "Decision model gave an unusable answer for a report"
                 model_failure = "model_error"
 
     def rule(reason: str) -> VisibilityDecision:
+        # A fixed rule decided: a model failure did not change the outcome.
+        if model_failure == "model_error":
+            logger.warning("%s; filed privately by a fixed rule (%s)", failure_log, reason)
         return private(reason, probabilities)
 
     # Where the draft came from, which the model cannot see: other people's
@@ -374,14 +388,8 @@ async def decide_report_visibility(
         return rule("has_attachment")
     if from_dm:
         return rule("from_dm")
-    if _matches(_PERSONAL_PATTERNS, text):
-        return rule("personal_pattern")
-    if names_reporter("\n".join([text, *(t for t in posted_text if t)]), reporter_names):
-        return rule("reporter_name")
-    if restricted_names is not None and restricted_names.found_in(
-        "\n".join(t for t in (text, posted_title) if t)
-    ):
-        return rule("restricted_repo")
+    if model_failure == "model_error":
+        logger.error("%s; filing privately", failure_log)
     if model_failure is not None:
         return private(model_failure)
     if any(p >= max_probability for p in probabilities.values()):

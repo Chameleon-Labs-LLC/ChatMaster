@@ -66,8 +66,12 @@ REPORT_START_PATTERNS = [
     r"\s+(?:up\s+)?(?:a\s+|an\s+)?(?:new\s+)?(?:bug\s+report|feature\s+request|github\s+issue)\b",
     # "interview me for a bug report", "for this report, interview me": the
     # report is gathered over several turns, which must all be report turns.
-    r"\binterview\s+me\b[^\n]{0,80}?\b(?:report|bug|issue|suggestion|feature\s+request)\b",
-    r"\b(?:report|bug|issue|suggestion|feature\s+request)\b[^\n]{0,60}?\binterview\s+me\b",
+    # A connecting "for/about a ..." and named report kinds only, so
+    # "interview me about the issue with my landlord" does not count.
+    r"\binterview\s+me\b[^\n]{0,40}?\b(?:for|about|on)\s+(?:a|an)\s+(?:new\s+)?"
+    r"(?:bug\s+report|report|bug|feature\s+(?:request|suggestion)|suggestion)\b",
+    r"\b(?:file|write|make|create|submit|start)\s+(?:a|an)\s+(?:new\s+)?"
+    r"(?:bug\s+report|report|feature\s+request|suggestion)\b[^\n]{0,60}?\binterview\s+me\b",
 ]
 
 

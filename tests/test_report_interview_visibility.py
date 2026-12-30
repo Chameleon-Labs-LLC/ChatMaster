@@ -2357,7 +2357,7 @@ async def test_chat_draft_naming_the_reporter_stays_private(env, name):
     env.bot.decision_model = model
     interaction = await chat_confirmed(env, details=f"{name} reports that export fails on save.")
 
-    assert len(model.calls) == 1  # Jev evaluates every report
+    assert model.calls == []
     assert consent_messages(interaction) == []
     rows = await report_rows(env.store)
     assert [r[2:] for r in rows] == [("private", "reporter_name")]
@@ -2459,7 +2459,7 @@ async def test_a_proofread_that_drops_the_reporters_name_stays_private(env):
     )
     view = message.reply.await_args.kwargs["view"]
     interaction = await _press_label(view, "Confirm")
-    assert len(model.calls) == 1  # Jev evaluates every report
+    assert model.calls == []
     assert consent_messages(interaction) == []
     rows = await report_rows(env.store)
     assert [r[2:] for r in rows] == [("private", "reporter_name")]

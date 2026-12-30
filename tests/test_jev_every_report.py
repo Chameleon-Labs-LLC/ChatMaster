@@ -41,7 +41,6 @@ async def decide(**kw):
     ({"labels": ["security"]}, "security_label"),
     ({"has_attachment": True}, "has_attachment"),
     ({"from_dm": True}, "from_dm"),
-    ({"reporter_names": ["Alice"], "text": "Alice says the bot stops"}, "reporter_name"),
 ])
 async def test_jev_scores_a_report_a_fixed_rule_keeps_private(kw, reason):
     model = Model(0.05)
@@ -51,10 +50,36 @@ async def test_jev_scores_a_report_a_fixed_rule_keeps_private(kw, reason):
     assert d.probabilities and set(d.probabilities.values()) == {0.05}
 
 
-async def test_secrets_never_reach_jev():
+@pytest.mark.parametrize("kw, reason", [
+    ({"text": "token " + "ghp_" + "a" * 36}, "secret_pattern"),
+    ({"text": "mail me at someone@example.com"}, "personal_pattern"),
+    ({"reporter_names": ["Alice"], "text": "Alice says the bot stops"}, "reporter_name"),
+])
+async def test_what_stays_local_never_reaches_jev(kw, reason):
     model = Model()
-    d = await decide(text="token " + "ghp_" + "a" * 36, decision_model=model)
-    assert d.reason == "secret_pattern" and model.calls == 0
+    d = await decide(decision_model=model, **kw)
+    assert d.reason == reason and model.calls == 0
+
+
+async def test_restricted_repo_name_never_reaches_jev():
+    from app.report_visibility import restricted_repo_names
+
+    model = Model()
+    names = restricted_repo_names([{"repo_owner": "o", "repo_name": "SecretThing", "repo_url": ""}])
+    d = await decide(text="SecretThing crashes", restricted_names=names, decision_model=model)
+    assert d.reason == "restricted_repo" and model.calls == 0
+
+
+async def test_a_model_failure_under_a_fixed_rule_logs_a_warning(caplog):
+    class Broken:
+        async def decide(self, state, questions):
+            raise RuntimeError("down")
+
+    with caplog.at_level("WARNING"):
+        d = await decide(has_attachment=True, decision_model=Broken())
+    assert d.reason == "has_attachment"
+    levels = {r.levelname for r in caplog.records if "Decision model" in r.getMessage()}
+    assert levels == {"WARNING"}
 
 
 async def test_private_target_is_not_sent_to_jev():
@@ -107,6 +132,7 @@ def test_report_mark_counts_for_an_ordinary_turn_too():
     "interview me for a report",
     "Can you interview me for a bug report about ChatMaster?",
     "I want to file a report. Interview me.",
+    "Interview me for a feature suggestion.",
     "help me write up a bug report",
     "draft a feature request for the bot",
     "let's write a github issue",
@@ -118,6 +144,8 @@ def test_interview_and_write_up_requests_start_a_report(text):
 @pytest.mark.parametrize("text", [
     "write a report on the French revolution",
     "interview me about my day",
+    "interview me about the issue I had with my landlord",
+    "I have an issue, interview me",
     "my report card came in",
     "reporting in",
 ])
@@ -125,11 +153,37 @@ def test_other_requests_do_not(text):
     assert not detect_new_report_request(text)
 
 
-def test_session_snapshot_keeps_the_chat_mark():
-    import inspect
+async def _round_trip(mark):
+    import json
+    import time
 
-    import app.discord_client as dc
+    from app.conversation_router import ConversationKey
+    from app.discord_client import BBSBot, _Session
+    from tests.test_fresh_chat_isolation import _restore_fake
 
-    src = inspect.getsource(dc)
-    assert '"chat_shared_context": bool(sess.chat_shared_context)' in src
-    assert 'item.get("chat_shared_context", True)' in src
+    key = ConversationKey(guild_id=1, channel_id=2, thread_id=None, user_id=3)
+    sess = _Session(channel_id=2)
+    sess.chat_shared_context = bool(mark)
+    saved = {}
+
+    async def set_kv(name, value):
+        saved[name] = value
+
+    fake = SimpleNamespace(_sessions={key: sess}, _reaction_profiles={},
+                           storage=SimpleNamespace(set_runtime_kv=set_kv))
+    await BBSBot._save_runtime_state(fake)
+    blob = saved["bot_state"]
+    if mark is None:  # a snapshot saved before the mark existed
+        state = json.loads(blob)
+        for item in state["sessions"]:
+            item.pop("chat_shared_context", None)
+            item["last_active_at"] = time.time()
+        blob = json.dumps(state)
+    restored = _restore_fake(blob)
+    await BBSBot._restore_runtime_state(restored)
+    return restored._sessions[key].chat_shared_context
+
+
+@pytest.mark.parametrize("mark, expected", [(False, False), (True, True), (None, True)])
+async def test_session_snapshot_round_trips_the_chat_mark(mark, expected):
+    assert await _round_trip(mark) is expected

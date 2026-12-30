@@ -182,9 +182,9 @@ REPORT_FILED_PRIVATELY_NOTE = (
 REPORT_CHOSE_PRIVATE_NOTE = "Your report was filed privately."
 REPORT_SHARED_CONTEXT_NOTE = (
     "Your report was filed privately because the conversation it was drafted from "
-    "included other people's messages, an attachment or private content. To have a "
-    "report considered for public filing, start it with a request such as "
-    "\"I want to report a bug\" or use /report."
+    "included other people's messages, an attachment or private content. A report "
+    "you start yourself, with a request such as \"I want to report a bug\" or with "
+    "/report, can be considered for public filing."
 )
 
 

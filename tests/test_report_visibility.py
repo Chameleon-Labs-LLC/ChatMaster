@@ -386,8 +386,7 @@ def test_every_reason_is_classified():
 async def test_added_fixed_rules_fire_before_the_model(text, reason, spy_model):
     d = await decide(text=text, decision_model=spy_model)
     assert (d.visibility, d.reason) == ("private", reason)
-    # A credential never goes to the model; other rules apply after it.
-    assert spy_model.calls == (0 if reason == "secret_pattern" else 1)
+    assert spy_model.calls == 0
 
 
 @pytest.mark.parametrize("text", [
