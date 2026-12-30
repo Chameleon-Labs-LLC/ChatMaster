@@ -442,14 +442,14 @@ async def test_consent_timeout_files_nothing(env):
     assert await report_row(env.store) == (None, "private", "consent_declined")
 
 
-async def test_visibility_private_option_skips_model(env):
+async def test_visibility_private_option_stays_private(env):
     await add_public_target(env.store)
     model = FakeModel()
     env.bot.decision_model = model
     interaction = make_interaction()
     await env.run(interaction, visibility="private")
 
-    assert model.calls == []
+    assert len(model.calls) == 1  # Jev evaluates every report
     assert consent_messages(interaction) == []
     (url, _payload), = env.session.posts
     assert url == f"https://api.github.com/repos/{PRIVATE_REPO}/issues"
@@ -466,7 +466,7 @@ async def test_security_label_forces_private(env):
     interaction = make_interaction()
     await env.run(interaction, label="security")
 
-    assert model.calls == []
+    assert len(model.calls) == 1  # Jev evaluates every report
     assert consent_messages(interaction) == []
     (url, payload), = env.session.posts
     assert url == f"https://api.github.com/repos/{PRIVATE_REPO}/issues"
@@ -488,7 +488,7 @@ async def test_screenshot_forces_private(env):
     interaction = make_interaction()
     await env.run(interaction, screenshot=shot)
 
-    assert model.calls == []
+    assert len(model.calls) == 1  # Jev evaluates every report
     assert consent_messages(interaction) == []
     (url, _payload), = env.session.posts
     assert url == f"https://api.github.com/repos/{PRIVATE_REPO}/issues"
