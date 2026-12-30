@@ -562,7 +562,8 @@ async def test_session_backup_retention_uses_the_start_time(st):
     async with st.get_connection() as db:
         await db.execute(
             "INSERT INTO llm_sessions(scope_id, channel_id, user_id, started_at, ended_at) "
-            "VALUES ('1', '2', '7', '2020-01-01T00:00:00', NULL)"
+            "VALUES ('1', '2', '7', '2020-01-01T00:00:00', NULL), "
+            "('1', '2', '8', '2020-01-01T00:00:00', '2099-01-01T00:00:00')"
         )
         await db.commit()
         await st._backup_tables(db, ["llm_messages", "llm_sessions"])
@@ -592,3 +593,24 @@ async def test_crisis_anonymization_schedules_the_cleanup(st):
         await db.commit()
     assert await st.anonymize_old_crisis_events(7) == 1
     assert await _pending_value(st) == "1"
+
+
+async def test_shutdown_interrupts_a_run_that_outlasts_the_wait():
+    import asyncio
+    from types import SimpleNamespace
+    from app.discord_client import BBSBot
+
+    interrupted = []
+    job = asyncio.ensure_future(asyncio.sleep(3600))
+
+    async def interrupt():
+        interrupted.append(1)
+        job.cancel()  # what SQLite's interrupt does to the run: it ends
+    bot = SimpleNamespace(_privacy_compaction=None, _compaction_job=job,
+                          storage=SimpleNamespace(interrupt_compaction=interrupt))
+    await BBSBot._finish_privacy_compaction(bot, timeout=0.1)
+    assert interrupted and job.done()
+
+
+async def test_interrupt_compaction_without_a_run_is_harmless(st):
+    await st.interrupt_compaction()

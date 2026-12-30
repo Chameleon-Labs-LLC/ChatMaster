@@ -16876,11 +16876,12 @@ class BBSBot(commands.Bot):
                     "• **Crisis events**: Personal details anonymized after **7 days**\n"
                     "• **User profiles**: Retained while you use the service\n"
                     # Ops #183: what the nightly compaction guarantees.
-                    "• **Deleted messages**: Their text is cleared from the database file's "
-                    "free space when they are deleted. Copies in the database's write log, "
-                    "and their words in search indexes, are cleared by the next nightly "
-                    "cleanup (or at the bot's next start, if it was offline). Messages still "
-                    "in Discord channels are not removed by the bot."
+                    "• **Deleted messages**: Their text is overwritten in the database when "
+                    "they are deleted. A nightly cleanup then clears what is left (search "
+                    "index entries and copies in the database's write log), normally that "
+                    "night, at the bot's next start if it was offline, or on a later night "
+                    "if the database is busy. Messages still in Discord channels are not "
+                    "removed by the bot."
                 ),
                 inline=False
             )
@@ -16949,8 +16950,8 @@ class BBSBot(commands.Bot):
                 "(server, channel, time, model, tokens; no message text), kept 365 days "
                 "unless the bot's settings say otherwise\n"
                 "• You can export or delete your data anytime\n"
-                "• Deleted messages are cleared from the database file, fully by the next "
-                "nightly cleanup (search indexes and the write log included)\n"
+                "• Deleted messages are overwritten in the database; a nightly cleanup "
+                "clears what is left (search indexes and the write log)\n"
                 "• No sale or sharing of personal data"
             ),
             usages=["/privacy info"],
@@ -17091,8 +17092,8 @@ class BBSBot(commands.Bot):
                     f"• Profile and settings cleared\n"
                     "• Model usage records kept for cost totals no longer name you or your channel\n"
                     "• Words from these messages are removed from search indexes and the "
-                    "database's write log by the next nightly cleanup (or at the bot's next "
-                    "start, if it was offline)\n\n"
+                    "database's write log by a nightly cleanup: normally tonight, or at the "
+                    "bot's next start if it was offline\n\n"
                     "⚠️ **Note:** This action cannot be undone. Your conversation history and preferences are now removed from the bot's stored data. "
                     "Messages you posted in Discord channels are not deleted by this command.\n\n"
                     "You can continue using Chameleon Labs, and new data will be stored according to our privacy policy.",
@@ -17123,8 +17124,8 @@ class BBSBot(commands.Bot):
                 "**Important:**\n"
                 "• This action is **permanent** and cannot be undone\n"
                 "• Words from the deleted messages are removed from search indexes and the "
-                "database's write log by the next nightly cleanup (or at the bot's next "
-                "start, if it was offline)\n"
+                "database's write log by a nightly cleanup: normally that night, or at the "
+                "bot's next start if it was offline\n"
                 "• You can continue using Chameleon Labs after deletion\n"
                 "• New data will be stored according to privacy policy\n\n"
                 "This fulfills your GDPR 'Right to Erasure' and CCPA deletion rights."
@@ -23186,10 +23187,21 @@ class BBSBot(commands.Bot):
         self._compaction_waited = True
         try:
             await asyncio.wait_for(asyncio.shield(job), timeout=timeout)
+            return
         except (asyncio.TimeoutError, asyncio.CancelledError):
-            log.warning("Privacy compaction still running at shutdown")
+            log.warning("Privacy compaction still running at shutdown; interrupting it")
         except Exception:
             log.exception("Privacy compaction failed during shutdown")
+            return
+        # Still holding its connection (and perhaps the write lock): abort it,
+        # so storage's own shutdown checkpoint doesn't wait on it past the
+        # exit watchdog.
+        try:
+            await self.storage.interrupt_compaction()
+            await asyncio.wait_for(asyncio.shield(job), timeout=3)
+        except (Exception, asyncio.CancelledError):
+            # The interrupted run ends with an error, by design.
+            pass
 
     @tasks.loop(hours=1)
     async def _privacy_compaction(self):

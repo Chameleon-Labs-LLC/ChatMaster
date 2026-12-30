@@ -2580,72 +2580,90 @@ class Storage:
         result = {"optimized": [], "vacuumed": False, "vacuum_skipped": None,
                   "checkpoint_busy": False}
         async with self.get_connection() as db:
-            # The pending flag is marked "running", not deleted: it is
-            # removed only when this run finishes, so a failure or a crash
-            # leaves it for the next run. A deletion made meanwhile sets it
-            # back to "1" (the triggers), and the next night runs again.
-            # An upsert, not an update: the first run (owed only the VACUUM)
-            # has no flag yet, and a crash before its checkpoint must still
-            # leave one.
+            self._compaction_db = db
+            try:
+                return await self._compact_on(db, result)
+            finally:
+                self._compaction_db = None
+
+    async def interrupt_compaction(self) -> None:
+        """Abort a compaction run in progress (shutdown, ops #183): SQLite
+        rolls back its open statement (a VACUUM included), the run raises,
+        and its pending flag stays for the next start."""
+        db = getattr(self, "_compaction_db", None)
+        if db is not None:
+            try:
+                await db.interrupt()
+            except Exception:
+                log.warning("Could not interrupt the privacy compaction", exc_info=True)
+
+    async def _compact_on(self, db, result: dict) -> dict:
+        # The pending flag is marked "running", not deleted: it is
+        # removed only when this run finishes, so a failure or a crash
+        # leaves it for the next run. A deletion made meanwhile sets it
+        # back to "1" (the triggers), and the next night runs again.
+        # An upsert, not an update: the first run (owed only the VACUUM)
+        # has no flag yet, and a crash before its checkpoint must still
+        # leave one.
+        await db.execute(
+            "INSERT INTO runtime_kv(key, value, updated_at) VALUES (?, 'running', datetime('now')) "
+            "ON CONFLICT(key) DO UPDATE SET value = 'running', updated_at = excluded.updated_at",
+            (COMPACTION_PENDING_KEY,),
+        )
+        await db.commit()
+        for table in FTS_TABLES:
+            async with db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
+            ) as cur:
+                if await cur.fetchone() is None:
+                    continue
+            await db.execute(f"INSERT INTO {table}({table}) VALUES('optimize')")
+            await db.commit()
+            result["optimized"].append(table)
+
+        async with db.execute(
+            "SELECT value FROM runtime_kv WHERE key = ?", (COMPACTION_VACUUMED_KEY,)
+        ) as cur:
+            vacuumed = await cur.fetchone() is not None
+        if not vacuumed:
+            reason = await asyncio.to_thread(self._vacuum_room_problem)
+            if reason:
+                result["vacuum_skipped"] = reason
+            else:
+                try:
+                    await db.execute("VACUUM")
+                except Exception as exc:
+                    # A busy database or a full temp disk: tried again
+                    # at the next run; the checkpoint below still runs.
+                    log.warning("Privacy compaction: VACUUM failed", exc_info=True)
+                    result["vacuum_skipped"] = f"VACUUM failed ({type(exc).__name__})"
+                else:
+                    result["vacuumed"] = True
+                    now = utcnow().isoformat()
+                    await db.execute(
+                        "INSERT INTO runtime_kv(key, value, updated_at) VALUES (?, ?, ?) "
+                        "ON CONFLICT(key) DO UPDATE SET value = excluded.value, "
+                        "updated_at = excluded.updated_at",
+                        (COMPACTION_VACUUMED_KEY, now, now),
+                    )
+                    await db.commit()
+        # The WAL file holds copies of changed pages until a checkpoint
+        # writes them back; TRUNCATE then empties it. A reader keeping
+        # the checkpoint from finishing reports busy (first column 1).
+        async with db.execute("PRAGMA wal_checkpoint(TRUNCATE)") as cur:
+            row = await cur.fetchone()
+        result["checkpoint_busy"] = bool(row and row[0])
+        if result["checkpoint_busy"]:
+            # Run again next night, even when this run had no flag (the
+            # first run, owed only the VACUUM).
+            await mark_compaction_pending(db)
+            await db.commit()
+        else:
             await db.execute(
-                "INSERT INTO runtime_kv(key, value, updated_at) VALUES (?, 'running', datetime('now')) "
-                "ON CONFLICT(key) DO UPDATE SET value = 'running', updated_at = excluded.updated_at",
+                "DELETE FROM runtime_kv WHERE key = ? AND value = 'running'",
                 (COMPACTION_PENDING_KEY,),
             )
             await db.commit()
-            for table in FTS_TABLES:
-                async with db.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
-                ) as cur:
-                    if await cur.fetchone() is None:
-                        continue
-                await db.execute(f"INSERT INTO {table}({table}) VALUES('optimize')")
-                await db.commit()
-                result["optimized"].append(table)
-
-            async with db.execute(
-                "SELECT value FROM runtime_kv WHERE key = ?", (COMPACTION_VACUUMED_KEY,)
-            ) as cur:
-                vacuumed = await cur.fetchone() is not None
-            if not vacuumed:
-                reason = await asyncio.to_thread(self._vacuum_room_problem)
-                if reason:
-                    result["vacuum_skipped"] = reason
-                else:
-                    try:
-                        await db.execute("VACUUM")
-                    except Exception as exc:
-                        # A busy database or a full temp disk: tried again
-                        # at the next run; the checkpoint below still runs.
-                        log.warning("Privacy compaction: VACUUM failed", exc_info=True)
-                        result["vacuum_skipped"] = f"VACUUM failed ({type(exc).__name__})"
-                    else:
-                        result["vacuumed"] = True
-                        now = utcnow().isoformat()
-                        await db.execute(
-                            "INSERT INTO runtime_kv(key, value, updated_at) VALUES (?, ?, ?) "
-                            "ON CONFLICT(key) DO UPDATE SET value = excluded.value, "
-                            "updated_at = excluded.updated_at",
-                            (COMPACTION_VACUUMED_KEY, now, now),
-                        )
-                        await db.commit()
-            # The WAL file holds copies of changed pages until a checkpoint
-            # writes them back; TRUNCATE then empties it. A reader keeping
-            # the checkpoint from finishing reports busy (first column 1).
-            async with db.execute("PRAGMA wal_checkpoint(TRUNCATE)") as cur:
-                row = await cur.fetchone()
-            result["checkpoint_busy"] = bool(row and row[0])
-            if result["checkpoint_busy"]:
-                # Run again next night, even when this run had no flag (the
-                # first run, owed only the VACUUM).
-                await mark_compaction_pending(db)
-                await db.commit()
-            else:
-                await db.execute(
-                    "DELETE FROM runtime_kv WHERE key = ? AND value = 'running'",
-                    (COMPACTION_PENDING_KEY,),
-                )
-                await db.commit()
         return result
 
     def _vacuum_room_problem(self) -> str | None:
@@ -9220,10 +9238,10 @@ class Storage:
             )
             await db.commit()
             deleted_count = cur.rowcount
-            # By start time: the copy of a session that was open at startup
-            # never gets its end time.
+            # By start time: the copy of a session open at startup never gets
+            # its end time, and an ended one goes with its start too.
             await self._purge_backup_rows(
-                db, "llm_sessions_backup", "COALESCE(ended_at, started_at) < ?", (cutoff_date,))
+                db, "llm_sessions_backup", "started_at < ?", (cutoff_date,))
 
             # Log purge operation
             if deleted_count > 0:
