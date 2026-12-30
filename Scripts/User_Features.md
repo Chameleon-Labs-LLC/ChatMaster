@@ -25,6 +25,7 @@
 /ping
 ```
 - Quick connectivity test
+- `@ChatMaster ping` (or `ping` in a DM) gives the same "pong" without a model call
 
 ```
 /help
@@ -544,6 +545,19 @@
 ```
 - Top-level alias for `/report suggest` — the report wizard preset to Suggestion
 - Files a GitHub issue with the `enhancement` label via the project registry
+
+### 11.3 Your Data and Privacy
+**[Screen: General channel]**
+
+> "See what the bot keeps about you, and delete it."
+
+**Commands to demonstrate:**
+```
+/privacy info
+/privacy delete
+```
+- `/privacy info` shows what is stored, how long it is kept, and how deleted messages are cleaned up: a nightly cleanup removes what is left of them in the database file
+- `/privacy delete` removes your stored data, including the copies the bot makes at each start; messages you posted in Discord channels stay there
 
 ---
 

@@ -109,6 +109,19 @@ from app.report_notes import (
 from app.feedback import FEEDBACK_PRODUCTS, classify_feedback, deliver_due_feedback
 
 
+_BARE_PING_RE = re.compile(r"(?i)\s*ping[\s!.?]*")
+
+
+def _is_bare_ping(content: str, bot_id: int) -> bool:
+    """True when ``content``, with mentions of the bot removed, is only
+    "ping" (any case, optionally followed by ! . or ?). Such a message is
+    answered "pong" without a model call, like /ping."""
+    if not bot_id:
+        return False
+    stripped = re.sub(rf"<@!?{bot_id}>", "", content or "")
+    return _BARE_PING_RE.fullmatch(stripped) is not None
+
+
 def _format_attachment_line(filename: str, discord_url: str, s3_uri: str | None) -> str:
     """Render a report attachment as markdown: inline Discord image (expires)
     plus the permanent S3 path when the upload succeeded."""
@@ -7486,6 +7499,10 @@ class BBSBot(commands.Bot):
                 except Exception:
                     pass
                 try:
+                    await self._finish_privacy_compaction()
+                except Exception:
+                    log.warning("Could not wait for the privacy compaction", exc_info=True)
+                try:
                     # Conversation-end writes finish before storage closes
                     # (#100, PR 114 council review).
                     await _drain_pending_end_writes()
@@ -7642,6 +7659,10 @@ class BBSBot(commands.Bot):
                     await self._stop_repo_visibility_heal()
                 except Exception:
                     pass
+                try:
+                    await self._finish_privacy_compaction()
+                except Exception:
+                    log.warning("Could not wait for the privacy compaction", exc_info=True)
                 try:
                     # Conversation-end writes finish before storage closes
                     # (#100, PR 114 council review).
@@ -16885,12 +16906,12 @@ class BBSBot(commands.Bot):
                     "• **Session logs**: Deleted after **30 days**\n"
                     "• **Crisis events**: Personal details anonymized after **7 days**\n"
                     "• **User profiles**: Retained while you use the service\n"
-                    # Ops #183, Leland's choice (runbook rb-0150): say so and
-                    # accept the residue.
-                    "• **Search indexes**: After messages are deleted, search indexes are "
-                    "compacted later, at no set time, so the deleted messages' words can stay in "
-                    "the database file's internal index data until then. No bot command can "
-                    "reach them."
+                    # Ops #183: what the nightly compaction guarantees.
+                    "• **Deleted messages**: A nightly cleanup removes what is left of them "
+                    "in the database file (search index entries and older copies of their "
+                    "text), normally that night, at the bot's next start if it was offline, "
+                    "or on a later night if the database is busy. Messages still in Discord "
+                    "channels are not removed by the bot."
                 ),
                 inline=False
             )
@@ -16959,9 +16980,8 @@ class BBSBot(commands.Bot):
                 "(server, channel, time, model, tokens; no message text), kept 365 days "
                 "unless the bot's settings say otherwise\n"
                 "• You can export or delete your data anytime\n"
-                "• Search indexes are compacted later, at no set time, so words from deleted "
-                "messages can stay in the database file's internal index data until then (no "
-                "bot command can reach them)\n"
+                "• A nightly cleanup removes what is left of deleted messages in the "
+                "database file (search indexes and older copies)\n"
                 "• No sale or sharing of personal data"
             ),
             usages=["/privacy info"],
@@ -17101,10 +17121,11 @@ class BBSBot(commands.Bot):
                     f"• **{deleted_counts.get('drafts', 0)}** unfiled report drafts deleted\n"
                     f"• Profile and settings cleared\n"
                     "• Model usage records kept for cost totals no longer name you or your channel\n"
-                    "• Search indexes are compacted later, at no set time, so words from these "
-                    "messages can stay in the database file's internal index data until then "
-                    "(no bot command can reach them)\n\n"
-                    "⚠️ **Note:** This action cannot be undone. Your conversation history and preferences are now removed from everything the bot can read.\n\n"
+                    "• Words from these messages are removed from search indexes and the "
+                    "database's write log by a nightly cleanup: normally tonight, or at the "
+                    "bot's next start if it was offline\n\n"
+                    "⚠️ **Note:** This action cannot be undone. Your conversation history and preferences are now removed from the bot's stored data. "
+                    "Messages you posted in Discord channels are not deleted by this command.\n\n"
                     "You can continue using Chameleon Labs, and new data will be stored according to our privacy policy.",
                     ephemeral=True
                 )
@@ -17120,7 +17141,8 @@ class BBSBot(commands.Bot):
             name="privacy delete",
             description="Request deletion of your personal data (GDPR right to erasure).",
             long=(
-                "Deletes your personal data from everything the bot can read.\n\n"
+                "Deletes your personal data from the bot's stored data. Messages you "
+                "posted in Discord channels are not deleted.\n\n"
                 "**What Gets Deleted:**\n"
                 "• All conversation messages\n"
                 "• All session history\n"
@@ -17131,9 +17153,9 @@ class BBSBot(commands.Bot):
                 "• Report drafts you have not filed\n\n"
                 "**Important:**\n"
                 "• This action is **permanent** and cannot be undone\n"
-                "• Search indexes are compacted later, at no set time, so words from the "
-                "deleted messages can stay in the database file's internal index data until "
-                "then (no bot command can reach them)\n"
+                "• Words from the deleted messages are removed from search indexes and the "
+                "database's write log by a nightly cleanup: normally that night, or at the "
+                "bot's next start if it was offline\n"
                 "• You can continue using Chameleon Labs after deletion\n"
                 "• New data will be stored according to privacy policy\n\n"
                 "This fulfills your GDPR 'Right to Erasure' and CCPA deletion rights."
@@ -22750,6 +22772,9 @@ class BBSBot(commands.Bot):
         if not self._data_retention_cleanup.is_running():
             self._data_retention_cleanup.start()
             log.info("Data retention cleanup task started (runs every 24 hours)")
+        # Nightly compaction of deleted text (checked hourly, ops #183)
+        if not self._privacy_compaction.is_running():
+            self._privacy_compaction.start()
         # Start recurring contest task (runs hourly)
         if not self._process_recurring_contests.is_running():
             self._process_recurring_contests.start()
@@ -22976,6 +23001,7 @@ class BBSBot(commands.Bot):
         self._repo_visibility_heal_closed = True
         await self._stop_repo_visibility_heal()
         await self._stop_suspicious_checks()
+        await self._finish_privacy_compaction()
         status_task = getattr(self, "_bot_status_task", None)
         if status_task and not status_task.done():
             status_task.cancel()
@@ -23173,6 +23199,88 @@ class BBSBot(commands.Bot):
 
         except Exception:
             log.exception("Error in _data_retention_cleanup task")
+
+    async def _finish_privacy_compaction(self, timeout: float = 10.0) -> None:
+        """Before storage closes: stop the nightly compaction loop and let a
+        run in progress finish, up to ``timeout`` (under the exit watchdog),
+        since a VACUUM cut off halfway would hold its connection busy
+        (ops #183). Returns at once when no run is in progress, and waits
+        only once per shutdown (admin restart then close() would otherwise
+        wait twice). A run still going when storage closes is rolled back by
+        SQLite and its pending flag stays, so the next start runs it again."""
+        compaction = getattr(self, "_privacy_compaction", None)
+        if compaction is not None and compaction.is_running():
+            compaction.cancel()
+        job = getattr(self, "_compaction_job", None)
+        if job is None or job.done() or getattr(self, "_compaction_waited", False):
+            return
+        self._compaction_waited = True
+        try:
+            await asyncio.wait_for(asyncio.shield(job), timeout=timeout)
+            return
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            log.warning("Privacy compaction still running at shutdown; interrupting it")
+        except Exception:
+            log.exception("Privacy compaction failed during shutdown")
+            return
+        # Still holding its connection (and perhaps the write lock): abort it,
+        # so storage's own shutdown checkpoint doesn't wait on it past the
+        # exit watchdog.
+        try:
+            await self.storage.interrupt_compaction()
+            await asyncio.wait_for(asyncio.shield(job), timeout=3)
+        except (Exception, asyncio.CancelledError):
+            # The interrupted run ends with an error, by design.
+            pass
+
+    @tasks.loop(hours=1)
+    async def _privacy_compaction(self):
+        """Once a day, after midnight (compliance.privacy.compaction_timezone,
+        or the server's local time), remove what deleted messages
+        leave in the database file: merged search indexes, overwritten free
+        space, an emptied WAL file (ops #183). The first check runs at
+        startup, so a night the bot was down is caught up then."""
+        from app.storage import (
+            COMPACTION_LAST_RUN_KEY, compaction_due, compaction_now, compaction_zone,
+        )
+        try:
+            privacy = getattr(getattr(self.cfg, "compliance", None), "privacy", None)
+            tz_name = getattr(privacy, "compaction_timezone", "") or ""
+            last = await self.storage.get_runtime_kv(COMPACTION_LAST_RUN_KEY)
+            if not compaction_due(last, compaction_now(tz_name),
+                                  system_local=compaction_zone(tz_name) is None):
+                return
+            if not await self.storage.compaction_needed():
+                # Nothing deleted since the last run: tonight is done.
+                await self.storage.set_runtime_kv(COMPACTION_LAST_RUN_KEY, utcnow().isoformat())
+                log.info("Privacy compaction skipped: no text deleted since the last run")
+                return
+            # Its own task, so shutdown can wait for this run alone, not
+            # for the loop's hourly sleep.
+            self._compaction_job = asyncio.ensure_future(self.storage.compact_deleted_text())
+            result = await asyncio.shield(self._compaction_job)
+            await self.storage.set_runtime_kv(COMPACTION_LAST_RUN_KEY, utcnow().isoformat())
+            if result.get("checkpoint_busy"):
+                log.warning(
+                    "Privacy compaction: the WAL checkpoint was busy; the run is "
+                    "repeated next night"
+                )
+            if result.get("vacuum_skipped"):
+                log.warning(
+                    "Privacy compaction: one-time VACUUM skipped (%s); it is tried again "
+                    "at the next run", result["vacuum_skipped"],
+                )
+            log.info(
+                "Privacy compaction done: optimized %s%s",
+                ", ".join(result.get("optimized") or []) or "no indexes",
+                "; database vacuumed" if result.get("vacuumed") else "",
+            )
+        except Exception as exc:
+            from app.storage import CompactionStopped
+            if isinstance(exc, CompactionStopped):
+                log.info("Privacy compaction stopped for shutdown; the next start runs it again")
+                return
+            log.exception("Error in _privacy_compaction task")
 
     @tasks.loop(hours=1)
     async def _process_recurring_contests(self):
@@ -26877,6 +26985,15 @@ class BBSBot(commands.Bot):
                     cur = await db.execute(UNFILED_DRAFTS_DELETE_SQL, (str(user_id),))
                     deleted_counts['drafts'] = cur.rowcount
 
+                    # The startup copies of their messages and sessions,
+                    # which otherwise last until the next start (ops #183).
+                    from app.storage import delete_member_backup_rows, mark_compaction_pending
+                    await delete_member_backup_rows(db, user_id)
+                    # Their profile, settings and other rows without search
+                    # indexes leave pages in the write log too: the nightly
+                    # cleanup's checkpoint clears them (ops #183).
+                    await mark_compaction_pending(db)
+
                     await db.commit()
             finally:
                 _privacy_gate.finish_delete(int(user_id))
@@ -27809,7 +27926,8 @@ class BBSBot(commands.Bot):
         if self.user and message.author.id == self.user.id:
             return
         # A post anti-spam just removed already has its own alert.
-        if not await self._record_and_detect_spam(message):
+        spam_removed = await self._record_and_detect_spam(message)
+        if not spam_removed:
             self._spawn_suspicious_check(message)
         if message.author.bot and not mentioned and not allow_prefix_without_mention:
             return
@@ -27837,6 +27955,25 @@ class BBSBot(commands.Bot):
             else:
                 log.info("Ignoring bot message outside bridge allowlist: bot_id=%s channel_id=%s mentioned=%s prefix_fallback=%s", message.author.id, getattr(message.channel, "id", None), mentioned, allow_prefix_without_mention)
                 return
+
+        # A bare "ping" addressed to the bot (a mention, or a DM) gets the
+        # same "pong" as /ping, with no model call. Not for a post anti-spam
+        # just removed, or one with attachments (those go to the chat path).
+        if (
+            (mentioned or message.guild is None)
+            and not spam_removed
+            and not getattr(message, "attachments", None)
+            and _is_bare_ping(message.content, self.user.id if self.user else 0)
+        ):
+            if self._cannot_reply_to(message):
+                return
+            try:
+                await message.channel.send(
+                    "pong", allowed_mentions=discord.AllowedMentions.none()
+                )
+            except Exception:
+                log.exception("Failed to answer a bare ping")
+            return
 
         # Check if this channel is excluded (admin/moderator can exclude channels from bot responses)
         # Note: We still allow the bot to respond in excluded channels, but we won't save messages

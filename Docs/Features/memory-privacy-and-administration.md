@@ -143,14 +143,14 @@ The file is sent privately -- only you can see it.
 /privacy delete
 ```
 
-Deletes your personal data from everything the bot can read. This includes:
+Deletes your personal data from the bot's stored data. This includes:
 - All conversation messages
 - All session history
 - Command usage logs
 - Your profile information
 - Plans and away status
 
-Search indexes are compacted later, at no set time, so words from the deleted messages can stay in the database file's internal index data until then. No bot command can reach them.
+A nightly cleanup then removes what is left of the deleted text in the database file (search index entries and older copies), normally that night, at the bot's next start if it was offline, or on a later night if the database is busy. Messages you posted in Discord channels are not deleted by this command.
 
 **This action cannot be undone.** After deletion, you can continue using ChatMaster, and new data will be stored according to the privacy policy. Use this command if you want a fresh start or are leaving the service.
 
@@ -336,7 +336,7 @@ A: No. The bot only reads messages where it is directly mentioned or messages se
 A: Conversation messages are automatically deleted after 30 days. An automated cleanup process runs every 24 hours to enforce this.
 
 **Q: Can I delete my data without leaving the server?**
-A: Yes. Use `/privacy delete` to remove your stored data from everything the bot can read. You can continue using ChatMaster afterward -- the bot will simply start fresh with no history for you.
+A: Yes. Use `/privacy delete` to remove your data from the bot's stored data. You can continue using ChatMaster afterward -- the bot will simply start fresh with no history for you.
 
 **Q: Who can see my data?**
 A: Your conversation data is private. Moderators and administrators can view AI conversation history using `/llm history`, but your `/privacy export` and `/memory list` results are only visible to you (sent as ephemeral messages that only you can see).

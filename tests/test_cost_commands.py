@@ -480,14 +480,16 @@ async def test_a_read_is_refused_when_its_audit_record_cannot_be_saved(env, monk
         assert "embed" not in call.kwargs and "file" not in call.kwargs
 
 
-async def test_privacy_info_says_search_indexes_are_compacted_later(env):
-    # Ops #183, Leland's choice: say so and accept the residue. Nothing in
-    # the text may claim that every copy is gone.
+async def test_privacy_info_says_when_deleted_text_is_cleaned_up(env):
+    # Ops #183: the text says what the nightly compaction guarantees, and
+    # that messages still in Discord channels stay there.
     env.bot._dpo_email = lambda: None
     inter = _interaction(MEMBER)
     await _privacy("info").callback(inter)
     fields = {f.name: f.value for f in inter.response.send_message.await_args.kwargs["embed"].fields}
     retention = fields["⏰ Data Retention"]
-    assert "compacted later" in retention and "No bot command can reach them" in retention
+    assert "nightly cleanup removes" in retention and "older copies" in retention
+    assert "nightly cleanup" in retention and "later night" in retention
+    assert "Discord channels are not removed" in retention
     assert len(retention) <= 1024
-    assert "backup" not in retention.lower()
+    assert "backup" not in retention.lower() and "compacted later" not in retention

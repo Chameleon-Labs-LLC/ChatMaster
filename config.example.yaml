@@ -512,6 +512,10 @@ compliance:
     data_retention_days: 30
     # Auto-anonymize logs after this many days
     log_anonymization_days: 7
+    # Time zone whose midnight starts the nightly cleanup of deleted text
+    # (search index merge, overwritten free space). An IANA name such as
+    # "America/Chicago"; empty uses the server's local time.
+    compaction_timezone: ""
     # DPO contact email (required for GDPR); shown in /privacy when set.
     # Empty hides it. Example: dpo_email: "dpo@your-domain.example"
     dpo_email: ""
