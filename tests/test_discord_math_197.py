@@ -77,3 +77,10 @@ def test_math_with_a_pipe_is_not_taken_for_a_table():
         assert "|" in inside or "a + b" in inside
     table = _format_discord_markdown("| a | b |\n|---|---|\n| 1 | 2 |")
     assert table.count("```") == 2 and "| 1 | 2 |" in table
+
+
+def test_a_table_whose_cells_are_code_spans_is_still_a_table():
+    out = _format_discord_markdown("`Name` | `Value`\n--- | ---\n`x` | `1`")
+    assert out.count("```") == 2
+    inside = out.split("```")[1]
+    assert "`Name` | `Value`" in inside and "`x` | `1`" in inside

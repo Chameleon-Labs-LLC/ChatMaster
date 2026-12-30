@@ -878,7 +878,7 @@ def _format_discord_markdown(text: str) -> str:
             elif in_fence:
                 is_table_line = False
             else:
-                bare = re.sub(r'``[^`\n]*?``|`[^`\n]*`', '', line).strip()
+                bare = re.sub(r'``[^`\n]*?``|`[^`\n]*`', 'x', line).strip()
                 # Check if line looks like a table row (contains | and has table-like structure)
                 is_table_line = '|' in bare and (
                     re.match(r'^\|?.+\|.+\|?$', bare) or  # Has multiple cells
@@ -13353,10 +13353,12 @@ class BBSBot(commands.Bot):
 
                         # Format and send the response back as an ephemeral message
                         formatted_reply = _format_discord_markdown(reply)
-                        await interaction.followup.send(
-                            f"🤖 **{self.user.display_name} whispers back:**\n{formatted_reply}",
-                            ephemeral=True
-                        )
+                        prefix = f"🤖 **{self.user.display_name} whispers back:**\n"
+                        # Kept raw if formatting would push a whisper that
+                        # fits past Discord's 2,000 characters (ops #197).
+                        if len(prefix + formatted_reply) > 2000 and len(prefix + reply) <= 2000:
+                            formatted_reply = reply
+                        await interaction.followup.send(prefix + formatted_reply, ephemeral=True)
                     else:
                         await interaction.followup.send(
                             _ephemeral_msg("The chatbot is not available right now."),
