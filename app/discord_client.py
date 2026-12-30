@@ -7470,6 +7470,10 @@ class BBSBot(commands.Bot):
                 except Exception:
                     pass
                 try:
+                    await self._finish_privacy_compaction()
+                except Exception:
+                    log.warning("Could not wait for the privacy compaction", exc_info=True)
+                try:
                     # Conversation-end writes finish before storage closes
                     # (#100, PR 114 council review).
                     await _drain_pending_end_writes()
@@ -7626,6 +7630,10 @@ class BBSBot(commands.Bot):
                     await self._stop_repo_visibility_heal()
                 except Exception:
                     pass
+                try:
+                    await self._finish_privacy_compaction()
+                except Exception:
+                    log.warning("Could not wait for the privacy compaction", exc_info=True)
                 try:
                     # Conversation-end writes finish before storage closes
                     # (#100, PR 114 council review).
@@ -17082,8 +17090,9 @@ class BBSBot(commands.Bot):
                     f"• **{deleted_counts.get('drafts', 0)}** unfiled report drafts deleted\n"
                     f"• Profile and settings cleared\n"
                     "• Model usage records kept for cost totals no longer name you or your channel\n"
-                    "• Words from these messages are removed from search indexes by the next "
-                    "nightly cleanup (or at the bot's next start, if it was offline)\n\n"
+                    "• Words from these messages are removed from search indexes and the "
+                    "database's write log by the next nightly cleanup (or at the bot's next "
+                    "start, if it was offline)\n\n"
                     "⚠️ **Note:** This action cannot be undone. Your conversation history and preferences are now removed from the bot's stored data. "
                     "Messages you posted in Discord channels are not deleted by this command.\n\n"
                     "You can continue using Chameleon Labs, and new data will be stored according to our privacy policy.",
@@ -17113,8 +17122,9 @@ class BBSBot(commands.Bot):
                 "• Report drafts you have not filed\n\n"
                 "**Important:**\n"
                 "• This action is **permanent** and cannot be undone\n"
-                "• Words from the deleted messages are removed from search indexes by the "
-                "next nightly cleanup (or at the bot's next start, if it was offline)\n"
+                "• Words from the deleted messages are removed from search indexes and the "
+                "database's write log by the next nightly cleanup (or at the bot's next "
+                "start, if it was offline)\n"
                 "• You can continue using Chameleon Labs after deletion\n"
                 "• New data will be stored according to privacy policy\n\n"
                 "This fulfills your GDPR 'Right to Erasure' and CCPA deletion rights."
@@ -22960,20 +22970,7 @@ class BBSBot(commands.Bot):
         self._repo_visibility_heal_closed = True
         await self._stop_repo_visibility_heal()
         await self._stop_suspicious_checks()
-        # The nightly compaction: let a run in progress finish (a VACUUM
-        # cancelled halfway would leave its connection busy while storage
-        # closes), then stop the loop (ops #183).
-        compaction = getattr(self, "_privacy_compaction", None)
-        if compaction is not None and compaction.is_running():
-            compaction.stop()
-            running = compaction.get_task()
-            if running is not None and not running.done():
-                try:
-                    await asyncio.wait_for(asyncio.shield(running), timeout=60)
-                except (asyncio.TimeoutError, asyncio.CancelledError):
-                    log.warning("Privacy compaction still running at shutdown")
-                except Exception:
-                    log.exception("Privacy compaction failed during shutdown")
+        await self._finish_privacy_compaction()
         status_task = getattr(self, "_bot_status_task", None)
         if status_task and not status_task.done():
             status_task.cancel()
@@ -23172,6 +23169,24 @@ class BBSBot(commands.Bot):
         except Exception:
             log.exception("Error in _data_retention_cleanup task")
 
+    async def _finish_privacy_compaction(self, timeout: float = 20.0) -> None:
+        """Before storage closes: stop the nightly compaction loop and let a
+        run in progress finish, up to ``timeout`` (under the exit watchdog),
+        since a VACUUM cut off halfway would hold its connection busy
+        (ops #183). Returns at once when no run is in progress."""
+        compaction = getattr(self, "_privacy_compaction", None)
+        if compaction is not None and compaction.is_running():
+            compaction.cancel()
+        job = getattr(self, "_compaction_job", None)
+        if job is None or job.done():
+            return
+        try:
+            await asyncio.wait_for(asyncio.shield(job), timeout=timeout)
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            log.warning("Privacy compaction still running at shutdown")
+        except Exception:
+            log.exception("Privacy compaction failed during shutdown")
+
     @tasks.loop(hours=1)
     async def _privacy_compaction(self):
         """Once a day, after midnight (compliance.privacy.compaction_timezone,
@@ -23179,19 +23194,25 @@ class BBSBot(commands.Bot):
         leave in the database file: merged search indexes, overwritten free
         space, an emptied WAL file (ops #183). The first check runs at
         startup, so a night the bot was down is caught up then."""
-        from app.storage import COMPACTION_LAST_RUN_KEY, compaction_due, compaction_now
+        from app.storage import (
+            COMPACTION_LAST_RUN_KEY, compaction_due, compaction_now, compaction_zone,
+        )
         try:
             privacy = getattr(getattr(self.cfg, "compliance", None), "privacy", None)
             tz_name = getattr(privacy, "compaction_timezone", "") or ""
             last = await self.storage.get_runtime_kv(COMPACTION_LAST_RUN_KEY)
-            if not compaction_due(last, compaction_now(tz_name)):
+            if not compaction_due(last, compaction_now(tz_name),
+                                  system_local=compaction_zone(tz_name) is None):
                 return
             if not await self.storage.compaction_needed():
                 # Nothing deleted since the last run: tonight is done.
                 await self.storage.set_runtime_kv(COMPACTION_LAST_RUN_KEY, utcnow().isoformat())
                 log.info("Privacy compaction skipped: no text deleted since the last run")
                 return
-            result = await self.storage.compact_deleted_text()
+            # Its own task, so shutdown can wait for this run alone, not
+            # for the loop's hourly sleep.
+            self._compaction_job = asyncio.ensure_future(self.storage.compact_deleted_text())
+            result = await asyncio.shield(self._compaction_job)
             await self.storage.set_runtime_kv(COMPACTION_LAST_RUN_KEY, utcnow().isoformat())
             if result.get("checkpoint_busy"):
                 log.warning(

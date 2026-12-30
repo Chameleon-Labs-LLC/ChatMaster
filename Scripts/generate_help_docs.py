@@ -1330,7 +1330,7 @@ def build_help_entries() -> tuple[dict, set]:
     _add_help(
         name="privacy delete",
         description="Request deletion of your personal data (GDPR).",
-        long="Deletes your personal data from the bot's stored data. This cannot be undone. Words from the deleted messages are removed from search indexes by the next nightly cleanup (or at the bot's next start, if it was offline). Messages you posted in Discord channels are not deleted.",
+        long="Deletes your personal data from the bot's stored data. This cannot be undone. Words from the deleted messages are removed from search indexes and the database's write log by the next nightly cleanup (or at the bot's next start, if it was offline). Messages you posted in Discord channels are not deleted.",
         usages=["/privacy delete"],
         category="Privacy",
         ephemeral=True,

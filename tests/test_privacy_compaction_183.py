@@ -401,3 +401,94 @@ async def test_failed_vacuum_still_checkpoints(st, monkeypatch):
     assert result["checkpoint_busy"] is False
     monkeypatch.setattr(st, "get_connection", real)
     assert await st.get_runtime_kv(COMPACTION_VACUUMED_KEY) is None
+
+
+async def test_backup_deletes_schedule_the_cleanup(st):
+    await st.compact_deleted_text()
+    await _add_message(st, 200, "mine")
+    async with st.get_connection() as db:
+        await st._backup_tables(db, ["llm_messages", "llm_sessions"])
+        await db.execute("DELETE FROM runtime_kv WHERE key = 'privacy_compaction:pending'")
+        await db.commit()
+    assert not await st.compaction_needed()
+    async with st.get_connection() as db:
+        assert await delete_member_backup_rows(db, 200) >= 1
+        await db.commit()
+    assert await st.compaction_needed()
+
+
+async def test_retention_purge_also_clears_backup_rows(st):
+    async with st.get_connection() as db:
+        await db.execute(
+            "INSERT INTO llm_messages(scope_id, channel_id, user_id, role, content, created_at) "
+            "VALUES ('1', '2', '7', 'user', 'old words', '2020-01-01T00:00:00')"
+        )
+        await db.commit()
+        await st._backup_tables(db, ["llm_messages", "llm_sessions"])
+        await db.commit()
+    await st.purge_old_messages(30)
+    async with st.get_connection() as db:
+        async with db.execute("SELECT COUNT(*) FROM llm_messages_backup") as cur:
+            assert (await cur.fetchone())[0] == 0
+    assert await _pending_value(st) == "1"
+
+
+async def test_busy_checkpoint_marks_the_next_night(st, monkeypatch):
+    real = st.get_connection
+
+    class BusyCheckpoint:
+        def __init__(self):
+            self.cm = real()
+
+        async def __aenter__(self):
+            db = await self.cm.__aenter__()
+            orig = db.execute
+
+            def execute(sql, *a, **k):
+                if "wal_checkpoint" in sql:
+                    return orig("SELECT 1, 0, 0", *a, **k)
+                return orig(sql, *a, **k)
+            db.execute = execute
+            self.db, self.orig = db, orig
+            return db
+
+        async def __aexit__(self, *exc):
+            self.db.execute = self.orig
+            return await self.cm.__aexit__(*exc)
+
+    monkeypatch.setattr(st, "_vacuum_room_problem", lambda: None)
+    monkeypatch.setattr(st, "get_connection", BusyCheckpoint)
+    # The first run: no flag, only the VACUUM owed.
+    result = await st.compact_deleted_text()
+    monkeypatch.setattr(st, "get_connection", real)
+    assert result["vacuumed"] and result["checkpoint_busy"]
+    assert await _pending_value(st) == "1"
+    assert await st.compaction_needed()
+
+
+def test_compaction_due_uses_the_given_offset_unless_system_local():
+    utc = timezone.utc
+    now = datetime(2026, 12, 30, 0, 30, tzinfo=utc)
+    ran = datetime(2026, 12, 29, 23, 50, tzinfo=utc).isoformat()
+    # Explicit UTC: a different calendar day, so due, whatever the host's zone.
+    assert compaction_due(ran, now)
+    assert not compaction_due(datetime(2026, 12, 30, 0, 10, tzinfo=utc).isoformat(), now)
+
+
+async def test_shutdown_does_not_wait_for_a_sleeping_loop():
+    import asyncio
+    import time
+    from types import SimpleNamespace
+    from app.discord_client import BBSBot
+
+    bot = SimpleNamespace(_privacy_compaction=None, _compaction_job=None)
+    start = time.monotonic()
+    await BBSBot._finish_privacy_compaction(bot, timeout=5)
+    assert time.monotonic() - start < 1
+
+    async def slow():
+        await asyncio.sleep(0.2)
+        return {}
+    bot._compaction_job = asyncio.ensure_future(slow())
+    await BBSBot._finish_privacy_compaction(bot, timeout=5)
+    assert bot._compaction_job.done()

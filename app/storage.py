@@ -115,7 +115,21 @@ async def delete_member_backup_rows(db, user_id) -> int:
                 continue
         cur = await db.execute(f"DELETE FROM {table} WHERE user_id = ?", (str(user_id),))
         removed += max(cur.rowcount, 0)
+    if removed:
+        # The backup tables have no triggers (they are recreated at each
+        # start): schedule the nightly cleanup here.
+        await mark_compaction_pending(db)
     return removed
+
+
+async def mark_compaction_pending(db) -> None:
+    """Set the nightly compaction's pending flag, in the caller's
+    transaction (ops #183)."""
+    await db.execute(
+        "INSERT INTO runtime_kv(key, value, updated_at) "
+        "VALUES ('privacy_compaction:pending', '1', datetime('now')) "
+        "ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = excluded.updated_at"
+    )
 
 
 # Full-text indexes whose deleted entries stay in index segments until a
@@ -153,13 +167,26 @@ def compaction_now(timezone_name: str) -> datetime:
     return datetime.now().astimezone()
 
 
-def compaction_due(last_run_iso: Optional[str], now_local: datetime) -> bool:
+def compaction_zone(timezone_name: str):
+    """The IANA zone named by compaction_timezone, or None for the server's
+    local time (empty, unknown, or no time zone data)."""
+    if not timezone_name:
+        return None
+    try:
+        from zoneinfo import ZoneInfo
+        return ZoneInfo(timezone_name)
+    except Exception:
+        return None
+
+
+def compaction_due(last_run_iso: Optional[str], now_local: datetime, *,
+                   system_local: bool = False) -> bool:
     """Whether the nightly compaction should run now: its last run fell on an
     earlier calendar day than ``now_local`` in the same time zone. Comparing
     dates, not a computed midnight, keeps DST days right: a skipped or
     repeated hour can't make it run twice or not at all. With the server's
     local time (a fixed-offset ``now_local``), the last run is converted with
-    the system's rules for its own moment. Checked hourly and at startup, so
+    the system's rules for its own moment (``system_local``). Checked hourly and at startup, so
     a night the bot was down is caught up at its next start (ops #183)."""
     if not last_run_iso:
         return True
@@ -169,7 +196,7 @@ def compaction_due(last_run_iso: Optional[str], now_local: datetime) -> bool:
         return True
     if last.tzinfo is None:
         last = last.replace(tzinfo=timezone.utc)
-    if isinstance(now_local.tzinfo, timezone):
+    if system_local:
         last_local = last.astimezone()
     else:
         last_local = last.astimezone(now_local.tzinfo)
@@ -2603,7 +2630,12 @@ class Storage:
             async with db.execute("PRAGMA wal_checkpoint(TRUNCATE)") as cur:
                 row = await cur.fetchone()
             result["checkpoint_busy"] = bool(row and row[0])
-            if not result["checkpoint_busy"]:
+            if result["checkpoint_busy"]:
+                # Run again next night, even when this run had no flag (the
+                # first run, owed only the VACUUM).
+                await mark_compaction_pending(db)
+                await db.commit()
+            else:
                 await db.execute(
                     "DELETE FROM runtime_kv WHERE key = ? AND value = 'running'",
                     (COMPACTION_PENDING_KEY,),
@@ -9057,6 +9089,23 @@ class Storage:
             await db.commit()
             return cur.rowcount
 
+    @staticmethod
+    async def _purge_backup_rows(db, table: str, where: str, params: tuple) -> None:
+        """Apply a retention purge to a startup backup table too, when it
+        exists, and schedule the nightly cleanup for what it removed."""
+        try:
+            async with db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
+            ) as cur:
+                if await cur.fetchone() is None:
+                    return
+            cur = await db.execute(f"DELETE FROM {table} WHERE {where}", params)
+            if cur.rowcount and cur.rowcount > 0:
+                await mark_compaction_pending(db)
+            await db.commit()
+        except Exception:
+            log.warning("Could not purge old rows from %s", table, exc_info=True)
+
     async def purge_old_messages(self, retention_days: int = 30) -> int:
         """Delete LLM messages older than retention_days.
 
@@ -9076,6 +9125,9 @@ class Storage:
             )
             await db.commit()
             deleted_count = cur.rowcount
+            # The startup copy keeps the same 30 days (ops #183).
+            await self._purge_backup_rows(
+                db, "llm_messages_backup", "created_at < ?", (cutoff_date,))
             # Vectors of purged (or otherwise removed) messages (ops #182).
             try:
                 if await delete_orphan_embeddings(db):
@@ -9159,6 +9211,8 @@ class Storage:
             )
             await db.commit()
             deleted_count = cur.rowcount
+            await self._purge_backup_rows(
+                db, "llm_sessions_backup", "ended_at IS NOT NULL AND ended_at < ?", (cutoff_date,))
 
             # Log purge operation
             if deleted_count > 0:
