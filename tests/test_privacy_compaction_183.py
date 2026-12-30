@@ -11,6 +11,7 @@ from app.storage import (
     COMPACTION_VACUUMED_KEY,
     Storage,
     compaction_due,
+    compaction_now,
     delete_member_backup_rows,
 )
 
@@ -149,3 +150,24 @@ async def test_privacy_delete_command_path_clears_backups(tmp_path):
                 assert [r[0] for r in await cur.fetchall()] == ["300"]
     finally:
         await storage.close_all_connections(checkpoint=False)
+
+
+def test_compaction_time_zone_setting():
+    from app.config import AppConfig  # noqa: F401  (config parsing below)
+    assert compaction_now("America/Chicago").utcoffset() in (
+        timedelta(hours=-6), timedelta(hours=-5))
+    assert compaction_now("").tzinfo is not None
+    assert compaction_now("Not/AZone").tzinfo is not None
+
+
+def test_config_reads_compaction_timezone(tmp_path):
+    from app.config import AppConfig
+    cfg_file = tmp_path / "config.yaml"
+    cfg_file.write_text(
+        "discord:\n  token: x\n  guild_id: 1\n"
+        "app:\n  theme: {font_mono: a, base_bg: b, base_fg: c, accent1: d, accent2: e}\n"
+        "llm: {}\n"
+        "compliance:\n  enabled: true\n  privacy:\n    compaction_timezone: America/Chicago\n",
+        encoding="utf-8",
+    )
+    assert AppConfig.load(str(cfg_file)).compliance.privacy.compaction_timezone == "America/Chicago"

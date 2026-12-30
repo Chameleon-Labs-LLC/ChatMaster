@@ -131,6 +131,19 @@ COMPACTION_VACUUMED_KEY = "privacy_compaction:vacuumed"
 VACUUM_FREE_MARGIN_BYTES = 100 * 1024 * 1024
 
 
+def compaction_now(timezone_name: str) -> datetime:
+    """The current time in the compaction's time zone: ``timezone_name`` (an
+    IANA name), or the server's local time when it is empty or unknown."""
+    if timezone_name:
+        try:
+            from zoneinfo import ZoneInfo
+            return datetime.now(ZoneInfo(timezone_name))
+        except Exception:
+            log.warning("Unknown compaction_timezone %r; using the server's local time",
+                        timezone_name)
+    return datetime.now().astimezone()
+
+
 def compaction_due(last_run_iso: Optional[str], now_local: datetime) -> bool:
     """Whether the nightly compaction should run now: it has not run since
     the most recent local midnight. Checked hourly and at startup, so a

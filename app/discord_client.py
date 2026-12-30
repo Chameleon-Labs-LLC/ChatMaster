@@ -23159,14 +23159,17 @@ class BBSBot(commands.Bot):
 
     @tasks.loop(hours=1)
     async def _privacy_compaction(self):
-        """Once a day, after local midnight, remove what deleted messages
+        """Once a day, after midnight (compliance.privacy.compaction_timezone,
+        or the server's local time), remove what deleted messages
         leave in the database file: merged search indexes, overwritten free
         space, an emptied WAL file (ops #183). The first check runs at
         startup, so a night the bot was down is caught up then."""
-        from app.storage import COMPACTION_LAST_RUN_KEY, compaction_due
+        from app.storage import COMPACTION_LAST_RUN_KEY, compaction_due, compaction_now
         try:
+            privacy = getattr(getattr(self.cfg, "compliance", None), "privacy", None)
+            tz_name = getattr(privacy, "compaction_timezone", "") or ""
             last = await self.storage.get_runtime_kv(COMPACTION_LAST_RUN_KEY)
-            if not compaction_due(last, datetime.now().astimezone()):
+            if not compaction_due(last, compaction_now(tz_name)):
                 return
             result = await self.storage.compact_deleted_text()
             await self.storage.set_runtime_kv(COMPACTION_LAST_RUN_KEY, utcnow().isoformat())
