@@ -70,7 +70,8 @@ def test_gate_runs_before_reply_work_in_on_message():
     for later in ("AUTO-THREADING", "REPORT INTERVIEW", "detect_search_intent", "attachment_data = []"):
         assert later in src[gate:], later
     assert src.index("self._handle_personality_comparison") > src.index("_cannot_reply_to")
-    assert src.count("self._cannot_reply_to(message)") == 3
+    # The bare-ping shortcut, compare:, multi-LLM and the main reply path.
+    assert src.count("self._cannot_reply_to(message)") == 4
 
 
 def test_forbidden_is_handled_quietly_at_every_send_boundary():
