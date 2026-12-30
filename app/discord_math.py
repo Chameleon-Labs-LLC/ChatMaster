@@ -46,13 +46,16 @@ _SUBSCRIPT = str.maketrans("0123456789+-=()aeoxijnmk", "₀₁₂₃₄₅₆₇
 _SUP_CHARS = set("0123456789+-=()ni")
 _SUB_CHARS = set("0123456789+-=()aeoxijnmk")
 
-# Code is left as it is: fenced blocks and inline spans.
-_CODE_RE = re.compile(r"```.*?```|`[^`\n]*`", re.S)
+# Code is left as it is: fenced blocks and inline spans of one or two
+# backticks.
+_CODE_RE = re.compile(r"```.*?```|``[^\n]*?``|`[^`\n]*`", re.S)
 _DISPLAY_RE = re.compile(r"\$\$(.+?)\$\$|\\\[(.+?)\\\]", re.S)
 _PAREN_RE = re.compile(r"\\\((.+?)\\\)", re.S)
 # Inline $...$: no space just inside either "$", no "$" or newline within,
-# and not next to a word character or digit, so "$5 and $10" is not math.
-_INLINE_RE = re.compile(r"(?<![\\$\w])\$(?=\S)([^$\n]+?)(?<=\S)\$(?![\w$])")
+# neither "$" escaped, and not next to a word character or digit, so
+# "$5 and $10" is not math. "${" is template syntax, not math. "$ x $",
+# with spaces inside, is left raw (Pandoc's rule).
+_INLINE_RE = re.compile(r"(?<![\\$\w])\$(?=[^\s{])([^$\n]+?)(?<=\S)(?<!\\)\$(?![\w$])")
 # What makes an inline $...$ math and not a price: TeX markup, or a single
 # letter such as $x$.
 _TEX_SIGNAL_RE = re.compile(r"[\\^_{}=]|^[A-Za-z]$")
@@ -67,6 +70,11 @@ def _script(body: str, table, allowed: set, mark: str) -> str:
 def tex_to_text(tex: str) -> str:
     """TeX math as Unicode plain text. Unknown commands keep their name."""
     s = tex.strip()
+    # Escaped braces are literal (set notation); they come back at the end.
+    s = re.sub(r"\\\{|\\lbrace\b", _LBRACE, s)
+    s = re.sub(r"\\\}|\\rbrace\b", _RBRACE, s)
+    s = re.sub(r"\\(begin|end)\s*\{[^{}]*\}", "", s)
+    s = re.sub(r"\\\\", "\n", s)
     s = re.sub(r"\\(left|right|big|Big|bigg|Bigg)\b\s*", "", s)
     s = re.sub(r"\\(text|mathrm|mathbf|mathit|mathsf|mathtt|operatorname|textbf|textit)\s*\{([^{}]*)\}",
                r"\2", s)
@@ -74,10 +82,8 @@ def tex_to_text(tex: str) -> str:
     # Innermost first, so nested fractions and roots come out right.
     for _ in range(10):
         before = s
-        s = re.sub(r"\\[dt]?frac\s*\{([^{}]*)\}\s*\{([^{}]*)\}",
-                   lambda m: f"{_group(m.group(1))}/{_group(m.group(2))}", s)
-        s = re.sub(r"\\sqrt\s*\[([^\]]*)\]\s*\{([^{}]*)\}",
-                   lambda m: f"{m.group(1).translate(_SUPERSCRIPT)}√({m.group(2)})", s)
+        s = re.sub(r"\\[dt]?frac\s*\{([^{}]*)\}\s*\{([^{}]*)\}", _fraction, s)
+        s = re.sub(r"\\sqrt\s*\[([^\]]*)\]\s*\{([^{}]*)\}", _root, s)
         s = re.sub(r"\\sqrt\s*\{([^{}]*)\}", lambda m: f"√{_group(m.group(1))}", s)
         s = re.sub(r"\^\s*\{([^{}]*)\}", lambda m: _script(m.group(1), _SUPERSCRIPT, _SUP_CHARS, "^"), s)
         s = re.sub(r"_\s*\{([^{}]*)\}", lambda m: _script(m.group(1), _SUBSCRIPT, _SUB_CHARS, "_"), s)
@@ -86,9 +92,26 @@ def tex_to_text(tex: str) -> str:
     s = re.sub(r"\\([A-Za-z]+)", lambda m: _SYMBOLS.get(m.group(1), m.group(1)), s)
     s = re.sub(r"\^([A-Za-z0-9+\-])", lambda m: _script(m.group(1), _SUPERSCRIPT, _SUP_CHARS, "^"), s)
     s = re.sub(r"_([A-Za-z0-9])", lambda m: _script(m.group(1), _SUBSCRIPT, _SUB_CHARS, "_"), s)
-    s = s.replace("{", "").replace("}", "").replace("\\\\", "\n").replace("\\", "")
-    s = s.replace("&", " ")
-    return re.sub(r"[ \t]+", " ", s).strip()
+    s = s.replace("{", "").replace("}", "").replace("\\", "")
+    s = s.replace("&", " ").replace(_LBRACE, "{").replace(_RBRACE, "}")
+    s = "\n".join(re.sub(r"[ \t]+", " ", line).strip() for line in s.split("\n"))
+    return s.strip()
+
+
+_LBRACE, _RBRACE = "\x01", "\x02"
+
+
+def _fraction(m: re.Match) -> str:
+    frac = f"{_group(m.group(1))}/{_group(m.group(2))}"
+    # A script after it applies to the whole fraction: (1/2)², not 1/2².
+    return f"({frac})" if m.string[m.end():].lstrip()[:1] in ("^", "_") else frac
+
+
+def _root(m: re.Match) -> str:
+    index, body = m.group(1).strip(), m.group(2)
+    if index and all(c in _SUP_CHARS for c in index):
+        return f"{index.translate(_SUPERSCRIPT)}√({body})"
+    return f"root({index}, {body})"
 
 
 def _group(part: str) -> str:
@@ -105,13 +128,22 @@ def _display(tex: str) -> str:
     return f"\n```\n{tex_to_text(tex).replace('```', chr(39) * 3)}\n```\n"
 
 
-def _convert_prose(text: str) -> str:
-    text = _DISPLAY_RE.sub(lambda m: _display(m.group(1) or m.group(2)), text)
-    text = _PAREN_RE.sub(lambda m: _inline(m.group(1)), text)
-    return _INLINE_RE.sub(
-        lambda m: _inline(m.group(1)) if _TEX_SIGNAL_RE.search(m.group(1)) else m.group(0),
-        text,
-    )
+_STEPS = (
+    lambda t: _DISPLAY_RE.sub(lambda m: _display(m.group(1) or m.group(2)), t),
+    lambda t: _PAREN_RE.sub(lambda m: _inline(m.group(1)), t),
+    lambda t: _INLINE_RE.sub(
+        lambda m: _inline(m.group(1)) if _TEX_SIGNAL_RE.search(m.group(1)) else m.group(0), t),
+)
+
+
+def _outside_code(text: str, step) -> str:
+    out, last = [], 0
+    for code in _CODE_RE.finditer(text):
+        out.append(step(text[last:code.start()]))
+        out.append(code.group(0))
+        last = code.end()
+    out.append(step(text[last:]))
+    return "".join(out)
 
 
 def convert_latex_math(text: str) -> str:
@@ -119,10 +151,7 @@ def convert_latex_math(text: str) -> str:
     code spans (inline) or code blocks (display)."""
     if not text or not any(mark in text for mark in ("$", "\\(", "\\[")):
         return text
-    out, last = [], 0
-    for code in _CODE_RE.finditer(text):
-        out.append(_convert_prose(text[last:code.start()]))
-        out.append(code.group(0))
-        last = code.end()
-    out.append(_convert_prose(text[last:]))
-    return "".join(out)
+    # Each step skips code, including the code a step before it made.
+    for step in _STEPS:
+        text = _outside_code(text, step)
+    return text

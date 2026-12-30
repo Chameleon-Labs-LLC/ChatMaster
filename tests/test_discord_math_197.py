@@ -38,3 +38,42 @@ def test_tex_to_text_details():
 
 def test_the_reply_guidance_names_the_markup_to_avoid():
     assert "LaTeX" in MATH_FORMAT_GUIDANCE and "$$" in MATH_FORMAT_GUIDANCE
+
+
+def test_a_script_after_a_fraction_applies_to_the_whole_fraction():
+    assert convert_latex_math("$\\frac{2}{3}^2$") == "`(2/3)²`"
+    assert "(1/2)²" in convert_latex_math("$$\\frac{1}{2}^{2}$$")
+    assert convert_latex_math("$\\frac{1}{2}$") == "`1/2`"
+
+
+def test_escaped_braces_and_root_indices_keep_their_meaning():
+    assert convert_latex_math("$\\{x \\in A\\}$") == "`{x ∈ A}`"
+    assert convert_latex_math("$\\sqrt[3]{x}$") == "`³√(x)`"
+    assert convert_latex_math("$\\sqrt[k]{x}$") == "`root(k, x)`"
+
+
+def test_two_backtick_code_escaped_dollars_and_templates_are_left_alone():
+    for text in ("``$x^2$``", "$x^2\\$ stays", "${PREFIX}/${VERSION}", "costs $ x $ maybe"):
+        assert convert_latex_math(text) == text
+
+
+def test_environments_and_line_breaks():
+    out = convert_latex_math("$$\\begin{cases} a & x>0 \\\\ b & x\\le 0\\end{cases}$$")
+    assert "begin" not in out and "cases" not in out
+    assert "a x>0\nb x≤ 0" in out
+
+
+def test_converting_twice_changes_nothing_more():
+    text = "Area $\\pi r^2$, \\(a_1\\) and $$\\frac{a}{b}$$ with \\$5"
+    assert convert_latex_math(convert_latex_math(text)) == convert_latex_math(text)
+
+
+def test_math_with_a_pipe_is_not_taken_for_a_table():
+    assert _format_discord_markdown("The condition is $x=1 | y=2$.") == "The condition is `x=1 | y=2`."
+    for text in ("Let \\[x|y\\] hold.", "$$|x|$$", "\\[a + b\\]"):
+        out = _format_discord_markdown(text)
+        assert out.count("```") == 2, out
+        inside = out.split("```")[1]
+        assert "|" in inside or "a + b" in inside
+    table = _format_discord_markdown("| a | b |\n|---|---|\n| 1 | 2 |")
+    assert table.count("```") == 2 and "| 1 | 2 |" in table

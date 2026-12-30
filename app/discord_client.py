@@ -866,12 +866,24 @@ def _format_discord_markdown(text: str) -> str:
         result = []
         table_buffer = []
 
+        in_fence = False
         for line in lines:
-            # Check if line looks like a table row (contains | and has table-like structure)
-            is_table_line = '|' in line and (
-                re.match(r'^\|?.+\|.+\|?$', line.strip()) or  # Has multiple cells
-                re.match(r'^\|?\s*[-:]+\s*\|', line.strip())  # Separator row
-            )
+            # Lines inside a code block are never a table, and a pipe inside
+            # an inline code span (such as converted math, ops #197) does not
+            # make a cell.
+            if '```' in line:
+                if line.count('```') % 2:
+                    in_fence = not in_fence
+                is_table_line = False
+            elif in_fence:
+                is_table_line = False
+            else:
+                bare = re.sub(r'``[^`\n]*?``|`[^`\n]*`', '', line).strip()
+                # Check if line looks like a table row (contains | and has table-like structure)
+                is_table_line = '|' in bare and (
+                    re.match(r'^\|?.+\|.+\|?$', bare) or  # Has multiple cells
+                    re.match(r'^\|?\s*[-:]+\s*\|', bare)  # Separator row
+                )
 
             if is_table_line:
                 table_buffer.append(line)
@@ -27502,8 +27514,13 @@ class BBSBot(commands.Bot):
                         return
                     # A reply made only of such lines (CodeRabbit, PR 128).
                     response_text = "That command isn't available here."
-                # LaTeX math, which Discord does not render (ops #197).
-                response_text = convert_latex_math(response_text)
+                # LaTeX math, which Discord does not render (ops #197). Kept
+                # raw if converting would push a reply that fits past
+                # Discord's limit (4,096 for an embed, 2,000 for a notice).
+                limit = 2000 if personality_name == "_system_notice" else 4096
+                converted = convert_latex_math(response_text)
+                if len(converted) <= limit or len(response_text) > limit:
+                    response_text = converted
 
                 # Check if this is a system notice (continuation message, etc.)
                 if personality_name == "_system_notice":
