@@ -1,7 +1,9 @@
 import aiosqlite
 import asyncio
 import json
+import os
 import re
+import shutil
 import logging
 from typing import Optional, Tuple, List, Any, Dict, Union, AsyncIterator, NamedTuple
 from datetime import datetime, timedelta, timezone
@@ -93,6 +95,117 @@ async def delete_message_embeddings(db, user_id) -> int:
 # (message_index); the message_index_ad trigger removes them from its FTS5
 # mirror (ops #182).
 MESSAGE_INDEX_DELETE_SQL = "DELETE FROM message_index WHERE author_id = ?"
+
+
+# Startup copies of these tables (_backup_tables) hold a member's rows until
+# the next start. /privacy delete removes the member's rows from the copies
+# of the tables it deletes from (ops #183). The copies are made with CREATE
+# TABLE AS SELECT, so they exist only on a database that was migrated.
+MEMBER_BACKUP_TABLES = ("llm_messages_backup", "llm_sessions_backup")
+
+
+async def delete_member_backup_rows(db, user_id) -> int:
+    """Delete a member's rows from the startup backup tables (ops #183)."""
+    removed = 0
+    for table in MEMBER_BACKUP_TABLES:
+        async with db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
+        ) as cur:
+            if await cur.fetchone() is None:
+                continue
+        cur = await db.execute(f"DELETE FROM {table} WHERE user_id = ?", (str(user_id),))
+        removed += max(cur.rowcount, 0)
+    if removed:
+        # The backup tables have no triggers (they are recreated at each
+        # start): schedule the nightly cleanup here.
+        await mark_compaction_pending(db)
+    return removed
+
+
+class CompactionStopped(Exception):
+    """A privacy compaction run ended early for shutdown; its pending flag
+    stays, so the next start runs it again (ops #183)."""
+
+
+async def mark_compaction_pending(db) -> None:
+    """Set the nightly compaction's pending flag, in the caller's
+    transaction (ops #183)."""
+    await db.execute(
+        "INSERT INTO runtime_kv(key, value, updated_at) "
+        "VALUES ('privacy_compaction:pending', '1', datetime('now')) "
+        "ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = excluded.updated_at"
+    )
+
+
+# Full-text indexes whose deleted entries stay in index segments until a
+# merge. The nightly compaction merges them (ops #183).
+FTS_TABLES = ("llm_messages_fts", "memories_fts", "message_index_fts")
+# runtime_kv keys of the compaction: when it last ran, and whether the
+# one-time VACUUM that clears free pages left by older deletions is done.
+COMPACTION_LAST_RUN_KEY = "privacy_compaction:last_run"
+COMPACTION_VACUUMED_KEY = "privacy_compaction:vacuumed"
+# Set by the *_compaction_* triggers whenever indexed text is deleted or
+# rewritten; cleared when a compaction starts (ops #183).
+COMPACTION_PENDING_KEY = "privacy_compaction:pending"
+# VACUUM in WAL mode writes a copy of the database and the whole copy again
+# through the WAL, so it runs only when twice the file size, plus this
+# margin, is free on the disk.
+VACUUM_FREE_MARGIN_BYTES = 100 * 1024 * 1024
+
+
+_COMPACTION_TZ_WARNED: set = set()
+
+
+def compaction_now(timezone_name: str) -> datetime:
+    """The current time in the compaction's time zone: ``timezone_name`` (an
+    IANA name), or the server's local time when it is empty or unknown
+    (logged once per name; Windows needs the tzdata package for IANA names)."""
+    if timezone_name:
+        try:
+            from zoneinfo import ZoneInfo
+            return datetime.now(ZoneInfo(timezone_name))
+        except Exception:
+            if timezone_name not in _COMPACTION_TZ_WARNED:
+                _COMPACTION_TZ_WARNED.add(timezone_name)
+                log.warning("Unknown compaction_timezone %r; using the server's local time",
+                            timezone_name)
+    return datetime.now().astimezone()
+
+
+def compaction_zone(timezone_name: str):
+    """The IANA zone named by compaction_timezone, or None for the server's
+    local time (empty, unknown, or no time zone data)."""
+    if not timezone_name:
+        return None
+    try:
+        from zoneinfo import ZoneInfo
+        return ZoneInfo(timezone_name)
+    except Exception:
+        return None
+
+
+def compaction_due(last_run_iso: Optional[str], now_local: datetime, *,
+                   system_local: bool = False) -> bool:
+    """Whether the nightly compaction should run now: its last run fell on an
+    earlier calendar day than ``now_local`` in the same time zone. Comparing
+    dates, not a computed midnight, keeps DST days right: a skipped or
+    repeated hour can't make it run twice or not at all. With the server's
+    local time (a fixed-offset ``now_local``), the last run is converted with
+    the system's rules for its own moment (``system_local``). Checked hourly and at startup, so
+    a night the bot was down is caught up at its next start (ops #183)."""
+    if not last_run_iso:
+        return True
+    try:
+        last = datetime.fromisoformat(last_run_iso)
+    except ValueError:
+        return True
+    if last.tzinfo is None:
+        last = last.replace(tzinfo=timezone.utc)
+    if system_local:
+        last_local = last.astimezone()
+    else:
+        last_local = last.astimezone(now_local.tzinfo)
+    return last_local.date() < now_local.date()
 
 
 # /privacy delete removes a member's unfinished row-end jobs: each names the
@@ -1336,6 +1449,54 @@ CREATE TABLE IF NOT EXISTS asset_versions (
         INSERT INTO message_index_fts(rowid, content, tags) VALUES (new.id, new.content, new.tags);
     END;
 
+    -- Ops #183: any path that deletes or rewrites indexed text (/privacy
+    -- delete, data retention, memory deletes, edits) marks the nightly
+    -- compaction as pending; it skips nights with nothing marked. Once the
+    -- flag is "1", further rows only read it (a bulk delete writes it once);
+    -- a run in progress marks it "running", which a new deletion sets back.
+    CREATE TRIGGER IF NOT EXISTS llm_messages_compaction_ad AFTER DELETE ON llm_messages BEGIN
+        INSERT INTO runtime_kv(key, value, updated_at)
+        SELECT 'privacy_compaction:pending', '1', datetime('now')
+        WHERE NOT EXISTS (SELECT 1 FROM runtime_kv
+                          WHERE key = 'privacy_compaction:pending' AND value = '1')
+        ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = excluded.updated_at;
+    END;
+    CREATE TRIGGER IF NOT EXISTS llm_messages_compaction_au AFTER UPDATE OF content ON llm_messages BEGIN
+        INSERT INTO runtime_kv(key, value, updated_at)
+        SELECT 'privacy_compaction:pending', '1', datetime('now')
+        WHERE NOT EXISTS (SELECT 1 FROM runtime_kv
+                          WHERE key = 'privacy_compaction:pending' AND value = '1')
+        ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = excluded.updated_at;
+    END;
+    CREATE TRIGGER IF NOT EXISTS memories_compaction_ad AFTER DELETE ON memories BEGIN
+        INSERT INTO runtime_kv(key, value, updated_at)
+        SELECT 'privacy_compaction:pending', '1', datetime('now')
+        WHERE NOT EXISTS (SELECT 1 FROM runtime_kv
+                          WHERE key = 'privacy_compaction:pending' AND value = '1')
+        ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = excluded.updated_at;
+    END;
+    CREATE TRIGGER IF NOT EXISTS memories_compaction_au AFTER UPDATE OF content ON memories BEGIN
+        INSERT INTO runtime_kv(key, value, updated_at)
+        SELECT 'privacy_compaction:pending', '1', datetime('now')
+        WHERE NOT EXISTS (SELECT 1 FROM runtime_kv
+                          WHERE key = 'privacy_compaction:pending' AND value = '1')
+        ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = excluded.updated_at;
+    END;
+    CREATE TRIGGER IF NOT EXISTS message_index_compaction_ad AFTER DELETE ON message_index BEGIN
+        INSERT INTO runtime_kv(key, value, updated_at)
+        SELECT 'privacy_compaction:pending', '1', datetime('now')
+        WHERE NOT EXISTS (SELECT 1 FROM runtime_kv
+                          WHERE key = 'privacy_compaction:pending' AND value = '1')
+        ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = excluded.updated_at;
+    END;
+    CREATE TRIGGER IF NOT EXISTS message_index_compaction_au AFTER UPDATE OF content, tags ON message_index BEGIN
+        INSERT INTO runtime_kv(key, value, updated_at)
+        SELECT 'privacy_compaction:pending', '1', datetime('now')
+        WHERE NOT EXISTS (SELECT 1 FROM runtime_kv
+                          WHERE key = 'privacy_compaction:pending' AND value = '1')
+        ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = excluded.updated_at;
+    END;
+
     -- Support Bot Modernization: Duplicate/similarity links
     CREATE TABLE IF NOT EXISTS duplicate_links (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -2109,6 +2270,9 @@ class Storage:
         await conn.execute("PRAGMA journal_mode = WAL")
         # Enforce declared foreign keys (off by default in SQLite)
         await conn.execute("PRAGMA foreign_keys = ON")
+        # Overwrite deleted content with zeros, so text a member deleted
+        # does not stay in free space in the database file (ops #183).
+        await conn.execute("PRAGMA secure_delete = ON")
         # Python's str.lower() for name comparisons that must match the
         # Python-side rule (see copy_global_personality_to_guild).
         await conn.create_function("py_lower", 1, _py_lower, deterministic=True)
@@ -2407,6 +2571,147 @@ class Storage:
             )
 
     # -------------------- Runtime KV (transient state) --------------------
+    async def compact_deleted_text(self) -> dict:
+        """Remove what deleted rows leave behind in the database file
+        (ops #183), for the nightly compaction.
+
+        Each full-text index is merged with FTS5 ``optimize``, which drops
+        the entries of deleted rows; with ``secure_delete`` on, the freed
+        space is overwritten. A one-time VACUUM rebuilds the file to clear
+        free pages left by deletions made before ``secure_delete`` was on;
+        it runs only when the disk has room for it, and is tried again on
+        later runs until it succeeds. Last, a TRUNCATE checkpoint empties
+        the WAL file. Returns what ran."""
+        result = {"optimized": [], "vacuumed": False, "vacuum_skipped": None,
+                  "checkpoint_busy": False}
+        self._compaction_stop = False
+        async with self.get_connection() as db:
+            self._compaction_db = db
+            try:
+                return await self._compact_on(db, result)
+            finally:
+                self._compaction_db = None
+
+    async def interrupt_compaction(self) -> None:
+        """Abort a compaction run in progress (shutdown, ops #183): SQLite
+        rolls back its open statement (a VACUUM included), the run raises,
+        and its pending flag stays for the next start."""
+        # Also checked between steps: SQLite ignores an interrupt when no
+        # statement is running, so one sent between steps would be lost.
+        self._compaction_stop = True
+        db = getattr(self, "_compaction_db", None)
+        if db is not None:
+            try:
+                await db.interrupt()
+            except Exception:
+                log.warning("Could not interrupt the privacy compaction", exc_info=True)
+
+    def _check_compaction_stop(self) -> None:
+        if getattr(self, "_compaction_stop", False):
+            raise CompactionStopped("privacy compaction stopped for shutdown")
+
+    async def _compact_on(self, db, result: dict) -> dict:
+        # The pending flag is marked "running", not deleted: it is
+        # removed only when this run finishes, so a failure or a crash
+        # leaves it for the next run. A deletion made meanwhile sets it
+        # back to "1" (the triggers), and the next night runs again.
+        # An upsert, not an update: the first run (owed only the VACUUM)
+        # has no flag yet, and a crash before its checkpoint must still
+        # leave one.
+        await db.execute(
+            "INSERT INTO runtime_kv(key, value, updated_at) VALUES (?, 'running', datetime('now')) "
+            "ON CONFLICT(key) DO UPDATE SET value = 'running', updated_at = excluded.updated_at",
+            (COMPACTION_PENDING_KEY,),
+        )
+        await db.commit()
+        for table in FTS_TABLES:
+            async with db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
+            ) as cur:
+                if await cur.fetchone() is None:
+                    continue
+            self._check_compaction_stop()
+            await db.execute(f"INSERT INTO {table}({table}) VALUES('optimize')")
+            await db.commit()
+            result["optimized"].append(table)
+
+        async with db.execute(
+            "SELECT value FROM runtime_kv WHERE key = ?", (COMPACTION_VACUUMED_KEY,)
+        ) as cur:
+            vacuumed = await cur.fetchone() is not None
+        if not vacuumed:
+            self._check_compaction_stop()
+            reason = await asyncio.to_thread(self._vacuum_room_problem)
+            self._check_compaction_stop()
+            if reason:
+                result["vacuum_skipped"] = reason
+            else:
+                try:
+                    await db.execute("VACUUM")
+                except Exception as exc:
+                    # Stopped for shutdown: end the run here, flag kept.
+                    self._check_compaction_stop()
+                    # A busy database or a full temp disk: tried again
+                    # at the next run; the checkpoint below still runs.
+                    log.warning("Privacy compaction: VACUUM failed", exc_info=True)
+                    result["vacuum_skipped"] = f"VACUUM failed ({type(exc).__name__})"
+                else:
+                    result["vacuumed"] = True
+                    now = utcnow().isoformat()
+                    await db.execute(
+                        "INSERT INTO runtime_kv(key, value, updated_at) VALUES (?, ?, ?) "
+                        "ON CONFLICT(key) DO UPDATE SET value = excluded.value, "
+                        "updated_at = excluded.updated_at",
+                        (COMPACTION_VACUUMED_KEY, now, now),
+                    )
+                    await db.commit()
+        # The WAL file holds copies of changed pages until a checkpoint
+        # writes them back; TRUNCATE then empties it. A reader keeping
+        # the checkpoint from finishing reports busy (first column 1).
+        self._check_compaction_stop()
+        async with db.execute("PRAGMA wal_checkpoint(TRUNCATE)") as cur:
+            row = await cur.fetchone()
+        result["checkpoint_busy"] = bool(row and row[0])
+        if result["checkpoint_busy"]:
+            # Run again next night, even when this run had no flag (the
+            # first run, owed only the VACUUM).
+            await mark_compaction_pending(db)
+            await db.commit()
+        else:
+            await db.execute(
+                "DELETE FROM runtime_kv WHERE key = ? AND value = 'running'",
+                (COMPACTION_PENDING_KEY,),
+            )
+            await db.commit()
+        return result
+
+    def _vacuum_room_problem(self) -> str | None:
+        """Why the one-time VACUUM can't run now, or None if the disk has
+        room for it. Blocking: run in a thread."""
+        try:
+            size = os.path.getsize(self.db_path)
+            if os.path.exists(self.db_path + "-wal"):
+                size += os.path.getsize(self.db_path + "-wal")
+            free = shutil.disk_usage(os.path.dirname(os.path.abspath(self.db_path))).free
+        except OSError:
+            log.warning("Privacy compaction: could not measure the disk", exc_info=True)
+            return "could not measure the disk"
+        needed = 2 * size + VACUUM_FREE_MARGIN_BYTES
+        if free < needed:
+            return f"{free // (1024 * 1024)} MB free, {needed // (1024 * 1024)} MB needed"
+        return None
+
+    async def compaction_needed(self) -> bool:
+        """Whether a compaction has work: indexed text was deleted or
+        rewritten since the last one, or the one-time VACUUM is not done."""
+        async with self.get_connection() as db:
+            async with db.execute(
+                "SELECT key FROM runtime_kv WHERE key IN (?, ?)",
+                (COMPACTION_PENDING_KEY, COMPACTION_VACUUMED_KEY),
+            ) as cur:
+                keys = {r[0] for r in await cur.fetchall()}
+        return COMPACTION_PENDING_KEY in keys or COMPACTION_VACUUMED_KEY not in keys
+
     async def set_runtime_kv(self, key: str, value: str) -> None:
         async with self.get_connection() as db:
             await db.execute(
@@ -8826,6 +9131,27 @@ class Storage:
             await db.commit()
             return cur.rowcount
 
+    @staticmethod
+    async def _purge_backup_rows(db, table: str, where: str, params: tuple) -> None:
+        """Apply a retention purge to a startup backup table too, when it
+        exists, and schedule the nightly cleanup for what it removed."""
+        try:
+            async with db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
+            ) as cur:
+                if await cur.fetchone() is None:
+                    return
+            cur = await db.execute(f"DELETE FROM {table} WHERE {where}", params)
+            if cur.rowcount and cur.rowcount > 0:
+                await mark_compaction_pending(db)
+            await db.commit()
+        except Exception:
+            log.warning("Could not purge old rows from %s", table, exc_info=True)
+            try:
+                await db.rollback()
+            except Exception:
+                pass
+
     async def purge_old_messages(self, retention_days: int = 30) -> int:
         """Delete LLM messages older than retention_days.
 
@@ -8845,6 +9171,9 @@ class Storage:
             )
             await db.commit()
             deleted_count = cur.rowcount
+            # The startup copy keeps the same 30 days (ops #183).
+            await self._purge_backup_rows(
+                db, "llm_messages_backup", "created_at < ?", (cutoff_date,))
             # Vectors of purged (or otherwise removed) messages (ops #182).
             try:
                 if await delete_orphan_embeddings(db):
@@ -8928,6 +9257,10 @@ class Storage:
             )
             await db.commit()
             deleted_count = cur.rowcount
+            # By start time: the copy of a session open at startup never gets
+            # its end time, and an ended one goes with its start too.
+            await self._purge_backup_rows(
+                db, "llm_sessions_backup", "started_at < ?", (cutoff_date,))
 
             # Log purge operation
             if deleted_count > 0:
@@ -8970,6 +9303,10 @@ class Storage:
                 """,
                 (cutoff_date,)
             )
+            if cur.rowcount and cur.rowcount > 0:
+                # The old text's pages stay in the write log until the
+                # nightly cleanup's checkpoint (ops #183).
+                await mark_compaction_pending(db)
             await db.commit()
             return cur.rowcount
 

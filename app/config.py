@@ -398,6 +398,9 @@ class PrivacySettings:
     log_anonymization_days: int
     dpo_email: str
     privacy_policy_url: str
+    # IANA time zone whose midnight starts the nightly privacy compaction
+    # (ops #183); empty uses the server's local time.
+    compaction_timezone: str = ""
 
 @dataclass
 class MetricsSettings:
@@ -661,6 +664,7 @@ class AppConfig:
                     log_anonymization_days=int(privacy.get("log_anonymization_days", 7)),
                     dpo_email=str(privacy.get("dpo_email") or ""),
                     privacy_policy_url=str(privacy.get("privacy_policy_url", "")),
+                    compaction_timezone=str(privacy.get("compaction_timezone") or "").strip(),
                 ),
                 metrics=MetricsSettings(
                     enabled=bool(metrics.get("enabled", True)),
