@@ -54,8 +54,10 @@ _CODE_RE = re.compile(
     r"```.*?```|``[^\n]*?``|`[^`\n]*`|<?(?i:https?)://[^\s<>]+|\]\([^)\s]{0,2000}\)", re.S)
 # Math bodies have a length cap, so an unclosed delimiter costs a bounded
 # scan, not one to the end of the reply for every opening mark.
-_DISPLAY_RE = re.compile(r"\$\$(.{1,1000}?)\$\$|\\\[(.{1,1000}?)\\\]", re.S)
-_PAREN_RE = re.compile(r"\\\((.{1,500}?)\\\)", re.S)
+# An escaped delimiter (\\( or \\[, a literal backslash then a bracket) is
+# left as written.
+_DISPLAY_RE = re.compile(r"\$\$(.{1,1000}?)\$\$|(?<!\\)\\\[(.{1,1000}?)(?<!\\)\\\]", re.S)
+_PAREN_RE = re.compile(r"(?<!\\)\\\((.{1,500}?)(?<!\\)\\\)", re.S)
 # Inline $...$: no space just inside either "$", no "$" or newline within,
 # neither "$" escaped, and not next to a word character or digit, so
 # "$5 and $10" is not math. "${" is template syntax, not math. "$ x $",
@@ -144,10 +146,15 @@ def _looks_like_bracket_math(body: str) -> bool:
 
 
 def _looks_like_display_math(match_body: tuple) -> bool:
-    """$$...$$ needs TeX markup: a shell's "$$" (its process id) and "$$5 -
-    $$10" are not math."""
+    """$$...$$ needs TeX markup, or an operator next to a letter or digit
+    with no space just inside the delimiters ($$|x|$$, $$a + b$$). A shell's
+    "$$ + $$" (its process id) and "$$5 - $$10" are not math."""
     dollar, bracket = match_body
-    return _looks_like_math(dollar) if dollar is not None else _looks_like_bracket_math(bracket)
+    if bracket is not None:
+        return _looks_like_bracket_math(bracket)
+    if _looks_like_math(dollar):
+        return True
+    return dollar == dollar.strip() and _looks_like_bracket_math(dollar)
 
 
 def _looks_like_math(body: str) -> bool:

@@ -116,3 +116,14 @@ def test_council_round_two_cases():
     start = time.monotonic()
     c("](" * 20000 + "$x$")
     assert time.monotonic() - start < 1.0
+
+
+def test_escaped_delimiters_and_plain_display_math():
+    from app.discord_math import convert_latex_math as c
+    for text in (r"\\(x^2\\)", r"\\[x^2\\]"):
+        assert c(text) == text, text
+    assert c(r"\(x^2\)") == "`x²`"
+    assert "```\n|x|\n```" in c("$$|x|$$")
+    assert "```\na + b\n```" in c("$$a + b$$")
+    for text in ("$$5 - $$10", "echo $$ + $$"):
+        assert c(text) == text, text
