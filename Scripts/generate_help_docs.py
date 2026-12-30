@@ -1312,7 +1312,7 @@ def build_help_entries() -> tuple[dict, set]:
     _add_help(
         name="privacy info",
         description="View privacy policy and data retention information.",
-        long="Learn about how your data is handled and stored, including the record of AI model calls made for you when cost auditing is on (server, channel, time, model, tokens; no message text), kept 365 days unless the bot's settings say otherwise. Deleted messages are overwritten in the database file, and their words are removed from search indexes by the next nightly cleanup.",
+        long="Learn about how your data is handled and stored, including the record of AI model calls made for you when cost auditing is on (server, channel, time, model, tokens; no message text), kept 365 days unless the bot's settings say otherwise. Deleted messages are cleared from the database file, fully by the next nightly cleanup (search indexes and the write log included).",
         usages=["/privacy info"],
         category="Privacy",
         ephemeral=True,

@@ -134,23 +134,33 @@ COMPACTION_PENDING_KEY = "privacy_compaction:pending"
 VACUUM_FREE_MARGIN_BYTES = 100 * 1024 * 1024
 
 
+_COMPACTION_TZ_WARNED: set = set()
+
+
 def compaction_now(timezone_name: str) -> datetime:
     """The current time in the compaction's time zone: ``timezone_name`` (an
-    IANA name), or the server's local time when it is empty or unknown."""
+    IANA name), or the server's local time when it is empty or unknown
+    (logged once per name; Windows needs the tzdata package for IANA names)."""
     if timezone_name:
         try:
             from zoneinfo import ZoneInfo
             return datetime.now(ZoneInfo(timezone_name))
         except Exception:
-            log.warning("Unknown compaction_timezone %r; using the server's local time",
-                        timezone_name)
+            if timezone_name not in _COMPACTION_TZ_WARNED:
+                _COMPACTION_TZ_WARNED.add(timezone_name)
+                log.warning("Unknown compaction_timezone %r; using the server's local time",
+                            timezone_name)
     return datetime.now().astimezone()
 
 
 def compaction_due(last_run_iso: Optional[str], now_local: datetime) -> bool:
-    """Whether the nightly compaction should run now: it has not run since
-    the most recent local midnight. Checked hourly and at startup, so a
-    night the bot was down is caught up at its next start (ops #183)."""
+    """Whether the nightly compaction should run now: its last run fell on an
+    earlier calendar day than ``now_local`` in the same time zone. Comparing
+    dates, not a computed midnight, keeps DST days right: a skipped or
+    repeated hour can't make it run twice or not at all. With the server's
+    local time (a fixed-offset ``now_local``), the last run is converted with
+    the system's rules for its own moment. Checked hourly and at startup, so
+    a night the bot was down is caught up at its next start (ops #183)."""
     if not last_run_iso:
         return True
     try:
@@ -159,8 +169,11 @@ def compaction_due(last_run_iso: Optional[str], now_local: datetime) -> bool:
         return True
     if last.tzinfo is None:
         last = last.replace(tzinfo=timezone.utc)
-    midnight = now_local.replace(hour=0, minute=0, second=0, microsecond=0)
-    return last.astimezone(now_local.tzinfo) < midnight
+    if isinstance(now_local.tzinfo, timezone):
+        last_local = last.astimezone()
+    else:
+        last_local = last.astimezone(now_local.tzinfo)
+    return last_local.date() < now_local.date()
 
 
 # /privacy delete removes a member's unfinished row-end jobs: each names the
@@ -1406,30 +1419,50 @@ CREATE TABLE IF NOT EXISTS asset_versions (
 
     -- Ops #183: any path that deletes or rewrites indexed text (/privacy
     -- delete, data retention, memory deletes, edits) marks the nightly
-    -- compaction as pending; it skips nights with nothing marked.
+    -- compaction as pending; it skips nights with nothing marked. Once the
+    -- flag is "1", further rows only read it (a bulk delete writes it once);
+    -- a run in progress marks it "running", which a new deletion sets back.
     CREATE TRIGGER IF NOT EXISTS llm_messages_compaction_ad AFTER DELETE ON llm_messages BEGIN
-        INSERT OR IGNORE INTO runtime_kv(key, value, updated_at)
-        VALUES ('privacy_compaction:pending', '1', datetime('now'));
+        INSERT INTO runtime_kv(key, value, updated_at)
+        SELECT 'privacy_compaction:pending', '1', datetime('now')
+        WHERE NOT EXISTS (SELECT 1 FROM runtime_kv
+                          WHERE key = 'privacy_compaction:pending' AND value = '1')
+        ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = excluded.updated_at;
     END;
     CREATE TRIGGER IF NOT EXISTS llm_messages_compaction_au AFTER UPDATE OF content ON llm_messages BEGIN
-        INSERT OR IGNORE INTO runtime_kv(key, value, updated_at)
-        VALUES ('privacy_compaction:pending', '1', datetime('now'));
+        INSERT INTO runtime_kv(key, value, updated_at)
+        SELECT 'privacy_compaction:pending', '1', datetime('now')
+        WHERE NOT EXISTS (SELECT 1 FROM runtime_kv
+                          WHERE key = 'privacy_compaction:pending' AND value = '1')
+        ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = excluded.updated_at;
     END;
     CREATE TRIGGER IF NOT EXISTS memories_compaction_ad AFTER DELETE ON memories BEGIN
-        INSERT OR IGNORE INTO runtime_kv(key, value, updated_at)
-        VALUES ('privacy_compaction:pending', '1', datetime('now'));
+        INSERT INTO runtime_kv(key, value, updated_at)
+        SELECT 'privacy_compaction:pending', '1', datetime('now')
+        WHERE NOT EXISTS (SELECT 1 FROM runtime_kv
+                          WHERE key = 'privacy_compaction:pending' AND value = '1')
+        ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = excluded.updated_at;
     END;
     CREATE TRIGGER IF NOT EXISTS memories_compaction_au AFTER UPDATE OF content ON memories BEGIN
-        INSERT OR IGNORE INTO runtime_kv(key, value, updated_at)
-        VALUES ('privacy_compaction:pending', '1', datetime('now'));
+        INSERT INTO runtime_kv(key, value, updated_at)
+        SELECT 'privacy_compaction:pending', '1', datetime('now')
+        WHERE NOT EXISTS (SELECT 1 FROM runtime_kv
+                          WHERE key = 'privacy_compaction:pending' AND value = '1')
+        ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = excluded.updated_at;
     END;
     CREATE TRIGGER IF NOT EXISTS message_index_compaction_ad AFTER DELETE ON message_index BEGIN
-        INSERT OR IGNORE INTO runtime_kv(key, value, updated_at)
-        VALUES ('privacy_compaction:pending', '1', datetime('now'));
+        INSERT INTO runtime_kv(key, value, updated_at)
+        SELECT 'privacy_compaction:pending', '1', datetime('now')
+        WHERE NOT EXISTS (SELECT 1 FROM runtime_kv
+                          WHERE key = 'privacy_compaction:pending' AND value = '1')
+        ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = excluded.updated_at;
     END;
     CREATE TRIGGER IF NOT EXISTS message_index_compaction_au AFTER UPDATE OF content, tags ON message_index BEGIN
-        INSERT OR IGNORE INTO runtime_kv(key, value, updated_at)
-        VALUES ('privacy_compaction:pending', '1', datetime('now'));
+        INSERT INTO runtime_kv(key, value, updated_at)
+        SELECT 'privacy_compaction:pending', '1', datetime('now')
+        WHERE NOT EXISTS (SELECT 1 FROM runtime_kv
+                          WHERE key = 'privacy_compaction:pending' AND value = '1')
+        ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = excluded.updated_at;
     END;
 
     -- Support Bot Modernization: Duplicate/similarity links
@@ -2517,11 +2550,16 @@ class Storage:
         it runs only when the disk has room for it, and is tried again on
         later runs until it succeeds. Last, a TRUNCATE checkpoint empties
         the WAL file. Returns what ran."""
-        result = {"optimized": [], "vacuumed": False, "vacuum_skipped": None}
+        result = {"optimized": [], "vacuumed": False, "vacuum_skipped": None,
+                  "checkpoint_busy": False}
         async with self.get_connection() as db:
-            # Cleared first: a deletion made while this runs marks the
-            # next night again.
-            await db.execute("DELETE FROM runtime_kv WHERE key = ?", (COMPACTION_PENDING_KEY,))
+            # The pending flag is marked "running", not deleted: it is
+            # removed only when this run finishes, so a failure or a crash
+            # leaves it for the next run. A deletion made meanwhile sets it
+            # back to "1" (the triggers), and the next night runs again.
+            await db.execute(
+                "UPDATE runtime_kv SET value = 'running' WHERE key = ?", (COMPACTION_PENDING_KEY,)
+            )
             await db.commit()
             for table in FTS_TABLES:
                 async with db.execute(
@@ -2542,17 +2580,35 @@ class Storage:
                 if reason:
                     result["vacuum_skipped"] = reason
                 else:
-                    await db.execute("VACUUM")
-                    result["vacuumed"] = True
-                    now = utcnow().isoformat()
-                    await db.execute(
-                        "INSERT INTO runtime_kv(key, value, updated_at) VALUES (?, ?, ?) "
-                        "ON CONFLICT(key) DO UPDATE SET value = excluded.value, "
-                        "updated_at = excluded.updated_at",
-                        (COMPACTION_VACUUMED_KEY, now, now),
-                    )
-                    await db.commit()
-            await db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                    try:
+                        await db.execute("VACUUM")
+                    except Exception as exc:
+                        # A busy database or a full temp disk: tried again
+                        # at the next run; the checkpoint below still runs.
+                        log.warning("Privacy compaction: VACUUM failed", exc_info=True)
+                        result["vacuum_skipped"] = f"VACUUM failed ({type(exc).__name__})"
+                    else:
+                        result["vacuumed"] = True
+                        now = utcnow().isoformat()
+                        await db.execute(
+                            "INSERT INTO runtime_kv(key, value, updated_at) VALUES (?, ?, ?) "
+                            "ON CONFLICT(key) DO UPDATE SET value = excluded.value, "
+                            "updated_at = excluded.updated_at",
+                            (COMPACTION_VACUUMED_KEY, now, now),
+                        )
+                        await db.commit()
+            # The WAL file holds copies of changed pages until a checkpoint
+            # writes them back; TRUNCATE then empties it. A reader keeping
+            # the checkpoint from finishing reports busy (first column 1).
+            async with db.execute("PRAGMA wal_checkpoint(TRUNCATE)") as cur:
+                row = await cur.fetchone()
+            result["checkpoint_busy"] = bool(row and row[0])
+            if not result["checkpoint_busy"]:
+                await db.execute(
+                    "DELETE FROM runtime_kv WHERE key = ? AND value = 'running'",
+                    (COMPACTION_PENDING_KEY,),
+                )
+                await db.commit()
         return result
 
     def _vacuum_room_problem(self) -> str | None:

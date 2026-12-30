@@ -16868,10 +16868,11 @@ class BBSBot(commands.Bot):
                     "• **Crisis events**: Personal details anonymized after **7 days**\n"
                     "• **User profiles**: Retained while you use the service\n"
                     # Ops #183: what the nightly compaction guarantees.
-                    "• **Deleted messages**: Their text is overwritten in the database file "
-                    "when they are deleted, and their words are removed from search indexes "
-                    "by the next nightly cleanup (or at the bot's next start, if it was "
-                    "offline). Messages still in Discord channels are not removed by the bot."
+                    "• **Deleted messages**: Their text is cleared from the database file's "
+                    "free space when they are deleted. Copies in the database's write log, "
+                    "and their words in search indexes, are cleared by the next nightly "
+                    "cleanup (or at the bot's next start, if it was offline). Messages still "
+                    "in Discord channels are not removed by the bot."
                 ),
                 inline=False
             )
@@ -16940,8 +16941,8 @@ class BBSBot(commands.Bot):
                 "(server, channel, time, model, tokens; no message text), kept 365 days "
                 "unless the bot's settings say otherwise\n"
                 "• You can export or delete your data anytime\n"
-                "• Deleted messages are overwritten in the database file, and their words "
-                "are removed from search indexes by the next nightly cleanup\n"
+                "• Deleted messages are cleared from the database file, fully by the next "
+                "nightly cleanup (search indexes and the write log included)\n"
                 "• No sale or sharing of personal data"
             ),
             usages=["/privacy info"],
@@ -22959,6 +22960,20 @@ class BBSBot(commands.Bot):
         self._repo_visibility_heal_closed = True
         await self._stop_repo_visibility_heal()
         await self._stop_suspicious_checks()
+        # The nightly compaction: let a run in progress finish (a VACUUM
+        # cancelled halfway would leave its connection busy while storage
+        # closes), then stop the loop (ops #183).
+        compaction = getattr(self, "_privacy_compaction", None)
+        if compaction is not None and compaction.is_running():
+            compaction.stop()
+            running = compaction.get_task()
+            if running is not None and not running.done():
+                try:
+                    await asyncio.wait_for(asyncio.shield(running), timeout=60)
+                except (asyncio.TimeoutError, asyncio.CancelledError):
+                    log.warning("Privacy compaction still running at shutdown")
+                except Exception:
+                    log.exception("Privacy compaction failed during shutdown")
         status_task = getattr(self, "_bot_status_task", None)
         if status_task and not status_task.done():
             status_task.cancel()
@@ -23178,6 +23193,11 @@ class BBSBot(commands.Bot):
                 return
             result = await self.storage.compact_deleted_text()
             await self.storage.set_runtime_kv(COMPACTION_LAST_RUN_KEY, utcnow().isoformat())
+            if result.get("checkpoint_busy"):
+                log.warning(
+                    "Privacy compaction: the WAL checkpoint was busy; the run is "
+                    "repeated next night"
+                )
             if result.get("vacuum_skipped"):
                 log.warning(
                     "Privacy compaction: one-time VACUUM skipped (%s); it is tried again "

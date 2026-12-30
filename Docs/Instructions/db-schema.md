@@ -76,6 +76,12 @@ Most tables include a `guild_id` column to separate data:
   `report_repo_protected_anywhere` and `report_repo_named_elsewhere`, described
   above; neither returns a server, name or setting)
 
+### Startup backup tables
+- `llm_messages_backup` and `llm_sessions_backup` are copies made at each
+  startup (dropped and recreated). `/privacy delete` deletes the member's rows
+  in both by `user_id` across all servers (`delete_member_backup_rows`), a
+  deliberate exception listed in `AGENTS.md`.
+
 ### Isolated through repo_index
 - `repo_access_control` has no `guild_id`: each row belongs to one
   `repo_index` row (`repo_id`), which carries the guild. Its `user_id` column

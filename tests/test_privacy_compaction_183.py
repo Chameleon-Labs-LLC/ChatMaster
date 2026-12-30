@@ -106,7 +106,7 @@ async def test_vacuum_waits_for_disk_room(st, monkeypatch):
     monkeypatch.setattr(st, "_vacuum_room_problem", lambda: "10 MB free, 300 MB needed")
     result = await st.compact_deleted_text()
     assert result == {"optimized": result["optimized"], "vacuumed": False,
-                      "vacuum_skipped": "10 MB free, 300 MB needed"}
+                      "vacuum_skipped": "10 MB free, 300 MB needed", "checkpoint_busy": False}
     assert await st.get_runtime_kv(COMPACTION_VACUUMED_KEY) is None
 
 
@@ -152,10 +152,17 @@ async def test_privacy_delete_command_path_clears_backups(tmp_path):
         await storage.close_all_connections(checkpoint=False)
 
 
+def _zone(name):
+    try:
+        from zoneinfo import ZoneInfo
+        return ZoneInfo(name)
+    except Exception:
+        pytest.skip("no IANA time zone data here (Windows needs the tzdata package)")
+
+
 def test_compaction_time_zone_setting():
-    from app.config import AppConfig  # noqa: F401  (config parsing below)
-    assert compaction_now("America/Chicago").utcoffset() in (
-        timedelta(hours=-6), timedelta(hours=-5))
+    chicago = _zone("America/Chicago")
+    assert compaction_now("America/Chicago").tzinfo == chicago
     assert compaction_now("").tzinfo is not None
     assert compaction_now("Not/AZone").tzinfo is not None
 
@@ -274,3 +281,123 @@ async def test_nightly_run_skips_a_night_with_nothing_deleted(tmp_path, monkeypa
         assert ran == [1]
     finally:
         await storage.close_all_connections(checkpoint=False)
+
+
+def test_compaction_due_on_dst_days():
+    chicago = _zone("America/Chicago")
+    # Spring forward (2:00 skipped) and fall back (1:00-2:00 twice): one run
+    # per calendar day either way.
+    for day in (datetime(2026, 3, 8), datetime(2026, 11, 1)):
+        ran = day.replace(hour=0, minute=10, tzinfo=chicago)
+        for hour in (1, 2, 3, 12, 23):
+            later = day.replace(hour=hour, minute=30, tzinfo=chicago)
+            assert not compaction_due(ran.isoformat(), later)
+        next_day = (day + timedelta(days=1)).replace(hour=0, minute=5, tzinfo=chicago)
+        assert compaction_due(ran.isoformat(), next_day)
+    # A run in the repeated hour, stored in UTC, still counts for that day.
+    repeated = datetime(2026, 11, 1, 7, 30, tzinfo=timezone.utc)  # 01:30 CST
+    assert not compaction_due(repeated.isoformat(),
+                              datetime(2026, 11, 1, 23, 0, tzinfo=chicago))
+
+
+async def _pending_value(st):
+    async with st.get_connection() as db:
+        async with db.execute(
+            "SELECT value FROM runtime_kv WHERE key = 'privacy_compaction:pending'"
+        ) as cur:
+            row = await cur.fetchone()
+    return row[0] if row else None
+
+
+async def test_failed_compaction_keeps_the_pending_flag(st, monkeypatch):
+    await st.compact_deleted_text()  # the one-time VACUUM
+    await _add_message(st, 300, "secret words")
+    async with st.get_connection() as db:
+        await db.execute("DELETE FROM llm_messages")
+        await db.commit()
+    assert await _pending_value(st) == "1"
+
+    def boom():
+        raise RuntimeError("disk gone")
+    real = st.get_connection
+
+    class Failing:
+        def __init__(self):
+            self.cm = real()
+
+        async def __aenter__(self):
+            db = await self.cm.__aenter__()
+            orig = db.execute
+
+            def execute(sql, *a, **k):
+                if "wal_checkpoint" in sql:
+                    boom()
+                return orig(sql, *a, **k)
+            db.execute = execute
+            self.db, self.orig = db, orig
+            return db
+
+        async def __aexit__(self, *exc):
+            # The connection may be pooled: give it back unpatched.
+            self.db.execute = self.orig
+            return await self.cm.__aexit__(*exc)
+
+    monkeypatch.setattr(st, "get_connection", Failing)
+    with pytest.raises(RuntimeError):
+        await st.compact_deleted_text()
+    monkeypatch.setattr(st, "get_connection", real)
+    # Still set (as "running"), so the next night runs again.
+    assert await _pending_value(st) is not None
+    assert await st.compaction_needed()
+    await st.compact_deleted_text()
+    assert await _pending_value(st) is None
+
+
+async def test_deletion_during_a_run_marks_the_next_night(st):
+    await st.compact_deleted_text()
+    async with st.get_connection() as db:
+        await db.execute(
+            "INSERT INTO runtime_kv(key, value, updated_at) "
+            "VALUES ('privacy_compaction:pending', 'running', 'x')"
+        )
+        await db.commit()
+    await _add_message(st, 301, "more words")
+    async with st.get_connection() as db:
+        await db.execute("DELETE FROM llm_messages")
+        await db.commit()
+    # The trigger turned "running" back into "1": a finishing run leaves it.
+    assert await _pending_value(st) == "1"
+
+
+async def test_failed_vacuum_still_checkpoints(st, monkeypatch):
+    real = st.get_connection
+
+    class NoVacuum:
+        def __init__(self):
+            self.cm = real()
+
+        async def __aenter__(self):
+            db = await self.cm.__aenter__()
+            orig = db.execute
+
+            def execute(sql, *a, **k):
+                if sql.strip().upper() == "VACUUM":
+                    raise RuntimeError("database is locked")
+                return orig(sql, *a, **k)
+            db.execute = execute
+            self.db, self.orig = db, orig
+            return db
+
+        async def __aexit__(self, *exc):
+            # The connection may be pooled: give it back unpatched.
+            self.db.execute = self.orig
+            return await self.cm.__aexit__(*exc)
+
+    monkeypatch.setattr(st, "_vacuum_room_problem", lambda: None)
+    monkeypatch.setattr(st, "get_connection", NoVacuum)
+    result = await st.compact_deleted_text()
+    assert result["vacuumed"] is False
+    assert result["vacuum_skipped"] == "VACUUM failed (RuntimeError)"
+    assert result["checkpoint_busy"] is False
+    monkeypatch.setattr(st, "get_connection", real)
+    assert await st.get_runtime_kv(COMPACTION_VACUUMED_KEY) is None
