@@ -88,7 +88,7 @@ async def test_confirmed_chat_report_flagged_by_model_files_privately(env):
     assert (await report_row(env.store, report_id))[1:] == ("private", "model_flagged")
 
 
-async def test_confirmed_chat_report_with_attachment_skips_model(env):
+async def test_confirmed_chat_report_with_attachment_stays_private(env):
     await add_public_target(env.store)
     model = FakeModel()
     env.bot.decision_model = model
@@ -96,7 +96,7 @@ async def test_confirmed_chat_report_with_attachment_skips_model(env):
 
     report_id, _ = await _file(env, interaction, has_attachment=True)
 
-    assert model.calls == []
+    assert len(model.calls) == 1  # Jev evaluates every report
     assert (await report_row(env.store, report_id))[1:] == ("private", "has_attachment")
 
 
@@ -118,6 +118,6 @@ async def test_quick_chat_report_without_interaction_stays_private(env):
 
     report_id, _ = await _file(env, None)
 
-    assert model.calls == []
+    assert len(model.calls) == 1  # Jev evaluates every report
     assert (await report_row(env.store, report_id))[1:] == ("private", "no_consent")
 

@@ -60,6 +60,14 @@ REPORT_START_PATTERNS = [
     _REPORT_LEAD_IN + r"(report|enhancement)\s+(for|in)\s+\w+",  # "report for ChatMaster"
     _REPORT_LEAD_IN + r"new\s+(error|bug|issue|report|suggestion)\s+(for|in)\s+\w+",  # "new error for CM"
     _REPORT_LEAD_IN + r"(create|file|submit|open|make|report)\s+(a\s+|an\s+)?(new\s+)?(report|bug|issue|suggestion)\b",  # "file a bug", "report a bug"
+    # "help me write up a bug report", "draft a feature request": named
+    # software report kinds only, so "write a report" (school) does not count.
+    _REPORT_LEAD_IN + r"(?:help\s+me\s+)?(?:write|draft|put\s+together|start|create|file|submit|open|make)"
+    r"\s+(?:up\s+)?(?:a\s+|an\s+)?(?:new\s+)?(?:bug\s+report|feature\s+request|github\s+issue)\b",
+    # "interview me for a bug report", "for this report, interview me": the
+    # report is gathered over several turns, which must all be report turns.
+    r"\binterview\s+me\b[^\n]{0,80}?\b(?:report|bug|issue|suggestion|feature\s+request)\b",
+    r"\b(?:report|bug|issue|suggestion|feature\s+request)\b[^\n]{0,60}?\binterview\s+me\b",
 ]
 
 
