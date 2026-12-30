@@ -16867,12 +16867,11 @@ class BBSBot(commands.Bot):
                     "• **Session logs**: Deleted after **30 days**\n"
                     "• **Crisis events**: Personal details anonymized after **7 days**\n"
                     "• **User profiles**: Retained while you use the service\n"
-                    # Ops #183, Leland's choice (runbook rb-0150): say so and
-                    # accept the residue.
-                    "• **Search indexes**: After messages are deleted, search indexes are "
-                    "compacted later, at no set time, so the deleted messages' words can stay in "
-                    "the database file's internal index data until then. No bot command can "
-                    "reach them."
+                    # Ops #183: what the nightly compaction guarantees.
+                    "• **Deleted messages**: Their text is overwritten in the database file "
+                    "when they are deleted, and their words are removed from search indexes "
+                    "by the next nightly cleanup (or at the bot's next start, if it was "
+                    "offline). Messages still in Discord channels are not removed by the bot."
                 ),
                 inline=False
             )
@@ -16941,9 +16940,8 @@ class BBSBot(commands.Bot):
                 "(server, channel, time, model, tokens; no message text), kept 365 days "
                 "unless the bot's settings say otherwise\n"
                 "• You can export or delete your data anytime\n"
-                "• Search indexes are compacted later, at no set time, so words from deleted "
-                "messages can stay in the database file's internal index data until then (no "
-                "bot command can reach them)\n"
+                "• Deleted messages are overwritten in the database file, and their words "
+                "are removed from search indexes by the next nightly cleanup\n"
                 "• No sale or sharing of personal data"
             ),
             usages=["/privacy info"],
@@ -17083,10 +17081,10 @@ class BBSBot(commands.Bot):
                     f"• **{deleted_counts.get('drafts', 0)}** unfiled report drafts deleted\n"
                     f"• Profile and settings cleared\n"
                     "• Model usage records kept for cost totals no longer name you or your channel\n"
-                    "• Search indexes are compacted later, at no set time, so words from these "
-                    "messages can stay in the database file's internal index data until then "
-                    "(no bot command can reach them)\n\n"
-                    "⚠️ **Note:** This action cannot be undone. Your conversation history and preferences are now removed from everything the bot can read.\n\n"
+                    "• Words from these messages are removed from search indexes by the next "
+                    "nightly cleanup (or at the bot's next start, if it was offline)\n\n"
+                    "⚠️ **Note:** This action cannot be undone. Your conversation history and preferences are now removed from the bot's stored data. "
+                    "Messages you posted in Discord channels are not deleted by this command.\n\n"
                     "You can continue using Chameleon Labs, and new data will be stored according to our privacy policy.",
                     ephemeral=True
                 )
@@ -17102,7 +17100,8 @@ class BBSBot(commands.Bot):
             name="privacy delete",
             description="Request deletion of your personal data (GDPR right to erasure).",
             long=(
-                "Deletes your personal data from everything the bot can read.\n\n"
+                "Deletes your personal data from the bot's stored data. Messages you "
+                "posted in Discord channels are not deleted.\n\n"
                 "**What Gets Deleted:**\n"
                 "• All conversation messages\n"
                 "• All session history\n"
@@ -17113,9 +17112,8 @@ class BBSBot(commands.Bot):
                 "• Report drafts you have not filed\n\n"
                 "**Important:**\n"
                 "• This action is **permanent** and cannot be undone\n"
-                "• Search indexes are compacted later, at no set time, so words from the "
-                "deleted messages can stay in the database file's internal index data until "
-                "then (no bot command can reach them)\n"
+                "• Words from the deleted messages are removed from search indexes by the "
+                "next nightly cleanup (or at the bot's next start, if it was offline)\n"
                 "• You can continue using Chameleon Labs after deletion\n"
                 "• New data will be stored according to privacy policy\n\n"
                 "This fulfills your GDPR 'Right to Erasure' and CCPA deletion rights."
@@ -22732,6 +22730,9 @@ class BBSBot(commands.Bot):
         if not self._data_retention_cleanup.is_running():
             self._data_retention_cleanup.start()
             log.info("Data retention cleanup task started (runs every 24 hours)")
+        # Nightly compaction of deleted text (checked hourly, ops #183)
+        if not self._privacy_compaction.is_running():
+            self._privacy_compaction.start()
         # Start recurring contest task (runs hourly)
         if not self._process_recurring_contests.is_running():
             self._process_recurring_contests.start()
@@ -23155,6 +23156,32 @@ class BBSBot(commands.Bot):
 
         except Exception:
             log.exception("Error in _data_retention_cleanup task")
+
+    @tasks.loop(hours=1)
+    async def _privacy_compaction(self):
+        """Once a day, after local midnight, remove what deleted messages
+        leave in the database file: merged search indexes, overwritten free
+        space, an emptied WAL file (ops #183). The first check runs at
+        startup, so a night the bot was down is caught up then."""
+        from app.storage import COMPACTION_LAST_RUN_KEY, compaction_due
+        try:
+            last = await self.storage.get_runtime_kv(COMPACTION_LAST_RUN_KEY)
+            if not compaction_due(last, datetime.now().astimezone()):
+                return
+            result = await self.storage.compact_deleted_text()
+            await self.storage.set_runtime_kv(COMPACTION_LAST_RUN_KEY, utcnow().isoformat())
+            if result.get("vacuum_skipped"):
+                log.warning(
+                    "Privacy compaction: one-time VACUUM skipped (%s); it is tried again "
+                    "at the next run", result["vacuum_skipped"],
+                )
+            log.info(
+                "Privacy compaction done: optimized %s%s",
+                ", ".join(result.get("optimized") or []) or "no indexes",
+                "; database vacuumed" if result.get("vacuumed") else "",
+            )
+        except Exception:
+            log.exception("Error in _privacy_compaction task")
 
     @tasks.loop(hours=1)
     async def _process_recurring_contests(self):
@@ -26858,6 +26885,11 @@ class BBSBot(commands.Bot):
                     await db.execute(UNFILED_DRAFT_EVENTS_DELETE_SQL, (str(user_id),))
                     cur = await db.execute(UNFILED_DRAFTS_DELETE_SQL, (str(user_id),))
                     deleted_counts['drafts'] = cur.rowcount
+
+                    # The startup copies of their messages and sessions,
+                    # which otherwise last until the next start (ops #183).
+                    from app.storage import delete_member_backup_rows
+                    await delete_member_backup_rows(db, user_id)
 
                     await db.commit()
             finally:

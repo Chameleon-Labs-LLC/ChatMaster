@@ -1312,7 +1312,7 @@ def build_help_entries() -> tuple[dict, set]:
     _add_help(
         name="privacy info",
         description="View privacy policy and data retention information.",
-        long="Learn about how your data is handled and stored, including the record of AI model calls made for you when cost auditing is on (server, channel, time, model, tokens; no message text), kept 365 days unless the bot's settings say otherwise. Search indexes are compacted later, at no set time, so words from deleted messages can stay in the database file's internal index data until then (no bot command can reach them).",
+        long="Learn about how your data is handled and stored, including the record of AI model calls made for you when cost auditing is on (server, channel, time, model, tokens; no message text), kept 365 days unless the bot's settings say otherwise. Deleted messages are overwritten in the database file, and their words are removed from search indexes by the next nightly cleanup.",
         usages=["/privacy info"],
         category="Privacy",
         ephemeral=True,
@@ -1330,7 +1330,7 @@ def build_help_entries() -> tuple[dict, set]:
     _add_help(
         name="privacy delete",
         description="Request deletion of your personal data (GDPR).",
-        long="Deletes your personal data from everything the bot can read. This cannot be undone. Search indexes are compacted later, at no set time, so words from the deleted messages can stay in the database file's internal index data until then (no bot command can reach them).",
+        long="Deletes your personal data from the bot's stored data. This cannot be undone. Words from the deleted messages are removed from search indexes by the next nightly cleanup (or at the bot's next start, if it was offline). Messages you posted in Discord channels are not deleted.",
         usages=["/privacy delete"],
         category="Privacy",
         ephemeral=True,

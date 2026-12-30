@@ -1,7 +1,9 @@
 import aiosqlite
 import asyncio
 import json
+import os
 import re
+import shutil
 import logging
 from typing import Optional, Tuple, List, Any, Dict, Union, AsyncIterator, NamedTuple
 from datetime import datetime, timedelta, timezone
@@ -93,6 +95,56 @@ async def delete_message_embeddings(db, user_id) -> int:
 # (message_index); the message_index_ad trigger removes them from its FTS5
 # mirror (ops #182).
 MESSAGE_INDEX_DELETE_SQL = "DELETE FROM message_index WHERE author_id = ?"
+
+
+# Startup copies of these tables (_backup_tables) hold a member's rows until
+# the next start. /privacy delete removes the member's rows from the copies
+# of the tables it deletes from (ops #183). The copies are made with CREATE
+# TABLE AS SELECT, so they exist only on a database that was migrated.
+MEMBER_BACKUP_TABLES = ("llm_messages_backup", "llm_sessions_backup")
+
+
+async def delete_member_backup_rows(db, user_id) -> int:
+    """Delete a member's rows from the startup backup tables (ops #183)."""
+    removed = 0
+    for table in MEMBER_BACKUP_TABLES:
+        async with db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
+        ) as cur:
+            if await cur.fetchone() is None:
+                continue
+        cur = await db.execute(f"DELETE FROM {table} WHERE user_id = ?", (str(user_id),))
+        removed += max(cur.rowcount, 0)
+    return removed
+
+
+# Full-text indexes whose deleted entries stay in index segments until a
+# merge. The nightly compaction merges them (ops #183).
+FTS_TABLES = ("llm_messages_fts", "memories_fts", "message_index_fts")
+# runtime_kv keys of the compaction: when it last ran, and whether the
+# one-time VACUUM that clears free pages left by older deletions is done.
+COMPACTION_LAST_RUN_KEY = "privacy_compaction:last_run"
+COMPACTION_VACUUMED_KEY = "privacy_compaction:vacuumed"
+# VACUUM in WAL mode writes a copy of the database and the whole copy again
+# through the WAL, so it runs only when twice the file size, plus this
+# margin, is free on the disk.
+VACUUM_FREE_MARGIN_BYTES = 100 * 1024 * 1024
+
+
+def compaction_due(last_run_iso: Optional[str], now_local: datetime) -> bool:
+    """Whether the nightly compaction should run now: it has not run since
+    the most recent local midnight. Checked hourly and at startup, so a
+    night the bot was down is caught up at its next start (ops #183)."""
+    if not last_run_iso:
+        return True
+    try:
+        last = datetime.fromisoformat(last_run_iso)
+    except ValueError:
+        return True
+    if last.tzinfo is None:
+        last = last.replace(tzinfo=timezone.utc)
+    midnight = now_local.replace(hour=0, minute=0, second=0, microsecond=0)
+    return last.astimezone(now_local.tzinfo) < midnight
 
 
 # /privacy delete removes a member's unfinished row-end jobs: each names the
@@ -2109,6 +2161,9 @@ class Storage:
         await conn.execute("PRAGMA journal_mode = WAL")
         # Enforce declared foreign keys (off by default in SQLite)
         await conn.execute("PRAGMA foreign_keys = ON")
+        # Overwrite deleted content with zeros, so text a member deleted
+        # does not stay in free space in the database file (ops #183).
+        await conn.execute("PRAGMA secure_delete = ON")
         # Python's str.lower() for name comparisons that must match the
         # Python-side rule (see copy_global_personality_to_guild).
         await conn.create_function("py_lower", 1, _py_lower, deterministic=True)
@@ -2407,6 +2462,67 @@ class Storage:
             )
 
     # -------------------- Runtime KV (transient state) --------------------
+    async def compact_deleted_text(self) -> dict:
+        """Remove what deleted rows leave behind in the database file
+        (ops #183), for the nightly compaction.
+
+        Each full-text index is merged with FTS5 ``optimize``, which drops
+        the entries of deleted rows; with ``secure_delete`` on, the freed
+        space is overwritten. A one-time VACUUM rebuilds the file to clear
+        free pages left by deletions made before ``secure_delete`` was on;
+        it runs only when the disk has room for it, and is tried again on
+        later runs until it succeeds. Last, a TRUNCATE checkpoint empties
+        the WAL file. Returns what ran."""
+        result = {"optimized": [], "vacuumed": False, "vacuum_skipped": None}
+        async with self.get_connection() as db:
+            for table in FTS_TABLES:
+                async with db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
+                ) as cur:
+                    if await cur.fetchone() is None:
+                        continue
+                await db.execute(f"INSERT INTO {table}({table}) VALUES('optimize')")
+                await db.commit()
+                result["optimized"].append(table)
+
+            async with db.execute(
+                "SELECT value FROM runtime_kv WHERE key = ?", (COMPACTION_VACUUMED_KEY,)
+            ) as cur:
+                vacuumed = await cur.fetchone() is not None
+            if not vacuumed:
+                reason = await asyncio.to_thread(self._vacuum_room_problem)
+                if reason:
+                    result["vacuum_skipped"] = reason
+                else:
+                    await db.execute("VACUUM")
+                    result["vacuumed"] = True
+                    now = utcnow().isoformat()
+                    await db.execute(
+                        "INSERT INTO runtime_kv(key, value, updated_at) VALUES (?, ?, ?) "
+                        "ON CONFLICT(key) DO UPDATE SET value = excluded.value, "
+                        "updated_at = excluded.updated_at",
+                        (COMPACTION_VACUUMED_KEY, now, now),
+                    )
+                    await db.commit()
+            await db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        return result
+
+    def _vacuum_room_problem(self) -> str | None:
+        """Why the one-time VACUUM can't run now, or None if the disk has
+        room for it. Blocking: run in a thread."""
+        try:
+            size = os.path.getsize(self.db_path)
+            if os.path.exists(self.db_path + "-wal"):
+                size += os.path.getsize(self.db_path + "-wal")
+            free = shutil.disk_usage(os.path.dirname(os.path.abspath(self.db_path))).free
+        except OSError:
+            log.warning("Privacy compaction: could not measure the disk", exc_info=True)
+            return "could not measure the disk"
+        needed = 2 * size + VACUUM_FREE_MARGIN_BYTES
+        if free < needed:
+            return f"{free // (1024 * 1024)} MB free, {needed // (1024 * 1024)} MB needed"
+        return None
+
     async def set_runtime_kv(self, key: str, value: str) -> None:
         async with self.get_connection() as db:
             await db.execute(
