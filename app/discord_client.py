@@ -53,6 +53,7 @@ from app import channel_guide as channel_guide_mod
 from app.message_intent import detect_invite_intent, detect_hush_intent, detect_new_report_request, starts_new_report, decide_report_turn, detect_complete_report, PROJECT_ALIASES, detect_interview_offer_opportunity, classify_report_topic
 from app.command_validator import filter_hallucinated_commands, filter_unauthorized_commands, get_command_awareness_prompt, build_command_context, strip_hidden_commands, command_hidden, ALL_COMMANDS_HIDDEN
 from app.response_actions import RESPONSE_ACTION_GUIDANCE, parse_response_action
+from app.discord_math import MATH_FORMAT_GUIDANCE, convert_latex_math
 from app.conversation_context import compress_conversation_context, should_include_full_history
 from app.multi_llm_pool import MultiLLMPool, ConversationOrchestrator
 from app.llm_models import (
@@ -854,6 +855,9 @@ def _format_discord_markdown(text: str) -> str:
         return text
 
     import re
+
+    # LaTeX math, which Discord does not render, as readable text (ops #197)
+    text = convert_latex_math(text)
 
     # Convert markdown tables to aligned plain text
     # Tables are consecutive lines containing | characters
@@ -27498,6 +27502,8 @@ class BBSBot(commands.Bot):
                         return
                     # A reply made only of such lines (CodeRabbit, PR 128).
                     response_text = "That command isn't available here."
+                # LaTeX math, which Discord does not render (ops #197).
+                response_text = convert_latex_math(response_text)
 
                 # Check if this is a system notice (continuation message, etc.)
                 if personality_name == "_system_notice":
@@ -29230,6 +29236,9 @@ class BBSBot(commands.Bot):
                     if (not is_report_context
                             and getattr(self.cfg.llm, 'enable_response_actions', True)):
                         extras.append(RESPONSE_ACTION_GUIDANCE)
+
+                    # Discord shows LaTeX as raw markup (ops #197).
+                    extras.append(MATH_FORMAT_GUIDANCE)
 
                     # Inject channel context when switching channels (auto-follow).
                     # Not in a report turn: it holds other members' messages,
