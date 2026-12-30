@@ -13358,7 +13358,7 @@ class BBSBot(commands.Bot):
                         # fits past Discord's 2,000 characters (ops #197).
                         if len(prefix + formatted_reply) > 2000 and len(prefix + reply) <= 2000:
                             formatted_reply = reply
-                        await interaction.followup.send(prefix + formatted_reply, ephemeral=True)
+                        await interaction.followup.send(_sanitize(prefix + formatted_reply), ephemeral=True)
                     else:
                         await interaction.followup.send(
                             _ephemeral_msg("The chatbot is not available right now."),

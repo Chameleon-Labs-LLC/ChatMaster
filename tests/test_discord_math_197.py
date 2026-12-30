@@ -125,5 +125,5 @@ def test_escaped_delimiters_and_plain_display_math():
     assert c(r"\(x^2\)") == "`x²`"
     assert "```\n|x|\n```" in c("$$|x|$$")
     assert "```\na + b\n```" in c("$$a + b$$")
-    for text in ("$$5 - $$10", "echo $$ + $$"):
+    for text in ("$$5 - $$10", "echo $$ + $$", "echo /tmp/$$/job-$$.log"):
         assert c(text) == text, text

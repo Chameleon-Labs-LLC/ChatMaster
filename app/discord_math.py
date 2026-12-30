@@ -154,7 +154,10 @@ def _looks_like_display_math(match_body: tuple) -> bool:
         return _looks_like_bracket_math(bracket)
     if _looks_like_math(dollar):
         return True
-    return dollar == dollar.strip() and _looks_like_bracket_math(dollar)
+    # Begins and ends with a letter, digit, bar or bracket: not a shell
+    # path between two "$$" such as /tmp/$$/job-$$.log.
+    return (bool(re.match(r"[A-Za-z0-9|(\[-]", dollar)) and bool(re.search(r"[A-Za-z0-9|)\]]$", dollar))
+            and _looks_like_bracket_math(dollar))
 
 
 def _looks_like_math(body: str) -> bool:
