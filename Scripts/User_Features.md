@@ -25,6 +25,7 @@
 /ping
 ```
 - Quick connectivity test
+- `@ChatMaster ping` (or `ping` in a DM) gives the same "pong" without a model call
 
 ```
 /help
