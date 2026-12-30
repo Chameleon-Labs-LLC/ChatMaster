@@ -122,6 +122,11 @@ async def delete_member_backup_rows(db, user_id) -> int:
     return removed
 
 
+class CompactionStopped(Exception):
+    """A privacy compaction run ended early for shutdown; its pending flag
+    stays, so the next start runs it again (ops #183)."""
+
+
 async def mark_compaction_pending(db) -> None:
     """Set the nightly compaction's pending flag, in the caller's
     transaction (ops #183)."""
@@ -2579,6 +2584,7 @@ class Storage:
         the WAL file. Returns what ran."""
         result = {"optimized": [], "vacuumed": False, "vacuum_skipped": None,
                   "checkpoint_busy": False}
+        self._compaction_stop = False
         async with self.get_connection() as db:
             self._compaction_db = db
             try:
@@ -2590,12 +2596,19 @@ class Storage:
         """Abort a compaction run in progress (shutdown, ops #183): SQLite
         rolls back its open statement (a VACUUM included), the run raises,
         and its pending flag stays for the next start."""
+        # Also checked between steps: SQLite ignores an interrupt when no
+        # statement is running, so one sent between steps would be lost.
+        self._compaction_stop = True
         db = getattr(self, "_compaction_db", None)
         if db is not None:
             try:
                 await db.interrupt()
             except Exception:
                 log.warning("Could not interrupt the privacy compaction", exc_info=True)
+
+    def _check_compaction_stop(self) -> None:
+        if getattr(self, "_compaction_stop", False):
+            raise CompactionStopped("privacy compaction stopped for shutdown")
 
     async def _compact_on(self, db, result: dict) -> dict:
         # The pending flag is marked "running", not deleted: it is
@@ -2617,6 +2630,7 @@ class Storage:
             ) as cur:
                 if await cur.fetchone() is None:
                     continue
+            self._check_compaction_stop()
             await db.execute(f"INSERT INTO {table}({table}) VALUES('optimize')")
             await db.commit()
             result["optimized"].append(table)
@@ -2626,13 +2640,17 @@ class Storage:
         ) as cur:
             vacuumed = await cur.fetchone() is not None
         if not vacuumed:
+            self._check_compaction_stop()
             reason = await asyncio.to_thread(self._vacuum_room_problem)
+            self._check_compaction_stop()
             if reason:
                 result["vacuum_skipped"] = reason
             else:
                 try:
                     await db.execute("VACUUM")
                 except Exception as exc:
+                    # Stopped for shutdown: end the run here, flag kept.
+                    self._check_compaction_stop()
                     # A busy database or a full temp disk: tried again
                     # at the next run; the checkpoint below still runs.
                     log.warning("Privacy compaction: VACUUM failed", exc_info=True)
@@ -2650,6 +2668,7 @@ class Storage:
         # The WAL file holds copies of changed pages until a checkpoint
         # writes them back; TRUNCATE then empties it. A reader keeping
         # the checkpoint from finishing reports busy (first column 1).
+        self._check_compaction_stop()
         async with db.execute("PRAGMA wal_checkpoint(TRUNCATE)") as cur:
             row = await cur.fetchone()
         result["checkpoint_busy"] = bool(row and row[0])

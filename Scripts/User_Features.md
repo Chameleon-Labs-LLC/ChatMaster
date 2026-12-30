@@ -555,7 +555,7 @@
 /privacy info
 /privacy delete
 ```
-- `/privacy info` shows what is stored, how long it is kept, and how deleted messages are cleaned up: overwritten at once, then a nightly cleanup clears search-index entries and the database's write log
+- `/privacy info` shows what is stored, how long it is kept, and how deleted messages are cleaned up: a nightly cleanup removes what is left of them in the database file
 - `/privacy delete` removes your stored data, including the copies the bot makes at each start; messages you posted in Discord channels stay there
 
 ---

@@ -488,7 +488,7 @@ async def test_privacy_info_says_when_deleted_text_is_cleaned_up(env):
     await _privacy("info").callback(inter)
     fields = {f.name: f.value for f in inter.response.send_message.await_args.kwargs["embed"].fields}
     retention = fields["⏰ Data Retention"]
-    assert "overwritten in the database" in retention and "write log" in retention
+    assert "nightly cleanup removes" in retention and "older copies" in retention
     assert "nightly cleanup" in retention and "later night" in retention
     assert "Discord channels are not removed" in retention
     assert len(retention) <= 1024

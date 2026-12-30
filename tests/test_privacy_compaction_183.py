@@ -614,3 +614,81 @@ async def test_shutdown_interrupts_a_run_that_outlasts_the_wait():
 
 async def test_interrupt_compaction_without_a_run_is_harmless(st):
     await st.interrupt_compaction()
+
+
+async def test_a_stop_between_steps_ends_the_run_before_the_checkpoint(st, monkeypatch):
+    from app.storage import CompactionStopped
+    real = st._vacuum_room_problem
+    checkpoints = []
+    real_conn = st.get_connection
+
+    def room():
+        # Shutdown arrives while no statement runs (the disk check).
+        st._compaction_stop = True
+        return real()
+
+    class Watch:
+        def __init__(self):
+            self.cm = real_conn()
+
+        async def __aenter__(self):
+            db = await self.cm.__aenter__()
+            orig = db.execute
+
+            def execute(sql, *a, **k):
+                if "wal_checkpoint" in sql or sql.strip().upper() == "VACUUM":
+                    checkpoints.append(sql)
+                return orig(sql, *a, **k)
+            db.execute = execute
+            self.db, self.orig = db, orig
+            return db
+
+        async def __aexit__(self, *exc):
+            self.db.execute = self.orig
+            return await self.cm.__aexit__(*exc)
+
+    monkeypatch.setattr(st, "_vacuum_room_problem", room)
+    monkeypatch.setattr(st, "get_connection", Watch)
+    with pytest.raises(CompactionStopped):
+        await st.compact_deleted_text()
+    monkeypatch.setattr(st, "get_connection", real_conn)
+    assert checkpoints == []  # no VACUUM, no checkpoint after the stop
+    assert await _pending_value(st) == "running"
+
+
+async def test_an_interrupted_vacuum_ends_the_run(st, monkeypatch):
+    from app.storage import CompactionStopped
+    real_conn = st.get_connection
+    seen = []
+
+    class InterruptedVacuum:
+        def __init__(self):
+            self.cm = real_conn()
+
+        async def __aenter__(self):
+            db = await self.cm.__aenter__()
+            orig = db.execute
+
+            def execute(sql, *a, **k):
+                if sql.strip().upper() == "VACUUM":
+                    st._compaction_stop = True
+                    import sqlite3
+                    raise sqlite3.OperationalError("interrupted")
+                if "wal_checkpoint" in sql:
+                    seen.append(sql)
+                return orig(sql, *a, **k)
+            db.execute = execute
+            self.db, self.orig = db, orig
+            return db
+
+        async def __aexit__(self, *exc):
+            self.db.execute = self.orig
+            return await self.cm.__aexit__(*exc)
+
+    monkeypatch.setattr(st, "_vacuum_room_problem", lambda: None)
+    monkeypatch.setattr(st, "get_connection", InterruptedVacuum)
+    with pytest.raises(CompactionStopped):
+        await st.compact_deleted_text()
+    monkeypatch.setattr(st, "get_connection", real_conn)
+    assert seen == []
+    assert await _pending_value(st) == "running"

@@ -16876,12 +16876,11 @@ class BBSBot(commands.Bot):
                     "• **Crisis events**: Personal details anonymized after **7 days**\n"
                     "• **User profiles**: Retained while you use the service\n"
                     # Ops #183: what the nightly compaction guarantees.
-                    "• **Deleted messages**: Their text is overwritten in the database when "
-                    "they are deleted. A nightly cleanup then clears what is left (search "
-                    "index entries and copies in the database's write log), normally that "
-                    "night, at the bot's next start if it was offline, or on a later night "
-                    "if the database is busy. Messages still in Discord channels are not "
-                    "removed by the bot."
+                    "• **Deleted messages**: A nightly cleanup removes what is left of them "
+                    "in the database file (search index entries and older copies of their "
+                    "text), normally that night, at the bot's next start if it was offline, "
+                    "or on a later night if the database is busy. Messages still in Discord "
+                    "channels are not removed by the bot."
                 ),
                 inline=False
             )
@@ -16950,8 +16949,8 @@ class BBSBot(commands.Bot):
                 "(server, channel, time, model, tokens; no message text), kept 365 days "
                 "unless the bot's settings say otherwise\n"
                 "• You can export or delete your data anytime\n"
-                "• Deleted messages are overwritten in the database; a nightly cleanup "
-                "clears what is left (search indexes and the write log)\n"
+                "• A nightly cleanup removes what is left of deleted messages in the "
+                "database file (search indexes and older copies)\n"
                 "• No sale or sharing of personal data"
             ),
             usages=["/privacy info"],
@@ -23245,7 +23244,11 @@ class BBSBot(commands.Bot):
                 ", ".join(result.get("optimized") or []) or "no indexes",
                 "; database vacuumed" if result.get("vacuumed") else "",
             )
-        except Exception:
+        except Exception as exc:
+            from app.storage import CompactionStopped
+            if isinstance(exc, CompactionStopped):
+                log.info("Privacy compaction stopped for shutdown; the next start runs it again")
+                return
             log.exception("Error in _privacy_compaction task")
 
     @tasks.loop(hours=1)

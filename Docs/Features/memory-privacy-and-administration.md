@@ -150,7 +150,7 @@ Deletes your personal data from the bot's stored data. This includes:
 - Your profile information
 - Plans and away status
 
-The deleted text is overwritten in the database at once; a nightly cleanup then clears what is left (search index entries and copies in the database's write log), normally that night, at the bot's next start if it was offline, or on a later night if the database is busy. Messages you posted in Discord channels are not deleted by this command.
+A nightly cleanup then removes what is left of the deleted text in the database file (search index entries and older copies), normally that night, at the bot's next start if it was offline, or on a later night if the database is busy. Messages you posted in Discord channels are not deleted by this command.
 
 **This action cannot be undone.** After deletion, you can continue using ChatMaster, and new data will be stored according to the privacy policy. Use this command if you want a fresh start or are leaving the service.
 
