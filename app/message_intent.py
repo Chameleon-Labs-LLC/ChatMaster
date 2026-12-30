@@ -54,6 +54,10 @@ _REPORT_LEAD_IN = (
     r"^(?:(?:hey|hi|ok|okay|so|please|pls|can\s+you|could\s+you|would\s+you|"
     r"will\s+you|i\s+want\s+to|i'?d\s+like\s+to|i\s+need\s+to|let'?s)[\s,]+)*"
 )
+# "don't interview me for a bug report" is not a request. Fixed-width
+# lookbehinds, one per negation.
+_NOT_NEGATED = r"(?<!n't\s)(?<!not\s)(?<!never\s)(?<!stop\s)"
+
 REPORT_START_PATTERNS = [
     _REPORT_LEAD_IN + r"(error|bug|issue)\s+(for|in|with)\s+\w+",  # "error for CM", "bug in ImageAI"
     _REPORT_LEAD_IN + r"(suggest|suggestion|feature)\s+(for|in)\s+\w+",  # "suggest for CL"
@@ -68,12 +72,12 @@ REPORT_START_PATTERNS = [
     # report is gathered over several turns, which must all be report turns.
     # A connecting "for/about a ..." and named report kinds only, so
     # "interview me about the issue with my landlord" does not count.
-    r"\binterview\s+me\b[^\n]{0,40}?\b(?:for|about|on)\s+(?:a|an)\s+(?:new\s+)?"
+    _NOT_NEGATED + r"\binterview\s+me\b[^\n]{0,40}?\b(?:for|about|on)\s+(?:a|an)\s+(?:new\s+)?"
     r"(?:bug\s+report|report(?!\s+(?:card|on)\b)|bug|feature\s+(?:request|suggestion)|suggestion)\b",
     r"\b(?:file|write|make|create|submit|start)\s+(?:a|an)\s+(?:new\s+)?"
-    r"(?:bug\s+report|report(?!\s+(?:card|on)\b)|feature\s+request|suggestion)\b[^\n]{0,60}?\binterview\s+me\b",
+    r"(?:bug\s+report|report(?!\s+(?:card|on)\b)|feature\s+request|suggestion)\b[^\n]{0,60}?" + _NOT_NEGATED + r"\binterview\s+me\b",
     r"\bfor\s+(?:this|my|a|an|the)\s+(?:new\s+)?"
-    r"(?:bug\s+report|report(?!\s+(?:card|on)\b)|feature\s+(?:request|suggestion)|suggestion)\s*[,:;\-]?\s*(?:please\s+)?interview\s+me\b",
+    r"(?:bug\s+report|report(?!\s+(?:card|on)\b)|feature\s+(?:request|suggestion)|suggestion)\s*[,:;\-]?\s*(?:please\s+)?" + _NOT_NEGATED + r"interview\s+me\b",
 ]
 
 
