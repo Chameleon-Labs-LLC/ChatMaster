@@ -48,9 +48,14 @@ _SUB_CHARS = set("0123456789+-=()aeoxijnmk")
 
 # Code is left as it is: fenced blocks and inline spans of one or two
 # backticks.
-_CODE_RE = re.compile(r"```.*?```|``[^\n]*?``|`[^`\n]*`", re.S)
-_DISPLAY_RE = re.compile(r"\$\$(.+?)\$\$|\\\[(.+?)\\\]", re.S)
-_PAREN_RE = re.compile(r"\\\((.+?)\\\)", re.S)
+# Also left alone: URLs and Markdown link targets, where "$" is part of the
+# address.
+_CODE_RE = re.compile(
+    r"```.*?```|``[^\n]*?``|`[^`\n]*`|<?(?i:https?)://[^\s<>]+|\]\([^)\s]*\)", re.S)
+# Math bodies have a length cap, so an unclosed delimiter costs a bounded
+# scan, not one to the end of the reply for every opening mark.
+_DISPLAY_RE = re.compile(r"\$\$(.{1,1000}?)\$\$|\\\[(.{1,1000}?)\\\]", re.S)
+_PAREN_RE = re.compile(r"\\\((.{1,500}?)\\\)", re.S)
 # Inline $...$: no space just inside either "$", no "$" or newline within,
 # neither "$" escaped, and not next to a word character or digit, so
 # "$5 and $10" is not math. "${" is template syntax, not math. "$ x $",
@@ -120,19 +125,47 @@ def _group(part: str) -> str:
     return part if re.fullmatch(r"\d+(?:\.\d+)?|[A-Za-z]|\\[A-Za-z]+|[^\x00-\x7f]", part) else f"({part})"
 
 
-def _inline(tex: str) -> str:
-    return f"`{tex_to_text(tex).replace('`', chr(39))}`"
+def _looks_like_display_math(body: str) -> bool:
+    """Display and \\(...\\) delimiters need TeX markup or an operator or
+    digit (a + b), not plain words."""
+    return _looks_like_math(body) or (
+        not body.rstrip().endswith("/") and bool(re.search(r"[0-9+\-*/<>|]", body)))
 
 
-def _display(tex: str) -> str:
-    return f"\n```\n{tex_to_text(tex).replace('```', chr(39) * 3)}\n```\n"
+def _looks_like_math(body: str) -> bool:
+    """TeX markup, or a single letter such as $x$. Not a shell path such as
+    $DIR_A/x/ or $HOME/bin, and not plain words in \\[...\\] or between a
+    shell's "$$" (its process id)."""
+    if body.rstrip().endswith("/") or re.match(r"[A-Z][A-Z0-9_]*/", body):
+        return False
+    return bool(_TEX_SIGNAL_RE.search(body))
+
+
+def _inline(m: "re.Match", tex: str) -> str:
+    out = tex_to_text(tex).replace("`", chr(39))
+    return f"`{out}`" if out else m.group(0)
+
+
+def _display(m: "re.Match", tex: str) -> str:
+    out = tex_to_text(tex).replace("```", chr(39) * 3)
+    return f"\n```\n{out}\n```\n" if out else m.group(0)
+
+
+def _if_math(convert, group_text, test=None):
+    test = test or _looks_like_math
+
+    def sub(m):
+        tex = group_text(m)
+        return convert(m, tex) if test(tex) else m.group(0)
+    return sub
 
 
 _STEPS = (
-    lambda t: _DISPLAY_RE.sub(lambda m: _display(m.group(1) or m.group(2)), t),
-    lambda t: _PAREN_RE.sub(lambda m: _inline(m.group(1)), t),
-    lambda t: _INLINE_RE.sub(
-        lambda m: _inline(m.group(1)) if _TEX_SIGNAL_RE.search(m.group(1)) else m.group(0), t),
+    lambda t: _DISPLAY_RE.sub(_if_math(
+        _display, lambda m: m.group(1) if m.group(1) is not None else m.group(2),
+        _looks_like_display_math), t),
+    lambda t: _PAREN_RE.sub(_if_math(_inline, lambda m: m.group(1), _looks_like_display_math), t),
+    lambda t: _INLINE_RE.sub(_if_math(_inline, lambda m: m.group(1)), t),
 )
 
 

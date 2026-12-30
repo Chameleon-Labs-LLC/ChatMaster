@@ -30995,6 +30995,9 @@ class BBSBot(commands.Bot):
                     log.info("Reply sent in parts after the single send did not go through: %s", send_err)
                     try:
                             # Tile pictures split only at line ends (issue 163)
+                            # Converted as on the single send (ops #197), so
+                            # the parts show no raw TeX.
+                            reply = convert_latex_math(reply)
                             chunks = (petscii.split_picture(reply, 1900)
                                       if "<:petscii_" in reply else _chunk(reply, 1900))
                             last_msg = None

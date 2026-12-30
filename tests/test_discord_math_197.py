@@ -84,3 +84,20 @@ def test_a_table_whose_cells_are_code_spans_is_still_a_table():
     assert out.count("```") == 2
     inside = out.split("```")[1]
     assert "`Name` | `Value`" in inside and "`x` | `1`" in inside
+
+def test_left_alone_urls_shell_and_plain_words():
+    from app.discord_math import convert_latex_math
+    for text in ("[link](https://e.com/$x$)", "see https://e.com/q?a=$x$&b=1 now",
+                 "HTTPS://E.COM/$x$", "<https://e.com/$y$>", "cd $DIR_A/x$",
+                 "echo $$ and $$ again", "\\[ some words \\]", "$\\,$"):
+        assert convert_latex_math(text) == text, text
+    assert convert_latex_math("[the $x$ link](https://e.com/p)") == "[the `x` link](https://e.com/p)"
+
+
+def test_unclosed_delimiters_stay_fast():
+    import time
+    from app.discord_math import convert_latex_math
+    for text in ("\\(" * 20000, "\\[" * 20000, "$$" + "x" * 20000):
+        start = time.monotonic()
+        convert_latex_math(text)
+        assert time.monotonic() - start < 1.0
