@@ -29031,6 +29031,11 @@ class BBSBot(commands.Bot):
                     s.clear_report_offers(message.author.id)
                 if decision.begin_report:
                     s.report_start_turn = current_history_turn
+                    # The earlier report's turns stay in the session history
+                    # an ordinary turn may fall back to: its exposure moves
+                    # to the chat mark before the new report starts clean.
+                    if s.report_shared_context:
+                        note_chat_turn_exposure(s, earlier_report=True)
                     s.report_shared_context = False
                     s.report_starter_id = message.author.id
                     # Images staged from now on belong to this report;
@@ -29840,6 +29845,12 @@ class BBSBot(commands.Bot):
                                     "content": f"[Retrieved {len(historical_msgs)} previous messages from your conversation history as requested]"
                                 }
                                 messages_to_send = [context_note] + historical_msgs + messages_to_send
+                                # Rows from earlier sessions of the route: what
+                                # their turns took in is not known here.
+                                if is_report_context:
+                                    s.report_shared_context = True
+                                else:
+                                    note_chat_turn_exposure(s, history_recall=True)
                                 log.info(
                                     "User %s requested history: fetched %d messages from database",
                                     message.author.id,
@@ -31856,6 +31867,7 @@ class BBSBot(commands.Bot):
                         "speakers": sorted(int(u) for u in sess.speakers),
                         "speakers_unknown": bool(sess.speakers_unknown),
                         "chat_shared_context": bool(sess.chat_shared_context),
+                        "report_shared_context": bool(sess.report_shared_context),
                     })
                 except Exception:
                     continue
@@ -32192,6 +32204,11 @@ class BBSBot(commands.Bot):
                     # Saved before it was tracked: what those turns took in
                     # is unknown, so it counts as set (fail closed).
                     s.chat_shared_context = bool(item.get("chat_shared_context", True))
+                    # Report mode does not survive a restart, but the report's
+                    # turns stay in the restored history: its exposure counts
+                    # for ordinary turns (missing: unknown, so set).
+                    if item.get("report_shared_context", True):
+                        s.chat_shared_context = True
                     if "speakers" not in item and not key.user_id:
                         # Saved before speakers were tracked (ops #182):
                         # rebuild them from the stored messages; with none

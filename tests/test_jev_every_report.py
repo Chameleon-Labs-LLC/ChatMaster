@@ -37,7 +37,6 @@ async def decide(**kw):
 @pytest.mark.parametrize("kw, reason", [
     ({"from_thread": True}, "shared_context"),
     ({"can_ask_consent": False}, "no_consent"),
-    ({"reporter_choice": "private"}, "reporter_choice"),
     ({"labels": ["security"]}, "security_label"),
     ({"has_attachment": True}, "has_attachment"),
     ({"from_dm": True}, "from_dm"),
@@ -54,6 +53,7 @@ async def test_jev_scores_a_report_a_fixed_rule_keeps_private(kw, reason):
     ({"text": "token " + "ghp_" + "a" * 36}, "secret_pattern"),
     ({"text": "mail me at someone@example.com"}, "personal_pattern"),
     ({"reporter_names": ["Alice"], "text": "Alice says the bot stops"}, "reporter_name"),
+    ({"reporter_choice": "private"}, "reporter_choice"),
 ])
 async def test_what_stays_local_never_reaches_jev(kw, reason):
     model = Model()
@@ -187,3 +187,42 @@ async def _round_trip(mark):
 @pytest.mark.parametrize("mark, expected", [(False, False), (True, True), (None, True)])
 async def test_session_snapshot_round_trips_the_chat_mark(mark, expected):
     assert await _round_trip(mark) is expected
+
+
+def test_a_new_report_carries_the_old_reports_exposure_to_the_chat_mark():
+    import inspect
+
+    import app.discord_client as dc
+
+    src = inspect.getsource(dc)
+    at = src.index("if decision.begin_report:")
+    block = src[at:at + 800]
+    assert block.index("note_chat_turn_exposure(s, earlier_report=True)") < block.index(
+        "s.report_shared_context = False")
+
+
+async def test_a_restored_report_mark_sets_the_chat_mark():
+    import json
+    import time
+
+    from app.conversation_router import ConversationKey
+    from app.discord_client import BBSBot, _Session
+    from tests.test_fresh_chat_isolation import _restore_fake
+
+    key = ConversationKey(guild_id=1, channel_id=2, thread_id=None, user_id=3)
+    sess = _Session(channel_id=2)
+    sess.report_shared_context = True
+    saved = {}
+
+    async def set_kv(name, value):
+        saved[name] = value
+
+    fake = SimpleNamespace(_sessions={key: sess}, _reaction_profiles={},
+                           storage=SimpleNamespace(set_runtime_kv=set_kv))
+    await BBSBot._save_runtime_state(fake)
+    state = json.loads(saved["bot_state"])
+    for item in state["sessions"]:
+        item["last_active_at"] = time.time()
+    restored = _restore_fake(json.dumps(state))
+    await BBSBot._restore_runtime_state(restored)
+    assert restored._sessions[key].chat_shared_context is True

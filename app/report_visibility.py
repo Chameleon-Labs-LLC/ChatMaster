@@ -335,6 +335,11 @@ async def decide_report_visibility(
         return private("secret_pattern")
     if _matches(_INJECTION_PATTERNS, text):
         return private("injection_pattern")
+    # A reporter who chose private is not overruled, and their text is not
+    # sent out either.
+    choice = None if reporter_choice is None else str(reporter_choice).strip().lower()
+    if choice not in (None, "public"):  # "private" or anything unrecognised
+        return private("reporter_choice")
     # Nor does the reporter's identity, other personal details the fixed
     # rules spot, or a restricted repository's name: those stay local.
     if _matches(_PERSONAL_PATTERNS, text):
@@ -379,9 +384,6 @@ async def decide_report_visibility(
         return rule("shared_context")
     if not can_ask_consent:
         return rule("no_consent")
-    choice = None if reporter_choice is None else str(reporter_choice).strip().lower()
-    if choice not in (None, "public"):  # "private" or anything unrecognised
-        return rule("reporter_choice")
     if any(str(label).strip().lower() == "security" for label in labels):
         return rule("security_label")
     if has_attachment:
