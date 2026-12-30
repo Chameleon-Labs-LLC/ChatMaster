@@ -125,6 +125,9 @@ FTS_TABLES = ("llm_messages_fts", "memories_fts", "message_index_fts")
 # one-time VACUUM that clears free pages left by older deletions is done.
 COMPACTION_LAST_RUN_KEY = "privacy_compaction:last_run"
 COMPACTION_VACUUMED_KEY = "privacy_compaction:vacuumed"
+# Set by the *_compaction_* triggers whenever indexed text is deleted or
+# rewritten; cleared when a compaction starts (ops #183).
+COMPACTION_PENDING_KEY = "privacy_compaction:pending"
 # VACUUM in WAL mode writes a copy of the database and the whole copy again
 # through the WAL, so it runs only when twice the file size, plus this
 # margin, is free on the disk.
@@ -1401,6 +1404,34 @@ CREATE TABLE IF NOT EXISTS asset_versions (
         INSERT INTO message_index_fts(rowid, content, tags) VALUES (new.id, new.content, new.tags);
     END;
 
+    -- Ops #183: any path that deletes or rewrites indexed text (/privacy
+    -- delete, data retention, memory deletes, edits) marks the nightly
+    -- compaction as pending; it skips nights with nothing marked.
+    CREATE TRIGGER IF NOT EXISTS llm_messages_compaction_ad AFTER DELETE ON llm_messages BEGIN
+        INSERT OR IGNORE INTO runtime_kv(key, value, updated_at)
+        VALUES ('privacy_compaction:pending', '1', datetime('now'));
+    END;
+    CREATE TRIGGER IF NOT EXISTS llm_messages_compaction_au AFTER UPDATE OF content ON llm_messages BEGIN
+        INSERT OR IGNORE INTO runtime_kv(key, value, updated_at)
+        VALUES ('privacy_compaction:pending', '1', datetime('now'));
+    END;
+    CREATE TRIGGER IF NOT EXISTS memories_compaction_ad AFTER DELETE ON memories BEGIN
+        INSERT OR IGNORE INTO runtime_kv(key, value, updated_at)
+        VALUES ('privacy_compaction:pending', '1', datetime('now'));
+    END;
+    CREATE TRIGGER IF NOT EXISTS memories_compaction_au AFTER UPDATE OF content ON memories BEGIN
+        INSERT OR IGNORE INTO runtime_kv(key, value, updated_at)
+        VALUES ('privacy_compaction:pending', '1', datetime('now'));
+    END;
+    CREATE TRIGGER IF NOT EXISTS message_index_compaction_ad AFTER DELETE ON message_index BEGIN
+        INSERT OR IGNORE INTO runtime_kv(key, value, updated_at)
+        VALUES ('privacy_compaction:pending', '1', datetime('now'));
+    END;
+    CREATE TRIGGER IF NOT EXISTS message_index_compaction_au AFTER UPDATE OF content, tags ON message_index BEGIN
+        INSERT OR IGNORE INTO runtime_kv(key, value, updated_at)
+        VALUES ('privacy_compaction:pending', '1', datetime('now'));
+    END;
+
     -- Support Bot Modernization: Duplicate/similarity links
     CREATE TABLE IF NOT EXISTS duplicate_links (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -2488,6 +2519,10 @@ class Storage:
         the WAL file. Returns what ran."""
         result = {"optimized": [], "vacuumed": False, "vacuum_skipped": None}
         async with self.get_connection() as db:
+            # Cleared first: a deletion made while this runs marks the
+            # next night again.
+            await db.execute("DELETE FROM runtime_kv WHERE key = ?", (COMPACTION_PENDING_KEY,))
+            await db.commit()
             for table in FTS_TABLES:
                 async with db.execute(
                     "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
@@ -2535,6 +2570,17 @@ class Storage:
         if free < needed:
             return f"{free // (1024 * 1024)} MB free, {needed // (1024 * 1024)} MB needed"
         return None
+
+    async def compaction_needed(self) -> bool:
+        """Whether a compaction has work: indexed text was deleted or
+        rewritten since the last one, or the one-time VACUUM is not done."""
+        async with self.get_connection() as db:
+            async with db.execute(
+                "SELECT key FROM runtime_kv WHERE key IN (?, ?)",
+                (COMPACTION_PENDING_KEY, COMPACTION_VACUUMED_KEY),
+            ) as cur:
+                keys = {r[0] for r in await cur.fetchall()}
+        return COMPACTION_PENDING_KEY in keys or COMPACTION_VACUUMED_KEY not in keys
 
     async def set_runtime_kv(self, key: str, value: str) -> None:
         async with self.get_connection() as db:

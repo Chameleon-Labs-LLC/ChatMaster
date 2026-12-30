@@ -171,3 +171,106 @@ def test_config_reads_compaction_timezone(tmp_path):
         encoding="utf-8",
     )
     assert AppConfig.load(str(cfg_file)).compliance.privacy.compaction_timezone == "America/Chicago"
+
+
+async def _pending(st):
+    from app.storage import COMPACTION_PENDING_KEY
+    return await st.get_runtime_kv(COMPACTION_PENDING_KEY) is not None
+
+
+async def test_deleting_or_rewriting_indexed_text_marks_compaction_pending(st):
+    from app.storage import COMPACTION_PENDING_KEY
+    await _add_message(st, 200, "hello")
+    assert not await _pending(st)  # an insert leaves nothing behind
+    cases = [
+        "UPDATE llm_messages SET created_at = 'x'",  # no text changed
+        "UPDATE llm_messages SET content = 'changed'",
+        "DELETE FROM llm_messages",
+    ]
+    expected = [False, True, True]
+    for sql, want in zip(cases, expected):
+        async with st.get_connection() as db:
+            await db.execute("DELETE FROM runtime_kv WHERE key = ?", (COMPACTION_PENDING_KEY,))
+            await db.execute(sql)
+            await db.commit()
+        assert await _pending(st) is want, sql
+
+
+async def test_memories_and_message_index_deletes_mark_pending(st):
+    from app.storage import COMPACTION_PENDING_KEY
+    async with st.get_connection() as db:
+        for table in ("memories", "message_index"):
+            async with db.execute(f"PRAGMA table_info({table})") as cur:
+                cols = [(r[1], r[2], r[3], r[4]) for r in await cur.fetchall()]
+            names = [c[0] for c in cols if c[0] != "id" and c[2] and c[3] is None]
+            values = ["1" for _ in names]
+            if "content" not in names:
+                names.append("content")
+                values.append("text")
+            await db.execute(
+                f"INSERT INTO {table}({', '.join(names)}) VALUES ({', '.join('?' for _ in names)})",
+                values,
+            )
+            await db.execute("DELETE FROM runtime_kv WHERE key = ?", (COMPACTION_PENDING_KEY,))
+            await db.execute(f"DELETE FROM {table}")
+            await db.commit()
+            async with db.execute("SELECT 1 FROM runtime_kv WHERE key = ?",
+                                  (COMPACTION_PENDING_KEY,)) as cur:
+                assert await cur.fetchone() is not None, table
+
+
+async def test_compaction_needed_and_cleared(st):
+    # A new database still owes the one-time VACUUM.
+    assert await st.compaction_needed()
+    await st.compact_deleted_text()
+    assert not await st.compaction_needed()
+    await _add_message(st, 200, "x")
+    async with st.get_connection() as db:
+        await db.execute("DELETE FROM llm_messages")
+        await db.commit()
+    assert await st.compaction_needed()
+    await st.compact_deleted_text()
+    assert not await st.compaction_needed()
+
+
+async def test_nightly_run_skips_a_night_with_nothing_deleted(tmp_path, monkeypatch):
+    from app.config import AppConfig
+    from app.discord_client import BBSBot
+    from app.storage import COMPACTION_LAST_RUN_KEY
+
+    cfg_file = tmp_path / "config.yaml"
+    cfg_file.write_text(
+        "discord:\n  token: x\n  guild_id: 1\n"
+        "app:\n  theme: {font_mono: a, base_bg: b, base_fg: c, accent1: d, accent2: e}\n"
+        "llm: {}\n",
+        encoding="utf-8",
+    )
+    storage = Storage(str(tmp_path / "n.db"))
+    await storage.init()
+    try:
+        await storage.compact_deleted_text()  # the one-time VACUUM is done
+        await storage.set_runtime_kv(COMPACTION_LAST_RUN_KEY, "2020-01-01T00:00:00+00:00")
+        bot = BBSBot(AppConfig.load(str(cfg_file)), storage)
+        ran = []
+
+        async def fake_compact():
+            ran.append(1)
+            return {"optimized": [], "vacuumed": False, "vacuum_skipped": None}
+
+        monkeypatch.setattr(storage, "compact_deleted_text", fake_compact)
+        await bot._privacy_compaction.coro(bot)
+        assert ran == []
+        assert await storage.get_runtime_kv(COMPACTION_LAST_RUN_KEY) != "2020-01-01T00:00:00+00:00"
+
+        # A deletion marks the next night; it runs once that night is due.
+        await _add_message(storage, 200, "x")
+        async with storage.get_connection() as db:
+            await db.execute("DELETE FROM llm_messages")
+            await db.commit()
+        await bot._privacy_compaction.coro(bot)
+        assert ran == []  # already ran tonight
+        await storage.set_runtime_kv(COMPACTION_LAST_RUN_KEY, "2020-01-01T00:00:00+00:00")
+        await bot._privacy_compaction.coro(bot)
+        assert ran == [1]
+    finally:
+        await storage.close_all_connections(checkpoint=False)

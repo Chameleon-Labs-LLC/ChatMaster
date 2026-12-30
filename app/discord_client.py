@@ -23171,6 +23171,11 @@ class BBSBot(commands.Bot):
             last = await self.storage.get_runtime_kv(COMPACTION_LAST_RUN_KEY)
             if not compaction_due(last, compaction_now(tz_name)):
                 return
+            if not await self.storage.compaction_needed():
+                # Nothing deleted since the last run: tonight is done.
+                await self.storage.set_runtime_kv(COMPACTION_LAST_RUN_KEY, utcnow().isoformat())
+                log.info("Privacy compaction skipped: no text deleted since the last run")
+                return
             result = await self.storage.compact_deleted_text()
             await self.storage.set_runtime_kv(COMPACTION_LAST_RUN_KEY, utcnow().isoformat())
             if result.get("vacuum_skipped"):
