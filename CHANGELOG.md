@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.39.0] - 2026-12-30
+
+- Math in chat replies shows as readable text, with no raw LaTeX `$...$` markup.
+
 ## [0.38.0] - 2026-12-30
 
 - A nightly cleanup now removes the leftovers of deleted messages from the bot's database: search index entries and copies in the database's write log. It runs only after something was deleted, and catches up at the next start if the bot was offline.
