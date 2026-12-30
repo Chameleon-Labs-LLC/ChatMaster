@@ -72,6 +72,8 @@ REPORT_START_PATTERNS = [
     r"(?:bug\s+report|report(?!\s+(?:card|on)\b)|bug|feature\s+(?:request|suggestion)|suggestion)\b",
     r"\b(?:file|write|make|create|submit|start)\s+(?:a|an)\s+(?:new\s+)?"
     r"(?:bug\s+report|report(?!\s+(?:card|on)\b)|feature\s+request|suggestion)\b[^\n]{0,60}?\binterview\s+me\b",
+    r"\bfor\s+(?:this|my|a|an|the)\s+(?:new\s+)?"
+    r"(?:bug\s+report|report(?!\s+(?:card|on)\b)|feature\s+(?:request|suggestion)|suggestion)\s*[,:;\-]?\s*(?:please\s+)?interview\s+me\b",
 ]
 
 
