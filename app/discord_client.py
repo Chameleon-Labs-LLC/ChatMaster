@@ -490,6 +490,9 @@ def note_report_turn_exposure(
                 attachments, group_context, legacy_path, ",".join(exposing) or "none",
             )
         session.report_shared_context = True
+        # The report's turns stay in the conversation later ordinary turns
+        # are built from, after this report ends or another starts.
+        session.chat_shared_context = True
 
 
 def note_chat_turn_exposure(session, **why) -> None:
@@ -519,10 +522,10 @@ def report_draft_shared_context(session, *, report_turn: bool) -> bool:
     turn in the session took in counts (``chat_shared_context``), and the
     report's latch too, in case a report was under way earlier."""
     if report_turn:
-        return bool(getattr(session, "report_shared_context", False))
+        return bool(getattr(session, "report_shared_context", True))
     return bool(
-        getattr(session, "chat_shared_context", False)
-        or getattr(session, "report_shared_context", False)
+        getattr(session, "chat_shared_context", True)
+        or getattr(session, "report_shared_context", True)
     )
 
 
@@ -563,6 +566,7 @@ def note_report_turn_author(session, author_id: int) -> None:
     draft; an unknown starter counts as someone else (fail closed)."""
     if getattr(session, "report_starter_id", None) != author_id:
         session.report_shared_context = True
+        session.chat_shared_context = True
 
 
 # Repository reads that stay eligible for a public report when the call
@@ -16964,6 +16968,22 @@ class BBSBot(commands.Bot):
                 inline=False
             )
 
+            if getattr(self, "decision_model", None) is not None:
+                emb.add_field(
+                    name="📝 Reports",
+                    value=(
+                        "• A report to a project that can post publicly is sent to TypeSafe, a "
+                        "screening service, which judges whether it is safe to post. The text is "
+                        "sent as written, including a report from a DM or one drafted from a "
+                        "conversation with other people's messages\n"
+                        "• Not sent: your Discord identity, the server name, a report you chose "
+                        "to file privately or labelled Security, and text holding a credential, "
+                        "an email address, a Discord mention, your own name or a restricted "
+                        "repository's name"
+                    ),
+                    inline=False
+                )
+
             emb.add_field(
                 name="🛡️ Your Privacy Rights",
                 value=(
@@ -29581,13 +29601,15 @@ class BBSBot(commands.Bot):
                     else:
                         # Try to build context from Discord channel history (primary source)
                         channel_history_messages = []
+                        # Filter fallback by user for lanes (not threads/DMs).
+                        # Set before the try: the shared-conversation check
+                        # below reads it even when the build fails.
+                        filter_uid = None if key.thread_id or key.guild_id == 0 else key.user_id
                         if hasattr(message.channel, 'history'):
                             try:
                                 from app.model_config import estimate_tokens as _est_tokens
                                 system_estimate = sum(_est_tokens(e) for e in extras) + 2000
                                 model_name = self.llm_client.settings.model if self.llm_client else resolve("openai", "gpt")
-                                # Filter fallback by user for lanes (not threads/DMs)
-                                filter_uid = None if key.thread_id or key.guild_id == 0 else key.user_id
                                 channel_history_messages = await self._build_conversation_from_channel(
                                     channel=message.channel,
                                     current_message=message,

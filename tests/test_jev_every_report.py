@@ -37,7 +37,6 @@ async def decide(**kw):
 @pytest.mark.parametrize("kw, reason", [
     ({"from_thread": True}, "shared_context"),
     ({"can_ask_consent": False}, "no_consent"),
-    ({"labels": ["security"]}, "security_label"),
     ({"has_attachment": True}, "has_attachment"),
     ({"from_dm": True}, "from_dm"),
 ])
@@ -54,6 +53,7 @@ async def test_jev_scores_a_report_a_fixed_rule_keeps_private(kw, reason):
     ({"text": "mail me at someone@example.com"}, "personal_pattern"),
     ({"reporter_names": ["Alice"], "text": "Alice says the bot stops"}, "reporter_name"),
     ({"reporter_choice": "private"}, "reporter_choice"),
+    ({"labels": ["security"]}, "security_label"),
 ])
 async def test_what_stays_local_never_reaches_jev(kw, reason):
     model = Model()
@@ -122,6 +122,42 @@ def test_chat_mark_from_other_sources():
     assert report_draft_shared_context(s, report_turn=False) is True
 
 
+def test_report_turn_exposure_also_marks_later_ordinary_turns():
+    # Report A takes in an attachment; report B starts clean; a report the
+    # model files from an ordinary turn afterwards still stays private.
+    s = _session()
+    note_report_turn_exposure(s, report_turn=True, attachments=True)
+    s.report_shared_context = False  # report B begins
+    assert report_draft_shared_context(s, report_turn=True) is False
+    assert report_draft_shared_context(s, report_turn=False) is True
+
+
+def test_another_members_report_turn_marks_later_ordinary_turns():
+    from app.discord_client import note_report_turn_author
+
+    s = _session()
+    s.report_starter_id = 1
+    note_report_turn_author(s, 2)
+    assert s.chat_shared_context is True
+
+
+def test_a_session_without_the_marks_counts_as_shared():
+    assert report_draft_shared_context(SimpleNamespace(), report_turn=False) is True
+    assert report_draft_shared_context(SimpleNamespace(), report_turn=True) is True
+
+
+def test_filter_uid_is_set_before_the_history_build_can_fail():
+    import inspect
+
+    import app.discord_client as dc
+
+    src = inspect.getsource(dc)
+    at = src.index("filter_uid = None if key.thread_id or key.guild_id == 0 else key.user_id")
+    after = src[at:at + 400]
+    # Assigned outside the try whose failure is only logged.
+    assert after.index("if hasattr(message.channel, 'history'):") < after.index("try:")
+
+
 def test_report_mark_counts_for_an_ordinary_turn_too():
     s = _session()
     s.report_shared_context = True
@@ -146,6 +182,11 @@ def test_interview_and_write_up_requests_start_a_report(text):
     "interview me about my day",
     "interview me about the issue I had with my landlord",
     "I have an issue, interview me",
+    "interview me about my report card",
+    "interview me about a report card",
+    "for my report card, interview me about my day",
+    "interview me for a report on my thesis",
+    "write a report on the French revolution, then interview me about it",
     "my report card came in",
     "reporting in",
 ])

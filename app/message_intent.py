@@ -69,9 +69,9 @@ REPORT_START_PATTERNS = [
     # A connecting "for/about a ..." and named report kinds only, so
     # "interview me about the issue with my landlord" does not count.
     r"\binterview\s+me\b[^\n]{0,40}?\b(?:for|about|on)\s+(?:a|an)\s+(?:new\s+)?"
-    r"(?:bug\s+report|report|bug|feature\s+(?:request|suggestion)|suggestion)\b",
+    r"(?:bug\s+report|report(?!\s+(?:card|on)\b)|bug|feature\s+(?:request|suggestion)|suggestion)\b",
     r"\b(?:file|write|make|create|submit|start)\s+(?:a|an)\s+(?:new\s+)?"
-    r"(?:bug\s+report|report|feature\s+request|suggestion)\b[^\n]{0,60}?\binterview\s+me\b",
+    r"(?:bug\s+report|report(?!\s+(?:card|on)\b)|feature\s+request|suggestion)\b[^\n]{0,60}?\binterview\s+me\b",
 ]
 
 

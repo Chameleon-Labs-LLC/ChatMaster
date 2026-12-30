@@ -466,7 +466,7 @@ async def test_security_label_forces_private(env):
     interaction = make_interaction()
     await env.run(interaction, label="security")
 
-    assert len(model.calls) == 1  # Jev evaluates every report
+    assert model.calls == []
     assert consent_messages(interaction) == []
     (url, payload), = env.session.posts
     assert url == f"https://api.github.com/repos/{PRIVATE_REPO}/issues"
