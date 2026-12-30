@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.37.16] - 2026-12-30
+
+- A message to ChatMaster that is only "ping" (a mention, or a DM) is answered "pong" at once, without the AI.
+
 ## [0.37.15] - 2026-12-27
 
 ### Fixed
