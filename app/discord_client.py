@@ -108,6 +108,19 @@ from app.report_notes import (
 from app.feedback import FEEDBACK_PRODUCTS, classify_feedback, deliver_due_feedback
 
 
+_BARE_PING_RE = re.compile(r"(?i)\s*ping[\s!.?]*")
+
+
+def _is_bare_ping(content: str, bot_id: int) -> bool:
+    """True when ``content``, with mentions of the bot removed, is only
+    "ping" (any case, optionally followed by ! . or ?). Such a message is
+    answered "pong" without a model call, like /ping."""
+    if not bot_id:
+        return False
+    stripped = re.sub(rf"<@!?{bot_id}>", "", content or "")
+    return _BARE_PING_RE.fullmatch(stripped) is not None
+
+
 def _format_attachment_line(filename: str, discord_url: str, s3_uri: str | None) -> str:
     """Render a report attachment as markdown: inline Discord image (expires)
     plus the permanent S3 path when the upload succeeded."""
@@ -27812,6 +27825,21 @@ class BBSBot(commands.Bot):
             else:
                 log.info("Ignoring bot message outside bridge allowlist: bot_id=%s channel_id=%s mentioned=%s prefix_fallback=%s", message.author.id, getattr(message.channel, "id", None), mentioned, allow_prefix_without_mention)
                 return
+
+        # A bare "ping" addressed to the bot (a mention, or a DM) gets the
+        # same "pong" as /ping, with no model call.
+        if (mentioned or message.guild is None) and _is_bare_ping(
+            message.content, self.user.id if self.user else 0
+        ):
+            if self._cannot_reply_to(message):
+                return
+            try:
+                await message.channel.send(
+                    "pong", allowed_mentions=discord.AllowedMentions.none()
+                )
+            except Exception:
+                log.exception("Failed to answer a bare ping")
+            return
 
         # Check if this channel is excluded (admin/moderator can exclude channels from bot responses)
         # Note: We still allow the bot to respond in excluded channels, but we won't save messages
