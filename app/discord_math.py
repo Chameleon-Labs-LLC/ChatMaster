@@ -51,7 +51,7 @@ _SUB_CHARS = set("0123456789+-=()aeoxijnmk")
 # Also left alone: URLs and Markdown link targets, where "$" is part of the
 # address.
 _CODE_RE = re.compile(
-    r"```.*?```|``[^\n]*?``|`[^`\n]*`|<?(?i:https?)://[^\s<>]+|\]\([^)\s]*\)", re.S)
+    r"```.*?```|``[^\n]*?``|`[^`\n]*`|<?(?i:https?)://[^\s<>]+|\]\([^)\s]{0,2000}\)", re.S)
 # Math bodies have a length cap, so an unclosed delimiter costs a bounded
 # scan, not one to the end of the reply for every opening mark.
 _DISPLAY_RE = re.compile(r"\$\$(.{1,1000}?)\$\$|\\\[(.{1,1000}?)\\\]", re.S)
@@ -60,7 +60,7 @@ _PAREN_RE = re.compile(r"\\\((.{1,500}?)\\\)", re.S)
 # neither "$" escaped, and not next to a word character or digit, so
 # "$5 and $10" is not math. "${" is template syntax, not math. "$ x $",
 # with spaces inside, is left raw (Pandoc's rule).
-_INLINE_RE = re.compile(r"(?<![\\$\w])\$(?=[^\s{])([^$\n]+?)(?<=\S)(?<!\\)\$(?![\w$])")
+_INLINE_RE = re.compile(r"(?<![\\$\w])\$(?=[^\s{])([^$\n]+?)(?<=\S)(?<!\\)\$(?![\w${])")
 # What makes an inline $...$ math and not a price: TeX markup, or a single
 # letter such as $x$.
 _TEX_SIGNAL_RE = re.compile(r"[\\^_{}=]|^[A-Za-z]$")
@@ -109,7 +109,14 @@ _LBRACE, _RBRACE = "\x01", "\x02"
 def _fraction(m: re.Match) -> str:
     frac = f"{_group(m.group(1))}/{_group(m.group(2))}"
     # A script after it applies to the whole fraction: (1/2)², not 1/2².
-    return f"({frac})" if m.string[m.end():].lstrip()[:1] in ("^", "_") else frac
+    # So does a number, letter or another fraction right next to it:
+    # (1/2)(3/4) and 2(1/2), not 1/23/4 and 21/2.
+    after = m.string[m.end():]
+    before = m.string[:m.start()]
+    if (after.lstrip()[:1] in ("^", "_") or re.match(r"[\\\w(]", after)
+            or re.search(r"[\w)}]$", before)):
+        return f"({frac})"
+    return frac
 
 
 def _root(m: re.Match) -> str:
@@ -125,11 +132,21 @@ def _group(part: str) -> str:
     return part if re.fullmatch(r"\d+(?:\.\d+)?|[A-Za-z]|\\[A-Za-z]+|[^\x00-\x7f]", part) else f"({part})"
 
 
-def _looks_like_display_math(body: str) -> bool:
-    """Display and \\(...\\) delimiters need TeX markup or an operator or
-    digit (a + b), not plain words."""
-    return _looks_like_math(body) or (
-        not body.rstrip().endswith("/") and bool(re.search(r"[0-9+\-*/<>|]", body)))
+def _looks_like_bracket_math(body: str) -> bool:
+    """\\[...\\] and \\(...\\) need TeX markup, or an operator with a letter
+    or digit (a + b). Not plain words, and not a Markdown-escaped bracket
+    such as \\[1\\] or \\[-\\]."""
+    if _looks_like_math(body):
+        return True
+    return (not body.rstrip().endswith("/") and bool(re.search(r"[+\-*/<>|]", body))
+            and bool(re.search(r"[A-Za-z0-9]", body)))
+
+
+def _looks_like_display_math(match_body: tuple) -> bool:
+    """$$...$$ needs TeX markup: a shell's "$$" (its process id) and "$$5 -
+    $$10" are not math."""
+    dollar, bracket = match_body
+    return _looks_like_math(dollar) if dollar is not None else _looks_like_bracket_math(bracket)
 
 
 def _looks_like_math(body: str) -> bool:
@@ -160,11 +177,15 @@ def _if_math(convert, group_text, test=None):
     return sub
 
 
+def _display_sub(m):
+    groups = (m.group(1), m.group(2))
+    tex = groups[0] if groups[0] is not None else groups[1]
+    return _display(m, tex) if _looks_like_display_math(groups) else m.group(0)
+
+
 _STEPS = (
-    lambda t: _DISPLAY_RE.sub(_if_math(
-        _display, lambda m: m.group(1) if m.group(1) is not None else m.group(2),
-        _looks_like_display_math), t),
-    lambda t: _PAREN_RE.sub(_if_math(_inline, lambda m: m.group(1), _looks_like_display_math), t),
+    lambda t: _DISPLAY_RE.sub(_display_sub, t),
+    lambda t: _PAREN_RE.sub(_if_math(_inline, lambda m: m.group(1), _looks_like_bracket_math), t),
     lambda t: _INLINE_RE.sub(_if_math(_inline, lambda m: m.group(1)), t),
 )
 
