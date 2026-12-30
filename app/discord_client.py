@@ -23169,17 +23169,21 @@ class BBSBot(commands.Bot):
         except Exception:
             log.exception("Error in _data_retention_cleanup task")
 
-    async def _finish_privacy_compaction(self, timeout: float = 20.0) -> None:
+    async def _finish_privacy_compaction(self, timeout: float = 10.0) -> None:
         """Before storage closes: stop the nightly compaction loop and let a
         run in progress finish, up to ``timeout`` (under the exit watchdog),
         since a VACUUM cut off halfway would hold its connection busy
-        (ops #183). Returns at once when no run is in progress."""
+        (ops #183). Returns at once when no run is in progress, and waits
+        only once per shutdown (admin restart then close() would otherwise
+        wait twice). A run still going when storage closes is rolled back by
+        SQLite and its pending flag stays, so the next start runs it again."""
         compaction = getattr(self, "_privacy_compaction", None)
         if compaction is not None and compaction.is_running():
             compaction.cancel()
         job = getattr(self, "_compaction_job", None)
-        if job is None or job.done():
+        if job is None or job.done() or getattr(self, "_compaction_waited", False):
             return
+        self._compaction_waited = True
         try:
             await asyncio.wait_for(asyncio.shield(job), timeout=timeout)
         except (asyncio.TimeoutError, asyncio.CancelledError):
@@ -26937,8 +26941,12 @@ class BBSBot(commands.Bot):
 
                     # The startup copies of their messages and sessions,
                     # which otherwise last until the next start (ops #183).
-                    from app.storage import delete_member_backup_rows
+                    from app.storage import delete_member_backup_rows, mark_compaction_pending
                     await delete_member_backup_rows(db, user_id)
+                    # Their profile, settings and other rows without search
+                    # indexes leave pages in the write log too: the nightly
+                    # cleanup's checkpoint clears them (ops #183).
+                    await mark_compaction_pending(db)
 
                     await db.commit()
             finally:

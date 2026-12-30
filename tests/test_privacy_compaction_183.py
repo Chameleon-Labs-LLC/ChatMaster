@@ -426,6 +426,11 @@ async def test_retention_purge_also_clears_backup_rows(st):
         await db.commit()
         await st._backup_tables(db, ["llm_messages", "llm_sessions"])
         await db.commit()
+    async with st.get_connection() as db:
+        # Only the backup delete may set it: the live row is gone already.
+        await db.execute("DELETE FROM llm_messages")
+        await db.execute("DELETE FROM runtime_kv WHERE key = 'privacy_compaction:pending'")
+        await db.commit()
     await st.purge_old_messages(30)
     async with st.get_connection() as db:
         async with db.execute("SELECT COUNT(*) FROM llm_messages_backup") as cur:
@@ -481,14 +486,109 @@ async def test_shutdown_does_not_wait_for_a_sleeping_loop():
     from types import SimpleNamespace
     from app.discord_client import BBSBot
 
-    bot = SimpleNamespace(_privacy_compaction=None, _compaction_job=None)
+    # The hourly loop is asleep (its own task never finishes): shutdown
+    # cancels it and returns at once.
+    loop_task = asyncio.ensure_future(asyncio.sleep(3600))
+    cancelled = []
+    loop = SimpleNamespace(is_running=lambda: not loop_task.done(),
+                           cancel=lambda: (cancelled.append(1), loop_task.cancel()),
+                           get_task=lambda: loop_task)
+    bot = SimpleNamespace(_privacy_compaction=loop, _compaction_job=None)
     start = time.monotonic()
     await BBSBot._finish_privacy_compaction(bot, timeout=5)
     assert time.monotonic() - start < 1
+    assert cancelled
+
+
+async def test_shutdown_waits_once_for_a_run_in_progress():
+    import asyncio
+    import time
+    from types import SimpleNamespace
+    from app.discord_client import BBSBot
 
     async def slow():
         await asyncio.sleep(0.2)
         return {}
-    bot._compaction_job = asyncio.ensure_future(slow())
+    bot = SimpleNamespace(_privacy_compaction=None, _compaction_job=asyncio.ensure_future(slow()))
     await BBSBot._finish_privacy_compaction(bot, timeout=5)
     assert bot._compaction_job.done()
+
+    # A run longer than the budget: one bounded wait, and a second call
+    # (close() after an admin restart) does not wait again.
+    bot = SimpleNamespace(_privacy_compaction=None,
+                          _compaction_job=asyncio.ensure_future(asyncio.sleep(3600)))
+    start = time.monotonic()
+    await BBSBot._finish_privacy_compaction(bot, timeout=0.2)
+    await BBSBot._finish_privacy_compaction(bot, timeout=5)
+    assert time.monotonic() - start < 1
+    bot._compaction_job.cancel()
+
+
+async def test_first_run_leaves_a_flag_until_its_checkpoint(st, monkeypatch):
+    real = st.get_connection
+
+    class DiesAtCheckpoint:
+        def __init__(self):
+            self.cm = real()
+
+        async def __aenter__(self):
+            db = await self.cm.__aenter__()
+            orig = db.execute
+
+            def execute(sql, *a, **k):
+                if "wal_checkpoint" in sql:
+                    raise RuntimeError("process died")
+                return orig(sql, *a, **k)
+            db.execute = execute
+            self.db, self.orig = db, orig
+            return db
+
+        async def __aexit__(self, *exc):
+            self.db.execute = self.orig
+            return await self.cm.__aexit__(*exc)
+
+    monkeypatch.setattr(st, "_vacuum_room_problem", lambda: None)
+    monkeypatch.setattr(st, "get_connection", DiesAtCheckpoint)
+    with pytest.raises(RuntimeError):
+        await st.compact_deleted_text()
+    monkeypatch.setattr(st, "get_connection", real)
+    # The VACUUM is recorded, but the run never finished: still owed.
+    assert await st.get_runtime_kv(COMPACTION_VACUUMED_KEY) is not None
+    assert await _pending_value(st) == "running"
+    assert await st.compaction_needed()
+
+
+async def test_session_backup_retention_uses_the_start_time(st):
+    async with st.get_connection() as db:
+        await db.execute(
+            "INSERT INTO llm_sessions(scope_id, channel_id, user_id, started_at, ended_at) "
+            "VALUES ('1', '2', '7', '2020-01-01T00:00:00', NULL)"
+        )
+        await db.commit()
+        await st._backup_tables(db, ["llm_messages", "llm_sessions"])
+        await db.execute("DELETE FROM runtime_kv WHERE key = 'privacy_compaction:pending'")
+        await db.commit()
+    await st.purge_old_sessions(30)
+    async with st.get_connection() as db:
+        async with db.execute("SELECT COUNT(*) FROM llm_sessions_backup") as cur:
+            assert (await cur.fetchone())[0] == 0
+    assert await _pending_value(st) == "1"
+
+
+async def test_crisis_anonymization_schedules_the_cleanup(st):
+    await st.compact_deleted_text()
+    async with st.get_connection() as db:
+        async with db.execute("PRAGMA table_info(crisis_events)") as cur:
+            cols = {r[1]: r for r in await cur.fetchall()}
+    needed = {c: ("x" if c != "detected_at" else "2020-01-01T00:00:00")
+              for c, r in cols.items() if r[3] and r[4] is None and not r[5]}
+    needed["message_content"] = "private words"
+    needed["detected_at"] = "2020-01-01T00:00:00"
+    async with st.get_connection() as db:
+        await db.execute(
+            f"INSERT INTO crisis_events({', '.join(needed)}) VALUES ({', '.join('?' * len(needed))})",
+            tuple(needed.values()),
+        )
+        await db.commit()
+    assert await st.anonymize_old_crisis_events(7) == 1
+    assert await _pending_value(st) == "1"

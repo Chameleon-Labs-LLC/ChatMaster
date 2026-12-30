@@ -2584,8 +2584,13 @@ class Storage:
             # removed only when this run finishes, so a failure or a crash
             # leaves it for the next run. A deletion made meanwhile sets it
             # back to "1" (the triggers), and the next night runs again.
+            # An upsert, not an update: the first run (owed only the VACUUM)
+            # has no flag yet, and a crash before its checkpoint must still
+            # leave one.
             await db.execute(
-                "UPDATE runtime_kv SET value = 'running' WHERE key = ?", (COMPACTION_PENDING_KEY,)
+                "INSERT INTO runtime_kv(key, value, updated_at) VALUES (?, 'running', datetime('now')) "
+                "ON CONFLICT(key) DO UPDATE SET value = 'running', updated_at = excluded.updated_at",
+                (COMPACTION_PENDING_KEY,),
             )
             await db.commit()
             for table in FTS_TABLES:
@@ -9105,6 +9110,10 @@ class Storage:
             await db.commit()
         except Exception:
             log.warning("Could not purge old rows from %s", table, exc_info=True)
+            try:
+                await db.rollback()
+            except Exception:
+                pass
 
     async def purge_old_messages(self, retention_days: int = 30) -> int:
         """Delete LLM messages older than retention_days.
@@ -9211,8 +9220,10 @@ class Storage:
             )
             await db.commit()
             deleted_count = cur.rowcount
+            # By start time: the copy of a session that was open at startup
+            # never gets its end time.
             await self._purge_backup_rows(
-                db, "llm_sessions_backup", "ended_at IS NOT NULL AND ended_at < ?", (cutoff_date,))
+                db, "llm_sessions_backup", "COALESCE(ended_at, started_at) < ?", (cutoff_date,))
 
             # Log purge operation
             if deleted_count > 0:
@@ -9255,6 +9266,10 @@ class Storage:
                 """,
                 (cutoff_date,)
             )
+            if cur.rowcount and cur.rowcount > 0:
+                # The old text's pages stay in the write log until the
+                # nightly cleanup's checkpoint (ops #183).
+                await mark_compaction_pending(db)
             await db.commit()
             return cur.rowcount
 
