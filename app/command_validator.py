@@ -9,7 +9,7 @@ AVAILABLE_COMMANDS: Set[str] = {
     # BBS Features (grouped)
     "bbs location", "bbs where", "bbs post", "bbs leaders",
     "bbs contest_list", "bbs contest_view", "bbs contest_progress", "bbs contest_standing",
-    "bbs", "bbs badges", "bbs category", "bbs streaks",
+    "bbs", "bbs badges", "bbs category", "bbs streaks", "bbs ansi_play",
     "bbs_admin",
     "bbs_admin contest_create", "bbs_admin contest_edit", "bbs_admin contest_end",
     "bbs_admin contest_create_goal", "bbs_admin recurring_create",
@@ -142,8 +142,8 @@ MODERATOR_COMMANDS: Set[str] = USER_COMMANDS | {
     # Reports (moderator review)
     "reports alerts", "reports export",
     "report_admin user_list", "report_admin user_view", "report_admin user_resolve",
-    # Assets (upload)
-    "asset_upload",
+    # Assets (upload), and ANSI playback for the same people (ops #198)
+    "asset_upload", "bbs ansi_play",
     # Personality editing
     "personality edit", "personality delete", "personality restore",
     # Roles (management)

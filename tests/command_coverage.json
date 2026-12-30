@@ -13,6 +13,12 @@
         "smoke"
       ],
       "mocked": []
+    },
+    "bbs ansi_play": {
+      "live": [],
+      "mocked": [
+        "tests/test_ansi_player_198.py::test_ansi_play_plays_after_continue"
+      ]
     }
   },
   "uncovered": [

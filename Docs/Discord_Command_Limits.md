@@ -10,7 +10,7 @@ know how much headroom remains before a new command won't register.
 | Discord limit | Cap | ChatMaster | Headroom |
 |---|---|---|---|
 | Top-level commands per scope (global or per-guild) | 100 | **69** | 31 |
-| Subcommands per group | 25 | 11 (largest: `/report`, `/bbs`) | ≥14 in every group |
+| Subcommands per group | 25 | 12 (largest: `/bbs`) | ≥13 in every group |
 
 The 69 top-level slots break down as:
 
@@ -27,7 +27,7 @@ That's how 182 total commands (per `app/command_validator.py`'s
 | Group | Subcommands | | Group | Subcommands |
 |---|---|---|---|---|
 | `report` | 11 | | `role` | 5 |
-| `bbs` | 11 | | `reports` | 5 |
+| `bbs` | 12 | | `reports` | 5 |
 | `poll` | 9 | | `private` | 4 |
 | `llm` | 11 | | `privacy` | 4 |
 | `multi_llm` | 8 | | `news` | 4 |

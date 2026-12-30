@@ -1,0 +1,342 @@
+"""ANSI art animation for Discord, played by editing one message (ops #198).
+
+An ``.ans`` file (CP437 text with ANSI escape sequences, optionally with a
+SAUCE record) is run through a small screen emulator. Each clear-screen or
+cursor-home sequence starts a new frame. Every frame is rendered as a
+Discord ``ansi`` code block, using only the codes Discord shows: reset,
+bold, underline, text colours 30-37 and background colours 40-47.
+
+``analyze`` returns the frames and a pre-flight report of what can't be
+shown as drawn (mobile wrapping, colours that were down-converted, ignored
+escape sequences) and what blocks playback (a frame over Discord's message
+length, too many frames).
+"""
+from __future__ import annotations
+
+import re
+import struct
+from dataclasses import dataclass, field
+
+# Discord's message limit, and the fence around each frame.
+DISCORD_MESSAGE_LIMIT = 2000
+_FENCE_OPEN = "```ansi\n"
+_FENCE_CLOSE = "\n```"
+# Lines wider than this wrap on most phones.
+MOBILE_WIDTH = 55
+# Playback is edit-based: Discord allows about one edit a second per message.
+MIN_INTERVAL_SECONDS = 1.0
+MAX_FRAMES = 300
+MAX_FILE_BYTES = 512 * 1024
+DEFAULT_WIDTH = 80
+MAX_HEIGHT = 200
+
+# CP437 glyphs for the control range, so art drawn with them keeps them.
+# ESC, CR, LF, TAB, BS and SUB (end of file) stay controls.
+_CP437_LOW = "\u0000☺☻♥♦♣♠•◘○◙♂♀♪♫☼►◄↕‼¶§▬↨↑↓→←∟↔▲▼"
+_CONTROLS = {0x08, 0x09, 0x0A, 0x0D, 0x1A, 0x1B}
+
+
+def decode_cp437(data: bytes) -> str:
+    """CP437 bytes as Unicode, with the glyphs for 0x01-0x1F and 0x7F."""
+    out = []
+    for b in data:
+        if b < 0x20 and b not in _CONTROLS:
+            out.append(_CP437_LOW[b] if b else " ")
+        elif b == 0x7F:
+            out.append("⌂")
+        else:
+            out.append(bytes([b]).decode("cp437"))
+    return "".join(out)
+
+
+def strip_sauce(data: bytes) -> tuple[bytes, int | None]:
+    """The art without its SAUCE record and comments, and the width SAUCE
+    gives for character art (None when there is none)."""
+    width = None
+    if len(data) >= 128 and data[-128:-121] == b"SAUCE00":
+        record = data[-128:]
+        data_type = record[94]
+        tinfo1 = struct.unpack("<H", record[96:98])[0]
+        comments = record[104]
+        if data_type == 1 and tinfo1:
+            width = tinfo1
+        data = data[:-128]
+        block = 5 + 64 * comments
+        if comments and len(data) >= block and data[-block:-block + 5] == b"COMNT":
+            data = data[:-block]
+    eof = data.find(b"\x1a")
+    if eof != -1:
+        data = data[:eof]
+    return data, width
+
+
+@dataclass
+class _Cell:
+    ch: str = " "
+    fg: int = 37
+    bg: int = 40
+    bold: bool = False
+    underline: bool = False
+
+
+@dataclass
+class Report:
+    frames: list[str] = field(default_factory=list)
+    width: int = DEFAULT_WIDTH
+    widest_line: int = 0
+    warnings: list[str] = field(default_factory=list)
+    blockers: list[str] = field(default_factory=list)
+
+    @property
+    def animated(self) -> bool:
+        return len(self.frames) > 1
+
+
+_ESC_RE = re.compile(r"\x1b\[([0-9;?]*)([A-Za-z])")
+
+
+class _Screen:
+    def __init__(self, width: int):
+        self.width = width
+        self.rows: list[list[_Cell]] = []
+        self.x = self.y = 0
+        self.saved = (0, 0)
+        self.fg, self.bg, self.bold, self.underline = 37, 40, False, False
+        self.down_converted: set[str] = set()
+        self.ignored: set[str] = set()
+
+    def _row(self, y: int) -> list[_Cell]:
+        while len(self.rows) <= y:
+            self.rows.append([])
+        return self.rows[y]
+
+    def put(self, ch: str) -> None:
+        if self.x >= self.width:
+            self.x = 0
+            self.y += 1
+        if self.y >= MAX_HEIGHT:
+            return
+        row = self._row(self.y)
+        while len(row) <= self.x:
+            row.append(_Cell())
+        row[self.x] = _Cell(ch, self.fg, self.bg, self.bold, self.underline)
+        self.x += 1
+
+    def clear(self) -> None:
+        self.rows = []
+        self.x = self.y = 0
+
+    def sgr(self, params: list[int]) -> None:
+        if not params:
+            params = [0]
+        i = 0
+        while i < len(params):
+            p = params[i]
+            if p == 0:
+                self.fg, self.bg, self.bold, self.underline = 37, 40, False, False
+            elif p == 1:
+                self.bold = True
+            elif p == 4:
+                self.underline = True
+            elif p in (22,):
+                self.bold = False
+            elif p == 24:
+                self.underline = False
+            elif 30 <= p <= 37:
+                self.fg = p
+            elif 40 <= p <= 47:
+                self.bg = p
+            elif p == 39:
+                self.fg = 37
+            elif p == 49:
+                self.bg = 40
+            elif 90 <= p <= 97:
+                self.fg, self.bold = p - 60, True
+                self.down_converted.add("bright text colours (shown bold)")
+            elif 100 <= p <= 107:
+                self.bg = p - 60
+                self.down_converted.add("bright backgrounds (shown in the normal colour)")
+            elif p == 5 or p == 6:
+                self.down_converted.add("blinking (shown without blinking)")
+            elif p in (38, 48):
+                kind = params[i + 1] if i + 1 < len(params) else None
+                i += 2 if kind == 5 else 4 if kind == 2 else 0
+                self.down_converted.add("256-colour or true colour (shown in the default colour)")
+            else:
+                self.ignored.add(f"SGR {p}")
+            i += 1
+
+    def feed(self, text: str, frames: list[list[list[_Cell]]]) -> None:
+        pos = 0
+        for m in _ESC_RE.finditer(text):
+            self._plain(text[pos:m.start()])
+            pos = m.end()
+            raw, cmd = m.group(1), m.group(2)
+            nums = [int(n) if n.isdigit() else 0 for n in raw.replace("?", "").split(";")] if raw else []
+            n = nums[0] if nums and nums[0] else 1
+            if cmd == "m":
+                self.sgr(nums)
+            elif cmd in ("H", "f"):
+                row = (nums[0] if nums and nums[0] else 1) - 1
+                col = (nums[1] if len(nums) > 1 and nums[1] else 1) - 1
+                if row == 0 and col == 0 and self.rows:
+                    frames.append(self.snapshot())
+                self.y, self.x = min(row, MAX_HEIGHT - 1), min(col, self.width - 1)
+            elif cmd == "J":
+                if (nums[0] if nums else 0) == 2:
+                    if self.rows:
+                        frames.append(self.snapshot())
+                    self.clear()
+                else:
+                    self.ignored.add(f"ESC[{raw}J")
+            elif cmd == "A":
+                self.y = max(0, self.y - n)
+            elif cmd == "B":
+                self.y = min(MAX_HEIGHT - 1, self.y + n)
+            elif cmd == "C":
+                self.x = min(self.width - 1, self.x + n)
+            elif cmd == "D":
+                self.x = max(0, self.x - n)
+            elif cmd == "K":
+                row = self._row(self.y)
+                del row[self.x:]
+            elif cmd == "s":
+                self.saved = (self.x, self.y)
+            elif cmd == "u":
+                self.x, self.y = self.saved
+            elif cmd in ("h", "l"):
+                pass  # modes such as cursor visibility do not change the art
+            else:
+                self.ignored.add(f"ESC[{raw}{cmd}")
+        self._plain(text[pos:])
+
+    def _plain(self, text: str) -> None:
+        for ch in text:
+            if ch == "\n":
+                self.y += 1
+                self.x = 0
+            elif ch == "\r":
+                self.x = 0
+            elif ch == "\t":
+                self.x = min(self.width - 1, (self.x // 8 + 1) * 8)
+            elif ch == "\b":
+                self.x = max(0, self.x - 1)
+            elif ch == "\x1b":
+                self.ignored.add("a bare ESC")
+            else:
+                self.put(ch)
+
+    def snapshot(self) -> list[list[_Cell]]:
+        return [list(r) for r in self.rows]
+
+
+def render(rows: list[list[_Cell]]) -> str:
+    """One frame as the text of a Discord ``ansi`` code block (no fence)."""
+    lines, state = [], None
+    for row in rows:
+        cells = list(row)
+        while cells and cells[-1].ch == " " and cells[-1].bg == 40 and not cells[-1].underline:
+            cells.pop()
+        out = []
+        for c in cells:
+            key = (c.fg, c.bg, c.bold, c.underline)
+            if key != state:
+                codes = ["0"]
+                if c.bold:
+                    codes.append("1")
+                if c.underline:
+                    codes.append("4")
+                codes.append(str(c.fg))
+                if c.bg != 40:
+                    codes.append(str(c.bg))
+                out.append(f"\x1b[{';'.join(codes)}m")
+                state = key
+            out.append(c.ch)
+        lines.append("".join(out))
+    while lines and not _ESC_RE.sub("", lines[-1]).strip():
+        lines.pop()
+    return "\n".join(lines) + ("\x1b[0m" if state else "")
+
+
+def framed(frame: str) -> str:
+    return f"{_FENCE_OPEN}{frame}{_FENCE_CLOSE}"
+
+
+def _visible_width(rows: list[list[_Cell]]) -> int:
+    widest = 0
+    for row in rows:
+        n = len(row)
+        while n and row[n - 1].ch == " " and row[n - 1].bg == 40:
+            n -= 1
+        widest = max(widest, n)
+    return widest
+
+
+def analyze(data: bytes, interval: float = MIN_INTERVAL_SECONDS) -> Report:
+    """Frames and pre-flight report for an ANSI file."""
+    report = Report()
+    if len(data) > MAX_FILE_BYTES:
+        report.blockers.append(f"The file is over {MAX_FILE_BYTES // 1024} KB.")
+        return report
+    art, sauce_width = strip_sauce(data)
+    report.width = sauce_width or DEFAULT_WIDTH
+    screen = _Screen(report.width)
+    snapshots: list[list[list[_Cell]]] = []
+    screen.feed(decode_cp437(art), snapshots)
+    if screen.rows:
+        snapshots.append(screen.snapshot())
+    snapshots = [s for s in snapshots if any(c.ch != " " or c.bg != 40 for r in s for c in r)]
+    if not snapshots:
+        report.blockers.append("The file has nothing to show.")
+        return report
+    report.widest_line = max(_visible_width(s) for s in snapshots)
+    report.frames = [render(s) for s in snapshots]
+
+    if report.widest_line > MOBILE_WIDTH:
+        report.warnings.append(
+            f"Lines are up to {report.widest_line} columns wide, so they wrap on phones "
+            f"(about {MOBILE_WIDTH} fit)."
+        )
+    for what in sorted(screen.down_converted):
+        report.warnings.append(f"Discord can't show {what}.")
+    if screen.ignored:
+        shown = ", ".join(sorted(screen.ignored)[:5])
+        more = len(screen.ignored) - 5
+        report.warnings.append(
+            f"Some escape sequences are not supported and were skipped: {shown}"
+            + (f" and {more} more." if more > 0 else ".")
+        )
+    if interval < MIN_INTERVAL_SECONDS:
+        report.blockers.append(
+            f"Discord allows about one edit a second, so frames can't change faster than every "
+            f"{MIN_INTERVAL_SECONDS:g} s. Faster animation needs an image, which isn't built yet."
+        )
+    if len(report.frames) > MAX_FRAMES:
+        report.blockers.append(f"It has {len(report.frames)} frames; the limit is {MAX_FRAMES}.")
+    too_long = [i + 1 for i, f in enumerate(report.frames) if len(framed(f)) > DISCORD_MESSAGE_LIMIT]
+    if too_long:
+        sample = ", ".join(str(i) for i in too_long[:5])
+        report.blockers.append(
+            f"{'Frame' if len(too_long) == 1 else 'Frames'} {sample}"
+            f"{' and more' if len(too_long) > 5 else ''} won't fit in one Discord message "
+            f"({DISCORD_MESSAGE_LIMIT} characters, colour codes included)."
+        )
+    return report
+
+
+def report_text(report: Report, interval: float) -> str:
+    """The pre-flight report shown to the requester."""
+    frames = len(report.frames)
+    head = (
+        f"**ANSI pre-flight:** {frames} frame{'s' if frames != 1 else ''}, "
+        f"{report.widest_line} columns wide"
+        + (f", one every {interval:g} s (about {frames * interval:.0f} s)." if frames > 1 else ".")
+    )
+    lines = [head]
+    if report.blockers:
+        lines.append("**Can't play:**")
+        lines += [f"• {b}" for b in report.blockers]
+    if report.warnings:
+        lines.append("**Warnings:**")
+        lines += [f"• {w}" for w in report.warnings]
+    return "\n".join(lines)

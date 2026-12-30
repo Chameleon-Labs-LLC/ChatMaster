@@ -946,6 +946,59 @@ def _format_discord_markdown(text: str) -> str:
 
     return text
 
+class AnsiConfirmView(discord.ui.View):
+    """Continue or Cancel on an ANSI pre-flight report (ops #198). Only the
+    requester can press, and a press closes it."""
+
+    def __init__(self, author_id: int, timeout: float = 120):
+        super().__init__(timeout=timeout)
+        self.author_id = author_id
+        self.choice: bool | None = None
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message(
+                "Only the person who asked can answer this.", ephemeral=True)
+            return False
+        return True
+
+    async def _close(self, interaction: discord.Interaction, choice: bool, text: str) -> None:
+        if self.choice is not None:
+            return
+        self.choice = choice
+        for item in self.children:
+            item.disabled = True
+        await interaction.response.edit_message(content=text, view=self)
+        self.stop()
+
+    @discord.ui.button(label="Continue", style=discord.ButtonStyle.success)
+    async def continue_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._close(interaction, True, "Playing it now.")
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
+    async def cancel_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._close(interaction, False, "Cancelled.")
+
+
+async def play_ansi_frames(channel: Any, frames: list[str], interval: float,
+                           sleep=asyncio.sleep) -> int:
+    """Post the first frame, then edit the message to each next frame every
+    ``interval`` seconds, leaving the last one in place (ops #198). Stops
+    early if the message is deleted. Returns the frames shown."""
+    from app.ansi_player import framed
+    none = discord.AllowedMentions.none()
+    msg = await channel.send(_sanitize(framed(frames[0])), allowed_mentions=none)
+    shown = 1
+    for frame in frames[1:]:
+        await sleep(interval)
+        try:
+            await msg.edit(content=_sanitize(framed(frame)), allowed_mentions=none)
+        except discord.NotFound:
+            break
+        shown += 1
+    return shown
+
+
 def _quoted_for_copy(text: str) -> str:
     """``text`` as a Discord block quote, each line prefixed with ``> ``, so
     it shows as the user typed it and can be copied back. Markdown that would
@@ -2148,6 +2201,8 @@ class BBSBot(commands.Bot):
         self._bot_status_task: asyncio.Task | None = None
         # Track bot start time for uptime calculations
         self._start_time: datetime | None = None
+        # Channel id -> the ANSI animation playing there (ops #198).
+        self._ansi_playbacks: dict[int, asyncio.Task] = {}
         # One-shot background re-check of unverified repo visibility (#128)
         self._repo_visibility_heal_task: asyncio.Task | None = None
         # Issue 163: the bot's own PETSCII tiles (application emoji), by name.
@@ -11239,6 +11294,59 @@ class BBSBot(commands.Bot):
             await ch.send(f"**{clean_title}**\n{clean_body}")
             await interaction.response.send_message(_ephemeral_msg("Posted."), ephemeral=True)
 
+        # /bbs ansi_play - ANSI animation by editing one message (ops #198)
+        @bbs_group.command(name="ansi_play", description="Play an ANSI art file or animation by editing one message")
+        @app_commands.describe(
+            file="An .ans or text file with ANSI escape codes",
+            seconds_per_frame="Seconds between frames (1 or more; default 1)",
+        )
+        async def bbs_ansi_play(interaction: discord.Interaction, file: discord.Attachment,
+                                seconds_per_frame: float = 1.0):
+            from app import ansi_player
+            if not await _can_upload_ansi(interaction.user, interaction.guild):
+                await interaction.response.send_message(
+                    _ephemeral_msg("Only moderators and holders of the ANSI key can play ANSI files."),
+                    ephemeral=True)
+                return
+            channel = interaction.channel
+            if channel is None or not hasattr(channel, "send"):
+                await interaction.response.send_message(_ephemeral_msg("Use this in a text channel."), ephemeral=True)
+                return
+            if (file.size or 0) > ansi_player.MAX_FILE_BYTES:
+                await interaction.response.send_message(
+                    _ephemeral_msg(f"The file is over {ansi_player.MAX_FILE_BYTES // 1024} KB."), ephemeral=True)
+                return
+            playing = self._ansi_playbacks.get(channel.id)
+            if playing is not None and not playing.done():
+                await interaction.response.send_message(
+                    _ephemeral_msg("An ANSI animation is already playing in this channel."), ephemeral=True)
+                return
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            try:
+                data = await file.read()
+            except Exception:
+                log.exception("ansi_play: could not read the attachment")
+                await interaction.followup.send("Couldn't read that file.", ephemeral=True)
+                return
+            report = await asyncio.to_thread(ansi_player.analyze, data, seconds_per_frame)
+            text = _sanitize(ansi_player.report_text(report, seconds_per_frame))
+            if report.blockers:
+                await interaction.followup.send(text, ephemeral=True)
+                return
+            if report.warnings:
+                view = AnsiConfirmView(interaction.user.id)
+                await interaction.followup.send(text + "\n\nPlay it anyway?", view=view, ephemeral=True)
+                await view.wait()
+                if not view.choice:
+                    return
+            else:
+                await interaction.followup.send(text, ephemeral=True)
+            playing = self._ansi_playbacks.get(channel.id)
+            if playing is not None and not playing.done():
+                return
+            self._ansi_playbacks[channel.id] = asyncio.create_task(
+                play_ansi_frames(channel, report.frames, max(seconds_per_frame, ansi_player.MIN_INTERVAL_SECONDS)))
+
         # /bbs leaders
         # Admin/moderator-only commands to hide from regular users in leaderboards
         ADMIN_MOD_COMMANDS = {
@@ -11249,7 +11357,7 @@ class BBSBot(commands.Bot):
             "personality create", "personality delete", "personality restore", "personality default",
             "llm stats", "llm history", "llm export", "emulate",
             # Moderator only
-            "asset_upload", "asset_send", "asset_info", "wall", "contest_create", "contest_edit", "contest_end",
+            "asset_upload", "asset_send", "asset_info", "bbs ansi_play", "wall", "contest_create", "contest_edit", "contest_end",
             "contest_create_goal", "recurring_create", "recurring_list", "recurring_delete",
             "channel exclude", "channel include", "channel require_key", "channel remove_key",
             "key grant", "key revoke", "key list", "personality edit",
@@ -12776,6 +12884,23 @@ class BBSBot(commands.Bot):
             long="Create a formatted post with a title to a channel.",
             usages=["/bbs post title:Announcement body:Hello everyone!"],
             category="BBS",
+        )
+        _add_help(
+            name="bbs ansi_play",
+            description="[Mod] Play an ANSI art file or animation by editing one message.",
+            long=(
+                "Attach an .ans or text file with ANSI escape codes. Each clear-screen or "
+                "cursor-home code starts a new frame, and the bot edits one message to show "
+                "each frame in turn (one per second or slower), leaving the last frame in place. "
+                "It first checks the file and warns about lines that wrap on phones, colours "
+                "Discord can't show and codes it skips, with Continue and Cancel buttons. A frame "
+                "longer than one Discord message, or frames faster than one a second, can't be "
+                "played. Moderators and holders of the ANSI key can use it."
+            ),
+            usages=["/bbs ansi_play file:[attach anim.ans]", "/bbs ansi_play file:[attach anim.ans] seconds_per_frame:2"],
+            category="BBS",
+            requires_manage_channels=True,
+            ephemeral=True,
         )
         _add_help(
             name="bbs leaders",
