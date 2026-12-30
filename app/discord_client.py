@@ -27797,7 +27797,8 @@ class BBSBot(commands.Bot):
         if self.user and message.author.id == self.user.id:
             return
         # A post anti-spam just removed already has its own alert.
-        if not await self._record_and_detect_spam(message):
+        spam_removed = await self._record_and_detect_spam(message)
+        if not spam_removed:
             self._spawn_suspicious_check(message)
         if message.author.bot and not mentioned and not allow_prefix_without_mention:
             return
@@ -27827,9 +27828,13 @@ class BBSBot(commands.Bot):
                 return
 
         # A bare "ping" addressed to the bot (a mention, or a DM) gets the
-        # same "pong" as /ping, with no model call.
-        if (mentioned or message.guild is None) and _is_bare_ping(
-            message.content, self.user.id if self.user else 0
+        # same "pong" as /ping, with no model call. Not for a post anti-spam
+        # just removed, or one with attachments (those go to the chat path).
+        if (
+            (mentioned or message.guild is None)
+            and not spam_removed
+            and not getattr(message, "attachments", None)
+            and _is_bare_ping(message.content, self.user.id if self.user else 0)
         ):
             if self._cannot_reply_to(message):
                 return

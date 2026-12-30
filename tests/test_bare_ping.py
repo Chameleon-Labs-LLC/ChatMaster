@@ -102,3 +102,41 @@ async def test_ping_from_bot_outside_allowlist_is_ignored():
     await bot.on_message(message)
 
     message.channel.send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_ping_with_an_attachment_is_not_answered_pong():
+    bot = make_bot()
+    bot._record_and_detect_spam = AsyncMock(return_value=False)
+    bot._spawn_suspicious_check = lambda message: None
+    message = _message("ping")
+    message.attachments = [SimpleNamespace(filename="notes.txt")]
+    # Stop where the normal chat path starts.
+    bot.storage.is_channel_excluded = AsyncMock(side_effect=RuntimeError("stop"))
+    bot._extract_mentioned_personalities = AsyncMock(side_effect=RuntimeError("stop"))
+
+    # Past the shortcut the chat path needs more setup; stopping there is fine.
+    try:
+        await bot.on_message(message)
+    except Exception:
+        pass
+
+    assert ("pong",) not in [c.args for c in message.channel.send.await_args_list]
+
+
+@pytest.mark.asyncio
+async def test_ping_that_anti_spam_removed_is_not_answered():
+    bot = make_bot()
+    bot._record_and_detect_spam = AsyncMock(return_value=True)
+    bot._spawn_suspicious_check = lambda message: None
+    message = _message("ping")
+    bot.storage.is_channel_excluded = AsyncMock(side_effect=RuntimeError("stop"))
+    bot._extract_mentioned_personalities = AsyncMock(side_effect=RuntimeError("stop"))
+
+    # Past the shortcut the chat path needs more setup; stopping there is fine.
+    try:
+        await bot.on_message(message)
+    except Exception:
+        pass
+
+    assert ("pong",) not in [c.args for c in message.channel.send.await_args_list]
