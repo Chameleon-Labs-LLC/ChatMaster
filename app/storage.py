@@ -4768,6 +4768,29 @@ class Storage:
 
             return msg_id
 
+    async def max_llm_message_id(self) -> int:
+        """The highest ``llm_messages`` row id, or 0 with none. A restart
+        snapshot records it so a row stored after the snapshot can be told
+        apart (``llm_messages_after``). Read across every server: it is a
+        single number and returns no row content."""
+        async with self.get_connection() as db:
+            async with db.execute("SELECT COALESCE(MAX(id), 0) FROM llm_messages") as cur:
+                row = await cur.fetchone()
+        return int(row[0] or 0) if row else 0
+
+    async def llm_messages_after(
+        self, *, scope_id: int, conversation_id: str, after_id: int,
+    ) -> bool:
+        """Whether the conversation has a row with an id above ``after_id``
+        (stored after a restart snapshot recorded ``max_llm_message_id``)."""
+        async with self.get_connection() as db:
+            async with db.execute(
+                "SELECT 1 FROM llm_messages WHERE scope_id = ? "
+                "AND conversation_id = ? AND id > ? LIMIT 1",
+                (str(scope_id), conversation_id, int(after_id)),
+            ) as cur:
+                return await cur.fetchone() is not None
+
     async def get_llm_messages_for_channel(
         self, scope_id: int, channel_id: int, limit: int = 20, before_timestamp: str | None = None,
         exclude_report_context: bool = True, conversation_id: str | None = None,

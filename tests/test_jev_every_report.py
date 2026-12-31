@@ -195,6 +195,10 @@ def test_interview_and_write_up_requests_start_a_report(text):
     "don't  interview me for a bug report",
     "don\u2019t interview me for a bug report",
     "do not\tinterview me for a report",
+    "dont interview me for a bug report",
+    "don't ever interview me for a bug report",
+    "please, do not, ever, interview me for a report",
+    "no need to interview me for a bug report",
     "interview me for a report on my thesis",
     "write a report on the French revolution, then interview me about it",
     "my report card came in",
@@ -204,7 +208,7 @@ def test_other_requests_do_not(text):
     assert not detect_new_report_request(text)
 
 
-async def _round_trip(mark):
+async def _round_trip(mark, *, stored_after=False, snapshot_id=True):
     import json
     import time
 
@@ -220,8 +224,13 @@ async def _round_trip(mark):
     async def set_kv(name, value):
         saved[name] = value
 
+    async def max_id():
+        if not snapshot_id:
+            raise RuntimeError("storage closed")
+        return 41
+
     fake = SimpleNamespace(_sessions={key: sess}, _reaction_profiles={},
-                           storage=SimpleNamespace(set_runtime_kv=set_kv))
+                           storage=SimpleNamespace(set_runtime_kv=set_kv, max_llm_message_id=max_id))
     await BBSBot._save_runtime_state(fake)
     blob = saved["bot_state"]
     if mark is None:  # a snapshot saved before the mark existed
@@ -231,13 +240,34 @@ async def _round_trip(mark):
             item["last_active_at"] = time.time()
         blob = json.dumps(state)
     restored = _restore_fake(blob)
+    after_calls = []
+
+    async def llm_messages_after(**kw):
+        after_calls.append(kw)
+        return stored_after
+
+    restored.storage.llm_messages_after = llm_messages_after
     await BBSBot._restore_runtime_state(restored)
+    if mark is False and snapshot_id:
+        (call,) = after_calls
+        assert call["after_id"] == 41 and call["scope_id"] == 1
+        assert call["conversation_id"] == f"1:2:0:3#{sess.instance_id}"
     return restored._sessions[key].chat_shared_context
 
 
 @pytest.mark.parametrize("mark, expected", [(False, False), (True, True), (None, True)])
 async def test_session_snapshot_round_trips_the_chat_mark(mark, expected):
     assert await _round_trip(mark) is expected
+
+
+async def test_a_reply_stored_after_the_snapshot_counts_as_exposure():
+    # A turn still running at the snapshot latched its mark after the copy
+    # and stored its reply under a higher row id: fail closed.
+    assert await _round_trip(False, stored_after=True) is True
+
+
+async def test_a_snapshot_without_the_last_message_id_fails_closed():
+    assert await _round_trip(False, snapshot_id=False) is True
 
 
 def test_a_new_report_carries_the_old_reports_exposure_to_the_chat_mark():
@@ -277,3 +307,49 @@ async def test_a_restored_report_mark_sets_the_chat_mark():
     restored = _restore_fake(json.dumps(state))
     await BBSBot._restore_runtime_state(restored)
     assert restored._sessions[key].chat_shared_context is True
+
+
+async def test_storage_tells_a_row_stored_after_the_snapshot(tmp_path):
+    from app.storage import Storage
+
+    store = Storage(str(tmp_path / "t.db"))
+    await store.init()
+    try:
+        await store.log_llm_message(
+            session_id=None, scope_id=1, channel_id=2, user_id=3, role="user",
+            content="hi", conversation_id="1:2:0:3#a",
+        )
+        last = await store.max_llm_message_id()
+        assert last > 0
+        assert not await store.llm_messages_after(scope_id=1, conversation_id="1:2:0:3#a", after_id=last)
+        await store.log_llm_message(
+            session_id=None, scope_id=1, channel_id=2, user_id=3, role="assistant",
+            content="hello", conversation_id="1:2:0:3#a",
+        )
+        assert await store.llm_messages_after(scope_id=1, conversation_id="1:2:0:3#a", after_id=last)
+        # Another server's conversation is not counted.
+        assert not await store.llm_messages_after(scope_id=9, conversation_id="1:2:0:3#a", after_id=last)
+    finally:
+        await store.close_all_connections()
+
+
+def test_the_reporter_and_server_have_no_default():
+    # A caller that forgets them would skip the reporter-name and the
+    # server-restricted-name checks silently (council, PR 166).
+    import inspect
+
+    from app.discord_client import BBSBot
+
+    for fn in (BBSBot._decide_report, BBSBot._decide_and_file_report):
+        params = inspect.signature(fn).parameters
+        names = ("reporter", "guild_id") if fn is BBSBot._decide_report else ("reporter",)
+        for name in names:
+            assert params[name].kind is inspect.Parameter.KEYWORD_ONLY
+            assert params[name].default is inspect.Parameter.empty, (fn.__name__, name)
+
+
+def test_restricted_repository_content_in_the_session_marks_any_draft():
+    s = _session()
+    s.restricted_repos = {("acme/secret", 1, "read")}
+    assert report_draft_shared_context(s, report_turn=False) is True
+    assert report_draft_shared_context(s, report_turn=True) is True

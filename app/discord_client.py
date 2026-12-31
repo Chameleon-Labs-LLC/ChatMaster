@@ -515,13 +515,27 @@ def note_chat_turn_exposure(session, **why) -> None:
     session.chat_shared_context = True
 
 
+def _interaction_guild_id(interaction) -> int | None:
+    """The interaction's server id, also when the server is not in the
+    bot's cache (``interaction.guild`` is None there); None in a DM."""
+    gid = getattr(interaction, "guild_id", None)
+    if gid is None:
+        gid = getattr(getattr(interaction, "guild", None), "id", None)
+    return gid
+
+
 def report_draft_shared_context(session, *, report_turn: bool) -> bool:
     """Whether a draft the model files on this turn may hold content that is
     not the reporter's own. A report turn uses its own isolated history, so
     only that report's turns count (``report_shared_context``). An ordinary
     turn is built from the conversation as a whole, so what every ordinary
     turn in the session took in counts (``chat_shared_context``), and the
-    report's latch too, in case a report was under way earlier."""
+    report's latch too, in case a report was under way earlier. Content from
+    a restricted repository in the session (``restricted_repos`` marks, set
+    when one was read or a marked row came back into a prompt) counts on
+    either kind of turn."""
+    if getattr(session, "restricted_repos", None):
+        return True
     if report_turn:
         return bool(getattr(session, "report_shared_context", True))
     return bool(
@@ -8583,6 +8597,7 @@ class BBSBot(commands.Bot):
                         resolve=self._report_target_resolver(
                             guild_id, target_project, category=cat, started_repo=started_repo,
                         ),
+                        reporter=interaction.user,
                     )
                     if filing is not None:
                         github_url, cap_notice, issue_client = filing.url, filing.cap_notice, filing.client
@@ -24783,10 +24798,12 @@ class BBSBot(commands.Bot):
         from app.repo_aliases import derive_acronym
         from app.tools import _repo_is_restricted
 
+        # ``guild`` is a server id, or a server object (tests, older callers).
+        guild_id = guild if isinstance(guild, int) and not isinstance(guild, bool) else getattr(guild, "id", None)
         try:
             guild_rows = (
-                await self.storage.list_indexed_repositories(str(guild.id))
-                if guild is not None else []
+                await self.storage.list_indexed_repositories(str(guild_id))
+                if guild_id is not None else []
             )
             global_rows = await self.storage.list_indexed_repositories(None)
         except Exception:
@@ -24833,8 +24850,8 @@ class BBSBot(commands.Bot):
         from_dm: bool,
         from_thread: bool = False,
         ref: str,
-        reporter: discord.abc.User | None = None,
-        guild: discord.Guild | None = None,
+        reporter: discord.abc.User | None,
+        guild_id: int | None,
     ) -> tuple[str | None, str, dict[str, float]]:
         """Decide where a report may be filed and, when it may be public, ask
         the reporter (shown ``title`` and ``public_body``).
@@ -24847,10 +24864,13 @@ class BBSBot(commands.Bot):
         Returns ``(visibility, reason, probabilities)``; ``visibility`` is None
         when the reporter cancelled or did not answer (``consent_declined``).
 
-        ``reporter`` and ``guild`` name whose report it is when there is no
-        interaction (a quick report, the interview fallback), so the
-        reporter-name and server-restricted-name checks still run before any
-        text reaches the decision model.
+        ``reporter`` and ``guild_id`` say whose report it is and in which
+        server (None for a direct message), so the reporter-name and the
+        server's restricted-name checks run before any text reaches the
+        decision model, with or without an interaction. They are required,
+        with no default, so a new caller cannot leave both checks out by
+        forgetting them. The server is named by id, so a server missing from
+        the bot's cache is still checked.
         """
         gi = getattr(self.cfg, "github_issues", None)
         # Through the bot command bridge no button can be pressed, so the
@@ -24861,8 +24881,11 @@ class BBSBot(commands.Bot):
         bridged = bool(getattr(interaction, "_bridge_invocation", False))
         bridge_consent = bridged and reporter_choice == "public" and _bridge_bot_reports_as_itself(interaction)
         if interaction is not None:
-            reporter = getattr(interaction, "user", None)
-            guild = getattr(interaction, "guild", None)
+            reporter = getattr(interaction, "user", None) or reporter
+            interaction_guild_id = _interaction_guild_id(interaction)
+            if interaction_guild_id is not None:
+                guild_id = interaction_guild_id
+        guild = guild_id
         restricted = await self._restricted_report_names(guild, target)
         decision = await decide_report_visibility(
             target=target,
@@ -25239,8 +25262,7 @@ class BBSBot(commands.Bot):
         user_id: int | None = None,
         from_thread: bool = False,
         screen_also: str | None = None,
-        reporter: discord.abc.User | None = None,
-        guild: discord.Guild | None = None,
+        reporter: discord.abc.User | None,
     ) -> tuple[FilingResult | None, str | None, bool]:
         """Decide where a saved report's issue goes, ask the reporter when it
         may be public, and file it (/report project and the AI chat tool).
@@ -25259,8 +25281,9 @@ class BBSBot(commands.Bot):
         reply may show the issue link.
         """
         if interaction is not None:
-            if guild_id is None and interaction.guild is not None:
-                guild_id = interaction.guild.id
+            if guild_id is None:
+                # By id: a server missing from the bot's cache still counts.
+                guild_id = _interaction_guild_id(interaction)
             if user_id is None:
                 user_id = interaction.user.id
             from_dm = interaction.guild is None
@@ -25287,7 +25310,7 @@ class BBSBot(commands.Bot):
             from_thread=from_thread,
             ref=f"report {report_id}",
             reporter=reporter,
-            guild=guild,
+            guild_id=guild_id,
         )
         if visibility is None:
             log.info(
@@ -25408,7 +25431,6 @@ class BBSBot(commands.Bot):
             from_thread=from_thread,
             screen_also=screen_also,
             reporter=user,
-            guild=guild,
         )
         if filing is not None and filing.url:
             await self._record_issue_url(report_id, filing.url)
@@ -25975,6 +25997,8 @@ class BBSBot(commands.Bot):
                         from_dm=interaction.guild is None,
                         from_thread=from_thread,
                         ref=ref,
+                        reporter=interaction.user,
+                        guild_id=_interaction_guild_id(interaction),
                     )
                     if visibility is None:
                         log.info(
@@ -26330,7 +26354,7 @@ class BBSBot(commands.Bot):
                         from_thread=from_thread,
                         ref=f"report {report_id}",
                         reporter=user,
-                        guild=guild,
+                        guild_id=guild_id or None,
                     )
                 filing, privacy_note, show_link = await self._file_decided_report(
                     target=target,
@@ -26981,6 +27005,21 @@ class BBSBot(commands.Bot):
                 return  # logged by _ensure_llm_session_row
             if session.session_id is None:
                 session.session_id = sid
+
+    async def _stored_after_snapshot(self, key, s, last_message_id) -> bool:
+        """Whether the restored session's conversation has a message stored
+        after the snapshot read ``last_message_id`` (True when unknown)."""
+        if not isinstance(last_message_id, int) or isinstance(last_message_id, bool):
+            return True
+        try:
+            return await self.storage.llm_messages_after(
+                scope_id=key.guild_id or 0,
+                conversation_id=s.conversation_instance_id(key.to_db_string()),
+                after_id=last_message_id,
+            )
+        except Exception:
+            log.warning("Could not check for messages stored after the snapshot", exc_info=True)
+            return True
 
     async def _rebuild_restored_speakers(self, s: "_Session", key) -> None:
         """Speakers of a shared session restored from a snapshot that did
@@ -32028,6 +32067,15 @@ class BBSBot(commands.Bot):
                 await asyncio.gather(*(
                     BBSBot._settle_pending_row(sess) for sess in waiting
                 ))
+            # Read before any session's marks are copied: a turn that latches
+            # a mark after the copy stores its reply after this, under a
+            # higher row id, and the restore counts that row as exposure
+            # (a running turn is not waited for).
+            try:
+                last_message_id: int | None = await self.storage.max_llm_message_id()
+            except Exception:
+                log.warning("Could not read the last message id for the snapshot", exc_info=True)
+                last_message_id = None
             for key, sess in list(self._sessions.items()):
                 try:
                     hist = sess.history[-10:] if sess.history else []
@@ -32061,6 +32109,7 @@ class BBSBot(commands.Bot):
                 "sessions": state_sessions,
                 "reactions": self._reaction_profiles,
                 "saved_at": time.time(),
+                "last_message_id": last_message_id,
             }
             async with _SAVED_STATE_LOCK:
                 await BBSBot._flush_unsaved_fallback_jobs(self)
@@ -32395,6 +32444,13 @@ class BBSBot(commands.Bot):
                     # for ordinary turns (missing: unknown, so set).
                     if item.get("report_shared_context", True):
                         s.chat_shared_context = True
+                    # A row stored after the snapshot read the last message id
+                    # came from a turn still running then, whose marks may be
+                    # missing here: count it as set. No id: unknown, so set.
+                    if not s.chat_shared_context:
+                        s.chat_shared_context = await BBSBot._stored_after_snapshot(
+                            self, key, s, data.get("last_message_id"),
+                        )
                     if "speakers" not in item and not key.user_id:
                         # Saved before speakers were tracked (ops #182):
                         # rebuild them from the stored messages; with none

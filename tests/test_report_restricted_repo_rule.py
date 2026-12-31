@@ -168,6 +168,7 @@ async def test_restricted_after_consent_keeps_the_report_private(monkeypatch):
         target=ReportTarget(repo="acme/public", public=True, private_repo="acme/private"),
         text="Crash in internal-billing", title="Crash", category="bug", public_body="Crash",
         extra_labels=None, reporter_choice=None, has_attachment=False, from_dm=False, ref="r1",
+        reporter=interaction.user, guild_id=interaction.guild.id,
     )
     assert (visibility, reason) == ("private", "restricted_repo")
     assert bot._restricted_report_names.await_count == 2
@@ -223,5 +224,38 @@ async def test_bridged_public_report_rechecks_the_list(monkeypatch):
         target=ReportTarget(repo="acme/public", public=True, private_repo="acme/private"),
         text="Crash in internal-billing", title="Crash", category="bug", public_body="Crash",
         extra_labels=None, reporter_choice="public", has_attachment=False, from_dm=False, ref="r2",
+        reporter=interaction.user, guild_id=interaction.guild.id,
     )
     assert (visibility, reason) == ("private", "restricted_repo")
+
+
+async def test_a_server_missing_from_the_cache_is_still_checked_by_id(monkeypatch):
+    # The interaction names the server by id even when the server object is
+    # not cached: its restricted repositories still count.
+    import app.discord_client as dc
+    from app.report_visibility import VisibilityDecision
+
+    bot = object.__new__(dc.BBSBot)
+    bot.cfg = SimpleNamespace(github_issues=None)
+    bot.decision_model = None
+    bot._restricted_report_names = AsyncMock(return_value=RestrictedNames())
+    monkeypatch.setattr(dc, "decide_report_visibility",
+                        AsyncMock(return_value=VisibilityDecision("private", "no_consent", {})))
+    interaction = SimpleNamespace(user=SimpleNamespace(name="u", display_name="u", global_name="u"),
+                                  guild=None, guild_id=77)
+    await dc.BBSBot._decide_report(
+        bot, interaction,
+        target=ReportTarget(repo="acme/public", public=True, private_repo="acme/private"),
+        text="x", title="x", category="bug", public_body="x",
+        extra_labels=None, reporter_choice=None, has_attachment=False, from_dm=False, ref="r3",
+        reporter=None, guild_id=None,
+    )
+    assert bot._restricted_report_names.await_args.args[0] == 77
+
+
+async def test_the_restricted_names_read_takes_a_server_id():
+    from app.discord_client import BBSBot
+
+    bot = SimpleNamespace(storage=SimpleNamespace(list_indexed_repositories=AsyncMock(return_value=[])))
+    await BBSBot._restricted_report_names(bot, 77)
+    assert [c.args for c in bot.storage.list_indexed_repositories.await_args_list] == [("77",), (None,)]

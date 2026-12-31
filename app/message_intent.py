@@ -172,6 +172,11 @@ def report_request_names_project(content: str) -> bool:
     return any(w in PROJECT_ALIASES for w in words)
 
 
+_REFUSED_INTERVIEW_RE = re.compile(
+    r"\b(?:don'?t|dont|do\s+not|never|not|no|stop|without)\b(?:[\s,]+[\w']+){0,3}?[\s,]+interview\s+me\b"
+)
+
+
 def detect_new_report_request(content: str) -> bool:
     """
     Detect if the message content indicates a NEW report request.
@@ -190,6 +195,10 @@ def detect_new_report_request(content: str) -> bool:
     # use a plain apostrophe, so the one-space negation lookbehinds in
     # _NOT_NEGATED see "don't  interview me" and "don’t interview me" too.
     text = re.sub(r"[^\S\n]+", " ", content.strip().lower()).replace("\u2019", "'")
+    # A refused interview ("please don't interview me", "dont ever interview
+    # me", "do not, ever, interview me") is taken out before matching: a
+    # negation within the three words before "interview me".
+    text = _REFUSED_INTERVIEW_RE.sub(" refused ", text)
 
     # Check against report start patterns
     for pattern in REPORT_START_PATTERNS:
