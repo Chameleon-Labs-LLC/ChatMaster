@@ -11319,10 +11319,16 @@ class BBSBot(commands.Bot):
         async def bbs_ansi_play(interaction: discord.Interaction, file: discord.Attachment,
                                 seconds_per_frame: float = 1.0):
             from app import ansi_player
-            # Emulated permissions apply here, as for other commands; the
-            # ANSI key is the other way in.
+            # /emulate can only narrow access here: moderator rights must be
+            # both real and in effect, and emulating a regular user also
+            # sets the ANSI key aside.
             is_admin, is_mod = self.get_effective_permissions(interaction.user.id, interaction)
-            if not (is_admin or is_mod or await _has_ansi_key(interaction.user, interaction.guild)):
+            as_user = (getattr(self, "emulation_state", {}) or {}).get(
+                interaction.user.id, {}).get("mode") == "user"
+            allowed = (is_admin or is_mod) and _is_admin_or_mod(interaction.user)
+            if not allowed and not as_user:
+                allowed = await _has_ansi_key(interaction.user, interaction.guild)
+            if not allowed:
                 await interaction.response.send_message(
                     _ephemeral_msg("Only moderators and holders of the ANSI key can play ANSI files."),
                     ephemeral=True)
