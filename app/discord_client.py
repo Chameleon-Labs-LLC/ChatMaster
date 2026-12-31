@@ -1011,6 +1011,86 @@ def _format_discord_markdown(text: str) -> str:
 
     return text
 
+class AnsiConfirmView(discord.ui.View):
+    """Continue or Cancel on an ANSI pre-flight report (ops #198). Only the
+    requester can press, and a press closes it."""
+
+    def __init__(self, author_id: int, timeout: float = 120):
+        super().__init__(timeout=timeout)
+        self.author_id = author_id
+        self.message: Any = None
+        self.choice: bool | None = None
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message(
+                "Only the person who asked can answer this.", ephemeral=True)
+            return False
+        return True
+
+    async def _close(self, interaction: discord.Interaction, choice: bool, text: str) -> None:
+        if self.choice is not None:
+            return
+        self.choice = choice
+        for item in self.children:
+            item.disabled = True
+        try:
+            await interaction.response.edit_message(content=text, view=self)
+        finally:
+            # The choice stands even if the edit fails, so the command
+            # doesn't wait out the timeout.
+            self.stop()
+
+    async def on_timeout(self) -> None:
+        # The command stops waiting; the buttons are switched off so a late
+        # press doesn't fail.
+        for item in self.children:
+            item.disabled = True
+        if self.message is not None:
+            try:
+                await self.message.edit(content="Timed out, so it didn't play.", view=self)
+            except discord.HTTPException:
+                log.debug("ansi_play: couldn't mark the confirmation as timed out", exc_info=True)
+
+    @discord.ui.button(label="Continue", style=discord.ButtonStyle.success)
+    async def continue_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._close(interaction, True, "Playing it now.")
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
+    async def cancel_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._close(interaction, False, "Cancelled.")
+
+
+@dataclass
+class AnsiPlayback:
+    """One running /bbs ansi_play in a channel: its task, and the message
+    it edits once that message is posted (ops #198)."""
+    task: asyncio.Task
+    message: Any = None
+
+
+async def play_ansi_frames(channel: Any, frames: list[str], interval: float,
+                           sleep=asyncio.sleep, on_message=None) -> int:
+    """Post the first frame, then edit the message to each next frame every
+    ``interval`` seconds, leaving the last one in place (ops #198). Stops
+    early if the message is deleted. ``on_message`` gets the posted message.
+    Returns the frames shown."""
+    from app.ansi_player import framed
+    none = discord.AllowedMentions.none()
+    msg = await channel.send(_sanitize(framed(frames[0])), allowed_mentions=none)
+    if on_message is not None:
+        on_message(msg)
+    shown = 1
+    for frame in frames[1:]:
+        await sleep(interval)
+        try:
+            await msg.edit(content=_sanitize(framed(frame)), allowed_mentions=none)
+        except discord.NotFound:
+            break
+        shown += 1
+    return shown
+
+
 def _quoted_for_copy(text: str) -> str:
     """``text`` as a Discord block quote, each line prefixed with ``> ``, so
     it shows as the user typed it and can be copied back. Markdown that would
@@ -2217,6 +2297,9 @@ class BBSBot(commands.Bot):
         self._bot_status_task: asyncio.Task | None = None
         # Track bot start time for uptime calculations
         self._start_time: datetime | None = None
+        # Channel id -> the ANSI animation playing there (ops #198).
+        self._ansi_playbacks: dict[int, AnsiPlayback] = {}
+        self._ansi_notes: set[asyncio.Task] = set()
         # One-shot background re-check of unverified repo visibility (#128)
         self._repo_visibility_heal_task: asyncio.Task | None = None
         # Issue 163: the bot's own PETSCII tiles (application emoji), by name.
@@ -11323,6 +11406,96 @@ class BBSBot(commands.Bot):
             await ch.send(f"**{clean_title}**\n{clean_body}")
             await interaction.response.send_message(_ephemeral_msg("Posted."), ephemeral=True)
 
+        # /bbs ansi_play - ANSI animation by editing one message (ops #198)
+        @bbs_group.command(name="ansi_play", description="Play an ANSI art file or animation by editing one message")
+        @app_commands.describe(
+            file="An .ans or text file with ANSI escape codes",
+            seconds_per_frame="Seconds between frames (1 to 10; default 1)",
+        )
+        async def bbs_ansi_play(interaction: discord.Interaction, file: discord.Attachment,
+                                seconds_per_frame: float = 1.0):
+            from app import ansi_player
+            # /emulate can only narrow access here: moderator rights must be
+            # both real and in effect, and emulating a regular user also
+            # sets the ANSI key aside.
+            is_admin, is_mod = self.get_effective_permissions(interaction.user.id, interaction)
+            as_user = (getattr(self, "emulation_state", {}) or {}).get(
+                interaction.user.id, {}).get("mode") == "user"
+            allowed = (is_admin or is_mod) and _is_admin_or_mod(interaction.user)
+            if not allowed and not as_user:
+                allowed = await _has_ansi_key(interaction.user, interaction.guild)
+            if not allowed:
+                await interaction.response.send_message(
+                    _ephemeral_msg("Only moderators and holders of the ANSI key can play ANSI files."),
+                    ephemeral=True)
+                return
+            channel = interaction.channel
+            if channel is None or not hasattr(channel, "send"):
+                await interaction.response.send_message(_ephemeral_msg("Use this in a text channel."), ephemeral=True)
+                return
+            if (file.size or 0) > ansi_player.MAX_FILE_BYTES:
+                await interaction.response.send_message(
+                    _ephemeral_msg(f"The file is over {ansi_player.MAX_FILE_BYTES // 1024} KB."), ephemeral=True)
+                return
+            perms_for = getattr(channel, "permissions_for", None)
+            if perms_for is not None and interaction.guild is not None:
+                try:
+                    perms = perms_for(interaction.user)
+                    # In a thread, Discord checks the thread permission.
+                    can_send = (perms.send_messages_in_threads if isinstance(channel, discord.Thread)
+                                else perms.send_messages)
+                except Exception:
+                    can_send = True
+                if not can_send:
+                    # The bot posts the art, so key holders can't use it to
+                    # write in a channel they can't write in themselves.
+                    await interaction.response.send_message(
+                        _ephemeral_msg("You can't send messages in this channel, so this can't play here."),
+                        ephemeral=True)
+                    return
+            # Acknowledged before the busy check, which may fetch a message
+            # and take longer than Discord's three seconds.
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            if await self._ansi_playback_running(channel):
+                await interaction.followup.send(
+                    _ephemeral_msg("An ANSI animation is already playing in this channel."), ephemeral=True)
+                return
+            try:
+                data = await file.read()
+            except Exception:
+                log.exception("ansi_play: could not read the attachment")
+                await interaction.followup.send("Couldn't read that file.", ephemeral=True)
+                return
+            report = await asyncio.to_thread(ansi_player.analyze, data, seconds_per_frame)
+            text = _sanitize(ansi_player.report_text(report, seconds_per_frame))
+            if report.blockers:
+                await interaction.followup.send(text, ephemeral=True)
+                return
+            if report.warnings:
+                view = AnsiConfirmView(interaction.user.id)
+                view.message = await interaction.followup.send(
+                    text + "\n\nPlay it anyway?", view=view, ephemeral=True, wait=True)
+                await view.wait()
+                if not view.choice:
+                    return
+            # Checked again: another playback may have started while the
+            # file was read or the buttons waited.
+            if await self._ansi_playback_running(channel):
+                await interaction.followup.send(
+                    _ephemeral_msg("Another ANSI animation started in this channel meanwhile, so this one "
+                                   "didn't play. Try again when it ends."), ephemeral=True)
+                return
+            # Started before any further await, so the slot is taken at once.
+            async def _tell_failure() -> None:
+                await interaction.followup.send(
+                    _ephemeral_msg("The ANSI playback stopped early because of an error. It was logged."),
+                    ephemeral=True)
+
+            self._start_ansi_playback(channel, report.frames, seconds_per_frame,
+                                      on_failure=_tell_failure)
+            if not report.warnings:
+                await interaction.followup.send(text, ephemeral=True)
+
         # /bbs leaders
         # Admin/moderator-only commands to hide from regular users in leaderboards
         ADMIN_MOD_COMMANDS = {
@@ -11333,7 +11506,7 @@ class BBSBot(commands.Bot):
             "personality create", "personality delete", "personality restore", "personality default",
             "llm stats", "llm history", "llm export", "emulate",
             # Moderator only
-            "asset_upload", "asset_send", "asset_info", "wall", "contest_create", "contest_edit", "contest_end",
+            "asset_upload", "asset_send", "asset_info", "ansi_play", "wall", "contest_create", "contest_edit", "contest_end",
             "contest_create_goal", "recurring_create", "recurring_list", "recurring_delete",
             "channel exclude", "channel include", "channel require_key", "channel remove_key",
             "key grant", "key revoke", "key list", "personality edit",
@@ -12860,6 +13033,24 @@ class BBSBot(commands.Bot):
             long="Create a formatted post with a title to a channel.",
             usages=["/bbs post title:Announcement body:Hello everyone!"],
             category="BBS",
+        )
+        _add_help(
+            name="bbs ansi_play",
+            description="[Mod] Play an ANSI art file or animation by editing one message.",
+            long=(
+                "Attach an .ans or text file with ANSI escape codes. Each clear-screen or "
+                "cursor-home code starts a new frame, and the bot edits one message to show "
+                "each frame in turn (1 to 10 seconds apart), leaving the last frame in place. "
+                "It first checks the file and warns about lines that wrap on phones, colours "
+                "Discord can't show and codes it skips, with Continue and Cancel buttons. A frame "
+                "longer than one Discord message, or frames faster than one a second, can't be "
+                "played. Moderators and holders of the ANSI key can use it."
+            ),
+            usages=["/bbs ansi_play file:[attach anim.ans]", "/bbs ansi_play file:[attach anim.ans] seconds_per_frame:2"],
+            # No permission flag: ANSI-key holders who aren't moderators can
+            # use it, so help shows it to everyone (as for /asset_upload).
+            category="BBS",
+            ephemeral=True,
         )
         _add_help(
             name="bbs leaders",
@@ -23097,8 +23288,90 @@ class BBSBot(commands.Bot):
             except Exception:
                 log.exception("Repository visibility heal task failed during shutdown")
 
+    async def _ansi_playback_running(self, channel: Any) -> bool:
+        """Whether a /bbs ansi_play is still playing in ``channel``. A
+        playback whose message was deleted is stopped and doesn't count, so
+        a deleted message never leaves the channel blocked (ops #198)."""
+        while True:
+            playing = self._ansi_playbacks.get(channel.id)
+            if playing is None:
+                return False
+            if playing.task.done():
+                self._drop_ansi_playback(channel.id, playing)
+                return False
+            if playing.message is None or not hasattr(channel, "fetch_message"):
+                return True
+            try:
+                await channel.fetch_message(playing.message.id)
+            except discord.NotFound:
+                playing.task.cancel()
+                # Only this playback's entry: a newer one may have started
+                # during the await.
+                self._drop_ansi_playback(channel.id, playing)
+                continue
+            except discord.HTTPException:
+                log.warning("ansi_play: could not check the playing message in channel %s", channel.id)
+            # Looked up again after the await, in case it ended meanwhile.
+            current = self._ansi_playbacks.get(channel.id)
+            return current is not None and not current.task.done()
+
+    def _drop_ansi_playback(self, channel_id: int, playback: "AnsiPlayback") -> None:
+        if self._ansi_playbacks.get(channel_id) is playback:
+            del self._ansi_playbacks[channel_id]
+
+    def _start_ansi_playback(self, channel: Any, frames: list[str], interval: float,
+                             on_failure=None) -> None:
+        """Start a playback task for ``channel``. When it ends its entry is
+        removed and any error is logged and passed to ``on_failure`` (an
+        async callable that tells the requester); close() cancels it
+        (ops #198).
+        It is synchronous, so a caller that checked the slot and calls this
+        with no await in between can't race another request."""
+        if getattr(self, "_ansi_closed", False):
+            return
+        holder: dict[str, Any] = {}
+
+        def _keep(msg: Any) -> None:
+            playback = holder.get("playback")
+            if playback is not None:
+                playback.message = msg
+
+        task = asyncio.create_task(play_ansi_frames(channel, frames, interval, on_message=_keep))
+        playback = AnsiPlayback(task)
+        holder["playback"] = playback
+        self._ansi_playbacks[channel.id] = playback
+
+        def _done(t: asyncio.Task) -> None:
+            self._drop_ansi_playback(channel.id, playback)
+            if t.cancelled():
+                return
+            exc = t.exception()
+            if exc is not None:
+                log.error("ansi_play: playback in channel %s failed", channel.id,
+                          exc_info=(type(exc), exc, exc.__traceback__))
+                if on_failure is not None and not getattr(self, "_ansi_closed", False):
+                    note = asyncio.create_task(self._ansi_failure_note(on_failure, channel.id))
+                    self._ansi_notes.add(note)
+                    note.add_done_callback(self._ansi_notes.discard)
+
+        task.add_done_callback(_done)
+
+    @staticmethod
+    async def _ansi_failure_note(on_failure, channel_id: int) -> None:
+        """Tell the requester a playback stopped. The interaction token may
+        have expired on a long playback, so a failure here is only logged."""
+        try:
+            await on_failure()
+        except Exception:
+            log.warning("ansi_play: couldn't tell the requester that the playback in "
+                        "channel %s stopped", channel_id, exc_info=True)
+
     async def close(self):
         """Cleanup on bot shutdown."""
+        # Before any await, so no /bbs ansi_play can start one after this.
+        self._ansi_closed = True
+        for playback in list(getattr(self, "_ansi_playbacks", {}).values()):
+            playback.task.cancel()
         # First: a /repo index wake during the awaits below must not start a
         # heal that outlives storage (#132 review).
         self._repo_visibility_heal_closed = True

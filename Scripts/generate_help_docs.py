@@ -498,6 +498,23 @@ def build_help_entries() -> tuple[dict, set]:
     )
 
     _add_help(
+        name="bbs ansi_play",
+        description="[Mod] Play an ANSI art file or animation by editing one message.",
+        long=(
+            "Attach an .ans or text file with ANSI escape codes. Each clear-screen or "
+            "cursor-home code starts a new frame, and the bot edits one message to show "
+            "each frame in turn (1 to 10 seconds apart), leaving the last frame in place. "
+            "It first checks the file and warns about lines that wrap on phones, colours "
+            "Discord can't show and codes it skips, with Continue and Cancel buttons. A frame "
+            "longer than one Discord message, or frames faster than one a second, can't be "
+            "played. Moderators and holders of the ANSI key can use it."
+        ),
+        usages=["/bbs ansi_play file:[attach anim.ans]", "/bbs ansi_play file:[attach anim.ans] seconds_per_frame:2"],
+        category="BBS",
+        ephemeral=True,
+    )
+
+    _add_help(
         name="bbs leaders",
         description="Show BBS leaderboards.",
         long="Display activity leaderboards. Admins/mods are excluded by default.",

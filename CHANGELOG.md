@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.41.0] - 2026-12-30
+
+- **New Features**
+  - Added `/bbs ansi_play` for eligible moderators and ANSI-key holders to preview and play ANSI art files as timed animations.
+  - Playback includes a review step with Continue and Cancel options when potential display issues are detected.
+- **Documentation**
+  - Added command guidance covering file checks, playback controls, and limits.
+  - Updated the documented maximum subcommand count to 12.
+
 ## [0.40.0] - 2026-12-30
 
 - **New Features**
