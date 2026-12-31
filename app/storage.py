@@ -250,6 +250,17 @@ def _draft_stamp() -> str:
 
 log = logging.getLogger(__name__)
 
+
+class _FailureWatch(logging.Handler):
+    """Notes whether a warning or worse was logged while attached."""
+
+    def __init__(self) -> None:
+        super().__init__(level=logging.WARNING)
+        self.seen = False
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.seen = True
+
 # Marks an optional argument that was not passed (None is a meaningful value).
 _UNSET = object()
 
@@ -1565,6 +1576,23 @@ class Storage:
             raise
 
     async def _init_schema(self):
+        # Some migrations log a failure and carry on instead of raising: a
+        # warning or error logged here during the migrations keeps the
+        # startup copies (rb-0161).
+        watch = _FailureWatch()
+        log.addHandler(watch)
+        try:
+            await self._run_migrations()
+        finally:
+            log.removeHandler(watch)
+        try:
+            await self._drop_startup_backups(failed=watch.seen)
+        except Exception:
+            # The copies are only kept longer: never fail a start over them.
+            log.exception("Could not drop the startup backup tables; they stay until the next start")
+
+    async def _run_migrations(self):
+        self._backups_made: set[str] = set()
         async with self.get_connection() as db:
             # Check if this is a fresh database
             async with db.execute("SELECT name FROM sqlite_master WHERE type='table'") as cur:
@@ -1633,29 +1661,30 @@ class Storage:
 
             await db.commit()
 
-            # Every migration has committed: the startup copies have done
-            # their job. A failed migration raised above, so they stay.
-            await self._drop_startup_backups(db)
-
-    async def _drop_startup_backups(self, db: aiosqlite.Connection) -> int:
-        """Drop the startup backup tables, by exact name (rb-0161), and
-        schedule the nightly cleanup so their freed pages are reclaimed.
-        Returns how many were dropped."""
-        dropped = 0
-        for table in STARTUP_BACKUP_TABLES:
-            async with db.execute(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
-            ) as cur:
-                if await cur.fetchone() is None:
-                    continue
-            await db.execute(f"DROP TABLE IF EXISTS {table}")
-            dropped += 1
-        if dropped:
+    async def _drop_startup_backups(self, *, failed: bool = False) -> int:
+        """Drop the startup backup tables this start made, by exact name
+        (rb-0161), once every migration has committed. Kept when a migration
+        raised (this is never reached) or logged a failure (``failed``).
+        A copy left by an earlier start that this one could not remake is
+        kept too. Returns how many were dropped."""
+        made = [t for t in STARTUP_BACKUP_TABLES if t in getattr(self, "_backups_made", set())]
+        if failed:
+            if made:
+                log.warning("A migration logged a failure: keeping the startup backup tables")
+            return 0
+        if not made:
+            return 0
+        async with self.get_connection() as db:
+            # Schedule the nightly cleanup first, so its WAL checkpoint runs
+            # even if the start ends part way through the drops. With
+            # secure_delete on, the dropped pages are overwritten.
             await mark_compaction_pending(db)
-        await db.commit()
-        if dropped:
-            log.info("Dropped %d startup backup table(s) after a successful migration", dropped)
-        return dropped
+            await db.commit()
+            for table in made:
+                await db.execute(f"DROP TABLE IF EXISTS {table}")
+            await db.commit()
+        log.info("Dropped %d startup backup table(s) after a successful migration", len(made))
+        return len(made)
 
     async def _backup_tables(self, db: aiosqlite.Connection, tables: list[str]):
         """Create a fresh backup of critical tables before migration."""
@@ -1665,6 +1694,9 @@ class Storage:
                 try:
                     await db.execute(f"DROP TABLE IF EXISTS {table}_backup")
                     await db.execute(f"CREATE TABLE {table}_backup AS SELECT * FROM {table}")
+                    if not hasattr(self, "_backups_made"):
+                        self._backups_made = set()
+                    self._backups_made.add(f"{table}_backup")
                 except Exception:
                     log.exception("Failed to back up table %s before migration", table)
 

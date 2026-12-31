@@ -79,3 +79,47 @@ def test_the_list_names_exactly_four_tables():
         "user_keys_backup", "private_channels_backup",
         "llm_sessions_backup", "llm_messages_backup",
     )
+
+
+async def test_a_migration_that_logs_a_failure_keeps_the_copies(db_path, monkeypatch):
+    import logging
+
+    async def quiet_failure(self, db):
+        logging.getLogger("app.storage").warning("migration step failed; carrying on")
+
+    monkeypatch.setattr(Storage, "_migrate_repo_audit_log_identity", quiet_failure)
+    st = Storage(db_path)
+    await st.init()
+    try:
+        assert set(STARTUP_BACKUP_TABLES) <= await _tables(st)
+    finally:
+        await st.close_all_connections(checkpoint=False)
+
+
+async def test_a_copy_this_start_could_not_remake_is_kept(db_path, monkeypatch):
+    """Only the copies this start made are dropped."""
+    real = Storage._backup_tables
+
+    async def partial(self, db, tables):
+        await real(self, db, tables)
+        self._backups_made.discard("user_keys_backup")
+
+    monkeypatch.setattr(Storage, "_backup_tables", partial)
+    st = Storage(db_path)
+    await st.init()
+    try:
+        tables = await _tables(st)
+        assert "user_keys_backup" in tables
+        assert not tables & (set(STARTUP_BACKUP_TABLES) - {"user_keys_backup"})
+    finally:
+        await st.close_all_connections(checkpoint=False)
+
+
+async def test_a_failed_drop_does_not_fail_the_start(db_path, monkeypatch):
+    async def boom(self, **kw):
+        raise RuntimeError("disk full")
+
+    monkeypatch.setattr(Storage, "_drop_startup_backups", boom)
+    st = Storage(db_path)
+    await st.init()
+    await st.close_all_connections(checkpoint=False)
