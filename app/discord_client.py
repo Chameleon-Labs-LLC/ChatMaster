@@ -2214,6 +2214,7 @@ class BBSBot(commands.Bot):
         self._start_time: datetime | None = None
         # Channel id -> the ANSI animation playing there (ops #198).
         self._ansi_playbacks: dict[int, AnsiPlayback] = {}
+        self._ansi_notes: set[asyncio.Task] = set()
         # One-shot background re-check of unverified repo visibility (#128)
         self._repo_visibility_heal_task: asyncio.Task | None = None
         # Issue 163: the bot's own PETSCII tiles (application emoji), by name.
@@ -11357,7 +11358,13 @@ class BBSBot(commands.Bot):
                                    "didn't play. Try again when it ends."), ephemeral=True)
                 return
             # Started before any further await, so the slot is taken at once.
-            self._start_ansi_playback(channel, report.frames, seconds_per_frame)
+            async def _tell_failure() -> None:
+                await interaction.followup.send(
+                    "The ANSI playback stopped early because of an error. It was logged.",
+                    ephemeral=True)
+
+            self._start_ansi_playback(channel, report.frames, seconds_per_frame,
+                                      on_failure=_tell_failure)
             if not report.warnings:
                 await interaction.followup.send(text, ephemeral=True)
 
@@ -23164,9 +23171,12 @@ class BBSBot(commands.Bot):
         if self._ansi_playbacks.get(channel_id) is playback:
             del self._ansi_playbacks[channel_id]
 
-    def _start_ansi_playback(self, channel: Any, frames: list[str], interval: float) -> None:
+    def _start_ansi_playback(self, channel: Any, frames: list[str], interval: float,
+                             on_failure=None) -> None:
         """Start a playback task for ``channel``. When it ends its entry is
-        removed and any error is logged; close() cancels it (ops #198).
+        removed and any error is logged and passed to ``on_failure`` (an
+        async callable that tells the requester); close() cancels it
+        (ops #198).
         It is synchronous, so a caller that checked the slot and calls this
         with no await in between can't race another request."""
         if getattr(self, "_ansi_closed", False):
@@ -23191,8 +23201,22 @@ class BBSBot(commands.Bot):
             if exc is not None:
                 log.error("ansi_play: playback in channel %s failed", channel.id,
                           exc_info=(type(exc), exc, exc.__traceback__))
+                if on_failure is not None and not getattr(self, "_ansi_closed", False):
+                    note = asyncio.create_task(self._ansi_failure_note(on_failure, channel.id))
+                    self._ansi_notes.add(note)
+                    note.add_done_callback(self._ansi_notes.discard)
 
         task.add_done_callback(_done)
+
+    @staticmethod
+    async def _ansi_failure_note(on_failure, channel_id: int) -> None:
+        """Tell the requester a playback stopped. The interaction token may
+        have expired on a long playback, so a failure here is only logged."""
+        try:
+            await on_failure()
+        except Exception:
+            log.warning("ansi_play: couldn't tell the requester that the playback in "
+                        "channel %s stopped", channel_id, exc_info=True)
 
     async def close(self):
         """Cleanup on bot shutdown."""

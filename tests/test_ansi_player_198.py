@@ -154,6 +154,31 @@ def test_backticks_in_the_art_cant_close_the_block():
     assert "```" not in frame
 
 
+def test_rendering_stops_at_the_first_frame_too_long(monkeypatch):
+    """Round 3 (a): once one frame is over the cap the rest aren't rendered."""
+    calls = []
+    real = ansi_player.render
+    monkeypatch.setattr(ansi_player, "render", lambda rows: calls.append(1) or real(rows))
+    big = f"{ESC}[31mx{ESC}[32my" * 600
+    report = analyze(_bytes(f"{ESC}[2J".join([big] * 10)), 1.0)
+    assert len(calls) == 1
+    assert any("Frame 1 won't fit" in b for b in report.blockers)
+    assert report_text(report, 1.0).startswith("**ANSI pre-flight:** 10 frames")
+
+
+def test_rows_past_the_height_limit_are_reported():
+    """Round 3 (d): art below the last row kept is cut off, and the report says so."""
+    report = analyze(_bytes("x\r\n" * (ansi_player.MAX_HEIGHT + 5)))
+    assert any(f"first {ansi_player.MAX_HEIGHT} rows" in w for w in report.warnings)
+    assert not any("rows" in w for w in analyze(_bytes("x\r\ny")).warnings)
+
+
+def test_a_trailing_home_doesnt_repeat_the_last_frame():
+    """Round 3 (f): the end-of-file flush skips a screen already taken."""
+    report = analyze(_bytes(f"one{ESC}[2Jtwo{ESC}[H"))
+    assert len(report.frames) == 2
+
+
 def test_erase_line_modes():
     """Finding 9: ESC[1K erases to the cursor, ESC[2K the whole line."""
     to_cursor = analyze(_bytes(f"abcdef{ESC}[3D{ESC}[1K")).frames[0]
@@ -261,6 +286,7 @@ def _interaction(*, moderator: bool, channel=None):
 async def bbs():
     bot, commands = await _bbs()
     bot._ansi_playbacks = {}
+    bot._ansi_notes = set()
     bot.storage = SimpleNamespace(has_key=AsyncMock(return_value=False))
     return SimpleNamespace(bot=bot, play=commands["ansi_play"])
 
@@ -364,6 +390,29 @@ async def test_a_failed_playback_is_logged_and_close_cancels(bbs, caplog):
     assert "playback in channel 56 failed" in caplog.text
 
 
+
+async def test_a_failed_playback_tells_the_requester(bbs):
+    """Round 3 (b): the requester hears that the playback stopped."""
+    boom = SimpleNamespace(id=59, send=AsyncMock(side_effect=discord.HTTPException(MagicMock(status=500), "x")))
+    told = AsyncMock()
+    bbs.bot._start_ansi_playback(boom, ["a"], 1.0, on_failure=told)
+    with pytest.raises(discord.HTTPException):
+        await bbs.bot._ansi_playbacks[59].task
+    for _ in range(3):
+        await asyncio.sleep(0)
+    told.assert_awaited_once()
+    assert not bbs.bot._ansi_notes
+
+
+async def test_an_expired_token_on_the_failure_note_is_only_logged(bbs, caplog):
+    boom = SimpleNamespace(id=60, send=AsyncMock(side_effect=discord.HTTPException(MagicMock(status=500), "x")))
+    told = AsyncMock(side_effect=discord.HTTPException(MagicMock(status=401), "expired"))
+    bbs.bot._start_ansi_playback(boom, ["a"], 1.0, on_failure=told)
+    with pytest.raises(discord.HTTPException):
+        await bbs.bot._ansi_playbacks[60].task
+    for _ in range(3):
+        await asyncio.sleep(0)
+    assert "couldn't tell the requester" in caplog.text
 
 async def test_close_cancels_playbacks_and_refuses_new_ones():
     """close() cancels a running playback before its first await, and no

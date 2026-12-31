@@ -42,7 +42,6 @@ _MAX_PARAM_DIGITS = 6
 _MAX_QUOTED = 16
 # A frame that can't fit in a message is kept only as this marker, so
 # hundreds of oversized frames don't stay in memory.
-_TOO_LONG = "\x00too long\x00"
 
 # CP437 glyphs for the control range, so art drawn with them keeps them.
 # ESC, CR, LF, TAB, BS and SUB (end of file) stay controls.
@@ -100,6 +99,8 @@ class Report:
     widest_line: int = 0
     warnings: list[str] = field(default_factory=list)
     blockers: list[str] = field(default_factory=list)
+    # Frames found, which is more than ``frames`` holds once one is too long.
+    frame_count: int = 0
 
     @property
     def animated(self) -> bool:
@@ -120,6 +121,8 @@ class _Screen:
         self.ignored: set[str] = set()
         # Whether anything changed since the last frame was taken.
         self.dirty = False
+        # Whether anything was drawn below the last row kept.
+        self.clipped = False
 
     def _row(self, y: int) -> list[_Cell]:
         while len(self.rows) <= y:
@@ -131,6 +134,7 @@ class _Screen:
             self.x = 0
             self.y += 1
         if self.y >= MAX_HEIGHT:
+            self.clipped = True
             return
         row = self._row(self.y)
         while len(row) <= self.x:
@@ -312,6 +316,8 @@ class _Frames:
         self.count = 0
         self.boundaries = 0
         self.widest = 0
+        # The number of the first frame too long for one message, or 0.
+        self.too_long = 0
 
     @property
     def over_limit(self) -> bool:
@@ -329,9 +335,15 @@ class _Frames:
         if not any(c.ch != " " or c.bg != 40 for r in rows for c in r):
             return
         self.count += 1
+        if self.too_long:
+            # The file is refused already; rendering the rest would only cost time.
+            return
         self.widest = max(self.widest, _visible_width(rows))
         text = render(rows)
-        self.rendered.append(_TOO_LONG if len(framed(text)) > DISCORD_MESSAGE_LIMIT else text)
+        if len(framed(text)) > DISCORD_MESSAGE_LIMIT:
+            self.too_long = self.count
+            return
+        self.rendered.append(text)
 
 
 def framed(frame: str) -> str:
@@ -359,19 +371,22 @@ def analyze(data: bytes, interval: float = MIN_INTERVAL_SECONDS) -> Report:
     screen = _Screen(report.width)
     found = _Frames()
     screen.feed(decode_cp437(art), found)
-    if screen.rows:
+    if screen.rows and screen.dirty:
         found.add(screen)
     if not found.count and not found.over_limit:
         report.blockers.append("The file has nothing to show.")
         return report
     report.widest_line = found.widest
     report.frames = found.rendered
+    report.frame_count = found.count
 
     if report.widest_line > MOBILE_WIDTH:
         report.warnings.append(
             f"Lines are up to {report.widest_line} columns wide, so they wrap on phones "
             f"(about {MOBILE_WIDTH} fit)."
         )
+    if screen.clipped:
+        report.warnings.append(f"Only the first {MAX_HEIGHT} rows are shown; the rest is cut off.")
     for what in sorted(screen.down_converted):
         report.warnings.append(f"Discord can't show {what}.")
     if screen.ignored:
@@ -393,20 +408,18 @@ def analyze(data: bytes, interval: float = MIN_INTERVAL_SECONDS) -> Report:
         )
     if found.over_limit:
         report.blockers.append(f"It has more than {MAX_FRAMES} frames, the limit.")
-    too_long = [i + 1 for i, f in enumerate(report.frames) if f == _TOO_LONG]
-    if too_long:
-        sample = ", ".join(str(i) for i in too_long[:5])
+    if found.too_long:
         report.blockers.append(
-            f"{'Frame' if len(too_long) == 1 else 'Frames'} {sample}"
-            f"{' and more' if len(too_long) > 5 else ''} won't fit in one Discord message "
-            f"({DISCORD_MESSAGE_LIMIT} characters, colour codes included)."
+            f"Frame {found.too_long} won't fit in one Discord message "
+            f"({DISCORD_MESSAGE_LIMIT} characters, colour codes included). Frames after it "
+            f"weren't checked."
         )
     return report
 
 
 def report_text(report: Report, interval: float) -> str:
     """The pre-flight report shown to the requester."""
-    frames = len(report.frames)
+    frames = max(report.frame_count, len(report.frames))
     head = (
         f"**ANSI pre-flight:** {frames} frame{'s' if frames != 1 else ''}, "
         f"{report.widest_line} columns wide"
