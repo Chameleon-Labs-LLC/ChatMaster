@@ -2603,7 +2603,8 @@ class BBSBot(commands.Bot):
             return False
         try:
             author = message.guild.get_member(message.author.id) or message.author
-            return self._may_view_costs(author, message.guild, False)
+            return self._may_view_costs(author, message.guild, False,
+                                        real_is_bot_admin=self._is_admin_user_real(author))
         except Exception:
             log.debug("Could not check cost viewer access for chat guidance", exc_info=True)
             return False
@@ -23980,21 +23981,39 @@ class BBSBot(commands.Bot):
         except Exception:
             log.exception(f"Error in on_member_join for {member.id}")
 
+    def _clear_emulation_on_departure(self, user_id: int, gid: int | None) -> None:
+        """Ends /emulate state tied to a member who left server ``gid``: the
+        emulation of them started there, and their own emulation started
+        there. Emulation started in another server is kept."""
+        if gid is None:
+            return
+        for emulator_id, state in list(self.emulation_state.items()):
+            if state.get('guild_id') != gid:
+                continue
+            if state.get('target_user_id') == user_id:
+                del self.emulation_state[emulator_id]
+                log.info(f"Auto-cleared emulation for user {emulator_id} (emulated user {user_id} left guild)")
+            elif emulator_id == user_id:
+                del self.emulation_state[emulator_id]
+                log.info(f"Auto-cleared emulation for user {emulator_id} (left the guild it was started in)")
+
     async def on_member_remove(self, member: discord.Member):
         """Handle member removal - cleanup emulation state if needed."""
         try:
-            # Clear emulation state if anyone was emulating this user
             gid = getattr(getattr(member, "guild", None), "id", None)
-            for user_id, state in list(self.emulation_state.items()):
-                if (state.get('target_user_id') == member.id
-                        and gid is not None and state.get('guild_id') == gid):
-                    del self.emulation_state[user_id]
-                    log.info(f"Auto-cleared emulation for user {user_id} (emulated user {member} left guild)")
-                elif user_id == member.id and gid is not None and state.get('guild_id') == gid:
-                    del self.emulation_state[user_id]
-                    log.info(f"Auto-cleared emulation for user {user_id} (left the guild it was started in)")
+            self._clear_emulation_on_departure(member.id, gid)
         except Exception:
             log.exception(f"Error in on_member_remove for {member.id}")
+
+    async def on_raw_member_remove(self, payload) -> None:
+        """discord.py sends on_member_remove only for cached members; this
+        runs for every departure, so uncached members are cleaned up too."""
+        try:
+            user = getattr(payload, "user", None)
+            if user is not None:
+                self._clear_emulation_on_departure(user.id, getattr(payload, "guild_id", None))
+        except Exception:
+            log.exception("Error in on_raw_member_remove")
 
     async def on_app_command_completion(self, interaction: discord.Interaction, command: app_commands.Command) -> None:  # type: ignore[override]
         # Log successful command completion
@@ -33042,9 +33061,8 @@ class BBSBot(commands.Bot):
         if state.get("mode") == "specific_user":
             return real and bool(state.get("emulated_may_manage_private",
                                            state.get("emulated_is_admin", False)))
-        is_admin, is_mod = self.get_effective_permissions(
-            user.id, None, guild_id=_emulation_scope(user))
-        return real and bool(is_admin or is_mod)
+        # Moderator mode keeps the real answer; regular-user mode removes it.
+        return real and state.get("mode") == "moderator"
 
     def _is_moderator_real(self, interaction: discord.Interaction) -> bool:
         """Check if user is moderator (ignores emulation state).

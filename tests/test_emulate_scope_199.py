@@ -323,3 +323,23 @@ async def test_ansi_play_refuses_a_member_without_access_emulating_a_key_holder(
     await env.play.callback(inter, _attachment(b"hi"), 1.0)
     assert "ANSI key" in inter.response.send_message.await_args.args[0]
     inter.response.defer.assert_not_awaited()
+
+
+async def test_an_uncached_member_leaving_still_clears_the_emulation():
+    bot = _bot({BOT_ADMIN: {"mode": "specific_user", "guild_id": GUILD_A,
+                            "target_user_id": TARGET}})
+    await bot.on_raw_member_remove(SimpleNamespace(guild_id=GUILD_B, user=SimpleNamespace(id=TARGET)))
+    assert BOT_ADMIN in bot.emulation_state
+    await bot.on_raw_member_remove(SimpleNamespace(guild_id=GUILD_A, user=SimpleNamespace(id=TARGET)))
+    assert BOT_ADMIN not in bot.emulation_state
+
+
+def test_moderator_emulation_keeps_a_server_admins_private_area_rights():
+    """Not a bot admin: a server administrator emulating a moderator keeps
+    the right to manage private areas; emulating a regular user loses it."""
+    plain = 4004
+    admin = _member(plain, GUILD_A, administrator=True)
+    bot = _bot({plain: {"mode": "moderator", "guild_id": GUILD_A}})
+    assert bot._user_may_manage_private_area(admin) is True
+    bot.emulation_state = {plain: {"mode": "user", "guild_id": GUILD_A}}
+    assert bot._user_may_manage_private_area(admin) is False
