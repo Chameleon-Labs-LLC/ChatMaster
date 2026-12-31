@@ -785,6 +785,61 @@ def get_models_by_provider(provider_id: str) -> List[ModelInfo]:
     return [_models[mid] for mid in provider.models if mid in _models]
 
 
+_MAX_SEARCH_PATTERN = 64
+
+
+def _pattern_can_backtrack(pattern: str) -> bool:
+    """Whether a search pattern repeats a group that itself repeats or
+    alternates, as in ``(a+)+`` or ``(a|ab)*``. Such patterns can take
+    exponential time on a short string."""
+    stack: list[bool] = []  # per open group: does it hold a quantifier or "|"?
+    i, n = 0, len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == "[":  # skip a character class
+            i += 1
+            if i < n and pattern[i] == "^":
+                i += 1
+            if i < n and pattern[i] == "]":
+                i += 1
+            while i < n and pattern[i] != "]":
+                i += 2 if pattern[i] == "\\" else 1
+            i += 1
+            continue
+        if ch == "(":
+            stack.append(False)
+            if pattern.startswith("?", i + 1):  # (?:...), (?i) etc.: not a quantifier
+                i += 1
+        elif ch == ")":
+            inner = stack.pop() if stack else False
+            repeated = i + 1 < n and pattern[i + 1] in "*+{"
+            if inner and repeated:
+                return True
+            if stack:
+                stack[-1] = stack[-1] or inner or (i + 1 < n and pattern[i + 1] in "*+{?")
+        elif ch in "*+?{|" and stack:
+            stack[-1] = True
+        i += 1
+    return False
+
+
+def _search_regex(pattern: str) -> "re.Pattern[str] | None":
+    """Compile a member's search pattern, or match it as plain text when it
+    is long or could backtrack badly. ``None`` for an invalid pattern."""
+    if len(pattern) > _MAX_SEARCH_PATTERN or _pattern_can_backtrack(pattern) \
+            or re.search(r"\\[1-9]|\(\?P=", pattern):
+        log.info("Model search pattern matched as plain text")
+        return re.compile(re.escape(pattern[:_MAX_SEARCH_PATTERN]), re.IGNORECASE)
+    try:
+        return re.compile(pattern, re.IGNORECASE)
+    except re.error:
+        log.warning("Invalid regex pattern: %s", pattern)
+        return None
+
+
 def search_models(
     pattern: str,
     provider_id: Optional[str] = None,
@@ -794,7 +849,9 @@ def search_models(
     Search models by regex pattern.
 
     Args:
-        pattern: Regex pattern to match against model ID and display name
+        pattern: Regex pattern to match against model ID and display name.
+            A long pattern, or one that could backtrack badly, is matched
+            as plain text instead.
         provider_id: Optional provider filter
         capability: Optional capability filter (e.g., "thinking", "vision")
 
@@ -803,10 +860,8 @@ def search_models(
     """
     ensure_loaded()
 
-    try:
-        regex = re.compile(pattern, re.IGNORECASE)
-    except re.error:
-        log.warning(f"Invalid regex pattern: {pattern}")
+    regex = _search_regex(pattern)
+    if regex is None:
         return []
 
     results = []
