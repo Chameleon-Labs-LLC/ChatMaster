@@ -9500,6 +9500,24 @@ class Storage:
                 })
             return results
 
+    async def list_indexed_repositories_every_server(self) -> list:
+        """Every repo_index row, in every server and the global ones, in the
+        shape list_indexed_repositories returns.
+
+        A deliberate cross-guild read (see Docs/Instructions/db-schema.md),
+        only for screening a report filed from a direct message when the
+        reporter's servers cannot be told (the member cache is not ready):
+        the caller keeps the rows in memory and uses them only to answer
+        whether a report names a restricted repository. Never show, list or
+        return them to anyone."""
+        async with self.get_connection() as db:
+            async with db.execute("SELECT DISTINCT guild_id FROM repo_index") as cur:
+                scopes = [r[0] for r in await cur.fetchall()]
+        rows: list = []
+        for scope in scopes:
+            rows.extend(await self.list_indexed_repositories(scope))
+        return rows
+
     async def get_repository_by_id(self, repo_id: int) -> Optional[dict]:
         """One repo_index row by its id, in the shape get_repository_by_url
         returns, or None."""

@@ -24801,16 +24801,25 @@ class BBSBot(commands.Bot):
             return RestrictedNames(unavailable=True)
         try:
             ids = sorted({int(g.id) for g in mutual})
+            cache_ready = all(getattr(g, "chunked", False) for g in (getattr(self, "guilds", None) or []))
         except Exception:
             log.warning("Could not read the reporter's servers for report screening", exc_info=True)
             return RestrictedNames(unavailable=True)
+        if not ids or not cache_ready:
+            # The member cache cannot say which servers the reporter shares
+            # with the bot (startup, or an uncached member): screen against
+            # the restricted names of every server. The names stay in memory;
+            # only the yes/no answer is used.
+            return await self._restricted_report_names(None, target, every_server=True)
         combined = await self._restricted_report_names(None, target)
         for gid in ids:
             names = await self._restricted_report_names(gid, target)
             combined = combined.merged(names)
         return combined
 
-    async def _restricted_report_names(self, guild, target: ReportTarget | None = None) -> RestrictedNames:
+    async def _restricted_report_names(
+        self, guild, target: ReportTarget | None = None, *, every_server: bool = False,
+    ) -> RestrictedNames:
         """Names, URLs and aliases of every restricted repository indexed for
         ``guild`` or globally, for the report screening rule (ops #166). All
         restricted rows count, not only the ones the reporter can use, and
@@ -24826,11 +24835,17 @@ class BBSBot(commands.Bot):
         # ``guild`` is a server id, or a server object (tests, older callers).
         guild_id = guild if isinstance(guild, int) and not isinstance(guild, bool) else getattr(guild, "id", None)
         try:
-            guild_rows = (
-                await self.storage.list_indexed_repositories(str(guild_id))
-                if guild_id is not None else []
-            )
-            global_rows = await self.storage.list_indexed_repositories(None)
+            if every_server:
+                # A direct-message report whose servers cannot be told
+                # (``_report_restricted_names``); includes the global rows.
+                guild_rows = await self.storage.list_indexed_repositories_every_server()
+                global_rows = []
+            else:
+                guild_rows = (
+                    await self.storage.list_indexed_repositories(str(guild_id))
+                    if guild_id is not None else []
+                )
+                global_rows = await self.storage.list_indexed_repositories(None)
         except Exception:
             log.warning("Could not list indexed repositories for report screening", exc_info=True)
             return RestrictedNames(unavailable=True)

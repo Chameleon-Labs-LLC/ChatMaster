@@ -429,7 +429,8 @@ async def test_a_dm_report_is_screened_against_the_reporters_servers():
         seen.append(guild)
         return RestrictedNames(names=(f"repo{guild}",)) if guild else RestrictedNames(names=("globalrepo",))
 
-    fake = SimpleNamespace(_restricted_report_names=names)
+    fake = SimpleNamespace(_restricted_report_names=names,
+                           guilds=[SimpleNamespace(id=5, chunked=True), SimpleNamespace(id=7, chunked=True)])
     reporter = SimpleNamespace(mutual_guilds=[SimpleNamespace(id=7), SimpleNamespace(id=5)])
     got = await BBSBot._report_restricted_names(fake, None, reporter, None)
     assert seen == [None, 5, 7]
@@ -461,3 +462,51 @@ async def test_a_server_report_reads_only_that_server():
     reporter = SimpleNamespace(mutual_guilds=[SimpleNamespace(id=7)])
     await BBSBot._report_restricted_names(fake, 42, reporter, None)
     assert seen == [42]
+
+
+@pytest.mark.parametrize("mutual, chunked", [
+    ([], True),                                   # an uncached member
+    ([SimpleNamespace(id=7)], False),             # startup chunking not done
+])
+async def test_a_dm_report_screens_every_server_when_the_cache_cannot_tell(mutual, chunked):
+    from app.discord_client import BBSBot
+    from app.report_visibility import RestrictedNames
+
+    calls = []
+
+    async def names(guild, target=None, *, every_server=False):
+        calls.append((guild, every_server))
+        return RestrictedNames(names=("otherserverrepo",))
+
+    fake = SimpleNamespace(_restricted_report_names=names,
+                           guilds=[SimpleNamespace(id=7, chunked=True), SimpleNamespace(id=8, chunked=chunked)])
+    got = await BBSBot._report_restricted_names(fake, None, SimpleNamespace(mutual_guilds=mutual), None)
+    assert calls == [(None, True)]
+    assert got.found_in("otherserverrepo breaks")
+
+
+async def test_every_server_screening_reads_all_restricted_rows(tmp_path):
+    from app.discord_client import BBSBot
+    from app.storage import Storage
+
+    store = Storage(str(tmp_path / "t.db"))
+    await store.init()
+    try:
+        async with store.get_connection() as db:
+            for gid, name in (("11", "alphasecret"), ("22", "betasecret"), (None, "gammasecret")):
+                await db.execute(
+                    "INSERT INTO repo_index (guild_id, repo_url, repo_owner, repo_name, is_private, "
+                    "access_level, indexing_mode, indexed_at, last_updated) "
+                    "VALUES (?, ?, 'org', ?, 1, 'private', 'full', datetime('now'), datetime('now'))",
+                    (gid, f"https://github.com/org/{name}", name),
+                )
+            await db.commit()
+        rows = await store.list_indexed_repositories_every_server()
+        assert {r["repo_name"] for r in rows} == {"alphasecret", "betasecret", "gammasecret"}
+        fake = SimpleNamespace(storage=store, _repo_aliases={})
+        got = await BBSBot._restricted_report_names(fake, None, None, every_server=True)
+        assert got.found_in("betasecret fails") and got.found_in("alphasecret") and got.found_in("gammasecret")
+        only_global = await BBSBot._restricted_report_names(fake, None, None)
+        assert not only_global.found_in("betasecret fails")
+    finally:
+        await store.close_all_connections()

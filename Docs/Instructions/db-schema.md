@@ -75,6 +75,11 @@ Most tables include a `guild_id` column to separate data:
 - `report_repos` (two deliberate cross-guild reads, both yes or no only:
   `report_repo_protected_anywhere` and `report_repo_named_elsewhere`, described
   above; neither returns a server, name or setting)
+- `repo_index` (one deliberate cross-guild read:
+  `list_indexed_repositories_every_server`, used only to screen a report filed
+  from a direct message when the member cache cannot say which servers the
+  reporter shares with the bot; the rows stay in memory and only whether the
+  report names a restricted repository is used, never shown or returned)
 
 ### Startup backup tables
 - `llm_messages_backup` and `llm_sessions_backup` are copies made at each

@@ -17,7 +17,11 @@ private channels, and multi-provider LLM chat. It runs headless on a server.
   `Storage.report_repo_protected_anywhere` and
   `Storage.report_repo_named_elsewhere`, which keep full reports out of a
   repository another server protects and return no server, name or setting
-  (`Docs/Instructions/db-schema.md`), the startup and cleanup passes over
+  (`Docs/Instructions/db-schema.md`),
+  `Storage.list_indexed_repositories_every_server`, which screens a report
+  filed from a direct message against every server's restricted repositories
+  when the member cache cannot say which servers the reporter shares with the
+  bot (only the yes/no match is used), the startup and cleanup passes over
   `suspicious_offenses` (re-adding alert buttons, deleting old rows), and
   the `row_end_job:` keys in `runtime_kv`: startup resumes them for every
   server, and `/privacy delete` removes a member's jobs and anonymizes their
