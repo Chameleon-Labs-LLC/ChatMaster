@@ -186,7 +186,7 @@ You can explore available models with these commands:
 
 ```
 /llm models                              -- List all configured models
-/llm models_search pattern:claude        -- Search for specific models
+/llm models_search pattern:claude        -- Search by name (* matches anything)
 /llm models_capabilities                 -- View model capabilities
 ```
 

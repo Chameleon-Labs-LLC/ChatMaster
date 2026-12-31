@@ -237,8 +237,12 @@ def _helper_is_running(pid: int) -> bool:
         with open(f"/proc/{pid}/stat") as stat:
             # The state field follows the parenthesized command name.
             state = stat.read().rsplit(") ", 1)[1].split()[0]
-    except (FileNotFoundError, IndexError):
-        return True  # no /proc: rely on the signal check alone
+    except (FileNotFoundError, ProcessLookupError):
+        # The process can exit and be reaped between the signal check and
+        # the read. Where /proc exists, a missing entry means it has gone.
+        return not os.path.isdir("/proc/self")
+    except IndexError:
+        return True  # unexpected stat format: rely on the signal check alone
     return state != "Z"
 
 

@@ -62,7 +62,7 @@ from app.llm_models import (
     # New model registry functions
     get_all_models, get_model, get_models_by_provider, search_models,
     get_models_with_capability, get_last_updated, get_capabilities_list,
-    format_model_table, format_capabilities_table, refresh_models_from_web,
+    format_model_table, fit_model_table, format_capabilities_table, refresh_models_from_web,
     ModelInfo, LLMProvider,
 )
 from app.preference_manager import PreferenceManager
@@ -3577,6 +3577,9 @@ class BBSBot(commands.Bot):
         if cleaned.startswith("💨 "):
             cleaned = cleaned[2:].strip()
         cleaned = discord.utils.escape_mentions(cleaned)
+        # The relay wraps this text in a ``` block; a run of backticks in
+        # member text would end that block early.
+        cleaned = re.sub(r"`{3,}", lambda m: "ˋ" * len(m.group()), cleaned)
         if len(cleaned) > limit:
             cleaned = cleaned[: limit - 1].rstrip() + "…"
         return cleaned
@@ -4200,7 +4203,9 @@ class BBSBot(commands.Bot):
         requester_id: int | None,
         rendered_text: str,
     ) -> str:
-        requester_bits = [requester_label]
+        # The label is a member's display name: escape mentions and backtick
+        # runs like the payload, so it can't ping anyone or open a code block.
+        requester_bits = [self._sanitize_bridge_text(requester_label, limit=100) or "unknown requester"]
         if requester_id is not None:
             requester_bits.append(f"id={requester_id}")
         payload = self._sanitize_bridge_text(rendered_text)
@@ -4232,6 +4237,9 @@ class BBSBot(commands.Bot):
         await message.reply(
             f"🤖 Bot command accepted\n{body}",
             mention_author=True,
+            # Only the requesting bot is pinged, by the reply itself.
+            allowed_mentions=discord.AllowedMentions(
+                everyone=False, roles=False, users=False, replied_user=True),
         )
 
     async def _maybe_mirror_for_hermes(
@@ -4270,7 +4278,8 @@ class BBSBot(commands.Bot):
         if relay_mode not in {"self", "all"}:
             return False
 
-        mention_targets = " ".join(f"<@{bot_id}>" for bot_id in getattr(cfg, "allowed_bot_ids", []) if bot_id)
+        target_ids = [bot_id for bot_id in getattr(cfg, "allowed_bot_ids", []) if bot_id]
+        mention_targets = " ".join(f"<@{bot_id}>" for bot_id in target_ids)
         message = self._format_untrusted_relay_message(
             command_name=normalized,
             requester_label=getattr(interaction.user, "display_name", None) or getattr(interaction.user, "name", "unknown requester"),
@@ -4281,7 +4290,10 @@ class BBSBot(commands.Bot):
             message = f"{mention_targets}\n{message}"
         await interaction.channel.send(
             message,
-            allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False),
+            # Only the allowlisted bots may be pinged, never a member or role.
+            allowed_mentions=discord.AllowedMentions(
+                users=[discord.Object(id=bot_id) for bot_id in target_ids],
+                roles=False, everyone=False),
         )
         return True
 
@@ -4588,6 +4600,9 @@ class BBSBot(commands.Bot):
             lines.append(f"{field.name}: {field.value}")
         if getattr(embed, "footer", None) and getattr(embed.footer, "text", None):
             lines.append(f"Footer: {embed.footer.text}")
+        timestamp = getattr(embed, "timestamp", None)
+        if timestamp:
+            lines.append(f"Time: {timestamp.astimezone(timezone.utc):%Y-%m-%d %H:%M} UTC")
         return "\n".join(lines).strip()
 
     def _parse_bridge_args(self, tokens: list[str]) -> dict[str, str]:
@@ -21150,7 +21165,7 @@ class BBSBot(commands.Bot):
                     description=description,
                     color=discord.Color.blue()
                 )
-                footer = "Use /llm models_search for regex filtering • /llm models_capabilities for legend"
+                footer = "Use /llm models_search to filter by name • /llm models_capabilities for legend"
                 if not full_width:
                     footer += " • /options full_width:True for full output"
                 emb.set_footer(text=footer)
@@ -21180,10 +21195,10 @@ class BBSBot(commands.Bot):
             bot_bridge_safe=True,
         )
 
-        # /llm models_search: regex search for models
-        @llm_group.command(name="models_search", description="Search models by regex pattern")
+        # /llm models_search: plain-text search for models (* = any run of characters)
+        @llm_group.command(name="models_search", description="Search models by name (* matches anything)")
         @app_commands.describe(
-            pattern="Regex pattern to match model names (e.g., 'gpt.*5', 'claude.*opus')",
+            pattern="Text in the model name; * matches anything, ^ and $ anchor (e.g. 'gpt*5', 'claude*opus')",
             provider="Optional: filter by provider"
         )
         @app_commands.choices(provider=[
@@ -21205,20 +21220,30 @@ class BBSBot(commands.Bot):
                 full_width = full_width_opt == "1"
 
                 results = search_models(pattern, provider_id=provider)
+                shown = pattern if len(pattern) <= 80 else pattern[:79] + "…"
+                shown = shown.replace("`", "ˋ")
 
                 if not results:
                     await interaction.followup.send(
-                        f"No models found matching pattern `{pattern}`" +
+                        f"No models found matching `{shown}`" +
                         (f" for provider `{provider}`" if provider else ""),
                         ephemeral=True
                     )
                     return
 
-                table = format_model_table(results, full_width=full_width)
+                # Embed descriptions are capped at 4096 characters; a broad
+                # query such as "*" matches every model, so show as many rows
+                # as fit and say how many more there are.
+                count_line = f"**{len(results)} matches**\n\n"
+                more_note_room = 80
+                table, shown_count = fit_model_table(
+                    results, 4000 - len(count_line) - more_note_room, full_width=full_width)
+                more = len(results) - shown_count
+                more_note = f"\n*…and {more} more. Narrow your search to see them.*" if more else ""
 
                 emb = discord.Embed(
-                    title=f"Model Search: `{pattern}`" + (f" ({provider})" if provider else ""),
-                    description=f"**{len(results)} matches**\n\n{table}",
+                    title=f"Model Search: `{shown}`" + (f" ({provider})" if provider else ""),
+                    description=f"{count_line}{table}{more_note}",
                     color=discord.Color.green()
                 )
 
@@ -21233,9 +21258,9 @@ class BBSBot(commands.Bot):
 
         _add_help(
             name="llm models_search",
-            description="Search models using regex patterns.",
-            long="Search through available LLM models using regular expressions. Matches against model ID and display name. Useful for finding specific model versions or families.",
-            usages=["/llm models_search pattern:gpt.*5", "/llm models_search pattern:claude provider:anthropic", "/llm models_search pattern:flash|pro"],
+            description="Search models by name.",
+            long="Search the available LLM models by model ID and display name. The text is matched anywhere in the name, ignoring case. Use * to match any run of characters, ^ to match only at the start and $ only at the end. Useful for finding specific model versions or families.",
+            usages=["/llm models_search pattern:gpt*5", "/llm models_search pattern:claude provider:anthropic", "/llm models_search pattern:^gemini*flash"],
             category="AI",
             requires_guild=False,
             bot_bridge_safe=True,

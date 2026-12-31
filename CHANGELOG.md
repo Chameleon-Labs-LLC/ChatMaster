@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.41.6] - 2026-12-31
+
+- `/llm models_search` now takes plain text, with `*` matching any run of characters and `^` or `$` to anchor the start or end.
+- A search with many matches now shows as many as fit, then says how many more there are and asks you to narrow the search, instead of failing.
+
+## [0.41.5] - 2026-12-31
+
+### Fixed
+- fix: escape the requester name in bridge relays and limit their pings
+- fix: bridge reply follow-ups and a test race from the PR 169 reviews
+
 ## [0.41.4] - 2026-12-31
 
 - Twelve read-only user commands can be run by an allowlisted test bot through the command bridge.

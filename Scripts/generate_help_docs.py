@@ -1986,9 +1986,9 @@ def build_help_entries() -> tuple[dict, set]:
     # ==================== LLM (additional) ====================
     _add_help(
         name="llm models_search",
-        description="Search models using regex patterns.",
-        long="Search through available LLM models using regular expressions. Matches against model ID and display name. Useful for finding specific model versions or families.",
-        usages=["/llm models_search pattern:gpt.*5", "/llm models_search pattern:claude provider:anthropic", "/llm models_search pattern:flash|pro"],
+        description="Search models by name.",
+        long="Search the available LLM models by model ID and display name. The text is matched anywhere in the name, ignoring case. Use * to match any run of characters, ^ to match only at the start and $ only at the end. Useful for finding specific model versions or families.",
+        usages=["/llm models_search pattern:gpt*5", "/llm models_search pattern:claude provider:anthropic", "/llm models_search pattern:^gemini*flash"],
         category="AI",
         requires_guild=False,
     )

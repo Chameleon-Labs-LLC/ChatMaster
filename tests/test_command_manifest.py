@@ -423,22 +423,65 @@ def test_read_only_bridge_commands_use_only_reviewed_storage_reads(bridge_ast):
         assert _db_access(reached) == [], name
 
 
+_WRITE_CALLS = {"commit", "executescript", "executemany"}
+
+
+def _storage_writes(func, index) -> list[str]:
+    """Write SQL or commit-style calls in ``func`` or anything it reaches."""
+    found = []
+    for reached in _reached(func, index).values():
+        for node in ast.walk(reached):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str) and _WRITE_SQL.search(node.value):
+                found.append(f"{reached.name}: {node.value[:60]!r}")
+            if isinstance(node, ast.Attribute) and node.attr in _WRITE_CALLS:
+                found.append(f"{reached.name}: .{node.attr}")
+    return found
+
+
 def test_reviewed_storage_reads_write_nothing(generator):
     tree = ast.parse((ROOT / "app" / "storage.py").read_text(encoding="utf-8"))
     index = generator.function_index(tree)
     for method in set().union(*READ_ONLY_BRIDGE_STORAGE.values()):
         assert method in index, method
         for func in index[method]:
-            for reached in _reached(func, index).values():
-                for node in ast.walk(reached):
-                    if isinstance(node, ast.Constant) and isinstance(node.value, str):
-                        assert not _WRITE_SQL.search(node.value), f"{method} -> {reached.name}: {node.value[:60]!r}"
-                    if isinstance(node, ast.Attribute):
-                        assert node.attr not in {"commit", "executescript", "executemany"}, \
-                            f"{method} -> {reached.name}: .{node.attr}"
+            assert not _storage_writes(func, index), method
+
+
+@pytest.mark.parametrize("body", [
+    "await db.execute('INSERT INTO t (a) VALUES (?)', (1,))",
+    "await db.execute('INSERT OR REPLACE INTO t (a) VALUES (?)', (1,))",
+    "await db.execute('UPDATE t SET a = ?', (1,))",
+    "await db.execute('DELETE FROM t WHERE a = ?', (1,))",
+    "await db.execute('CREATE TABLE IF NOT EXISTS t (a)')",
+    "await db.execute('VACUUM')",
+    "await db.commit()",
+    "await db.executemany('SELECT 1', [])",
+    "await self._helper(db)",  # the write sits in a helper it calls
+])
+def test_the_write_check_flags_writes(generator, body):
+    """Positive control: the check rejects each kind of write."""
+    source = (
+        "class S:\n"
+        f"    async def reader(self, db):\n        {body}\n"
+        "    async def _helper(self, db):\n        await db.execute('DELETE FROM t')\n"
+    )
+    index = generator.function_index(ast.parse(source))
+    assert _storage_writes(index["reader"][0], index)
+
+
+def test_the_write_check_passes_a_plain_read(generator):
+    source = "class S:\n    async def reader(self, db):\n        await db.execute('SELECT a FROM t WHERE b = ?', (1,))\n"
+    index = generator.function_index(ast.parse(source))
+    assert not _storage_writes(index["reader"][0], index)
+
+
+def test_the_write_check_flags_a_real_storage_write(generator):
+    tree = ast.parse((ROOT / "app" / "storage.py").read_text(encoding="utf-8"))
+    index = generator.function_index(tree)
+    assert any(_storage_writes(func, index) for func in index["set_todays_fortune"])
 
 
 def test_the_storage_check_catches_a_write(bridge_ast):
-    """The tripwire itself: /fortune caches today's fortune."""
+    """The tripwire for method discovery: /fortune caches today's fortune."""
     callbacks, index = bridge_ast
     assert "set_todays_fortune" in _storage_uses(_reached(callbacks["fortune"], index).values())
