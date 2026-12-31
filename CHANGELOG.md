@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.41.5] - 2026-12-31
+
+### Fixed
+- fix: escape the requester name in bridge relays and limit their pings
+- fix: bridge reply follow-ups and a test race from the PR 169 reviews
+
 ## [0.41.4] - 2026-12-31
 
 - Twelve read-only user commands can be run by an allowlisted test bot through the command bridge.
