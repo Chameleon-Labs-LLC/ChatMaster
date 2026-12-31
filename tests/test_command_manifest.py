@@ -317,16 +317,19 @@ def test_opens_modal_follows_helper_calls():
     assert _opens_modal(callbacks["via_method"]) is False
 
 
-# Read-only user and moderator commands opened to the bot command bridge
+# Read-only user commands with public replies opened to the bot command bridge
 # (ops 154, step 4). Each only reads: the check below fails if one of their
 # callbacks starts calling a storage method that isn't a read.
 READ_ONLY_BRIDGE_COMMANDS = {
-    "antispam status", "bbs contest_list", "bbs leaders", "bbs streaks",
-    "bbs_admin recurring_list", "channel guide", "eightball", "llm models_capabilities",
-    "llm models_search", "multi_llm guide", "multi_llm list", "news view", "plans",
-    "poll list", "polls", "privacy info", "report labels", "role list", "roll",
-    "stats", "time",
+    "bbs contest_list", "bbs leaders", "channel guide", "eightball",
+    "llm models_capabilities", "llm models_search", "multi_llm guide", "multi_llm list",
+    "news view", "plans", "polls", "privacy info", "report labels", "role list", "roll", "time",
 }
+# The bridge posts every reply in its channel, so a command whose slash
+# reply is private to the caller (their own totals or streak) or to
+# moderators (draft polls, recurring contests, anti-spam settings) stays off.
+PRIVATE_REPLY_COMMANDS = {"stats", "bbs streaks", "poll list", "bbs_admin recurring_list",
+                          "antispam status"}
 _READ_PREFIXES = ("get", "list", "count", "has", "fetch", "find", "is_", "load", "search")
 
 
@@ -365,6 +368,11 @@ def test_read_only_bridge_commands_are_reachable(by_name):
     for name in READ_ONLY_BRIDGE_COMMANDS:
         assert by_name[name]["bot_bridge_safe"] is True, name
         assert by_name[name]["bridge_reachable"] is True, name
+
+
+def test_commands_with_private_replies_stay_off_the_bridge(by_name):
+    for name in PRIVATE_REPLY_COMMANDS:
+        assert by_name[name]["bot_bridge_safe"] is False, name
 
 
 def test_read_only_bridge_commands_only_read_storage():

@@ -13102,7 +13102,6 @@ class BBSBot(commands.Bot):
             usages=["/bbs streaks"],
             category="BBS",
             ephemeral=True,
-            bot_bridge_safe=True,
         )
         _add_help(
             name="bbs category",
@@ -13188,7 +13187,6 @@ class BBSBot(commands.Bot):
             category="BBS",
             requires_manage_roles=True,
             ephemeral=True,
-            bot_bridge_safe=True,
         )
         _add_help(
             name="bbs_admin recurring_delete",
@@ -14171,7 +14169,6 @@ class BBSBot(commands.Bot):
             long="Shows user stats including join date, account age, chat activity, and current plan.",
             usages=["/stats", "/stats user:@username"],
             category="BBS",
-            bot_bridge_safe=True,
         )
 
         @self.tree.command(name="options", description="View or change your display options", **cmd_kwargs)
@@ -15127,7 +15124,6 @@ class BBSBot(commands.Bot):
             usages=["/poll list", "/poll list status:draft"],
             category="BBS",
             requires_moderator=True,
-            bot_bridge_safe=True,
         )
 
         @poll_group.command(name="delete", description="Delete a poll")
@@ -22616,9 +22612,7 @@ class BBSBot(commands.Bot):
         _add_help("antispam status", "Show anti-spam status for this server",
                   "Displays whether anti-spam is enabled, the alert channel, the trigger "
                   "thresholds, and warns about any missing bot permissions.",
-                  usages=["/antispam status"], category="Moderation", requires_moderator=True, ephemeral=True,
-            bot_bridge_safe=True,
-        )
+                  usages=["/antispam status"], category="Moderation", requires_moderator=True, ephemeral=True)
         _add_help("antispam enabled", "Enable or disable anti-spam for this server",
                   "Turns the automatic spam-burst detection on or off for this guild.",
                   usages=["/antispam enabled state:on", "/antispam enabled state:off"],
