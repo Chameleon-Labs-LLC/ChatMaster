@@ -59,12 +59,12 @@ async def test_other_users_are_refused_with_the_permission_named(user):
 
 
 def test_emulating_a_plain_user_is_refused():
-    bot = _bot(emulation={BOT_ADMIN: {"mode": "user"}})
+    bot = _bot(emulation={BOT_ADMIN: {"mode": "user", "guild_id": None}})
     assert dc.BBSBot._user_may_manage_private_area(bot, _user(user_id=BOT_ADMIN)) is False
 
 
 def test_emulating_a_moderator_is_allowed():
-    bot = _bot(emulation={BOT_ADMIN: {"mode": "moderator"}})
+    bot = _bot(emulation={BOT_ADMIN: {"mode": "moderator", "guild_id": None}})
     assert dc.BBSBot._user_may_manage_private_area(bot, _user(user_id=BOT_ADMIN)) is True
 
 
@@ -171,5 +171,5 @@ def test_transfer_checks_the_channel_before_changing_anything():
     ({"mode": "specific_user", "emulated_is_moderator": True}, False),  # older state: admin flag only
 ], ids=["Manage Roles-only target", "Manage Channels target", "state without the flag"])
 def test_emulating_a_member_gets_that_members_answer(state, allowed):
-    bot = _bot(emulation={BOT_ADMIN: state})
+    bot = _bot(emulation={BOT_ADMIN: {**state, "guild_id": None}})
     assert dc.BBSBot._user_may_manage_private_area(bot, _user(user_id=BOT_ADMIN)) is allowed

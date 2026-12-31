@@ -1480,8 +1480,10 @@ def build_help_entries() -> tuple[dict, set]:
     _add_help(
         name="emulate",
         description="[Mod] Test help as different permission levels.",
-        long="Temporarily view help as if you had different permissions.",
-        usages=["/emulate level:user", "/emulate level:moderator", "/emulate level:admin"],
+        long=("Temporarily view help and commands as a regular user or a moderator. Emulation applies "
+              "only in the server (or direct messages) where you started it, and it can only take "
+              "access away. `/emulate off` ends it from anywhere."),
+        usages=["/emulate mode:user", "/emulate mode:moderator", "/emulate mode:status", "/emulate mode:off"],
         category="Moderation",
         requires_manage_roles=True,
         ephemeral=True,

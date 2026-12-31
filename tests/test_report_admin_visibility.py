@@ -206,7 +206,7 @@ async def env(tmp_path, monkeypatch):
         lambda repo: None if repo in gh.no_token else "t",
     )
     monkeypatch.setattr(github_issues.aiohttp, "ClientSession", gh.session_class())
-    monkeypatch.setattr(bot, "get_effective_permissions", lambda uid, i: (uid == ADMIN_ID, False), raising=False)
+    monkeypatch.setattr(bot, "get_effective_permissions", lambda uid, i, **_kw: (uid == ADMIN_ID, False), raising=False)
     bot.storage = store
     bot.decision_model = None
     bot.cfg = SimpleNamespace(github_issues=None)
