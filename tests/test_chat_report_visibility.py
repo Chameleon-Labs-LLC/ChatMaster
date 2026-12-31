@@ -121,3 +121,16 @@ async def test_quick_chat_report_without_interaction_stays_private(env):
     assert len(model.calls) == 1  # Jev evaluates every report
     assert (await report_row(env.store, report_id))[1:] == ("private", "no_consent")
 
+
+
+async def test_quick_chat_report_naming_the_reporter_is_never_sent(env):
+    # No interaction, so the reporter comes from the caller: the name check
+    # still runs before anything reaches the decision model.
+    await add_public_target(env.store)
+    model = FakeModel()
+    env.bot.decision_model = model
+
+    report_id, _ = await _file(env, None, details=f"{DETAILS}\nalice_the_reporter says hi")
+
+    assert model.calls == []
+    assert (await report_row(env.store, report_id))[1:] == ("private", "reporter_name")

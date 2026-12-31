@@ -186,8 +186,10 @@ def detect_new_report_request(content: str) -> bool:
     Returns:
         True if this looks like a new report request that needs isolated context
     """
-    # Clean the content - remove leading/trailing whitespace
-    text = content.strip().lower()
+    # Clean the content: trim, fold runs of spaces and tabs to one space and
+    # use a plain apostrophe, so the one-space negation lookbehinds in
+    # _NOT_NEGATED see "don't  interview me" and "don’t interview me" too.
+    text = re.sub(r"[^\S\n]+", " ", content.strip().lower()).replace("\u2019", "'")
 
     # Check against report start patterns
     for pattern in REPORT_START_PATTERNS:

@@ -24820,6 +24820,8 @@ class BBSBot(commands.Bot):
         from_dm: bool,
         from_thread: bool = False,
         ref: str,
+        reporter: discord.abc.User | None = None,
+        guild: discord.Guild | None = None,
     ) -> tuple[str | None, str, dict[str, float]]:
         """Decide where a report may be filed and, when it may be public, ask
         the reporter (shown ``title`` and ``public_body``).
@@ -24831,6 +24833,11 @@ class BBSBot(commands.Bot):
 
         Returns ``(visibility, reason, probabilities)``; ``visibility`` is None
         when the reporter cancelled or did not answer (``consent_declined``).
+
+        ``reporter`` and ``guild`` name whose report it is when there is no
+        interaction (a quick report, the interview fallback), so the
+        reporter-name and server-restricted-name checks still run before any
+        text reaches the decision model.
         """
         gi = getattr(self.cfg, "github_issues", None)
         # Through the bot command bridge no button can be pressed, so the
@@ -24840,8 +24847,9 @@ class BBSBot(commands.Bot):
         # person (requester_id) has no one to ask and is filed privately.
         bridged = bool(getattr(interaction, "_bridge_invocation", False))
         bridge_consent = bridged and reporter_choice == "public" and _bridge_bot_reports_as_itself(interaction)
-        reporter = getattr(interaction, "user", None)
-        guild = getattr(interaction, "guild", None)
+        if interaction is not None:
+            reporter = getattr(interaction, "user", None)
+            guild = getattr(interaction, "guild", None)
         restricted = await self._restricted_report_names(guild, target)
         decision = await decide_report_visibility(
             target=target,
@@ -25218,6 +25226,8 @@ class BBSBot(commands.Bot):
         user_id: int | None = None,
         from_thread: bool = False,
         screen_also: str | None = None,
+        reporter: discord.abc.User | None = None,
+        guild: discord.Guild | None = None,
     ) -> tuple[FilingResult | None, str | None, bool]:
         """Decide where a saved report's issue goes, ask the reporter when it
         may be public, and file it (/report project and the AI chat tool).
@@ -25263,6 +25273,8 @@ class BBSBot(commands.Bot):
             from_dm=from_dm,
             from_thread=from_thread,
             ref=f"report {report_id}",
+            reporter=reporter,
+            guild=guild,
         )
         if visibility is None:
             log.info(
@@ -25382,6 +25394,8 @@ class BBSBot(commands.Bot):
             user_id=user.id,
             from_thread=from_thread,
             screen_also=screen_also,
+            reporter=user,
+            guild=guild,
         )
         if filing is not None and filing.url:
             await self._record_issue_url(report_id, filing.url)
@@ -26302,6 +26316,8 @@ class BBSBot(commands.Bot):
                         from_dm=not guild_id,
                         from_thread=from_thread,
                         ref=f"report {report_id}",
+                        reporter=user,
+                        guild=guild,
                     )
                 filing, privacy_note, show_link = await self._file_decided_report(
                     target=target,
