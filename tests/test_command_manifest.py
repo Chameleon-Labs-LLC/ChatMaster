@@ -333,7 +333,6 @@ READ_ONLY_BRIDGE_STORAGE = {
     "multi_llm list": {"get_multi_llm_config"},
     "news view": {"get_recent_news"},
     "plans": {"get_all_plans"},
-    "polls": {"get_published_polls_for_guild"},
     "privacy info": set(),
     "report labels": set(),
     "roll": set(),
@@ -341,9 +340,10 @@ READ_ONLY_BRIDGE_STORAGE = {
 }
 # Kept off: their slash replies are private to the caller (own totals,
 # streak, rank or roles), to moderators (draft polls, recurring contests,
-# anti-spam settings), or can name private channels (the channel guide).
+# anti-spam settings), or can name private channels or restricted polls
+# (the channel guide, /polls).
 PRIVATE_REPLY_COMMANDS = {
-    "stats", "bbs streaks", "bbs leaders", "role list", "channel guide",
+    "stats", "bbs streaks", "bbs leaders", "role list", "channel guide", "polls",
     "poll list", "bbs_admin recurring_list", "antispam status",
 }
 _DB_CALLS = {"execute", "executemany", "executescript", "commit", "cursor",

@@ -15353,7 +15353,6 @@ class BBSBot(commands.Bot):
             long="View all currently open polls in the server.",
             usages=["/polls"],
             category="BBS",
-            bot_bridge_safe=True,
         )
 
         # ========== Fun/Games ==========
