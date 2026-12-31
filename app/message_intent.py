@@ -172,8 +172,14 @@ def report_request_names_project(content: str) -> bool:
     return any(w in PROJECT_ALIASES for w in words)
 
 
+# A refusal: a negation, then "interview me" either right after it (any
+# punctuation between, "don't. interview me") or within a few words of the
+# same sentence ("don't, for any reason at all, interview me"). The words may
+# not cross a sentence end, so "There is no workaround. Interview me for a
+# bug report" still starts report mode.
 _REFUSED_INTERVIEW_RE = re.compile(
-    r"\b(?:don'?t|dont|do\s+not|never|not|no|stop|without)\b(?:[\s,.;:!\-]+[\w']+){0,3}?[\s,.;:!\-]+interview\s+me\b"
+    r"\b(?:don'?t|dont|do\s+not|never|not|no|stop|without)\b"
+    r"(?:[\s,.;:!?\-]+|(?:[\s,;:\-]+[\w']+){1,6}?[\s,;:\-]+)interview\s+me\b"
 )
 
 

@@ -179,6 +179,8 @@ def test_report_mark_counts_for_an_ordinary_turn_too():
     "help me write up a bug report",
     "draft a feature request for the bot",
     "let's write a github issue",
+    "There is no workaround. Interview me for a bug report.",
+    "Nothing else helped, not even a restart! Interview me for a report.",
 ])
 def test_interview_and_write_up_requests_start_a_report(text):
     assert detect_new_report_request(text)
@@ -204,6 +206,7 @@ def test_interview_and_write_up_requests_start_a_report(text):
     "please, do not, ever, interview me for a report",
     "no need to interview me for a bug report",
     "don't. interview me for a bug report",
+    "don't, for any reason at all, interview me for a bug report",
     "interview me for a report on my thesis",
     "write a report on the French revolution, then interview me about it",
     "my report card came in",
