@@ -123,3 +123,24 @@ async def test_a_failed_drop_does_not_fail_the_start(db_path, monkeypatch):
     st = Storage(db_path)
     await st.init()
     await st.close_all_connections(checkpoint=False)
+
+
+async def test_a_failed_report_context_column_keeps_the_copies(db_path, monkeypatch):
+    """That migration swallowed its error silently before; it now logs it."""
+    async def fail(self, db):
+        try:
+            raise RuntimeError("database is locked")
+        except Exception:
+            import logging
+            logging.getLogger("app.storage").warning("Adding llm_messages.is_report_context failed", exc_info=True)
+
+    st = Storage(db_path)
+    real = Storage._migrate_llm_messages_report_context
+    src = __import__("inspect").getsource(real)
+    assert "log.warning" in src and "pass  # Table might not exist" not in src
+    monkeypatch.setattr(Storage, "_migrate_llm_messages_report_context", fail)
+    await st.init()
+    try:
+        assert set(STARTUP_BACKUP_TABLES) <= await _tables(st)
+    finally:
+        await st.close_all_connections(checkpoint=False)

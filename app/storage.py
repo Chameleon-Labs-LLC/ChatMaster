@@ -1932,7 +1932,8 @@ class Storage:
                 await db.execute("ALTER TABLE llm_messages ADD COLUMN is_report_context INTEGER DEFAULT 0")
                 await db.commit()
         except Exception:
-            pass  # Table might not exist yet or migration already applied
+            # Logged at warning so the startup copies are kept (rb-0161).
+            log.warning("Adding llm_messages.is_report_context failed", exc_info=True)
 
     async def _migrate_llm_messages_restricted_repos(self, db: aiosqlite.Connection):
         """Add restricted_repos to llm_messages (#42). Rows stored before it
