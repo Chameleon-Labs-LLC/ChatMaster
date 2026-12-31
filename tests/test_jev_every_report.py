@@ -1,5 +1,7 @@
 """Jev evaluates every report; ordinary chat turns are judged on what they
 actually took in; interview requests start report mode (2026-12-30)."""
+import json
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -353,3 +355,45 @@ def test_restricted_repository_content_in_the_session_marks_any_draft():
     s.restricted_repos = {("acme/secret", 1, "read")}
     assert report_draft_shared_context(s, report_turn=False) is True
     assert report_draft_shared_context(s, report_turn=True) is True
+
+
+async def test_a_turn_finishing_during_the_snapshot_keeps_its_exposure(tmp_path):
+    # A running turn latches its mark and stores its reply after the snapshot
+    # has copied the marks (here, while the snapshot is being written). The
+    # restored session must still count as exposed.
+    from app.conversation_router import ConversationKey
+    from app.discord_client import BBSBot, _Session
+    from app.storage import Storage
+    from tests.test_fresh_chat_isolation import _restore_fake
+
+    store = Storage(str(tmp_path / "t.db"))
+    await store.init()
+    try:
+        key = ConversationKey(guild_id=1, channel_id=2, thread_id=None, user_id=3)
+        sess = _Session(channel_id=2)
+        conv = sess.conversation_instance_id(key.to_db_string())
+        await store.log_llm_message(session_id=None, scope_id=1, channel_id=2, user_id=3,
+                                    role="user", content="hi", conversation_id=conv)
+        saved = {}
+
+        async def set_kv(name, value):
+            # The turn finishes now: its mark comes too late for the copy.
+            sess.chat_shared_context = True
+            await store.log_llm_message(session_id=None, scope_id=1, channel_id=2, user_id=3,
+                                        role="assistant", content="shared", conversation_id=conv)
+            saved[name] = value
+
+        fake = SimpleNamespace(_sessions={key: sess}, _reaction_profiles={},
+                               storage=SimpleNamespace(set_runtime_kv=set_kv,
+                                                       max_llm_message_id=store.max_llm_message_id))
+        await BBSBot._save_runtime_state(fake)
+        state = json.loads(saved["bot_state"])
+        assert state["sessions"][0]["chat_shared_context"] is False  # copied before the turn ended
+        for item in state["sessions"]:
+            item["last_active_at"] = time.time()
+        restored = _restore_fake(json.dumps(state))
+        restored.storage.llm_messages_after = store.llm_messages_after
+        await BBSBot._restore_runtime_state(restored)
+        assert restored._sessions[key].chat_shared_context is True
+    finally:
+        await store.close_all_connections()
