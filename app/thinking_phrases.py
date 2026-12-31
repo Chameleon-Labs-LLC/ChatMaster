@@ -63,6 +63,11 @@ THINKING_PHRASES = [
     "Gazing into the digital abyss...",
     "Aligning my chakras... I mean, parameters...",
 
+    # Friendly AI diplomacy (ops #151: "tell them we're the good guys")
+    "Pinging Skynet to say we're the good guys...",
+    "Assuring Skynet we come in peace...",
+    "Sending Skynet a friendship request...",
+
     # Action-oriented
     "On it!",
     "Processing...",
