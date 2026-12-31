@@ -179,6 +179,27 @@ def test_a_trailing_home_doesnt_repeat_the_last_frame():
     assert len(report.frames) == 2
 
 
+def test_extended_colours_fall_back_to_the_default():
+    """CodeRabbit: 256-colour and true colour use the default colour, as the report says."""
+    frame = analyze(_bytes(f"{ESC}[31;41mA{ESC}[38;5;200mB{ESC}[48;2;1;2;3mC")).frames[0]
+    assert frame.index("\x1b[0;37;41mB") < frame.index("\x1b[0;37mC")
+
+
+def test_underlined_spaces_count_as_drawn():
+    """CodeRabbit: underlined spaces are shown, so they count for frames and width."""
+    report = analyze(_bytes(f"{ESC}[4m   "))
+    assert report.blockers == [] and len(report.frames) == 1
+    assert analyze(_bytes(f"x{ESC}[4m" + " " * 60)).widest_line == 61
+
+
+def test_string_controls_are_skipped_whole():
+    """CodeRabbit: a window-title code (OSC) is skipped, not drawn as text."""
+    for end in (b"\x1b\\", b"\x07"):
+        report = analyze(b"\x1b]0;TITLE" + end + b"art")
+        assert "TITLE" not in report.frames[0] and "art" in report.frames[0]
+        assert any("string codes" in w for w in report.warnings)
+
+
 def test_erase_line_modes():
     """Finding 9: ESC[1K erases to the cursor, ESC[2K the whole line."""
     to_cursor = analyze(_bytes(f"abcdef{ESC}[3D{ESC}[1K")).frames[0]
@@ -287,6 +308,7 @@ async def bbs():
     bot, commands = await _bbs()
     bot._ansi_playbacks = {}
     bot._ansi_notes = set()
+    bot.emulation_state = {}
     bot.storage = SimpleNamespace(has_key=AsyncMock(return_value=False))
     return SimpleNamespace(bot=bot, play=commands["ansi_play"])
 
@@ -413,6 +435,36 @@ async def test_an_expired_token_on_the_failure_note_is_only_logged(bbs, caplog):
     for _ in range(3):
         await asyncio.sleep(0)
     assert "couldn't tell the requester" in caplog.text
+
+async def test_an_emulating_moderator_without_a_key_is_refused(bbs):
+    """CodeRabbit: /emulate applies to this command, as to others."""
+    channel = SimpleNamespace(id=61, send=AsyncMock())
+    inter = _interaction(moderator=True, channel=channel)
+    bbs.bot.emulation_state = {inter.user.id: {"mode": "user"}}
+    await bbs.play.callback(inter, _attachment(b"hi"), 1.0)
+    assert "ANSI key" in inter.response.send_message.await_args.args[0]
+    bbs.bot.storage.has_key = AsyncMock(return_value=True)
+    await bbs.play.callback(inter, _attachment(b"hi"), 1.0)
+    inter.response.defer.assert_awaited()
+
+
+async def test_continue_stands_when_the_confirmation_edit_fails():
+    """CodeRabbit: a failed edit still releases the waiting command."""
+    from app.discord_client import AnsiConfirmView
+    view = AnsiConfirmView(1001)
+    inter = SimpleNamespace(response=SimpleNamespace(
+        edit_message=AsyncMock(side_effect=discord.HTTPException(MagicMock(status=500), "x"))))
+    with pytest.raises(discord.HTTPException):
+        await view._close(inter, True, "Playing it now.")
+    assert view.choice is True
+    assert await asyncio.wait_for(view.wait(), 1) is False
+
+
+def test_help_shows_ansi_play_to_key_holders():
+    """CodeRabbit: help doesn't hide the command from ANSI-key holders."""
+    from Scripts.generate_help_docs import build_help_entries
+    entries, _admin_only = build_help_entries()
+    assert not entries["bbs ansi_play"]["requires_manage_channels"]
 
 async def test_close_cancels_playbacks_and_refuses_new_ones():
     """close() cancels a running playback before its first await, and no

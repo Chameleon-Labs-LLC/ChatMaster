@@ -511,7 +511,6 @@ def build_help_entries() -> tuple[dict, set]:
         ),
         usages=["/bbs ansi_play file:[attach anim.ans]", "/bbs ansi_play file:[attach anim.ans] seconds_per_frame:2"],
         category="BBS",
-        requires_manage_channels=True,
         ephemeral=True,
     )
 

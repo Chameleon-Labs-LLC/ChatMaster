@@ -107,7 +107,15 @@ class Report:
         return len(self.frames) > 1
 
 
-_ESC_RE = re.compile(r"\x1b\[([0-9;?]*)([A-Za-z])")
+# A CSI sequence, or a string control (OSC such as a window title, DCS,
+# APC, PM, SOS) up to its ST or BEL terminator. BEL is decoded to its CP437
+# glyph. An unterminated string control is left to show as a bare ESC.
+_ESC_RE = re.compile(r"\x1b\[([0-9;?]*)([A-Za-z])|\x1b[\]P_^X][^\x1b\u2022]{0,256}(?:\x1b\\|\u2022)")
+
+
+def _drawn(c: "_Cell") -> bool:
+    """Whether a cell shows anything: a glyph, a background or an underline."""
+    return c.ch != " " or c.bg != 40 or c.underline
 
 
 class _Screen:
@@ -183,6 +191,10 @@ class _Screen:
             elif p in (38, 48):
                 kind = params[i + 1] if i + 1 < len(params) else None
                 i += 2 if kind == 5 else 4 if kind == 2 else 0
+                if p == 38:
+                    self.fg = 37
+                else:
+                    self.bg = 40
                 self.down_converted.add("256-colour or true colour (shown in the default colour)")
             else:
                 self.ignored.add(f"SGR {p}")
@@ -207,6 +219,9 @@ class _Screen:
             self._plain(text[pos:m.start()])
             pos = m.end()
             raw, cmd = m.group(1), m.group(2)
+            if cmd is None:
+                self.ignored.add("window-title and other string codes")
+                continue
             nums = [_param(n) for n in raw.replace("?", "").split(";")] if raw else []
             quoted = raw[:_MAX_QUOTED] + ("…" if len(raw) > _MAX_QUOTED else "")
             n = nums[0] if nums and nums[0] else 1
@@ -270,7 +285,7 @@ def render(rows: list[list[_Cell]]) -> str:
     lines, state, last_drawn = [], None, 0
     for row in rows:
         cells = list(row)
-        while cells and cells[-1].ch == " " and cells[-1].bg == 40 and not cells[-1].underline:
+        while cells and not _drawn(cells[-1]):
             cells.pop()
         if cells:
             last_drawn = len(lines) + 1
@@ -332,7 +347,7 @@ class _Frames:
         if self.over_limit:
             return
         rows = screen.rows
-        if not any(c.ch != " " or c.bg != 40 for r in rows for c in r):
+        if not any(_drawn(c) for r in rows for c in r):
             return
         self.count += 1
         if self.too_long:
@@ -354,7 +369,7 @@ def _visible_width(rows: list[list[_Cell]]) -> int:
     widest = 0
     for row in rows:
         n = len(row)
-        while n and row[n - 1].ch == " " and row[n - 1].bg == 40:
+        while n and not _drawn(row[n - 1]):
             n -= 1
         widest = max(widest, n)
     return widest

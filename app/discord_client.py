@@ -968,8 +968,12 @@ class AnsiConfirmView(discord.ui.View):
         self.choice = choice
         for item in self.children:
             item.disabled = True
-        await interaction.response.edit_message(content=text, view=self)
-        self.stop()
+        try:
+            await interaction.response.edit_message(content=text, view=self)
+        finally:
+            # The choice stands even if the edit fails, so the command
+            # doesn't wait out the timeout.
+            self.stop()
 
     @discord.ui.button(label="Continue", style=discord.ButtonStyle.success)
     async def continue_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -11315,7 +11319,10 @@ class BBSBot(commands.Bot):
         async def bbs_ansi_play(interaction: discord.Interaction, file: discord.Attachment,
                                 seconds_per_frame: float = 1.0):
             from app import ansi_player
-            if not await _can_upload_ansi(interaction.user, interaction.guild):
+            # Emulated permissions apply here, as for other commands; the
+            # ANSI key is the other way in.
+            is_admin, is_mod = self.get_effective_permissions(interaction.user.id, interaction)
+            if not (is_admin or is_mod or await _has_ansi_key(interaction.user, interaction.guild)):
                 await interaction.response.send_message(
                     _ephemeral_msg("Only moderators and holders of the ANSI key can play ANSI files."),
                     ephemeral=True)
@@ -12919,8 +12926,9 @@ class BBSBot(commands.Bot):
                 "played. Moderators and holders of the ANSI key can use it."
             ),
             usages=["/bbs ansi_play file:[attach anim.ans]", "/bbs ansi_play file:[attach anim.ans] seconds_per_frame:2"],
+            # No permission flag: ANSI-key holders who aren't moderators can
+            # use it, so help shows it to everyone (as for /asset_upload).
             category="BBS",
-            requires_manage_channels=True,
             ephemeral=True,
         )
         _add_help(
