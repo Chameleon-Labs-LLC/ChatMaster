@@ -315,3 +315,63 @@ def test_opens_modal_follows_helper_calls():
     assert _opens_modal(callbacks["recursive"], index) is False
     # Without the index only the callback's own body is read.
     assert _opens_modal(callbacks["via_method"]) is False
+
+
+# Read-only user and moderator commands opened to the bot command bridge
+# (ops 154, step 4). Each only reads: the check below fails if one of their
+# callbacks starts calling a storage method that isn't a read.
+READ_ONLY_BRIDGE_COMMANDS = {
+    "antispam status", "bbs contest_list", "bbs leaders", "bbs streaks",
+    "bbs_admin recurring_list", "channel guide", "eightball", "llm models_capabilities",
+    "llm models_search", "multi_llm guide", "multi_llm list", "news view", "plans",
+    "poll list", "polls", "privacy info", "report labels", "role list", "roll",
+    "stats", "time",
+}
+_READ_PREFIXES = ("get", "list", "count", "has", "fetch", "find", "is_", "load", "search")
+
+
+def _callbacks_by_command_name() -> dict[str, ast.AST]:
+    """Map 'group sub' / 'top' to its callback, using the group variable's
+    ``name=`` from the ``app_commands.Group(...)`` assignment."""
+    tree = ast.parse((ROOT / "app" / "discord_client.py").read_text(encoding="utf-8"))
+    groups: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
+            func = ast.unparse(node.value.func)
+            if func.endswith("Group"):
+                for kw in node.value.keywords:
+                    if kw.arg == "name" and isinstance(kw.value, ast.Constant):
+                        for target in node.targets:
+                            groups[ast.unparse(target)] = kw.value.value
+    found: dict[str, ast.AST] = {}
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        for deco in node.decorator_list:
+            if not (isinstance(deco, ast.Call) and isinstance(deco.func, ast.Attribute)
+                    and deco.func.attr == "command"):
+                continue
+            names = [kw.value.value for kw in deco.keywords
+                     if kw.arg == "name" and isinstance(kw.value, ast.Constant)]
+            if not names:
+                continue
+            base = ast.unparse(deco.func.value)
+            full = names[0] if base == "self.tree" else f"{groups.get(base, base)} {names[0]}"
+            found[full] = node
+    return found
+
+
+def test_read_only_bridge_commands_are_reachable(by_name):
+    for name in READ_ONLY_BRIDGE_COMMANDS:
+        assert by_name[name]["bot_bridge_safe"] is True, name
+        assert by_name[name]["bridge_reachable"] is True, name
+
+
+def test_read_only_bridge_commands_only_read_storage():
+    callbacks = _callbacks_by_command_name()
+    for name in READ_ONLY_BRIDGE_COMMANDS:
+        assert name in callbacks, name
+        for node in ast.walk(callbacks[name]):
+            if (isinstance(node, ast.Attribute) and isinstance(node.value, ast.Attribute)
+                    and node.value.attr == "storage"):
+                assert node.attr.startswith(_READ_PREFIXES), f"/{name} calls storage.{node.attr}"
