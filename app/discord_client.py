@@ -980,14 +980,25 @@ class AnsiConfirmView(discord.ui.View):
         await self._close(interaction, False, "Cancelled.")
 
 
+@dataclass
+class AnsiPlayback:
+    """One running /bbs ansi_play in a channel: its task, and the message
+    it edits once that message is posted (ops #198)."""
+    task: asyncio.Task
+    message: Any = None
+
+
 async def play_ansi_frames(channel: Any, frames: list[str], interval: float,
-                           sleep=asyncio.sleep) -> int:
+                           sleep=asyncio.sleep, on_message=None) -> int:
     """Post the first frame, then edit the message to each next frame every
     ``interval`` seconds, leaving the last one in place (ops #198). Stops
-    early if the message is deleted. Returns the frames shown."""
+    early if the message is deleted. ``on_message`` gets the posted message.
+    Returns the frames shown."""
     from app.ansi_player import framed
     none = discord.AllowedMentions.none()
     msg = await channel.send(_sanitize(framed(frames[0])), allowed_mentions=none)
+    if on_message is not None:
+        on_message(msg)
     shown = 1
     for frame in frames[1:]:
         await sleep(interval)
@@ -2202,7 +2213,7 @@ class BBSBot(commands.Bot):
         # Track bot start time for uptime calculations
         self._start_time: datetime | None = None
         # Channel id -> the ANSI animation playing there (ops #198).
-        self._ansi_playbacks: dict[int, asyncio.Task] = {}
+        self._ansi_playbacks: dict[int, AnsiPlayback] = {}
         # One-shot background re-check of unverified repo visibility (#128)
         self._repo_visibility_heal_task: asyncio.Task | None = None
         # Issue 163: the bot's own PETSCII tiles (application emoji), by name.
@@ -11298,7 +11309,7 @@ class BBSBot(commands.Bot):
         @bbs_group.command(name="ansi_play", description="Play an ANSI art file or animation by editing one message")
         @app_commands.describe(
             file="An .ans or text file with ANSI escape codes",
-            seconds_per_frame="Seconds between frames (1 or more; default 1)",
+            seconds_per_frame="Seconds between frames (1 to 10; default 1)",
         )
         async def bbs_ansi_play(interaction: discord.Interaction, file: discord.Attachment,
                                 seconds_per_frame: float = 1.0):
@@ -11316,8 +11327,7 @@ class BBSBot(commands.Bot):
                 await interaction.response.send_message(
                     _ephemeral_msg(f"The file is over {ansi_player.MAX_FILE_BYTES // 1024} KB."), ephemeral=True)
                 return
-            playing = self._ansi_playbacks.get(channel.id)
-            if playing is not None and not playing.done():
+            if await self._ansi_playback_running(channel):
                 await interaction.response.send_message(
                     _ephemeral_msg("An ANSI animation is already playing in this channel."), ephemeral=True)
                 return
@@ -11339,13 +11349,16 @@ class BBSBot(commands.Bot):
                 await view.wait()
                 if not view.choice:
                     return
-            else:
-                await interaction.followup.send(text, ephemeral=True)
-            playing = self._ansi_playbacks.get(channel.id)
-            if playing is not None and not playing.done():
+            # Checked again: another playback may have started while the
+            # file was read or the buttons waited.
+            if await self._ansi_playback_running(channel):
+                await interaction.followup.send(
+                    _ephemeral_msg("Another ANSI animation started in this channel meanwhile, so this one "
+                                   "didn't play. Try again when it ends."), ephemeral=True)
                 return
-            self._ansi_playbacks[channel.id] = asyncio.create_task(
-                play_ansi_frames(channel, report.frames, max(seconds_per_frame, ansi_player.MIN_INTERVAL_SECONDS)))
+            if not report.warnings:
+                await interaction.followup.send(text, ephemeral=True)
+            self._start_ansi_playback(channel, report.frames, seconds_per_frame)
 
         # /bbs leaders
         # Admin/moderator-only commands to hide from regular users in leaderboards
@@ -12891,7 +12904,7 @@ class BBSBot(commands.Bot):
             long=(
                 "Attach an .ans or text file with ANSI escape codes. Each clear-screen or "
                 "cursor-home code starts a new frame, and the bot edits one message to show "
-                "each frame in turn (one per second or slower), leaving the last frame in place. "
+                "each frame in turn (1 to 10 seconds apart), leaving the last frame in place. "
                 "It first checks the file and warns about lines that wrap on phones, colours "
                 "Discord can't show and codes it skips, with Continue and Cancel buttons. A frame "
                 "longer than one Discord message, or frames faster than one a second, can't be "
@@ -23119,6 +23132,52 @@ class BBSBot(commands.Bot):
             except Exception:
                 log.exception("Repository visibility heal task failed during shutdown")
 
+    async def _ansi_playback_running(self, channel: Any) -> bool:
+        """Whether a /bbs ansi_play is still playing in ``channel``. A
+        playback whose message was deleted is stopped and doesn't count, so
+        a deleted message never leaves the channel blocked (ops #198)."""
+        playing = self._ansi_playbacks.get(channel.id)
+        if playing is None or playing.task.done():
+            self._ansi_playbacks.pop(channel.id, None)
+            return False
+        if playing.message is not None and hasattr(channel, "fetch_message"):
+            try:
+                await channel.fetch_message(playing.message.id)
+            except discord.NotFound:
+                playing.task.cancel()
+                self._ansi_playbacks.pop(channel.id, None)
+                return False
+            except discord.HTTPException:
+                log.warning("ansi_play: could not check the playing message in channel %s", channel.id)
+        return True
+
+    def _start_ansi_playback(self, channel: Any, frames: list[str], interval: float) -> None:
+        """Start a playback task for ``channel``. When it ends its entry is
+        removed and any error is logged; close() cancels it (ops #198)."""
+        holder: dict[str, Any] = {}
+
+        def _keep(msg: Any) -> None:
+            playback = holder.get("playback")
+            if playback is not None:
+                playback.message = msg
+
+        task = asyncio.create_task(play_ansi_frames(channel, frames, interval, on_message=_keep))
+        playback = AnsiPlayback(task)
+        holder["playback"] = playback
+        self._ansi_playbacks[channel.id] = playback
+
+        def _done(t: asyncio.Task) -> None:
+            if self._ansi_playbacks.get(channel.id) is playback:
+                del self._ansi_playbacks[channel.id]
+            if t.cancelled():
+                return
+            exc = t.exception()
+            if exc is not None:
+                log.error("ansi_play: playback in channel %s failed", channel.id,
+                          exc_info=(type(exc), exc, exc.__traceback__))
+
+        task.add_done_callback(_done)
+
     async def close(self):
         """Cleanup on bot shutdown."""
         # First: a /repo index wake during the awaits below must not start a
@@ -23127,6 +23186,8 @@ class BBSBot(commands.Bot):
         await self._stop_repo_visibility_heal()
         await self._stop_suspicious_checks()
         await self._finish_privacy_compaction()
+        for playback in list(getattr(self, "_ansi_playbacks", {}).values()):
+            playback.task.cancel()
         status_task = getattr(self, "_bot_status_task", None)
         if status_task and not status_task.done():
             status_task.cancel()

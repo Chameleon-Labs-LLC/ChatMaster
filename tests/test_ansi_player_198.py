@@ -87,6 +87,64 @@ def test_framed_output_fits_and_report_mentions_frames():
     assert "2" in report_text(report, 1.0)
 
 
+# ---- council round one (PR 167) ------------------------------------------
+
+def test_a_hostile_file_stays_small_and_fast():
+    """Huge SAUCE width, far cursor moves and a flood of frames are capped
+    before anything is allocated (finding 1)."""
+    import time
+    body = _bytes(f"{ESC}[200;65535Hx" + f"{ESC}[H" * 150_000)
+    sauce = bytearray(b"SAUCE00" + b" " * 121)
+    sauce[94] = 1
+    sauce[96:98] = (65535).to_bytes(2, "little")
+    start = time.monotonic()
+    report = analyze(body + bytes(sauce))
+    assert time.monotonic() - start < 5.0
+    assert report.width == ansi_player.MAX_WIDTH
+    assert len(report.frames) <= ansi_player.MAX_FRAMES + 1
+    assert any(str(ansi_player.MAX_FRAMES) in b for b in report.blockers)
+
+
+def test_huge_csi_parameters_dont_crash_or_overflow_the_report():
+    """A parameter of thousands of digits is clamped, and quoted escape text
+    is cut, so the report fits in a message (finding 2)."""
+    digits = "9" * 5000
+    junk = "".join(f"{ESC}[{i}{digits}Z" for i in range(20))
+    report = analyze(_bytes(f"{ESC}[{digits}mhi{ESC}[{digits};{digits}H{junk}x"))
+    text = report_text(report, 1.0)
+    assert len(text) + len("\n\nPlay it anyway?") <= ansi_player.DISCORD_MESSAGE_LIMIT
+    assert digits not in text
+
+
+def test_seconds_per_frame_has_an_upper_limit():
+    """Finding 5: a huge or non-finite pause is refused."""
+    data = _bytes(f"a{ESC}[2Jb")
+    assert any("at most" in b for b in analyze(data, 1e9).blockers)
+    assert analyze(data, float("inf")).blockers
+    assert analyze(data, float("nan")).blockers
+    assert analyze(data, ansi_player.MAX_INTERVAL_SECONDS).blockers == []
+
+
+def test_coloured_background_rows_are_kept():
+    """Finding 6: block art made of coloured spaces isn't dropped."""
+    frame = analyze(_bytes(f"top\r\n{ESC}[44m    {ESC}[0m")).frames[0]
+    assert frame.count("\n") == 1 and "\x1b[0;37;44m    " in frame
+
+
+def test_backticks_in_the_art_cant_close_the_block():
+    """Finding 7."""
+    frame = analyze(_bytes("a```b")).frames[0]
+    assert "```" not in frame
+
+
+def test_erase_line_modes():
+    """Finding 9: ESC[1K erases to the cursor, ESC[2K the whole line."""
+    to_cursor = analyze(_bytes(f"abcdef{ESC}[3D{ESC}[1K")).frames[0]
+    assert "abc" not in to_cursor and "ef" in to_cursor
+    whole = analyze(_bytes(f"abcdef\r\nkeep{ESC}[1A{ESC}[2K")).frames[0]
+    assert "abc" not in whole and "keep" in whole
+
+
 # ---- playback -----------------------------------------------------------
 
 async def test_playback_edits_one_message_and_stops_when_deleted():
@@ -224,9 +282,11 @@ async def test_ansi_play_plays_after_continue(bbs, monkeypatch):
     data = _bytes(f"{ESC}[2J{ESC}[91m{'x' * 70}{ESC}[2Jdone")  # wide + bright: warnings
     await bbs.play.callback(inter, _attachment(data), 1.0)
     assert "Play it anyway?" in inter.followup.send.await_args.args[0]
-    task = bbs.bot._ansi_playbacks[55]
+    task = bbs.bot._ansi_playbacks[55].task
     assert await asyncio.wait_for(task, 5) == 2
     assert "done" in msg.edit.await_args.kwargs["content"]
+    await asyncio.sleep(0)
+    assert 55 not in bbs.bot._ansi_playbacks  # a finished playback frees the channel
 
 
 async def test_ansi_play_does_nothing_after_cancel(bbs, monkeypatch):
@@ -247,10 +307,49 @@ async def test_ansi_play_does_nothing_after_cancel(bbs, monkeypatch):
 
 
 async def test_ansi_play_refuses_a_second_playback_in_a_channel(bbs):
-    channel = SimpleNamespace(id=55, send=AsyncMock())
+    from app.discord_client import AnsiPlayback
+    msg = SimpleNamespace(id=9)
+    channel = SimpleNamespace(id=55, send=AsyncMock(), fetch_message=AsyncMock(return_value=msg))
     running = asyncio.get_running_loop().create_future()
-    bbs.bot._ansi_playbacks[55] = running
+    bbs.bot._ansi_playbacks[55] = AnsiPlayback(running, msg)
     inter = _interaction(moderator=True, channel=channel)
     await bbs.play.callback(inter, _attachment(b"hi"), 1.0)
     assert "already playing" in inter.response.send_message.await_args.args[0]
     running.cancel()
+
+
+async def test_a_deleted_playback_message_frees_the_channel(bbs):
+    """Finding 4: when the playing message is gone, the old playback is
+    stopped and a new one may start."""
+    from app.discord_client import AnsiPlayback
+    gone = discord.NotFound(MagicMock(status=404), "gone")
+    sent = SimpleNamespace(id=10, edit=AsyncMock())
+    channel = SimpleNamespace(id=55, send=AsyncMock(return_value=sent),
+                              fetch_message=AsyncMock(side_effect=gone))
+    running = asyncio.get_running_loop().create_future()
+    bbs.bot._ansi_playbacks[55] = AnsiPlayback(running, SimpleNamespace(id=9))
+    inter = _interaction(moderator=True, channel=channel)
+    await bbs.play.callback(inter, _attachment(b"hi"), 1.0)
+    assert running.cancelled()
+    await asyncio.wait_for(bbs.bot._ansi_playbacks[55].task, 5)
+    channel.send.assert_awaited_once()
+
+
+async def test_a_failed_playback_is_logged_and_close_cancels(bbs, caplog):
+    """Finding 3: errors are logged, finished entries removed, close() cancels."""
+    boom = SimpleNamespace(id=56, send=AsyncMock(side_effect=discord.HTTPException(MagicMock(status=500), "x")))
+    bbs.bot._start_ansi_playback(boom, ["a"], 1.0)
+    task = bbs.bot._ansi_playbacks[56].task
+    with pytest.raises(discord.HTTPException):
+        await task
+    await asyncio.sleep(0)
+    assert 56 not in bbs.bot._ansi_playbacks
+    assert "playback in channel 56 failed" in caplog.text
+
+    slow = SimpleNamespace(id=57, send=AsyncMock(return_value=SimpleNamespace(id=1, edit=AsyncMock())))
+    bbs.bot._start_ansi_playback(slow, ["a", "b"], 10.0)
+    task = bbs.bot._ansi_playbacks[57].task
+    for playback in list(bbs.bot._ansi_playbacks.values()):  # what close() does
+        playback.task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task

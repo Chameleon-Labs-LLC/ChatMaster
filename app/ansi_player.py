@@ -13,6 +13,7 @@ length, too many frames).
 """
 from __future__ import annotations
 
+import math
 import re
 import struct
 from dataclasses import dataclass, field
@@ -25,10 +26,23 @@ _FENCE_CLOSE = "\n```"
 MOBILE_WIDTH = 55
 # Playback is edit-based: Discord allows about one edit a second per message.
 MIN_INTERVAL_SECONDS = 1.0
+# The longest pause between frames, so one playback can't hold a channel
+# for hours (300 frames at 10 s is 50 minutes).
+MAX_INTERVAL_SECONDS = 10.0
 MAX_FRAMES = 300
 MAX_FILE_BYTES = 512 * 1024
 DEFAULT_WIDTH = 80
+# The screen is capped before anything is drawn, whatever SAUCE or cursor
+# codes ask for, so a small hostile file can't make it allocate much.
+MAX_WIDTH = 160
 MAX_HEIGHT = 200
+# A CSI parameter longer than this is read as this many nines, and escape
+# text quoted in the report is cut to this length.
+_MAX_PARAM_DIGITS = 6
+_MAX_QUOTED = 16
+# A frame that can't fit in a message is kept only as this marker, so
+# hundreds of oversized frames don't stay in memory.
+_TOO_LONG = "\x00too long\x00"
 
 # CP437 glyphs for the control range, so art drawn with them keeps them.
 # ESC, CR, LF, TAB, BS and SUB (end of file) stay controls.
@@ -166,13 +180,26 @@ class _Screen:
                 self.ignored.add(f"SGR {p}")
             i += 1
 
-    def feed(self, text: str, frames: list[list[list[_Cell]]]) -> None:
+    def erase_line(self, mode: int) -> None:
+        """ESC[K: 0 erases from the cursor to the end of the line, 1 from
+        the start of the line to the cursor, 2 the whole line."""
+        row = self._row(self.y)
+        if mode == 2:
+            row.clear()
+        elif mode == 1:
+            for i in range(min(self.x + 1, len(row))):
+                row[i] = _Cell()
+        else:
+            del row[self.x:]
+
+    def feed(self, text: str, frames: "_Frames") -> None:
         pos = 0
         for m in _ESC_RE.finditer(text):
             self._plain(text[pos:m.start()])
             pos = m.end()
             raw, cmd = m.group(1), m.group(2)
-            nums = [int(n) if n.isdigit() else 0 for n in raw.replace("?", "").split(";")] if raw else []
+            nums = [_param(n) for n in raw.replace("?", "").split(";")] if raw else []
+            quoted = raw[:_MAX_QUOTED] + ("…" if len(raw) > _MAX_QUOTED else "")
             n = nums[0] if nums and nums[0] else 1
             if cmd == "m":
                 self.sgr(nums)
@@ -180,15 +207,15 @@ class _Screen:
                 row = (nums[0] if nums and nums[0] else 1) - 1
                 col = (nums[1] if len(nums) > 1 and nums[1] else 1) - 1
                 if row == 0 and col == 0 and self.rows:
-                    frames.append(self.snapshot())
+                    frames.add(self)
                 self.y, self.x = min(row, MAX_HEIGHT - 1), min(col, self.width - 1)
             elif cmd == "J":
                 if (nums[0] if nums else 0) == 2:
                     if self.rows:
-                        frames.append(self.snapshot())
+                        frames.add(self)
                     self.clear()
                 else:
-                    self.ignored.add(f"ESC[{raw}J")
+                    self.ignored.add(f"ESC[{quoted}J")
             elif cmd == "A":
                 self.y = max(0, self.y - n)
             elif cmd == "B":
@@ -198,8 +225,8 @@ class _Screen:
             elif cmd == "D":
                 self.x = max(0, self.x - n)
             elif cmd == "K":
-                row = self._row(self.y)
-                del row[self.x:]
+                if self.y < MAX_HEIGHT:
+                    self.erase_line(nums[0] if nums else 0)
             elif cmd == "s":
                 self.saved = (self.x, self.y)
             elif cmd == "u":
@@ -207,13 +234,13 @@ class _Screen:
             elif cmd in ("h", "l"):
                 pass  # modes such as cursor visibility do not change the art
             else:
-                self.ignored.add(f"ESC[{raw}{cmd}")
+                self.ignored.add(f"ESC[{quoted}{cmd}")
         self._plain(text[pos:])
 
     def _plain(self, text: str) -> None:
         for ch in text:
             if ch == "\n":
-                self.y += 1
+                self.y = min(self.y + 1, MAX_HEIGHT)
                 self.x = 0
             elif ch == "\r":
                 self.x = 0
@@ -226,17 +253,16 @@ class _Screen:
             else:
                 self.put(ch)
 
-    def snapshot(self) -> list[list[_Cell]]:
-        return [list(r) for r in self.rows]
-
 
 def render(rows: list[list[_Cell]]) -> str:
     """One frame as the text of a Discord ``ansi`` code block (no fence)."""
-    lines, state = [], None
+    lines, state, last_drawn = [], None, 0
     for row in rows:
         cells = list(row)
         while cells and cells[-1].ch == " " and cells[-1].bg == 40 and not cells[-1].underline:
             cells.pop()
+        if cells:
+            last_drawn = len(lines) + 1
         out = []
         for c in cells:
             key = (c.fg, c.bg, c.bold, c.underline)
@@ -253,9 +279,45 @@ def render(rows: list[list[_Cell]]) -> str:
                 state = key
             out.append(c.ch)
         lines.append("".join(out))
-    while lines and not _ESC_RE.sub("", lines[-1]).strip():
-        lines.pop()
-    return "\n".join(lines) + ("\x1b[0m" if state else "")
+    # Rows below the last one with anything drawn are dropped; a row of
+    # coloured background spaces counts as drawn.
+    del lines[last_drawn:]
+    text = "\n".join(lines) + ("\x1b[0m" if state else "")
+    # Three backticks in the art would close the code block early.
+    return re.sub(r"`(?=`)", "`\u200b", text)
+
+
+def _param(digits: str) -> int:
+    if not digits.isdigit():
+        return 0
+    if len(digits) > _MAX_PARAM_DIGITS:
+        return 10 ** _MAX_PARAM_DIGITS - 1
+    return int(digits)
+
+
+class _Frames:
+    """The frames found so far. Each is rendered as soon as it is found and
+    only the first ``MAX_FRAMES + 1`` are kept, so memory stays bounded
+    whatever the file holds."""
+
+    def __init__(self):
+        self.rendered: list[str] = []
+        self.count = 0
+        self.widest = 0
+
+    def add(self, screen: "_Screen") -> None:
+        if len(self.rendered) > MAX_FRAMES:
+            # Past the limit the file is refused anyway: count without
+            # scanning, so a flood of cursor-home codes stays cheap.
+            self.count += 1
+            return
+        rows = screen.rows
+        if not any(c.ch != " " or c.bg != 40 for r in rows for c in r):
+            return
+        self.count += 1
+        self.widest = max(self.widest, _visible_width(rows))
+        text = render(rows)
+        self.rendered.append(_TOO_LONG if len(framed(text)) > DISCORD_MESSAGE_LIMIT else text)
 
 
 def framed(frame: str) -> str:
@@ -279,18 +341,17 @@ def analyze(data: bytes, interval: float = MIN_INTERVAL_SECONDS) -> Report:
         report.blockers.append(f"The file is over {MAX_FILE_BYTES // 1024} KB.")
         return report
     art, sauce_width = strip_sauce(data)
-    report.width = sauce_width or DEFAULT_WIDTH
+    report.width = min(sauce_width or DEFAULT_WIDTH, MAX_WIDTH)
     screen = _Screen(report.width)
-    snapshots: list[list[list[_Cell]]] = []
-    screen.feed(decode_cp437(art), snapshots)
+    found = _Frames()
+    screen.feed(decode_cp437(art), found)
     if screen.rows:
-        snapshots.append(screen.snapshot())
-    snapshots = [s for s in snapshots if any(c.ch != " " or c.bg != 40 for r in s for c in r)]
-    if not snapshots:
+        found.add(screen)
+    if not found.count:
         report.blockers.append("The file has nothing to show.")
         return report
-    report.widest_line = max(_visible_width(s) for s in snapshots)
-    report.frames = [render(s) for s in snapshots]
+    report.widest_line = found.widest
+    report.frames = found.rendered
 
     if report.widest_line > MOBILE_WIDTH:
         report.warnings.append(
@@ -306,14 +367,19 @@ def analyze(data: bytes, interval: float = MIN_INTERVAL_SECONDS) -> Report:
             f"Some escape sequences are not supported and were skipped: {shown}"
             + (f" and {more} more." if more > 0 else ".")
         )
-    if interval < MIN_INTERVAL_SECONDS:
+    if not math.isfinite(interval) or interval < MIN_INTERVAL_SECONDS:
         report.blockers.append(
             f"Discord allows about one edit a second, so frames can't change faster than every "
             f"{MIN_INTERVAL_SECONDS:g} s. Faster animation needs an image, which isn't built yet."
         )
-    if len(report.frames) > MAX_FRAMES:
-        report.blockers.append(f"It has {len(report.frames)} frames; the limit is {MAX_FRAMES}.")
-    too_long = [i + 1 for i, f in enumerate(report.frames) if len(framed(f)) > DISCORD_MESSAGE_LIMIT]
+    elif interval > MAX_INTERVAL_SECONDS:
+        report.blockers.append(
+            f"Frames can be at most {MAX_INTERVAL_SECONDS:g} s apart, so one playback doesn't hold "
+            f"the channel for hours."
+        )
+    if found.count > MAX_FRAMES:
+        report.blockers.append(f"It has more than {MAX_FRAMES} frames, the limit.")
+    too_long = [i + 1 for i, f in enumerate(report.frames) if f == _TOO_LONG]
     if too_long:
         sample = ", ".join(str(i) for i in too_long[:5])
         report.blockers.append(
@@ -339,4 +405,7 @@ def report_text(report: Report, interval: float) -> str:
     if report.warnings:
         lines.append("**Warnings:**")
         lines += [f"• {w}" for w in report.warnings]
-    return "\n".join(lines)
+    text = "\n".join(lines)
+    # Room is left for the "Play it anyway?" line added after it.
+    limit = DISCORD_MESSAGE_LIMIT - 100
+    return text if len(text) <= limit else text[:limit - 1] + "…"

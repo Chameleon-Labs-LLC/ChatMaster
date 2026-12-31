@@ -503,7 +503,7 @@ def build_help_entries() -> tuple[dict, set]:
         long=(
             "Attach an .ans or text file with ANSI escape codes. Each clear-screen or "
             "cursor-home code starts a new frame, and the bot edits one message to show "
-            "each frame in turn (one per second or slower), leaving the last frame in place. "
+            "each frame in turn (1 to 10 seconds apart), leaving the last frame in place. "
             "It first checks the file and warns about lines that wrap on phones, colours "
             "Discord can't show and codes it skips, with Continue and Cancel buttons. A frame "
             "longer than one Discord message, or frames faster than one a second, can't be "

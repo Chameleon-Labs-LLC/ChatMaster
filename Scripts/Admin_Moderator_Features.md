@@ -365,7 +365,7 @@
 /bbs ansi_play file:[attach anim.ans] seconds_per_frame:2
 ```
 - The bot checks the file first and lists anything Discord can't show as drawn (lines that wrap on phones, bright or 256 colours, blinking, skipped codes), with Continue and Cancel buttons
-- Each clear-screen or cursor-home code starts a frame; one message is edited once per frame, one a second or slower, and the last frame stays
+- Each clear-screen or cursor-home code starts a frame; one message is edited once per frame, 1 to 10 seconds apart, and the last frame stays
 - A frame over Discord's 2000-character message limit, more than 300 frames, or faster than one frame a second can't be played
 
 ### 5.2 Asset Information and Sending
