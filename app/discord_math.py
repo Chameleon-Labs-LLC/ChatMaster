@@ -49,9 +49,10 @@ _SUB_CHARS = set("0123456789+-=()aeoxijnmk")
 # Code is left as it is: fenced blocks and inline spans of one or two
 # backticks.
 # Also left alone: URLs and Markdown link targets, where "$" is part of the
-# address.
+# address. A link target stops at a bracket, so each "](" scans only
+# up to the next one and many unclosed ones stay linear.
 _CODE_RE = re.compile(
-    r"```.*?```|``[^\n]*?``|`[^`\n]*`|<?(?i:https?)://[^\s<>]+|\]\([^)\s]{0,2000}\)", re.S)
+    r"```.*?```|``[^\n]*?``|`[^`\n]*`|<?(?i:https?)://[^\s<>]+|\]\([^()\[\]\s]{0,2000}\)", re.S)
 # Math bodies have a length cap, so an unclosed delimiter costs a bounded
 # scan, not one to the end of the reply for every opening mark.
 # An escaped delimiter (\\( or \\[, a literal backslash then a bracket) is
