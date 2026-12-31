@@ -1498,7 +1498,7 @@ async def admin_commands(env, lock):
     env.monkeypatch.setattr(admin_bot, "storage", env.store, raising=False)
     env.monkeypatch.setattr(admin_bot, "cfg", SimpleNamespace(github_issues=None), raising=False)
     env.monkeypatch.setattr(
-        admin_bot, "get_effective_permissions", lambda uid, i: (uid == ADMIN_ID, False), raising=False,
+        admin_bot, "get_effective_permissions", lambda uid, i, **_kw: (uid == ADMIN_ID, False), raising=False,
     )
     env.monkeypatch.setitem(admin_bot.__dict__, "_report_target_lock", lock)
 

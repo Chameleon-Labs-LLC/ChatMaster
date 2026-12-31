@@ -43,7 +43,7 @@ async def _insert(storage: Storage, *, guild_id="1", metadata=None, private=True
 def _bot(storage, admins):
     return SimpleNamespace(
         storage=storage,
-        get_effective_permissions=lambda user_id, _i: (user_id in admins, False),
+        get_effective_permissions=lambda user_id, _i, **_kw: (user_id in admins, False),
     )
 
 
@@ -100,7 +100,7 @@ async def test_grant_stays_on_the_indexed_row(db):
 async def test_failed_permission_lookup_grants_nothing(db):
     repo = await _insert(db)
 
-    def boom(*_a):
+    def boom(*_a, **_kw):
         raise RuntimeError("no config")
 
     bot = SimpleNamespace(storage=db, get_effective_permissions=boom)

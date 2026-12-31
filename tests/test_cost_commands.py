@@ -92,7 +92,7 @@ async def env(tmp_path):
     bot.cfg.llm.cost_audit_viewer_user_ids = []
     bot.cfg.llm.cost_audit_viewer_user_ids_by_server = {GUILD: [VIEWER]}
     bot.cfg.llm.cost_audit_viewer_role_ids = [VIEWER_ROLE]
-    bot.get_effective_permissions = lambda user_id, interaction=None: (user_id == BOT_ADMIN, False)
+    bot.get_effective_permissions = lambda user_id, interaction=None, **_kw: (user_id == BOT_ADMIN, False)
     bot.emulation_state = {}  # the harvested bot is shared between tests
     for scope, user, model, cost in (
         (GUILD, MEMBER, "gpt-test", 0.25),
@@ -117,7 +117,7 @@ def _interaction(user_id, *, guild=GUILD, discord_admin=False, roles=()):
         roles=[SimpleNamespace(id=r) for r in roles],
     )
     return SimpleNamespace(
-        user=user, guild=SimpleNamespace(id=guild) if guild else None,
+        user=user, guild=SimpleNamespace(id=guild) if guild else None, guild_id=guild,
         channel_id=55, response=response, followup=SimpleNamespace(send=AsyncMock()),
     )
 
@@ -177,9 +177,9 @@ async def test_admins_and_viewers_see_this_server_only(env, user_id, kwargs):
 
 
 @pytest.mark.parametrize("state", [
-    {"mode": "user"},
-    {"mode": "moderator"},
-    {"mode": "specific_user", "target_user_id": MEMBER},
+    {"mode": "user", "guild_id": GUILD},
+    {"mode": "moderator", "guild_id": GUILD},
+    {"mode": "specific_user", "target_user_id": MEMBER, "guild_id": GUILD},
 ])
 async def test_an_admin_under_emulate_is_refused_like_the_emulated_member(env, state):
     """/emulate changes who the cost commands see (council review of 9b5803d)."""
@@ -194,12 +194,24 @@ async def test_an_admin_under_emulate_is_refused_like_the_emulated_member(env, s
 
 async def test_emulating_a_cost_viewer_is_allowed(env):
     viewer = SimpleNamespace(id=VIEWER, guild_permissions=SimpleNamespace(administrator=False), roles=[])
-    env.bot.emulation_state = {MEMBER: {"mode": "specific_user", "target_user_id": VIEWER}}
-    inter = _interaction(MEMBER)
+    env.bot.emulation_state = {SERVER_ADMIN: {"mode": "specific_user", "target_user_id": VIEWER, "guild_id": GUILD}}
+    inter = _interaction(SERVER_ADMIN, discord_admin=True)
     inter.guild.get_member = lambda uid: viewer if uid == VIEWER else None
     await env.cost.callback(inter)
     _, sent = _followed(inter)
     assert "gpt-test" in sent["embed"].description
+
+
+async def test_emulating_a_cost_viewer_does_not_widen_access(env):
+    """Emulation only narrows (ops 199): a member who may not read costs
+    gains nothing by emulating one who may."""
+    viewer = SimpleNamespace(id=VIEWER, guild_permissions=SimpleNamespace(administrator=False), roles=[])
+    env.bot.emulation_state = {MEMBER: {"mode": "specific_user", "target_user_id": VIEWER, "guild_id": GUILD}}
+    inter = _interaction(MEMBER)
+    inter.guild.get_member = lambda uid: viewer if uid == VIEWER else None
+    await env.cost.callback(inter)
+    args, _ = _sent(inter)
+    assert "Requires administrator" in args[0]
 
 
 async def test_dm_needs_bot_admin_and_then_covers_all_servers(env):
@@ -493,3 +505,17 @@ async def test_privacy_info_says_when_deleted_text_is_cleaned_up(env):
     assert "Discord channels are not removed" in retention
     assert len(retention) <= 1024
     assert "backup" not in retention.lower() and "compacted later" not in retention
+
+
+def test_help_lists_cost_for_a_bot_admin_emulating_a_cost_viewer(env):
+    """/help matches the command (ops 199 round 2): a bot admin who emulates
+    a cost viewer sees /llm cost listed."""
+    env.bot.cfg.llm.admin_user_ids = [MEMBER]
+    viewer = SimpleNamespace(id=VIEWER, guild_permissions=SimpleNamespace(administrator=False), roles=[])
+    env.bot.emulation_state = {MEMBER: {"mode": "specific_user", "target_user_id": VIEWER, "guild_id": GUILD}}
+    guild = SimpleNamespace(id=GUILD, get_member=lambda uid: viewer if uid == VIEWER else None)
+    user = SimpleNamespace(id=MEMBER, guild=guild,
+                           guild_permissions=SimpleNamespace(administrator=False), roles=[])
+    assert env.bot._may_view_costs(user, guild, False,
+                                   real_is_bot_admin=env.bot._is_admin_user_real(user)) is True
+    assert env.bot._may_view_costs(user, guild, False) is False

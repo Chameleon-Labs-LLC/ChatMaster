@@ -1715,14 +1715,16 @@ def test_elevated_help_visibility_admin_and_role_matrix():
 def test_elevated_help_visibility_respects_user_emulation():
     bot = make_help_links_bot()
     member = DummyHelpMember(user_id=42, administrator=True)
-    bot.emulation_state = {42: {"mode": "user"}}
+    member.guild = SimpleNamespace(id=7)
+    bot.emulation_state = {42: {"mode": "user", "guild_id": 7}}
     assert bot._elevated_help_docs_visibility(member) == (False, False)
 
 
 def test_elevated_help_visibility_respects_moderator_emulation():
     bot = make_help_links_bot()
     member = DummyHelpMember(user_id=42, administrator=True)
-    bot.emulation_state = {42: {"mode": "moderator"}}
+    member.guild = SimpleNamespace(id=7)
+    bot.emulation_state = {42: {"mode": "moderator", "guild_id": 7}}
     assert bot._elevated_help_docs_visibility(member) == (True, False)
 
 
