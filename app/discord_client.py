@@ -17028,12 +17028,12 @@ class BBSBot(commands.Bot):
                     value=(
                         "• A report to a project that can post publicly is sent to TypeSafe, a "
                         "screening service, which judges whether it is safe to post. The text is "
-                        "sent as written, including a report from a DM or one drafted from a "
-                        "conversation with other people's messages\n"
-                        "• Not sent: your Discord identity, the server name, a report you chose "
-                        "to file privately or labelled Security, and text holding a credential, "
-                        "an email address, a Discord mention, your own name or a restricted "
-                        "repository's name"
+                        "sent as written, including a report from a DM; your Discord identity "
+                        "and the server name are not added, but a name you type goes with it\n"
+                        "• Not sent: a draft that took in other people's messages or restricted "
+                        "repository content, a report you chose to file privately or labelled "
+                        "Security, and text holding a credential, an email address, a Discord "
+                        "mention, your own name or a restricted repository's name"
                     ),
                     inline=False
                 )
@@ -17083,8 +17083,8 @@ class BBSBot(commands.Bot):
                 "• A nightly cleanup removes what is left of deleted messages in the "
                 "database file (search indexes and older copies)\n"
                 "• When a report screening service is set up, a report's title and details "
-                "(never your Discord identity or the server name) go to TypeSafe to judge "
-                "whether it is safe to post publicly\n"
+                "go to TypeSafe as written to judge whether it is safe to post publicly "
+                "(your Discord identity and the server name are not added)\n"
                 "• No sale of personal data"
             ),
             usages=["/privacy info"],
