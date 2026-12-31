@@ -100,7 +100,7 @@ async def test_grant_stays_on_the_indexed_row(db):
 async def test_failed_permission_lookup_grants_nothing(db):
     repo = await _insert(db)
 
-    def boom(*_a):
+    def boom(*_a, **_kw):
         raise RuntimeError("no config")
 
     bot = SimpleNamespace(storage=db, get_effective_permissions=boom)

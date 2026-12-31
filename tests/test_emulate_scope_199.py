@@ -284,3 +284,42 @@ async def test_asset_upload_is_refused_to_a_moderator_emulating_a_user_here_only
     inter = _play_interaction(_member(MOD, GUILD_B, manage_channels=True), GUILD_B)
     await env.upload.callback(inter, "x", attachment, None, None)
     assert "Couldn't read" in inter.response.send_message.await_args.args[0]
+
+
+async def test_a_target_leaving_another_server_keeps_the_emulation():
+    bot = _bot({BOT_ADMIN: {"mode": "specific_user", "guild_id": GUILD_A,
+                            "target_user_id": TARGET}})
+    await bot.on_member_remove(_member(TARGET, GUILD_B))
+    assert BOT_ADMIN in bot.emulation_state
+    await bot.on_member_remove(_member(TARGET, GUILD_A))
+    assert BOT_ADMIN not in bot.emulation_state
+
+
+async def test_a_server_moderator_ends_and_checks_emulation_from_anywhere(env):
+    """Not a bot admin: a moderator in server A only. Off and status work in
+    server B, in a direct message, and after losing the role in A."""
+    for where in (GUILD_B, None, GUILD_A):
+        env.bot.emulation_state = {MOD: {"mode": "user", "guild_id": GUILD_A}}
+        user = _member(MOD, where) if where else SimpleNamespace(id=MOD)
+        inter = _interaction(user, where)
+        await env.emulate.callback(inter, "status", None)
+        assert "Currently emulating" in inter.response.send_message.await_args.args[0]
+        await env.emulate.callback(_interaction(user, where), "off", None)
+        assert MOD not in env.bot.emulation_state
+
+
+async def test_without_state_a_member_still_cannot_use_emulate(env):
+    inter = _interaction(_member(MOD, GUILD_B), GUILD_B)
+    await env.emulate.callback(inter, "off", None)
+    assert "requires admin or moderator" in inter.response.send_message.await_args.args[0]
+
+
+async def test_ansi_play_refuses_a_member_without_access_emulating_a_key_holder(env):
+    plain = 4004
+    env.bot.storage.has_key = AsyncMock(side_effect=lambda uid, *a, **k: uid == TARGET)
+    env.bot.emulation_state = {plain: {"mode": "specific_user", "guild_id": GUILD_A,
+                                       "target_user_id": TARGET}}
+    inter = _play_interaction(_member(plain, GUILD_A), GUILD_A)
+    await env.play.callback(inter, _attachment(b"hi"), 1.0)
+    assert "ANSI key" in inter.response.send_message.await_args.args[0]
+    inter.response.defer.assert_not_awaited()

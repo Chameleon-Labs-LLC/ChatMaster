@@ -2554,34 +2554,47 @@ class BBSBot(commands.Bot):
             return {"requires_moderator": True}
         return {}
 
-    def _may_view_costs(self, user, guild, is_bot_admin: bool) -> bool:
+    def _may_view_costs(self, user, guild, is_bot_admin: bool,
+                        real_is_bot_admin: bool | None = None) -> bool:
         """Whether ``user`` may read this server's model costs: bot admins,
         server administrators and the configured viewers. Under /emulate the
-        emulated member's standing counts, never the real one (council review
-        of PR 81): an emulated regular user or moderator is neither."""
+        emulated member's standing counts (council review of PR 81): an
+        emulated regular user or moderator is neither. Emulation only
+        narrows: the real caller must have the standing too (ops 199).
+        ``real_is_bot_admin`` is the caller's real bot-admin status, for a
+        caller whose ``is_bot_admin`` is already narrowed by /emulate;
+        left out, ``is_bot_admin`` is used for both."""
         if guild is None:
             return bool(is_bot_admin)
-        member = user
+        if real_is_bot_admin is None:
+            real_is_bot_admin = is_bot_admin
+
+        def standing(member, bot_admin: bool) -> bool:
+            if member is None:
+                return bool(bot_admin)
+            perms = getattr(member, "guild_permissions", None)
+            return cost_audit.can_view_costs(
+                is_bot_admin=bot_admin,
+                is_discord_admin=bool(perms and perms.administrator),
+                user_id=member.id,
+                role_ids=[r.id for r in getattr(member, "roles", [])],
+                viewer_user_ids=cost_audit.viewer_ids_for(
+                    guild.id,
+                    getattr(self.cfg.llm, "cost_audit_viewer_user_ids", []) or [],
+                    getattr(self.cfg.llm, "cost_audit_viewer_user_ids_by_server", {}) or {},
+                ),
+                viewer_role_ids=getattr(self.cfg.llm, "cost_audit_viewer_role_ids", []) or [],
+            )
+
         state = self._active_emulation(getattr(user, "id", None), guild.id)
-        if state:
-            member = None
-            if state.get("mode") == "specific_user":
-                member = guild.get_member(int(state.get("target_user_id") or 0))
-        if member is None:
-            return bool(is_bot_admin)
-        perms = getattr(member, "guild_permissions", None)
-        return cost_audit.can_view_costs(
-            is_bot_admin=is_bot_admin,
-            is_discord_admin=bool(perms and perms.administrator),
-            user_id=member.id,
-            role_ids=[r.id for r in getattr(member, "roles", [])],
-            viewer_user_ids=cost_audit.viewer_ids_for(
-                guild.id,
-                getattr(self.cfg.llm, "cost_audit_viewer_user_ids", []) or [],
-                getattr(self.cfg.llm, "cost_audit_viewer_user_ids_by_server", {}) or {},
-            ),
-            viewer_role_ids=getattr(self.cfg.llm, "cost_audit_viewer_role_ids", []) or [],
-        )
+        if not state:
+            return standing(user, bool(is_bot_admin))
+        if not standing(user, bool(real_is_bot_admin)):
+            return False
+        member = None
+        if state.get("mode") == "specific_user":
+            member = guild.get_member(int(state.get("target_user_id") or 0))
+        return standing(member, bool(is_bot_admin))
 
     def _cost_guidance_allowed(self, message) -> bool:
         """Whether chat guidance may name /llm cost to this author: a server
@@ -7422,7 +7435,8 @@ class BBSBot(commands.Bot):
                                           guild: discord.Guild | None) -> bool:
             """The ANSI key of whoever is in effect: under /emulate in this
             server, nobody's for a regular user and the emulated member's
-            when emulating one; otherwise the caller's own."""
+            when emulating one (if the caller has real ANSI access too);
+            otherwise the caller's own."""
             if not user:
                 return False
             state = self._active_emulation(user.id, guild.id if guild else None)
@@ -7430,6 +7444,9 @@ class BBSBot(commands.Bot):
                 return await _has_ansi_key(user, guild)
             mode = state.get("mode")
             if mode == "specific_user":
+                # Emulation only narrows: the caller needs real ANSI access too.
+                if not (_is_admin_or_mod(user) or await _has_ansi_key(user, guild)):
+                    return False
                 target_id = state.get("target_user_id")
                 return bool(target_id) and await _has_ansi_key(SimpleNamespace(id=int(target_id)), guild)
             if mode == "moderator":
@@ -8167,7 +8184,10 @@ class BBSBot(commands.Bot):
             real_is_admin = self._is_admin_user_real(interaction.user)
             real_is_mod = self._is_moderator_real(interaction)
 
-            if not (real_is_admin or real_is_mod):
+            # Ending or checking your own emulation needs no rights here: it
+            # may have been started in another server or before a demotion.
+            own_state = mode in ('off', 'status') and interaction.user.id in self.emulation_state
+            if not (real_is_admin or real_is_mod or own_state):
                 await interaction.response.send_message(
                     _ephemeral_msg("❌ This command requires admin or moderator permissions."),
                     ephemeral=True
@@ -20810,7 +20830,9 @@ class BBSBot(commands.Bot):
                         ephemeral=True)
                     return False, None
                 return True, None
-            allowed = self._may_view_costs(interaction.user, interaction.guild, is_admin)
+            allowed = self._may_view_costs(
+                interaction.user, interaction.guild, is_admin,
+                real_is_bot_admin=self._is_admin_user_real(interaction.user))
             if not allowed:
                 await interaction.response.send_message(
                     _ephemeral_msg("Requires administrator permissions or a cost viewer role."), ephemeral=True)
@@ -23963,7 +23985,8 @@ class BBSBot(commands.Bot):
             # Clear emulation state if anyone was emulating this user
             gid = getattr(getattr(member, "guild", None), "id", None)
             for user_id, state in list(self.emulation_state.items()):
-                if state.get('target_user_id') == member.id:
+                if (state.get('target_user_id') == member.id
+                        and gid is not None and state.get('guild_id') == gid):
                     del self.emulation_state[user_id]
                     log.info(f"Auto-cleared emulation for user {user_id} (emulated user {member} left guild)")
                 elif user_id == member.id and gid is not None and state.get('guild_id') == gid:

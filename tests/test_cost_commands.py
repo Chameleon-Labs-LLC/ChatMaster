@@ -194,12 +194,24 @@ async def test_an_admin_under_emulate_is_refused_like_the_emulated_member(env, s
 
 async def test_emulating_a_cost_viewer_is_allowed(env):
     viewer = SimpleNamespace(id=VIEWER, guild_permissions=SimpleNamespace(administrator=False), roles=[])
-    env.bot.emulation_state = {MEMBER: {"mode": "specific_user", "target_user_id": VIEWER, "guild_id": GUILD}}
-    inter = _interaction(MEMBER)
+    env.bot.emulation_state = {SERVER_ADMIN: {"mode": "specific_user", "target_user_id": VIEWER, "guild_id": GUILD}}
+    inter = _interaction(SERVER_ADMIN, discord_admin=True)
     inter.guild.get_member = lambda uid: viewer if uid == VIEWER else None
     await env.cost.callback(inter)
     _, sent = _followed(inter)
     assert "gpt-test" in sent["embed"].description
+
+
+async def test_emulating_a_cost_viewer_does_not_widen_access(env):
+    """Emulation only narrows (ops 199): a member who may not read costs
+    gains nothing by emulating one who may."""
+    viewer = SimpleNamespace(id=VIEWER, guild_permissions=SimpleNamespace(administrator=False), roles=[])
+    env.bot.emulation_state = {MEMBER: {"mode": "specific_user", "target_user_id": VIEWER, "guild_id": GUILD}}
+    inter = _interaction(MEMBER)
+    inter.guild.get_member = lambda uid: viewer if uid == VIEWER else None
+    await env.cost.callback(inter)
+    args, _ = _sent(inter)
+    assert "Requires administrator" in args[0]
 
 
 async def test_dm_needs_bot_admin_and_then_covers_all_servers(env):
