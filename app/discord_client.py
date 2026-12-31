@@ -7565,6 +7565,16 @@ class BBSBot(commands.Bot):
                 except Exception:
                     log.warning("Could not wait for conversation-end writes", exc_info=True)
                 try:
+                    # Save again just before storage closes: a turn that
+                    # finished during the waits above may have latched a
+                    # session's shared-context marks after the first save,
+                    # and its stored reply would come back after the restart
+                    # without them. Once storage is closed, no later reply
+                    # can be stored.
+                    await self._save_runtime_state()
+                except Exception:
+                    log.warning("Could not save the runtime state again", exc_info=True)
+                try:
                     await self.storage.close_all_connections()
                 except Exception:
                     pass
@@ -17054,7 +17064,10 @@ class BBSBot(commands.Bot):
                 "• You can export or delete your data anytime\n"
                 "• A nightly cleanup removes what is left of deleted messages in the "
                 "database file (search indexes and older copies)\n"
-                "• No sale or sharing of personal data"
+                "• When a report screening service is set up, a report's title and details "
+                "(never your Discord identity or the server name) go to TypeSafe to judge "
+                "whether it is safe to post publicly\n"
+                "• No sale of personal data"
             ),
             usages=["/privacy info"],
             category="Privacy",
