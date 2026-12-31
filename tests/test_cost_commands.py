@@ -505,3 +505,17 @@ async def test_privacy_info_says_when_deleted_text_is_cleaned_up(env):
     assert "Discord channels are not removed" in retention
     assert len(retention) <= 1024
     assert "backup" not in retention.lower() and "compacted later" not in retention
+
+
+def test_help_lists_cost_for_a_bot_admin_emulating_a_cost_viewer(env):
+    """/help matches the command (ops 199 round 2): a bot admin who emulates
+    a cost viewer sees /llm cost listed."""
+    env.bot.cfg.llm.admin_user_ids = [MEMBER]
+    viewer = SimpleNamespace(id=VIEWER, guild_permissions=SimpleNamespace(administrator=False), roles=[])
+    env.bot.emulation_state = {MEMBER: {"mode": "specific_user", "target_user_id": VIEWER, "guild_id": GUILD}}
+    guild = SimpleNamespace(id=GUILD, get_member=lambda uid: viewer if uid == VIEWER else None)
+    user = SimpleNamespace(id=MEMBER, guild=guild,
+                           guild_permissions=SimpleNamespace(administrator=False), roles=[])
+    assert env.bot._may_view_costs(user, guild, False,
+                                   real_is_bot_admin=env.bot._is_admin_user_real(user)) is True
+    assert env.bot._may_view_costs(user, guild, False) is False

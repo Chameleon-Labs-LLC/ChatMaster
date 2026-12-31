@@ -2664,7 +2664,8 @@ class BBSBot(commands.Bot):
             # Server administrators and configured cost viewers may run
             # these, so /help lists them for them too (CodeRabbit on PR 81).
             try:
-                if self._may_view_costs(user, guild, False):
+                if self._may_view_costs(user, guild, False,
+                                        real_is_bot_admin=self._is_admin_user_real(user)):
                     return True
             except Exception:
                 log.debug("Could not check cost viewer access for help", exc_info=True)
