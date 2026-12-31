@@ -173,7 +173,7 @@ def report_request_names_project(content: str) -> bool:
 
 
 _REFUSED_INTERVIEW_RE = re.compile(
-    r"\b(?:don'?t|dont|do\s+not|never|not|no|stop|without)\b(?:[\s,]+[\w']+){0,3}?[\s,]+interview\s+me\b"
+    r"\b(?:don'?t|dont|do\s+not|never|not|no|stop|without)\b(?:[\s,.;:!\-]+[\w']+){0,3}?[\s,.;:!\-]+interview\s+me\b"
 )
 
 

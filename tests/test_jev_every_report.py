@@ -37,7 +37,6 @@ async def decide(**kw):
 
 
 @pytest.mark.parametrize("kw, reason", [
-    ({"from_thread": True}, "shared_context"),
     ({"can_ask_consent": False}, "no_consent"),
     ({"has_attachment": True}, "has_attachment"),
     ({"from_dm": True}, "from_dm"),
@@ -51,6 +50,9 @@ async def test_jev_scores_a_report_a_fixed_rule_keeps_private(kw, reason):
 
 
 @pytest.mark.parametrize("kw, reason", [
+    # Other people's words or restricted content reached the draft: they never
+    # agreed to an outside service (current default, pending Leland's answer).
+    ({"from_thread": True}, "shared_context"),
     ({"text": "token " + "ghp_" + "a" * 36}, "secret_pattern"),
     ({"text": "mail me at someone@example.com"}, "personal_pattern"),
     ({"reporter_names": ["Alice"], "text": "Alice says the bot stops"}, "reporter_name"),
@@ -201,6 +203,7 @@ def test_interview_and_write_up_requests_start_a_report(text):
     "don't ever interview me for a bug report",
     "please, do not, ever, interview me for a report",
     "no need to interview me for a bug report",
+    "don't. interview me for a bug report",
     "interview me for a report on my thesis",
     "write a report on the French revolution, then interview me about it",
     "my report card came in",
@@ -300,15 +303,32 @@ async def test_a_restored_report_mark_sets_the_chat_mark():
     async def set_kv(name, value):
         saved[name] = value
 
+    async def max_id():
+        return 41
+
+    async def nothing_after(**kw):
+        return False  # only the saved report mark can set the chat mark
+
     fake = SimpleNamespace(_sessions={key: sess}, _reaction_profiles={},
-                           storage=SimpleNamespace(set_runtime_kv=set_kv))
+                           storage=SimpleNamespace(set_runtime_kv=set_kv, max_llm_message_id=max_id))
     await BBSBot._save_runtime_state(fake)
     state = json.loads(saved["bot_state"])
+    assert state["sessions"][0]["chat_shared_context"] is False
     for item in state["sessions"]:
         item["last_active_at"] = time.time()
-    restored = _restore_fake(json.dumps(state))
-    await BBSBot._restore_runtime_state(restored)
-    assert restored._sessions[key].chat_shared_context is True
+
+    async def restore(state):
+        restored = _restore_fake(json.dumps(state))
+        restored.storage.llm_messages_after = nothing_after
+        await BBSBot._restore_runtime_state(restored)
+        return restored._sessions[key].chat_shared_context
+
+    assert await restore(state) is True
+    # The same snapshot without the report mark restores clean, so the
+    # assertion above rests on the report mark alone.
+    for item in state["sessions"]:
+        item["report_shared_context"] = False
+    assert await restore(state) is False
 
 
 async def test_storage_tells_a_row_stored_after_the_snapshot(tmp_path):
@@ -397,3 +417,47 @@ async def test_a_turn_finishing_during_the_snapshot_keeps_its_exposure(tmp_path)
         assert restored._sessions[key].chat_shared_context is True
     finally:
         await store.close_all_connections()
+
+
+async def test_a_dm_report_is_screened_against_the_reporters_servers():
+    from app.discord_client import BBSBot
+    from app.report_visibility import RestrictedNames
+
+    seen = []
+
+    async def names(guild, target=None):
+        seen.append(guild)
+        return RestrictedNames(names=(f"repo{guild}",)) if guild else RestrictedNames(names=("globalrepo",))
+
+    fake = SimpleNamespace(_restricted_report_names=names)
+    reporter = SimpleNamespace(mutual_guilds=[SimpleNamespace(id=7), SimpleNamespace(id=5)])
+    got = await BBSBot._report_restricted_names(fake, None, reporter, None)
+    assert seen == [None, 5, 7]
+    assert got.found_in("see repo7 crash") and got.found_in("globalrepo") and not got.unavailable
+
+
+async def test_a_dm_report_fails_closed_when_servers_cannot_be_read():
+    from app.discord_client import BBSBot
+
+    async def names(guild, target=None):
+        raise AssertionError("not reached")
+
+    fake = SimpleNamespace(_restricted_report_names=names)
+    got = await BBSBot._report_restricted_names(fake, None, SimpleNamespace(), None)
+    assert got.unavailable and got.found_in("anything")
+
+
+async def test_a_server_report_reads_only_that_server():
+    from app.discord_client import BBSBot
+    from app.report_visibility import RestrictedNames
+
+    seen = []
+
+    async def names(guild, target=None):
+        seen.append(guild)
+        return RestrictedNames()
+
+    fake = SimpleNamespace(_restricted_report_names=names)
+    reporter = SimpleNamespace(mutual_guilds=[SimpleNamespace(id=7)])
+    await BBSBot._report_restricted_names(fake, 42, reporter, None)
+    assert seen == [42]

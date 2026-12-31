@@ -6972,6 +6972,9 @@ class BBSBot(commands.Bot):
             if fileable:
                 filing, _target_public, chat_note, show_link = await self._file_chat_report_issue(
                     target=direct_target,
+                    # What the draft took in counts here too: other people's
+                    # words keep it private before anything is sent out.
+                    from_thread=shared_context,
                     guild=guild,
                     user=user,
                     report_id=report_id,
@@ -17051,7 +17054,7 @@ class BBSBot(commands.Bot):
                 name="🔐 Data Security",
                 value=(
                     "• All data encrypted at rest and in transit\n"
-                    "• No sale or sharing of personal data\n"
+                    "• No sale of personal data\n"
                     "• Compliance with Global Privacy Control (GPC)\n"
                     "• Regular automated cleanup processes"
                 ),
@@ -17294,7 +17297,7 @@ class BBSBot(commands.Bot):
                     "• **Auto-Deletion**: Messages deleted after 30 days\n"
                     "• **Data Export**: Download your data anytime (`/privacy export`)\n"
                     "• **Right to Delete**: Permanent deletion available (`/privacy delete`)\n"
-                    "• **No Sale**: Your data is never sold or shared\n"
+                    "• **No Sale**: Your data is never sold\n"
                     "• **Encryption**: All data encrypted at rest and in transit"
                 ),
                 inline=False
@@ -24785,6 +24788,28 @@ class BBSBot(commands.Bot):
                 log.warning("Could not remove the consent buttons for %s", ref, exc_info=True)
         return choice
 
+    async def _report_restricted_names(self, guild_id, reporter, target: ReportTarget | None) -> RestrictedNames:
+        """The restricted names a report is screened against. In a server,
+        that server's and the global ones. In a direct message, the global
+        ones and those of every server the reporter shares with the bot, as
+        the report may be about any of them; when those servers cannot be
+        read, the list counts as unavailable (fail closed)."""
+        if guild_id is not None:
+            return await self._restricted_report_names(guild_id, target)
+        mutual = getattr(reporter, "mutual_guilds", None) if reporter is not None else None
+        if mutual is None:
+            return RestrictedNames(unavailable=True)
+        try:
+            ids = sorted({int(g.id) for g in mutual})
+        except Exception:
+            log.warning("Could not read the reporter's servers for report screening", exc_info=True)
+            return RestrictedNames(unavailable=True)
+        combined = await self._restricted_report_names(None, target)
+        for gid in ids:
+            names = await self._restricted_report_names(gid, target)
+            combined = combined.merged(names)
+        return combined
+
     async def _restricted_report_names(self, guild, target: ReportTarget | None = None) -> RestrictedNames:
         """Names, URLs and aliases of every restricted repository indexed for
         ``guild`` or globally, for the report screening rule (ops #166). All
@@ -24886,7 +24911,7 @@ class BBSBot(commands.Bot):
             if interaction_guild_id is not None:
                 guild_id = interaction_guild_id
         guild = guild_id
-        restricted = await self._restricted_report_names(guild, target)
+        restricted = await self._report_restricted_names(guild_id, reporter, target)
         decision = await decide_report_visibility(
             target=target,
             text=text,
@@ -24912,7 +24937,7 @@ class BBSBot(commands.Bot):
             reason = "consented"
             # The decision-model call can take a while: re-read the list, as
             # the consent path does (ops #166).
-            rechecked = await self._restricted_report_names(guild, target)
+            rechecked = await self._report_restricted_names(guild_id, reporter, target)
             if rechecked.found_in("\n".join(t for t in (text, title) if t)):
                 visibility, reason = "private", "restricted_repo"
         elif visibility == "public":
@@ -24924,7 +24949,7 @@ class BBSBot(commands.Bot):
                 reason = "consented"
                 # The consent wait can be long: a repository restricted
                 # meanwhile still keeps the report private (ops #166).
-                rechecked = await self._restricted_report_names(guild, target)
+                rechecked = await self._report_restricted_names(guild_id, reporter, target)
                 # Not public_body: its fixed footer names ChatMaster.
                 if rechecked.found_in("\n".join(t for t in (text, title) if t)):
                     visibility, reason = "private", "restricted_repo"

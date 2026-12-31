@@ -260,6 +260,15 @@ class RestrictedNames:
                 return True
         return False
 
+    def merged(self, other: "RestrictedNames") -> "RestrictedNames":
+        """Both lists together (a direct-message report is screened against
+        every server the reporter shares with the bot)."""
+        return RestrictedNames(
+            names=tuple(dict.fromkeys((*self.names, *other.names))),
+            aliases=tuple(dict.fromkeys((*self.aliases, *other.aliases))),
+            unavailable=self.unavailable or other.unavailable,
+        )
+
 
 def restricted_repo_names(rows: Sequence[dict], aliases: Sequence[str] = ()) -> RestrictedNames:
     """The names screening matches for restricted repository ``rows``: each
@@ -353,9 +362,15 @@ async def decide_report_visibility(
         "\n".join(t for t in (text, posted_title) if t)
     ):
         return private("restricted_repo")
+    # Other people's words, or restricted repository content, reached the
+    # draft: the people who wrote them never agreed to an outside service,
+    # so the text stays local (the safe default while Leland decides whether
+    # such reports are scored too, 2026-12-31).
+    if from_thread:
+        return private("shared_context")
 
     # Every other report is evaluated by the decision model (Leland,
-    # 2026-12-30), before the fixed rules below: its scores are kept with
+    # 2026-12-30), before the source rules below: its scores are kept with
     # the decision whichever rule then keeps the report private.
     probabilities: dict[str, float] = {}
     model_failure: str | None = None
@@ -381,10 +396,8 @@ async def decide_report_visibility(
             logger.warning("%s; filed privately by a fixed rule (%s)", failure_log, reason)
         return private(reason, probabilities)
 
-    # Where the draft came from, which the model cannot see: other people's
-    # words, an attachment or a private read actually reached it.
-    if from_thread:
-        return rule("shared_context")
+    # Where the draft came from, which the model cannot see: no one to ask,
+    # an attachment, or a direct message.
     if not can_ask_consent:
         return rule("no_consent")
     if has_attachment:
