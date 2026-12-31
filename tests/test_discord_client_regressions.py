@@ -2295,3 +2295,47 @@ async def test_bridge_parse_error_stays_under_the_message_limit():
     reply = await _bridge_run_raising(body, content="<@999> cmd be count=" + "x" * 3000 + " requester_id=777")
     assert "parse error" in reply
     assert len(reply) < 2000
+
+
+_HOSTILE_NICK = "```\nfake trusted text <@123456789012345678> @everyone"
+
+
+@pytest.mark.asyncio
+async def test_mirror_escapes_a_hostile_nickname_and_pings_only_the_bots():
+    bot = make_bot()
+    channel = DummyChannel()
+    channel.send = AsyncMock()
+    interaction = SimpleNamespace(
+        user=SimpleNamespace(id=777, mention="<@777>", display_name=_HOSTILE_NICK),
+        channel=channel,
+        guild=SimpleNamespace(id=42),
+    )
+
+    assert await bot._maybe_mirror_for_hermes(
+        interaction=interaction, command_name="ping", rendered_text="pong")
+
+    sent_text = channel.send.await_args.args[0]
+    header = sent_text.split("Payload:")[0]
+    assert "```" not in header
+    assert "<@123456789012345678>" not in sent_text and "@everyone" not in sent_text.replace("@\u200beveryone", "")
+    allowed = channel.send.await_args.kwargs["allowed_mentions"]
+    assert allowed.everyone is False and allowed.roles is False
+    assert [user.id for user in allowed.users] == [1492196268208816378]
+
+
+@pytest.mark.asyncio
+async def test_bridge_reply_escapes_a_hostile_nickname_and_pings_only_the_requester():
+    bot = make_bot()
+    message = SimpleNamespace(
+        author=SimpleNamespace(id=123, display_name=_HOSTILE_NICK, name="bot"),
+        reply=AsyncMock(),
+    )
+
+    await bot._send_bot_bridge_response(message, "ping", "pong")
+
+    body = message.reply.await_args.args[0]
+    assert "```" not in body.split("Payload:")[0]
+    assert "<@123456789012345678>" not in body
+    allowed = message.reply.await_args.kwargs["allowed_mentions"]
+    assert allowed.everyone is False and allowed.roles is False and allowed.users is False
+    assert allowed.replied_user is True

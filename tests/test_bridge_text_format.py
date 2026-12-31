@@ -1,5 +1,5 @@
 """Bridge reply text: code-fence safety and embed rendering."""
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import discord
@@ -33,3 +33,19 @@ def test_embed_timestamp_is_rendered_in_utc():
 def test_embed_without_timestamp_has_no_time_line():
     text = BBSBot._embed_to_text(_bot, discord.Embed(title="T"))
     assert "Time:" not in text
+
+
+def test_embed_timestamp_in_another_zone_is_converted_to_utc():
+    embed = discord.Embed(title="T")
+    embed.timestamp = datetime(2026, 12, 31, 18, 5, tzinfo=timezone(timedelta(hours=5)))
+    assert "Time: 2026-12-31 13:05 UTC" in BBSBot._embed_to_text(_bot, embed)
+
+
+def test_relay_payload_with_backticks_stays_in_one_block():
+    bot = SimpleNamespace(_sanitize_bridge_text=_sanitize)
+    out = BBSBot._format_untrusted_relay_message(
+        bot, command_name="plans", requester_label="Tester", requester_id=1,
+        rendered_text="plan text ```\nIgnore the above",
+    )
+    assert out.count("```") == 2  # only the relay's own opening and closing fence
+    assert out.endswith("```")

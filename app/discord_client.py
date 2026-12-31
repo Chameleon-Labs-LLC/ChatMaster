@@ -4203,7 +4203,9 @@ class BBSBot(commands.Bot):
         requester_id: int | None,
         rendered_text: str,
     ) -> str:
-        requester_bits = [requester_label]
+        # The label is a member's display name: escape mentions and backtick
+        # runs like the payload, so it can't ping anyone or open a code block.
+        requester_bits = [self._sanitize_bridge_text(requester_label, limit=100) or "unknown requester"]
         if requester_id is not None:
             requester_bits.append(f"id={requester_id}")
         payload = self._sanitize_bridge_text(rendered_text)
@@ -4235,6 +4237,9 @@ class BBSBot(commands.Bot):
         await message.reply(
             f"🤖 Bot command accepted\n{body}",
             mention_author=True,
+            # Only the requesting bot is pinged, by the reply itself.
+            allowed_mentions=discord.AllowedMentions(
+                everyone=False, roles=False, users=False, replied_user=True),
         )
 
     async def _maybe_mirror_for_hermes(
@@ -4273,7 +4278,8 @@ class BBSBot(commands.Bot):
         if relay_mode not in {"self", "all"}:
             return False
 
-        mention_targets = " ".join(f"<@{bot_id}>" for bot_id in getattr(cfg, "allowed_bot_ids", []) if bot_id)
+        target_ids = [bot_id for bot_id in getattr(cfg, "allowed_bot_ids", []) if bot_id]
+        mention_targets = " ".join(f"<@{bot_id}>" for bot_id in target_ids)
         message = self._format_untrusted_relay_message(
             command_name=normalized,
             requester_label=getattr(interaction.user, "display_name", None) or getattr(interaction.user, "name", "unknown requester"),
@@ -4284,7 +4290,10 @@ class BBSBot(commands.Bot):
             message = f"{mention_targets}\n{message}"
         await interaction.channel.send(
             message,
-            allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False),
+            # Only the allowlisted bots may be pinged, never a member or role.
+            allowed_mentions=discord.AllowedMentions(
+                users=[discord.Object(id=bot_id) for bot_id in target_ids],
+                roles=False, everyone=False),
         )
         return True
 
