@@ -53,6 +53,7 @@ from app import channel_guide as channel_guide_mod
 from app.message_intent import detect_invite_intent, detect_hush_intent, detect_new_report_request, starts_new_report, decide_report_turn, detect_complete_report, PROJECT_ALIASES, detect_interview_offer_opportunity, classify_report_topic
 from app.command_validator import filter_hallucinated_commands, filter_unauthorized_commands, get_command_awareness_prompt, build_command_context, strip_hidden_commands, command_hidden, ALL_COMMANDS_HIDDEN
 from app.response_actions import RESPONSE_ACTION_GUIDANCE, parse_response_action
+from app.discord_math import MATH_FORMAT_GUIDANCE, convert_latex_math
 from app.conversation_context import compress_conversation_context, should_include_full_history
 from app.multi_llm_pool import MultiLLMPool, ConversationOrchestrator
 from app.llm_models import (
@@ -868,6 +869,9 @@ def _format_discord_markdown(text: str) -> str:
 
     import re
 
+    # LaTeX math, which Discord does not render, as readable text (ops #197)
+    text = convert_latex_math(text)
+
     # Convert markdown tables to aligned plain text
     # Tables are consecutive lines containing | characters
     def convert_tables(text: str) -> str:
@@ -875,12 +879,24 @@ def _format_discord_markdown(text: str) -> str:
         result = []
         table_buffer = []
 
+        in_fence = False
         for line in lines:
-            # Check if line looks like a table row (contains | and has table-like structure)
-            is_table_line = '|' in line and (
-                re.match(r'^\|?.+\|.+\|?$', line.strip()) or  # Has multiple cells
-                re.match(r'^\|?\s*[-:]+\s*\|', line.strip())  # Separator row
-            )
+            # Lines inside a code block are never a table, and a pipe inside
+            # an inline code span (such as converted math, ops #197) does not
+            # make a cell.
+            if '```' in line:
+                if line.count('```') % 2:
+                    in_fence = not in_fence
+                is_table_line = False
+            elif in_fence:
+                is_table_line = False
+            else:
+                bare = re.sub(r'``[^`\n]*?``|`[^`\n]*`', 'x', line).strip()
+                # Check if line looks like a table row (contains | and has table-like structure)
+                is_table_line = '|' in bare and (
+                    re.match(r'^\|?.+\|.+\|?$', bare) or  # Has multiple cells
+                    re.match(r'^\|?\s*[-:]+\s*\|', bare)  # Separator row
+                )
 
             if is_table_line:
                 table_buffer.append(line)
@@ -13358,10 +13374,12 @@ class BBSBot(commands.Bot):
 
                         # Format and send the response back as an ephemeral message
                         formatted_reply = _format_discord_markdown(reply)
-                        await interaction.followup.send(
-                            f"🤖 **{self.user.display_name} whispers back:**\n{formatted_reply}",
-                            ephemeral=True
-                        )
+                        prefix = f"🤖 **{self.user.display_name} whispers back:**\n"
+                        # Kept raw if formatting would push a whisper that
+                        # fits past Discord's 2,000 characters (ops #197).
+                        if len(prefix + formatted_reply) > 2000 and len(prefix + reply) <= 2000:
+                            formatted_reply = reply
+                        await interaction.followup.send(_sanitize(prefix + formatted_reply), ephemeral=True)
                     else:
                         await interaction.followup.send(
                             _ephemeral_msg("The chatbot is not available right now."),
@@ -27615,6 +27633,13 @@ class BBSBot(commands.Bot):
                         return
                     # A reply made only of such lines (CodeRabbit, PR 128).
                     response_text = "That command isn't available here."
+                # LaTeX math, which Discord does not render (ops #197). Kept
+                # raw if converting would push a reply that fits past
+                # Discord's limit (4,096 for an embed, 2,000 for a notice).
+                limit = 2000 if personality_name == "_system_notice" else 4096
+                converted = convert_latex_math(response_text)
+                if len(converted) <= limit or len(response_text) > limit:
+                    response_text = converted
 
                 # Check if this is a system notice (continuation message, etc.)
                 if personality_name == "_system_notice":
@@ -29368,6 +29393,9 @@ class BBSBot(commands.Bot):
                             and getattr(self.cfg.llm, 'enable_response_actions', True)):
                         extras.append(RESPONSE_ACTION_GUIDANCE)
 
+                    # Discord shows LaTeX as raw markup (ops #197).
+                    extras.append(MATH_FORMAT_GUIDANCE)
+
                     # Inject channel context when switching channels (auto-follow).
                     # Not in a report turn: it holds other members' messages,
                     # and a report's draft may be posted publicly (#44).
@@ -31104,6 +31132,9 @@ class BBSBot(commands.Bot):
                     log.info("Reply sent in parts after the single send did not go through: %s", send_err)
                     try:
                             # Tile pictures split only at line ends (issue 163)
+                            # Converted as on the single send (ops #197), so
+                            # the parts show no raw TeX.
+                            reply = convert_latex_math(reply)
                             chunks = (petscii.split_picture(reply, 1900)
                                       if "<:petscii_" in reply else _chunk(reply, 1900))
                             last_msg = None
