@@ -785,16 +785,64 @@ def get_models_by_provider(provider_id: str) -> List[ModelInfo]:
     return [_models[mid] for mid in provider.models if mid in _models]
 
 
+def _query_matches(query: str, text: str) -> bool:
+    """Whether ``text`` matches a model search query.
+
+    The query is plain text, matched case-insensitively anywhere in ``text``.
+    ``*`` stands for any run of characters, a leading ``^`` anchors the
+    query to the start and a trailing ``$`` to the end. Nothing else is
+    special. Matching walks the text once per ``*``-separated piece with
+    ``str.find``, so its cost stays linear in the query and the text."""
+    query, text = query.lower(), text.lower()
+    anchored_start = query.startswith("^")
+    anchored_end = query.endswith("$") and len(query) > (1 if anchored_start else 0)
+    if anchored_start:
+        query = query[1:]
+    if anchored_end:
+        query = query[:-1]
+    pieces = query.split("*")
+    if len(pieces) == 1:
+        if anchored_start and anchored_end:
+            return text == query
+        if anchored_start:
+            return text.startswith(query)
+        if anchored_end:
+            return text.endswith(query)
+        return query in text
+
+    first, middle, last = pieces[0], pieces[1:-1], pieces[-1]
+    if anchored_start:
+        if not text.startswith(first):
+            return False
+        pos = len(first)
+    else:
+        found = text.find(first)
+        if found < 0:
+            return False
+        pos = found + len(first)
+    for piece in middle:
+        found = text.find(piece, pos)
+        if found < 0:
+            return False
+        pos = found + len(piece)
+    if anchored_end:
+        return text.endswith(last) and len(text) - len(last) >= pos
+    return text.find(last, pos) >= 0
+
+
 def search_models(
     pattern: str,
     provider_id: Optional[str] = None,
     capability: Optional[str] = None,
 ) -> List[ModelInfo]:
     """
-    Search models by regex pattern.
+    Search models by a plain-text query.
 
     Args:
-        pattern: Regex pattern to match against model ID and display name
+        pattern: Text to find in the model ID or display name, ignoring
+            case. ``*`` matches any run of characters; a leading ``^`` or
+            trailing ``$`` anchors the query (see :func:`_query_matches`).
+            The query never reaches a regex engine.
         provider_id: Optional provider filter
         capability: Optional capability filter (e.g., "thinking", "vision")
 
@@ -803,30 +851,15 @@ def search_models(
     """
     ensure_loaded()
 
-    try:
-        regex = re.compile(pattern, re.IGNORECASE)
-    except re.error:
-        log.warning(f"Invalid regex pattern: {pattern}")
-        return []
-
     results = []
     for model in _models.values():
-        # Filter by provider
         if provider_id and model.provider.lower() != provider_id.lower():
             continue
-
-        # Filter by capability
-        if capability:
-            cap_value = getattr(model.capabilities, capability, None)
-            if not cap_value:
-                continue
-
-        # Match pattern against ID and display name
-        if regex.search(model.id) or regex.search(model.display_name):
+        if capability and not getattr(model.capabilities, capability, None):
+            continue
+        if _query_matches(pattern, model.id) or _query_matches(pattern, model.display_name):
             results.append(model)
-
     return results
-
 
 def get_models_with_capability(capability: str) -> List[ModelInfo]:
     """Get all models with a specific capability."""
@@ -856,6 +889,28 @@ def get_capabilities_list() -> List[str]:
         "code_execution",
         "web_search",
     ]
+
+
+def fit_model_table(
+    models: List[ModelInfo],
+    budget: int,
+    full_width: bool = False,
+) -> Tuple[str, int]:
+    """The longest :func:`format_model_table` of the first models in
+    ``models`` that fits in ``budget`` characters, and how many models it
+    shows. Shows at least one model, so the caller can still say how many
+    more there are."""
+    table = format_model_table(models, full_width=full_width)
+    if len(table) <= budget or len(models) <= 1:
+        return table, len(models)
+    low, high = 1, len(models) - 1  # find the most rows that fit
+    while low < high:
+        mid = (low + high + 1) // 2
+        if len(format_model_table(models[:mid], full_width=full_width)) <= budget:
+            low = mid
+        else:
+            high = mid - 1
+    return format_model_table(models[:low], full_width=full_width), low
 
 
 def format_model_table(
