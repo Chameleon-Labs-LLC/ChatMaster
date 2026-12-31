@@ -87,7 +87,7 @@ def strip_sauce(data: bytes) -> tuple[bytes, int | None]:
 class _Cell:
     ch: str = " "
     fg: int = 37
-    bg: int = 40
+    bg: int = 0  # _NO_BG
     bold: bool = False
     underline: bool = False
 
@@ -111,8 +111,19 @@ class Report:
 # title, DCS, APC, PM, SOS), which runs to its ST or BEL terminator however
 # long it is, as on a terminal. BEL is decoded to its CP437 glyph. An
 # unterminated string control is left to show as a bare ESC.
-_ESC_RE = re.compile(r"\x1b\[([0-9;?]*)([A-Za-z])|\x1b[\]P_^X]")
+# CSI follows the full ECMA-48 grammar (parameter bytes, intermediate
+# bytes, a final byte), so an unsupported sequence is skipped whole rather
+# than drawn. Other two-byte escapes (such as ESC 7 and ESC 8, save and
+# restore the cursor) are matched too.
+_ESC_RE = re.compile(
+    r"\x1b\[(?P<raw>[0-?]*)(?P<inter>[ -/]*)(?P<cmd>[@-~])"
+    r"|(?P<string>\x1b[\]P_^X])"
+    r"|\x1b(?P<short>[0-Z\\`-~])"
+)
 _ST, _BEL = "\x1b\\", "\u2022"
+# No background colour set. Discord draws an explicit 40 as a colour of its
+# own, so it can't stand for "none".
+_NO_BG = 0
 
 
 class _StringEnds:
@@ -139,7 +150,7 @@ class _StringEnds:
 
 def _drawn(c: "_Cell") -> bool:
     """Whether a cell shows anything: a glyph, a background or an underline."""
-    return c.ch != " " or c.bg != 40 or c.underline
+    return c.ch != " " or c.bg != _NO_BG or c.underline
 
 
 class _Screen:
@@ -148,7 +159,7 @@ class _Screen:
         self.rows: list[list[_Cell]] = []
         self.x = self.y = 0
         self.saved = (0, 0)
-        self.fg, self.bg, self.bold, self.underline = 37, 40, False, False
+        self.fg, self.bg, self.bold, self.underline = 37, _NO_BG, False, False
         self.down_converted: set[str] = set()
         self.ignored: set[str] = set()
         # Whether anything changed since the last frame was taken.
@@ -180,14 +191,14 @@ class _Screen:
         self.x = self.y = 0
         self.dirty = False
 
-    def sgr(self, params: list[int]) -> None:
+    def sgr(self, params: list[int], colon: set[int] = frozenset()) -> None:
         if not params:
             params = [0]
         i = 0
         while i < len(params):
             p = params[i]
             if p == 0:
-                self.fg, self.bg, self.bold, self.underline = 37, 40, False, False
+                self.fg, self.bg, self.bold, self.underline = 37, _NO_BG, False, False
             elif p == 1:
                 self.bold = True
             elif p == 4:
@@ -203,7 +214,7 @@ class _Screen:
             elif p == 39:
                 self.fg = 37
             elif p == 49:
-                self.bg = 40
+                self.bg = _NO_BG
             elif 90 <= p <= 97:
                 self.fg, self.bold = p - 60, True
                 self.down_converted.add("bright text colours (shown bold)")
@@ -213,12 +224,13 @@ class _Screen:
             elif p == 5 or p == 6:
                 self.down_converted.add("blinking (shown without blinking)")
             elif p in (38, 48):
-                kind = params[i + 1] if i + 1 < len(params) else None
-                i += 2 if kind == 5 else 4 if kind == 2 else 0
+                if i not in colon:
+                    kind = params[i + 1] if i + 1 < len(params) else None
+                    i += 2 if kind == 5 else 4 if kind == 2 else 0
                 if p == 38:
                     self.fg = 37
                 else:
-                    self.bg = 40
+                    self.bg = _NO_BG
                 self.down_converted.add("256-colour or true colour (shown in the default colour)")
             else:
                 self.ignored.add(f"SGR {p}")
@@ -242,8 +254,18 @@ class _Screen:
         ends = _StringEnds(text)
         while (m := _ESC_RE.search(text, pos)) is not None:
             self._plain(text[pos:m.start()])
-            raw, cmd = m.group(1), m.group(2)
-            if cmd is None:
+            raw, cmd = m.group("raw"), m.group("cmd")
+            if m.group("short") is not None:
+                pos = m.end()
+                short = m.group("short")
+                if short == "7":
+                    self.saved = (self.x, self.y)
+                elif short == "8":
+                    self.x, self.y = self.saved
+                else:
+                    self.ignored.add(f"ESC {short}")
+                continue
+            if m.group("string") is not None:
                 end = ends.after(m.end())
                 if end < 0:
                     # Unterminated: only the ESC is set aside.
@@ -254,15 +276,22 @@ class _Screen:
                     pos = end
                 continue
             pos = m.end()
-            nums = [_param(n) for n in raw.replace("?", "").split(";")] if raw else []
             quoted = raw[:_MAX_QUOTED] + ("…" if len(raw) > _MAX_QUOTED else "")
+            if m.group("inter") or (raw and raw[0] in "<=>") or (":" in raw and cmd != "m"):
+                # Private or intermediate forms change nothing we can draw.
+                self.ignored.add(f"ESC[{quoted}{m.group('inter')[:_MAX_QUOTED]}{cmd}")
+                continue
+            # A colon group (such as 38:5:200) is one parameter: its first number.
+            groups = raw.replace("?", "").split(";") if raw else []
+            nums = [_param(g.split(":")[0]) for g in groups]
+            colon = {i for i, g in enumerate(groups) if ":" in g}
             n = nums[0] if nums and nums[0] else 1
             if cmd == "m":
-                self.sgr(nums)
+                self.sgr(nums, colon)
             elif cmd in ("H", "f"):
                 row = (nums[0] if nums and nums[0] else 1) - 1
                 col = (nums[1] if len(nums) > 1 and nums[1] else 1) - 1
-                if row == 0 and col == 0 and self.rows:
+                if row == 0 and col == 0 and self.rows and self.dirty:
                     frames.add(self)
                 self.y, self.x = min(row, MAX_HEIGHT - 1), min(col, self.width - 1)
             elif cmd == "J":
@@ -331,7 +360,7 @@ def render(rows: list[list[_Cell]]) -> str:
                 if c.underline:
                     codes.append("4")
                 codes.append(str(c.fg))
-                if c.bg != 40:
+                if c.bg != _NO_BG:
                     codes.append(str(c.bg))
                 out.append(f"\x1b[{';'.join(codes)}m")
                 state = key

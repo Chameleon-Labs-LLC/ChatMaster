@@ -953,6 +953,7 @@ class AnsiConfirmView(discord.ui.View):
     def __init__(self, author_id: int, timeout: float = 120):
         super().__init__(timeout=timeout)
         self.author_id = author_id
+        self.message: Any = None
         self.choice: bool | None = None
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
@@ -974,6 +975,17 @@ class AnsiConfirmView(discord.ui.View):
             # The choice stands even if the edit fails, so the command
             # doesn't wait out the timeout.
             self.stop()
+
+    async def on_timeout(self) -> None:
+        # The command stops waiting; the buttons are switched off so a late
+        # press doesn't fail.
+        for item in self.children:
+            item.disabled = True
+        if self.message is not None:
+            try:
+                await self.message.edit(content="Timed out, so it didn't play.", view=self)
+            except discord.HTTPException:
+                log.debug("ansi_play: couldn't mark the confirmation as timed out", exc_info=True)
 
     @discord.ui.button(label="Continue", style=discord.ButtonStyle.success)
     async def continue_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -11341,11 +11353,26 @@ class BBSBot(commands.Bot):
                 await interaction.response.send_message(
                     _ephemeral_msg(f"The file is over {ansi_player.MAX_FILE_BYTES // 1024} KB."), ephemeral=True)
                 return
+            perms_for = getattr(channel, "permissions_for", None)
+            if perms_for is not None and interaction.guild is not None:
+                try:
+                    can_send = perms_for(interaction.user).send_messages
+                except Exception:
+                    can_send = True
+                if not can_send:
+                    # The bot posts the art, so key holders can't use it to
+                    # write in a channel they can't write in themselves.
+                    await interaction.response.send_message(
+                        _ephemeral_msg("You can't send messages in this channel, so this can't play here."),
+                        ephemeral=True)
+                    return
+            # Acknowledged before the busy check, which may fetch a message
+            # and take longer than Discord's three seconds.
+            await interaction.response.defer(ephemeral=True, thinking=True)
             if await self._ansi_playback_running(channel):
-                await interaction.response.send_message(
+                await interaction.followup.send(
                     _ephemeral_msg("An ANSI animation is already playing in this channel."), ephemeral=True)
                 return
-            await interaction.response.defer(ephemeral=True, thinking=True)
             try:
                 data = await file.read()
             except Exception:
@@ -11359,7 +11386,8 @@ class BBSBot(commands.Bot):
                 return
             if report.warnings:
                 view = AnsiConfirmView(interaction.user.id)
-                await interaction.followup.send(text + "\n\nPlay it anyway?", view=view, ephemeral=True)
+                view.message = await interaction.followup.send(
+                    text + "\n\nPlay it anyway?", view=view, ephemeral=True, wait=True)
                 await view.wait()
                 if not view.choice:
                     return
@@ -11373,7 +11401,7 @@ class BBSBot(commands.Bot):
             # Started before any further await, so the slot is taken at once.
             async def _tell_failure() -> None:
                 await interaction.followup.send(
-                    "The ANSI playback stopped early because of an error. It was logged.",
+                    _ephemeral_msg("The ANSI playback stopped early because of an error. It was logged."),
                     ephemeral=True)
 
             self._start_ansi_playback(channel, report.frames, seconds_per_frame,

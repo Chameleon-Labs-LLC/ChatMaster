@@ -95,9 +95,11 @@ def test_a_flood_of_frame_codes_on_a_blank_screen_is_capped():
     import time
     blank = "\r\n".join(" " * 160 for _ in range(200))
     start = time.monotonic()
-    report = analyze(_bytes(blank + f"{ESC}[H" * 150_000))
+    report = analyze(_bytes(blank + f"x{ESC}[H" * 100_000))
     assert time.monotonic() - start < 5.0
     assert any(str(ansi_player.MAX_FRAMES) in b for b in report.blockers)
+    # A cursor-home with nothing drawn since the last frame isn't a new frame.
+    assert len(analyze(_bytes(f"x{ESC}[H" + f"{ESC}[H" * 150_000)).frames) == 1
 
 
 def test_home_then_clear_takes_one_frame():
@@ -110,7 +112,7 @@ def test_a_hostile_file_stays_small_and_fast():
     """Huge SAUCE width, far cursor moves and a flood of frames are capped
     before anything is allocated (finding 1)."""
     import time
-    body = _bytes(f"{ESC}[200;65535Hx" + f"{ESC}[H" * 150_000)
+    body = _bytes(f"{ESC}[200;65535Hx" + f"{ESC}[Hx" * 100_000)
     sauce = bytearray(b"SAUCE00" + b" " * 121)
     sauce[94] = 1
     sauce[96:98] = (65535).to_bytes(2, "little")
@@ -210,6 +212,33 @@ def test_a_flood_of_string_controls_stays_fast():
     start = time.monotonic()
     analyze(data[:ansi_player.MAX_FILE_BYTES])
     assert time.monotonic() - start < 2.0
+
+
+def test_unsupported_and_short_escapes_are_skipped_whole():
+    """Greptile and the PR reviewer: CSI with other bytes, and two-byte escapes, aren't drawn."""
+    frame = analyze(_bytes(f"a{ESC}[10@b{ESC}[=7hc{ESC}[1 qd{ESC}ce")).frames[0]
+    assert "@" not in frame and "=7h" not in frame and " q" not in frame
+    assert "abcde" in frame.replace("\x1b[0;37m", "")
+    # ESC 7 / ESC 8 save and restore the cursor.
+    frame = analyze(_bytes(f"{ESC}7xx{ESC}8y")).frames[0]
+    assert frame == "\x1b[0;37myx\x1b[0m"
+
+
+def test_colon_form_extended_colours():
+    frame = analyze(_bytes(f"{ESC}[31mA{ESC}[38:5:200mB{ESC}[1mC")).frames[0]
+    assert "\x1b[0;37mB" in frame and "\x1b[0;1;37mC" in frame
+
+
+def test_explicit_black_background_is_kept():
+    """Greptile: Discord shows 40 as a colour of its own, so it isn't the default."""
+    report = analyze(_bytes(f"{ESC}[40m   "))
+    assert report.blockers == [] and "\x1b[0;37;40m   " in report.frames[0]
+    assert "40" not in analyze(_bytes("plain")).frames[0]
+
+
+def test_a_repeated_home_doesnt_repeat_a_frame():
+    """The PR reviewer: ESC[H twice with nothing drawn between takes one frame."""
+    assert len(analyze(_bytes(f"one{ESC}[H{ESC}[Htwo")).frames) == 2
 
 
 def test_erase_line_modes():
@@ -391,7 +420,9 @@ async def test_ansi_play_refuses_a_second_playback_in_a_channel(bbs):
     bbs.bot._ansi_playbacks[55] = AnsiPlayback(running, msg)
     inter = _interaction(moderator=True, channel=channel)
     await bbs.play.callback(inter, _attachment(b"hi"), 1.0)
-    assert "already playing" in inter.response.send_message.await_args.args[0]
+    # Deferred first, since the busy check can fetch a message.
+    inter.response.defer.assert_awaited_once()
+    assert "already playing" in inter.followup.send.await_args.args[0]
     running.cancel()
 
 
@@ -498,6 +529,24 @@ def test_help_shows_ansi_play_to_key_holders():
     from Scripts.generate_help_docs import build_help_entries
     entries, _admin_only = build_help_entries()
     assert not entries["bbs ansi_play"]["requires_manage_channels"]
+
+async def test_a_member_who_cant_send_in_the_channel_is_refused(bbs):
+    """The PR reviewer: the bot doesn't post where the requester can't."""
+    channel = SimpleNamespace(id=64, send=AsyncMock(),
+                              permissions_for=lambda user: SimpleNamespace(send_messages=False))
+    inter = _interaction(moderator=True, channel=channel)
+    await bbs.play.callback(inter, _attachment(b"hi"), 1.0)
+    assert "can't send messages" in inter.response.send_message.await_args.args[0]
+    channel.send.assert_not_awaited()
+
+
+async def test_a_timed_out_confirmation_switches_its_buttons_off():
+    from app.discord_client import AnsiConfirmView
+    view = AnsiConfirmView(1001)
+    view.message = SimpleNamespace(edit=AsyncMock())
+    await view.on_timeout()
+    assert all(item.disabled for item in view.children)
+    assert "Timed out" in view.message.edit.await_args.kwargs["content"]
 
 async def test_close_cancels_playbacks_and_refuses_new_ones():
     """close() cancels a running playback before its first await, and no
