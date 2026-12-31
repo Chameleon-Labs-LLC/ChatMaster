@@ -53,6 +53,7 @@ from app import channel_guide as channel_guide_mod
 from app.message_intent import detect_invite_intent, detect_hush_intent, detect_new_report_request, starts_new_report, decide_report_turn, detect_complete_report, PROJECT_ALIASES, detect_interview_offer_opportunity, classify_report_topic
 from app.command_validator import filter_hallucinated_commands, filter_unauthorized_commands, get_command_awareness_prompt, build_command_context, strip_hidden_commands, command_hidden, ALL_COMMANDS_HIDDEN
 from app.response_actions import RESPONSE_ACTION_GUIDANCE, parse_response_action
+from app.discord_math import MATH_FORMAT_GUIDANCE, convert_latex_math
 from app.conversation_context import compress_conversation_context, should_include_full_history
 from app.multi_llm_pool import MultiLLMPool, ConversationOrchestrator
 from app.llm_models import (
@@ -919,6 +920,9 @@ def _format_discord_markdown(text: str) -> str:
 
     import re
 
+    # LaTeX math, which Discord does not render, as readable text (ops #197)
+    text = convert_latex_math(text)
+
     # Convert markdown tables to aligned plain text
     # Tables are consecutive lines containing | characters
     def convert_tables(text: str) -> str:
@@ -926,12 +930,24 @@ def _format_discord_markdown(text: str) -> str:
         result = []
         table_buffer = []
 
+        in_fence = False
         for line in lines:
-            # Check if line looks like a table row (contains | and has table-like structure)
-            is_table_line = '|' in line and (
-                re.match(r'^\|?.+\|.+\|?$', line.strip()) or  # Has multiple cells
-                re.match(r'^\|?\s*[-:]+\s*\|', line.strip())  # Separator row
-            )
+            # Lines inside a code block are never a table, and a pipe inside
+            # an inline code span (such as converted math, ops #197) does not
+            # make a cell.
+            if '```' in line:
+                if line.count('```') % 2:
+                    in_fence = not in_fence
+                is_table_line = False
+            elif in_fence:
+                is_table_line = False
+            else:
+                bare = re.sub(r'``[^`\n]*?``|`[^`\n]*`', 'x', line).strip()
+                # Check if line looks like a table row (contains | and has table-like structure)
+                is_table_line = '|' in bare and (
+                    re.match(r'^\|?.+\|.+\|?$', bare) or  # Has multiple cells
+                    re.match(r'^\|?\s*[-:]+\s*\|', bare)  # Separator row
+                )
 
             if is_table_line:
                 table_buffer.append(line)
@@ -7539,6 +7555,10 @@ class BBSBot(commands.Bot):
                 except Exception:
                     pass
                 try:
+                    await self._finish_privacy_compaction()
+                except Exception:
+                    log.warning("Could not wait for the privacy compaction", exc_info=True)
+                try:
                     # Conversation-end writes finish before storage closes
                     # (#100, PR 114 council review).
                     await _drain_pending_end_writes()
@@ -7695,6 +7715,10 @@ class BBSBot(commands.Bot):
                     await self._stop_repo_visibility_heal()
                 except Exception:
                     pass
+                try:
+                    await self._finish_privacy_compaction()
+                except Exception:
+                    log.warning("Could not wait for the privacy compaction", exc_info=True)
                 try:
                     # Conversation-end writes finish before storage closes
                     # (#100, PR 114 council review).
@@ -13406,10 +13430,12 @@ class BBSBot(commands.Bot):
 
                         # Format and send the response back as an ephemeral message
                         formatted_reply = _format_discord_markdown(reply)
-                        await interaction.followup.send(
-                            f"🤖 **{self.user.display_name} whispers back:**\n{formatted_reply}",
-                            ephemeral=True
-                        )
+                        prefix = f"🤖 **{self.user.display_name} whispers back:**\n"
+                        # Kept raw if formatting would push a whisper that
+                        # fits past Discord's 2,000 characters (ops #197).
+                        if len(prefix + formatted_reply) > 2000 and len(prefix + reply) <= 2000:
+                            formatted_reply = reply
+                        await interaction.followup.send(_sanitize(prefix + formatted_reply), ephemeral=True)
                     else:
                         await interaction.followup.send(
                             _ephemeral_msg("The chatbot is not available right now."),
@@ -16936,12 +16962,12 @@ class BBSBot(commands.Bot):
                     "• **Session logs**: Deleted after **30 days**\n"
                     "• **Crisis events**: Personal details anonymized after **7 days**\n"
                     "• **User profiles**: Retained while you use the service\n"
-                    # Ops #183, Leland's choice (runbook rb-0150): say so and
-                    # accept the residue.
-                    "• **Search indexes**: After messages are deleted, search indexes are "
-                    "compacted later, at no set time, so the deleted messages' words can stay in "
-                    "the database file's internal index data until then. No bot command can "
-                    "reach them."
+                    # Ops #183: what the nightly compaction guarantees.
+                    "• **Deleted messages**: A nightly cleanup removes what is left of them "
+                    "in the database file (search index entries and older copies of their "
+                    "text), normally that night, at the bot's next start if it was offline, "
+                    "or on a later night if the database is busy. Messages still in Discord "
+                    "channels are not removed by the bot."
                 ),
                 inline=False
             )
@@ -17026,9 +17052,8 @@ class BBSBot(commands.Bot):
                 "(server, channel, time, model, tokens; no message text), kept 365 days "
                 "unless the bot's settings say otherwise\n"
                 "• You can export or delete your data anytime\n"
-                "• Search indexes are compacted later, at no set time, so words from deleted "
-                "messages can stay in the database file's internal index data until then (no "
-                "bot command can reach them)\n"
+                "• A nightly cleanup removes what is left of deleted messages in the "
+                "database file (search indexes and older copies)\n"
                 "• No sale or sharing of personal data"
             ),
             usages=["/privacy info"],
@@ -17168,10 +17193,11 @@ class BBSBot(commands.Bot):
                     f"• **{deleted_counts.get('drafts', 0)}** unfiled report drafts deleted\n"
                     f"• Profile and settings cleared\n"
                     "• Model usage records kept for cost totals no longer name you or your channel\n"
-                    "• Search indexes are compacted later, at no set time, so words from these "
-                    "messages can stay in the database file's internal index data until then "
-                    "(no bot command can reach them)\n\n"
-                    "⚠️ **Note:** This action cannot be undone. Your conversation history and preferences are now removed from everything the bot can read.\n\n"
+                    "• Words from these messages are removed from search indexes and the "
+                    "database's write log by a nightly cleanup: normally tonight, or at the "
+                    "bot's next start if it was offline\n\n"
+                    "⚠️ **Note:** This action cannot be undone. Your conversation history and preferences are now removed from the bot's stored data. "
+                    "Messages you posted in Discord channels are not deleted by this command.\n\n"
                     "You can continue using Chameleon Labs, and new data will be stored according to our privacy policy.",
                     ephemeral=True
                 )
@@ -17187,7 +17213,8 @@ class BBSBot(commands.Bot):
             name="privacy delete",
             description="Request deletion of your personal data (GDPR right to erasure).",
             long=(
-                "Deletes your personal data from everything the bot can read.\n\n"
+                "Deletes your personal data from the bot's stored data. Messages you "
+                "posted in Discord channels are not deleted.\n\n"
                 "**What Gets Deleted:**\n"
                 "• All conversation messages\n"
                 "• All session history\n"
@@ -17198,9 +17225,9 @@ class BBSBot(commands.Bot):
                 "• Report drafts you have not filed\n\n"
                 "**Important:**\n"
                 "• This action is **permanent** and cannot be undone\n"
-                "• Search indexes are compacted later, at no set time, so words from the "
-                "deleted messages can stay in the database file's internal index data until "
-                "then (no bot command can reach them)\n"
+                "• Words from the deleted messages are removed from search indexes and the "
+                "database's write log by a nightly cleanup: normally that night, or at the "
+                "bot's next start if it was offline\n"
                 "• You can continue using Chameleon Labs after deletion\n"
                 "• New data will be stored according to privacy policy\n\n"
                 "This fulfills your GDPR 'Right to Erasure' and CCPA deletion rights."
@@ -22817,6 +22844,9 @@ class BBSBot(commands.Bot):
         if not self._data_retention_cleanup.is_running():
             self._data_retention_cleanup.start()
             log.info("Data retention cleanup task started (runs every 24 hours)")
+        # Nightly compaction of deleted text (checked hourly, ops #183)
+        if not self._privacy_compaction.is_running():
+            self._privacy_compaction.start()
         # Start recurring contest task (runs hourly)
         if not self._process_recurring_contests.is_running():
             self._process_recurring_contests.start()
@@ -23043,6 +23073,7 @@ class BBSBot(commands.Bot):
         self._repo_visibility_heal_closed = True
         await self._stop_repo_visibility_heal()
         await self._stop_suspicious_checks()
+        await self._finish_privacy_compaction()
         status_task = getattr(self, "_bot_status_task", None)
         if status_task and not status_task.done():
             status_task.cancel()
@@ -23240,6 +23271,88 @@ class BBSBot(commands.Bot):
 
         except Exception:
             log.exception("Error in _data_retention_cleanup task")
+
+    async def _finish_privacy_compaction(self, timeout: float = 10.0) -> None:
+        """Before storage closes: stop the nightly compaction loop and let a
+        run in progress finish, up to ``timeout`` (under the exit watchdog),
+        since a VACUUM cut off halfway would hold its connection busy
+        (ops #183). Returns at once when no run is in progress, and waits
+        only once per shutdown (admin restart then close() would otherwise
+        wait twice). A run still going when storage closes is rolled back by
+        SQLite and its pending flag stays, so the next start runs it again."""
+        compaction = getattr(self, "_privacy_compaction", None)
+        if compaction is not None and compaction.is_running():
+            compaction.cancel()
+        job = getattr(self, "_compaction_job", None)
+        if job is None or job.done() or getattr(self, "_compaction_waited", False):
+            return
+        self._compaction_waited = True
+        try:
+            await asyncio.wait_for(asyncio.shield(job), timeout=timeout)
+            return
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            log.warning("Privacy compaction still running at shutdown; interrupting it")
+        except Exception:
+            log.exception("Privacy compaction failed during shutdown")
+            return
+        # Still holding its connection (and perhaps the write lock): abort it,
+        # so storage's own shutdown checkpoint doesn't wait on it past the
+        # exit watchdog.
+        try:
+            await self.storage.interrupt_compaction()
+            await asyncio.wait_for(asyncio.shield(job), timeout=3)
+        except (Exception, asyncio.CancelledError):
+            # The interrupted run ends with an error, by design.
+            pass
+
+    @tasks.loop(hours=1)
+    async def _privacy_compaction(self):
+        """Once a day, after midnight (compliance.privacy.compaction_timezone,
+        or the server's local time), remove what deleted messages
+        leave in the database file: merged search indexes, overwritten free
+        space, an emptied WAL file (ops #183). The first check runs at
+        startup, so a night the bot was down is caught up then."""
+        from app.storage import (
+            COMPACTION_LAST_RUN_KEY, compaction_due, compaction_now, compaction_zone,
+        )
+        try:
+            privacy = getattr(getattr(self.cfg, "compliance", None), "privacy", None)
+            tz_name = getattr(privacy, "compaction_timezone", "") or ""
+            last = await self.storage.get_runtime_kv(COMPACTION_LAST_RUN_KEY)
+            if not compaction_due(last, compaction_now(tz_name),
+                                  system_local=compaction_zone(tz_name) is None):
+                return
+            if not await self.storage.compaction_needed():
+                # Nothing deleted since the last run: tonight is done.
+                await self.storage.set_runtime_kv(COMPACTION_LAST_RUN_KEY, utcnow().isoformat())
+                log.info("Privacy compaction skipped: no text deleted since the last run")
+                return
+            # Its own task, so shutdown can wait for this run alone, not
+            # for the loop's hourly sleep.
+            self._compaction_job = asyncio.ensure_future(self.storage.compact_deleted_text())
+            result = await asyncio.shield(self._compaction_job)
+            await self.storage.set_runtime_kv(COMPACTION_LAST_RUN_KEY, utcnow().isoformat())
+            if result.get("checkpoint_busy"):
+                log.warning(
+                    "Privacy compaction: the WAL checkpoint was busy; the run is "
+                    "repeated next night"
+                )
+            if result.get("vacuum_skipped"):
+                log.warning(
+                    "Privacy compaction: one-time VACUUM skipped (%s); it is tried again "
+                    "at the next run", result["vacuum_skipped"],
+                )
+            log.info(
+                "Privacy compaction done: optimized %s%s",
+                ", ".join(result.get("optimized") or []) or "no indexes",
+                "; database vacuumed" if result.get("vacuumed") else "",
+            )
+        except Exception as exc:
+            from app.storage import CompactionStopped
+            if isinstance(exc, CompactionStopped):
+                log.info("Privacy compaction stopped for shutdown; the next start runs it again")
+                return
+            log.exception("Error in _privacy_compaction task")
 
     @tasks.loop(hours=1)
     async def _process_recurring_contests(self):
@@ -26946,6 +27059,15 @@ class BBSBot(commands.Bot):
                     cur = await db.execute(UNFILED_DRAFTS_DELETE_SQL, (str(user_id),))
                     deleted_counts['drafts'] = cur.rowcount
 
+                    # The startup copies of their messages and sessions,
+                    # which otherwise last until the next start (ops #183).
+                    from app.storage import delete_member_backup_rows, mark_compaction_pending
+                    await delete_member_backup_rows(db, user_id)
+                    # Their profile, settings and other rows without search
+                    # indexes leave pages in the write log too: the nightly
+                    # cleanup's checkpoint clears them (ops #183).
+                    await mark_compaction_pending(db)
+
                     await db.commit()
             finally:
                 _privacy_gate.finish_delete(int(user_id))
@@ -27585,6 +27707,13 @@ class BBSBot(commands.Bot):
                         return
                     # A reply made only of such lines (CodeRabbit, PR 128).
                     response_text = "That command isn't available here."
+                # LaTeX math, which Discord does not render (ops #197). Kept
+                # raw if converting would push a reply that fits past
+                # Discord's limit (4,096 for an embed, 2,000 for a notice).
+                limit = 2000 if personality_name == "_system_notice" else 4096
+                converted = convert_latex_math(response_text)
+                if len(converted) <= limit or len(response_text) > limit:
+                    response_text = converted
 
                 # Check if this is a system notice (continuation message, etc.)
                 if personality_name == "_system_notice":
@@ -29342,6 +29471,9 @@ class BBSBot(commands.Bot):
                     if (not is_report_context
                             and getattr(self.cfg.llm, 'enable_response_actions', True)):
                         extras.append(RESPONSE_ACTION_GUIDANCE)
+
+                    # Discord shows LaTeX as raw markup (ops #197).
+                    extras.append(MATH_FORMAT_GUIDANCE)
 
                     # Inject channel context when switching channels (auto-follow).
                     # Not in a report turn: it holds other members' messages,
@@ -31101,6 +31233,9 @@ class BBSBot(commands.Bot):
                     log.info("Reply sent in parts after the single send did not go through: %s", send_err)
                     try:
                             # Tile pictures split only at line ends (issue 163)
+                            # Converted as on the single send (ops #197), so
+                            # the parts show no raw TeX.
+                            reply = convert_latex_math(reply)
                             chunks = (petscii.split_picture(reply, 1900)
                                       if "<:petscii_" in reply else _chunk(reply, 1900))
                             last_msg = None

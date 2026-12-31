@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.39.0] - 2026-12-30
+
+- Math in chat replies shows as readable text, with no raw LaTeX `$...$` markup.
+
+## [0.38.0] - 2026-12-30
+
+- A nightly cleanup now removes the leftovers of deleted messages from the bot's database: search index entries and copies in the database's write log. It runs only after something was deleted, and catches up at the next start if the bot was offline.
+- `/privacy delete` also removes your rows from the copies the bot makes at startup.
+- New setting `compliance.privacy.compaction_timezone` chooses whose midnight starts the cleanup; empty uses the server's local time.
+
 ## [0.37.16] - 2026-12-30
 
 - A message to ChatMaster that is only "ping" (a mention, or a DM) is answered "pong" at once, without the AI.
