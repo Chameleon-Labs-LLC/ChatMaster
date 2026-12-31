@@ -238,7 +238,7 @@ def _comparison_bot(cache, reply):
     bot.storage = SimpleNamespace(list_selectable_personality_prompts=AsyncMock(
         return_value=[(1, "ChatMaster", "You are ChatMaster.")]))
     bot.llm_client = SimpleNamespace(complete=AsyncMock(return_value=reply))
-    bot.get_effective_permissions = lambda *_a: (False, False)
+    bot.get_effective_permissions = lambda *_a, **_kw: (False, False)
     bot._cost_guidance_allowed = lambda _m: False
     return bot
 

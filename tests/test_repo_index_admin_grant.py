@@ -43,7 +43,7 @@ async def _insert(storage: Storage, *, guild_id="1", metadata=None, private=True
 def _bot(storage, admins):
     return SimpleNamespace(
         storage=storage,
-        get_effective_permissions=lambda user_id, _i: (user_id in admins, False),
+        get_effective_permissions=lambda user_id, _i, **_kw: (user_id in admins, False),
     )
 
 

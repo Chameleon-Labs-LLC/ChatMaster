@@ -110,6 +110,15 @@ from app.feedback import FEEDBACK_PRODUCTS, classify_feedback, deliver_due_feedb
 
 
 _BARE_PING_RE = re.compile(r"(?i)\s*ping[\s!.?]*")
+# get_effective_permissions(guild_id=...) default: no server given, so
+# /emulate does not apply (ops 199).
+_NO_EMULATION_SCOPE = object()
+
+
+def _emulation_scope(user) -> int | None:
+    """The server a member object belongs to, or None (a plain user, as in
+    direct messages). /emulate state is keyed to this scope (ops 199)."""
+    return getattr(getattr(user, "guild", None), "id", None)
 
 
 def _is_bare_ping(content: str, bot_id: int) -> bool:
@@ -2553,7 +2562,7 @@ class BBSBot(commands.Bot):
         if guild is None:
             return bool(is_bot_admin)
         member = user
-        state = (getattr(self, "emulation_state", None) or {}).get(getattr(user, "id", None))
+        state = self._active_emulation(getattr(user, "id", None), guild.id)
         if state:
             member = None
             if state.get("mode") == "specific_user":
@@ -4277,26 +4286,30 @@ class BBSBot(commands.Bot):
         not reveal elevated links. Respects /emulate state.
         """
         try:
-            user_id = getattr(user, "id", None)
-            state = (getattr(self, "emulation_state", None) or {}).get(user_id)
-            if state:
-                mode = state.get("mode")
-                if mode == "user":
-                    return (False, False)
-                if mode == "moderator":
-                    return (True, False)
-                if mode == "specific_user":
-                    is_admin = bool(state.get("emulated_is_admin"))
-                    return (is_admin or bool(state.get("emulated_is_moderator")), is_admin)
             perms = getattr(user, "guild_permissions", None)
             if perms and getattr(perms, "administrator", False):
-                return (True, True)
-            role_id = getattr(self.cfg.discord, "help_moderator_role_id", None)
-            has_role = bool(role_id) and any(
-                getattr(role, "id", None) == role_id
-                for role in (getattr(user, "roles", None) or [])
-            )
-            return (has_role, False)
+                real = (True, True)
+            else:
+                role_id = getattr(self.cfg.discord, "help_moderator_role_id", None)
+                has_role = bool(role_id) and any(
+                    getattr(role, "id", None) == role_id
+                    for role in (getattr(user, "roles", None) or [])
+                )
+                real = (has_role, False)
+            # /emulate applies only in the server it was started in, and
+            # only hides links: it never shows one the real policy hides.
+            state = self._emulation_for(user)
+            if state is None:
+                return real
+            mode = state.get("mode")
+            if mode == "moderator":
+                emulated = (True, False)
+            elif mode == "specific_user":
+                is_admin = bool(state.get("emulated_is_admin"))
+                emulated = (is_admin or bool(state.get("emulated_is_moderator")), is_admin)
+            else:
+                emulated = (False, False)
+            return (real[0] and emulated[0], real[1] and emulated[1])
         except Exception:
             return (False, False)
 
@@ -5244,7 +5257,8 @@ class BBSBot(commands.Bot):
         try:
             # Effective permissions: an administrator emulating a lower
             # level gets what that level would get.
-            is_admin, _ = self.get_effective_permissions(user.id, None)
+            is_admin, _ = self.get_effective_permissions(
+                user.id, None, guild_id=_emulation_scope(user))
         except Exception:
             is_admin = False
         if not is_admin:
@@ -7404,10 +7418,44 @@ class BBSBot(commands.Bot):
             except Exception:
                 return False
 
-        async def _can_upload_ansi(user: discord.abc.User | discord.Member | None, guild: discord.Guild | None) -> bool:
-            if _is_admin_or_mod(user):
+        async def _has_ansi_key_in_effect(user: discord.abc.User | discord.Member | None,
+                                          guild: discord.Guild | None) -> bool:
+            """The ANSI key of whoever is in effect: under /emulate in this
+            server, nobody's for a regular user and the emulated member's
+            when emulating one; otherwise the caller's own."""
+            if not user:
+                return False
+            state = self._active_emulation(user.id, guild.id if guild else None)
+            if state is None:
+                return await _has_ansi_key(user, guild)
+            mode = state.get("mode")
+            if mode == "specific_user":
+                target_id = state.get("target_user_id")
+                return bool(target_id) and await _has_ansi_key(SimpleNamespace(id=int(target_id)), guild)
+            if mode == "moderator":
+                return await _has_ansi_key(user, guild)
+            return False
+
+        def _ansi_mod_in_effect(user: discord.abc.User | discord.Member | None,
+                                guild: discord.Guild | None) -> bool:
+            """Real moderator rights that /emulate in this server leaves in
+            place: emulation can take them away, never add them."""
+            if not _is_admin_or_mod(user):
+                return False
+            state = self._active_emulation(user.id, guild.id if guild else None)
+            if state is None:
                 return True
-            return await _has_ansi_key(user, guild)
+            mode = state.get("mode")
+            if mode == "moderator":
+                return True
+            if mode == "specific_user":
+                return bool(state.get("emulated_is_moderator") or state.get("emulated_is_admin"))
+            return False
+
+        async def _can_upload_ansi(user: discord.abc.User | discord.Member | None, guild: discord.Guild | None) -> bool:
+            if _ansi_mod_in_effect(user, guild):
+                return True
+            return await _has_ansi_key_in_effect(user, guild)
 
         def _infer_type_and_filename(name: str, attachment: discord.Attachment, declared_type: str | None) -> tuple[str, str]:
             """Return (asset_type, filename_ext) based on content type and name."""
@@ -7599,8 +7647,10 @@ class BBSBot(commands.Bot):
             try:
                 if not user:
                     return False
-                # Use effective permissions (respects emulation)
-                is_admin, _ = self.get_effective_permissions(user.id, None)
+                # Use effective permissions (respects emulation in the
+                # server the user is acting in)
+                is_admin, _ = self.get_effective_permissions(
+                    user.id, None, guild_id=_emulation_scope(user))
                 return is_admin
             except Exception:
                 return False
@@ -8129,12 +8179,18 @@ class BBSBot(commands.Bot):
                 if interaction.user.id in self.emulation_state:
                     state = self.emulation_state[interaction.user.id]
                     mode_name = state['mode']
+                    here = self._active_emulation(interaction.user.id, interaction.guild_id) is not None
                     if state.get('target_user_id'):
-                        target_user = interaction.guild.get_member(state['target_user_id']) if interaction.guild else None
+                        target_user = interaction.guild.get_member(state['target_user_id']) if (interaction.guild and here) else None
                         target_name = target_user.display_name if target_user else f"User#{state['target_user_id']}"
                         msg = f"🎭 **Currently emulating**: {target_name} ({mode_name})"
                     else:
                         msg = f"🎭 **Currently emulating**: {mode_name}"
+                    if here:
+                        msg += "\nIt applies in this " + ("server" if interaction.guild_id else "direct message") + " only."
+                    else:
+                        msg += ("\nIt was started somewhere else and doesn't apply here: "
+                                "your real permissions are in effect. `/emulate off` ends it.")
                     response_text = _ephemeral_msg(msg)
                     await interaction.response.send_message(response_text, ephemeral=True)
                     await self._maybe_mirror_for_hermes(
@@ -8153,7 +8209,7 @@ class BBSBot(commands.Bot):
             if mode == 'off':
                 if interaction.user.id in self.emulation_state:
                     del self.emulation_state[interaction.user.id]
-                    log.info(f"Emulation disabled for {interaction.user} ({interaction.user.id})")
+                    log.info(f"Emulation disabled for {interaction.user} ({interaction.user.id}), wherever it was started")
                     response_text = _ephemeral_msg("✅ Emulation disabled. Real permissions restored.")
                     await interaction.response.send_message(
                         response_text,
@@ -8187,6 +8243,7 @@ class BBSBot(commands.Bot):
 
                 self.emulation_state[interaction.user.id] = {
                     'mode': 'specific_user',
+                    'guild_id': interaction.guild_id,
                     'target_user_id': target.id,
                     'real_is_admin': real_is_admin,
                     'real_is_moderator': real_is_mod,
@@ -8216,6 +8273,7 @@ class BBSBot(commands.Bot):
             if mode in ('on', 'user'):
                 self.emulation_state[interaction.user.id] = {
                     'mode': 'user',
+                    'guild_id': interaction.guild_id,
                     'target_user_id': None,
                     'real_is_admin': real_is_admin,
                     'real_is_moderator': real_is_mod
@@ -8243,6 +8301,7 @@ class BBSBot(commands.Bot):
 
                 self.emulation_state[interaction.user.id] = {
                     'mode': 'moderator',
+                    'guild_id': interaction.guild_id,
                     'target_user_id': None,
                     'real_is_admin': real_is_admin,
                     'real_is_moderator': real_is_mod
@@ -8264,7 +8323,10 @@ class BBSBot(commands.Bot):
             name="emulate",
             description="Emulate a lower-permission user context for this server.",
             long=(
-                "Temporarily emulate lower-access permissions to see what regular users or moderators can see.\n\n"
+                "Temporarily emulate lower-access permissions to see what regular users or moderators can see. "
+                "Emulation applies only in the server (or direct messages) where you started it, and it can only "
+                "take access away. Emulating a regular user also sets your ANSI key aside; emulating a member "
+                "uses that member's key.\n\n"
                 "**Modes:**\n"
                 "• **on / user** - Emulate regular user (no special permissions)\n"
                 "• **moderator** - Emulate moderator permissions\n"
@@ -11416,14 +11478,12 @@ class BBSBot(commands.Bot):
                                 seconds_per_frame: float = 1.0):
             from app import ansi_player
             # /emulate can only narrow access here: moderator rights must be
-            # both real and in effect, and emulating a regular user also
-            # sets the ANSI key aside.
+            # both real and in effect, emulating a regular user sets the
+            # ANSI key aside, and emulating a member uses that member's key.
             is_admin, is_mod = self.get_effective_permissions(interaction.user.id, interaction)
-            as_user = (getattr(self, "emulation_state", {}) or {}).get(
-                interaction.user.id, {}).get("mode") == "user"
-            allowed = (is_admin or is_mod) and _is_admin_or_mod(interaction.user)
-            if not allowed and not as_user:
-                allowed = await _has_ansi_key(interaction.user, interaction.guild)
+            allowed = (is_admin or is_mod) and _ansi_mod_in_effect(interaction.user, interaction.guild)
+            if not allowed:
+                allowed = await _has_ansi_key_in_effect(interaction.user, interaction.guild)
             if not allowed:
                 await interaction.response.send_message(
                     _ephemeral_msg("Only moderators and holders of the ANSI key can play ANSI files."),
@@ -12864,7 +12924,7 @@ class BBSBot(commands.Bot):
             # Server Administrator, Manage Expressions (who can already add
             # emoji by hand), or a bot admin. Under /emulate, the emulated
             # role decides, as for the other bbs_admin commands.
-            if interaction.user.id in self.emulation_state:
+            if self._active_emulation(interaction.user.id, interaction.guild_id) is not None:
                 is_admin, _ = self.get_effective_permissions(interaction.user.id, interaction)
                 return is_admin
             perms = getattr(interaction.user, "guild_permissions", None)
@@ -18557,8 +18617,8 @@ class BBSBot(commands.Bot):
                 description = f"**{filter_category}** commands filtered by your permissions."
 
             # Add emulation indicator if active
-            if interaction.user.id in self.emulation_state:
-                state = self.emulation_state[interaction.user.id]
+            state = self._active_emulation(interaction.user.id, interaction.guild_id)
+            if state is not None:
                 mode = state['mode']
                 description += f"\n🎭 Emulation: '{mode}' level"
 
@@ -23022,7 +23082,8 @@ class BBSBot(commands.Bot):
             return []
         if not hidden:
             return []
-        is_admin, is_mod = self.get_effective_permissions(message.author.id, None)
+        is_admin, is_mod = self.get_effective_permissions(
+            message.author.id, None, guild_id=message.guild.id if message.guild else None)
         return [get_command_awareness_prompt(
             is_admin=is_admin, is_moderator=is_mod,
             can_view_costs=self._cost_guidance_allowed(message), hidden=hidden)]
@@ -23900,10 +23961,14 @@ class BBSBot(commands.Bot):
         """Handle member removal - cleanup emulation state if needed."""
         try:
             # Clear emulation state if anyone was emulating this user
+            gid = getattr(getattr(member, "guild", None), "id", None)
             for user_id, state in list(self.emulation_state.items()):
                 if state.get('target_user_id') == member.id:
                     del self.emulation_state[user_id]
                     log.info(f"Auto-cleared emulation for user {user_id} (emulated user {member} left guild)")
+                elif user_id == member.id and gid is not None and state.get('guild_id') == gid:
+                    del self.emulation_state[user_id]
+                    log.info(f"Auto-cleared emulation for user {user_id} (left the guild it was started in)")
         except Exception:
             log.exception(f"Error in on_member_remove for {member.id}")
 
@@ -29755,7 +29820,9 @@ class BBSBot(commands.Bot):
                                 is_mod = is_admin or member.guild_permissions.manage_messages or member.guild_permissions.manage_channels
                             else:
                                 # Use effective (possibly emulated) permissions
-                                is_admin, is_mod = self.get_effective_permissions(message.author.id, None)
+                                is_admin, is_mod = self.get_effective_permissions(
+                                    message.author.id, None,
+                                    guild_id=message.guild.id if message.guild else None)
     
                     if report_blocked:
                         # Chat refuses reports on this turn ("limited", or
@@ -29765,8 +29832,10 @@ class BBSBot(commands.Bot):
                         hidden_commands = set(hidden_commands) | {"report"}
 
                     # Add visual indicator if emulating (and no override)
-                    if message.author.id in self.emulation_state and not has_admin_override:
-                        mode = self.emulation_state[message.author.id]['mode']
+                    badge_state = self._active_emulation(
+                        message.author.id, message.guild.id if message.guild else None)
+                    if badge_state is not None and not has_admin_override:
+                        mode = badge_state['mode']
                         extras.append(
                             f"🎭 SYSTEM: You are responding to a user currently emulating '{mode}' permissions. "
                             f"Filter your command suggestions accordingly."
@@ -31132,7 +31201,9 @@ class BBSBot(commands.Bot):
                     # Filter out unauthorized admin/moderator commands based on effective permissions
                     # Note: We use effective (emulated) permissions for filtering UNLESS user included ADMIN_OVERRIDE
                     # ADMIN_OVERRIDE allows seeing admin commands in responses, but execution still uses emulated perms
-                    effective_is_admin, effective_is_mod = self.get_effective_permissions(message.author.id, None)
+                    effective_is_admin, effective_is_mod = self.get_effective_permissions(
+                        message.author.id, None,
+                        guild_id=message.guild.id if message.guild else None)
     
                     # Only apply filtering if NOT using ADMIN_OVERRIDE
                     if not has_admin_override:
@@ -32934,20 +33005,22 @@ class BBSBot(commands.Bot):
     def _user_may_manage_private_area(self, user) -> bool:
         if user is None:
             return False
-        state = (getattr(self, "emulation_state", None) or {}).get(getattr(user, "id", None))
-        if state:
-            # /emulate: an admin testing as another role gets that role's
-            # answer, as everywhere else. Emulating a member gets that
-            # member's answer under this rule (Manage Roles is not enough).
-            if state.get("mode") == "specific_user":
-                return bool(state.get("emulated_may_manage_private",
-                                      state.get("emulated_is_admin", False)))
-            is_admin, is_mod = self.get_effective_permissions(user.id, None)
-            return bool(is_admin or is_mod)
-        if self._is_admin_user_real(user):
-            return True
         perms = getattr(user, "guild_permissions", None)
-        return bool(perms and (perms.administrator or perms.manage_channels))
+        real = bool(self._is_admin_user_real(user)
+                    or (perms and (perms.administrator or perms.manage_channels)))
+        state = self._emulation_for(user)
+        if state is None:
+            return real
+        # /emulate (only in the server it was started in): an admin testing
+        # as another role gets that role's answer, as everywhere else, but
+        # never more than their real one. Emulating a member gets that
+        # member's answer under this rule (Manage Roles is not enough).
+        if state.get("mode") == "specific_user":
+            return real and bool(state.get("emulated_may_manage_private",
+                                           state.get("emulated_is_admin", False)))
+        is_admin, is_mod = self.get_effective_permissions(
+            user.id, None, guild_id=_emulation_scope(user))
+        return real and bool(is_admin or is_mod)
 
     def _is_moderator_real(self, interaction: discord.Interaction) -> bool:
         """Check if user is moderator (ignores emulation state).
@@ -32963,43 +33036,57 @@ class BBSBot(commands.Bot):
         except Exception:
             return False
 
-    def get_effective_permissions(self, user_id: int, interaction: discord.Interaction | None) -> Tuple[bool, bool]:
+    def _active_emulation(self, user_id: int | None, guild_id: int | None) -> dict | None:
+        """The /emulate state of ``user_id`` if it was started in ``guild_id``
+        (None: direct messages), else None. Emulation applies only where it
+        was started; state without a recorded server never applies."""
+        state = (getattr(self, "emulation_state", None) or {}).get(user_id)
+        if not state or state.get("guild_id", _NO_EMULATION_SCOPE) != guild_id:
+            return None
+        return state
+
+    def _emulation_for(self, user) -> dict | None:
+        """``_active_emulation`` for a member or user object, scoped by
+        the server it belongs to."""
+        return self._active_emulation(getattr(user, "id", None), _emulation_scope(user))
+
+    def get_effective_permissions(self, user_id: int, interaction: discord.Interaction | None,
+                                  *, guild_id: Any = _NO_EMULATION_SCOPE) -> Tuple[bool, bool]:
         """Get effective permissions considering emulation state.
 
         Args:
             user_id: The user's Discord ID
-            interaction: Optional interaction for checking guild permissions
+            interaction: Optional interaction for checking guild permissions;
+                its server decides whether /emulate applies
+            guild_id: Without an interaction, the server the user is acting
+                in (None for direct messages). Left out, emulation does not
+                apply and real permissions are returned.
 
         Returns:
-            Tuple of (is_admin, is_moderator) - emulated if active, real otherwise
+            Tuple of (is_admin, is_moderator). /emulate started in the same
+            server can only narrow the real permissions, never widen them.
         """
-        # Check if user is currently emulating
-        if user_id in self.emulation_state:
-            state = self.emulation_state[user_id]
-            mode = state['mode']
-
-            if mode == 'user':
-                return (False, False)  # Regular user (no special permissions)
-            elif mode == 'moderator':
-                return (False, True)   # Moderator (not admin)
-            elif mode == 'specific_user':
-                # Return cached permissions of target user
-                return (
-                    state.get('emulated_is_admin', False),
-                    state.get('emulated_is_moderator', False)
-                )
-
-        # Not emulating - return real permissions
-        if interaction:
-            user = interaction.user
-            is_admin = self._is_admin_user_real(user)
-            is_mod = self._is_moderator_real(interaction)
-            return (is_admin, is_mod)
+        if interaction is not None:
+            real_admin = self._is_admin_user_real(interaction.user)
+            real_mod = self._is_moderator_real(interaction)
+            scope = getattr(interaction, "guild_id", None)
         else:
             # No interaction provided - can only check admin status
-            # Create a minimal check
-            is_admin = user_id in (getattr(self.cfg.llm, "admin_user_ids", []) or [])
-            return (is_admin, is_admin)  # Assume admin = moderator for fallback
+            real_admin = user_id in (getattr(self.cfg.llm, "admin_user_ids", []) or [])
+            real_mod = real_admin  # Assume admin = moderator for fallback
+            scope = guild_id
+        state = None if scope is _NO_EMULATION_SCOPE else self._active_emulation(user_id, scope)
+        if state is None:
+            return (real_admin, real_mod)
+        mode = state.get('mode')
+        if mode == 'moderator':
+            emulated = (False, True)
+        elif mode == 'specific_user':
+            emulated = (bool(state.get('emulated_is_admin', False)),
+                        bool(state.get('emulated_is_moderator', False)))
+        else:  # 'user': a regular user, no special permissions
+            emulated = (False, False)
+        return (real_admin and emulated[0], real_mod and emulated[1])
 
     def _is_moderator(self, interaction: discord.Interaction) -> bool:
         """Check if user is moderator (respects emulation state).

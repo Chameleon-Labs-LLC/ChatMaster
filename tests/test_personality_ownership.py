@@ -55,7 +55,7 @@ def _interaction(user_id: int, guild_id: int | None, *, manage_roles: bool = Tru
     perms = SimpleNamespace(administrator=False, manage_roles=manage_roles, manage_channels=False)
     user = SimpleNamespace(id=user_id, guild_permissions=perms)
     guild = SimpleNamespace(id=guild_id) if guild_id is not None else None
-    return SimpleNamespace(user=user, guild=guild)
+    return SimpleNamespace(user=user, guild=guild, guild_id=guild_id)
 
 
 async def _prompt(store: Storage, pid: int) -> str:
@@ -199,7 +199,7 @@ async def test_owner_can_edit_global(store):
 async def test_owner_emulating_moderator_is_not_owner(store):
     await _seed(store)
     bot = _bot(store)
-    bot.emulation_state = {OWNER_ID: {"mode": "moderator"}}
+    bot.emulation_state = {OWNER_ID: {"mode": "moderator", "guild_id": GUILD_A}}
     owner = _interaction(OWNER_ID, GUILD_A)
 
     assert bot._is_moderator(owner)
