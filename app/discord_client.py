@@ -27560,8 +27560,8 @@ class BBSBot(commands.Bot):
                     cur = await db.execute(UNFILED_DRAFTS_DELETE_SQL, (str(user_id),))
                     deleted_counts['drafts'] = cur.rowcount
 
-                    # The startup copies of their messages and sessions,
-                    # which otherwise last until the next start (ops #183).
+                    # The startup copies of their messages and sessions, if
+                    # a failed migration left them (ops #183, rb-0161).
                     from app.storage import delete_member_backup_rows, mark_compaction_pending
                     await delete_member_backup_rows(db, user_id)
                     # Their profile, settings and other rows without search

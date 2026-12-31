@@ -82,10 +82,15 @@ Most tables include a `guild_id` column to separate data:
   report names a restricted repository is used, never shown or returned)
 
 ### Startup backup tables
-- `llm_messages_backup` and `llm_sessions_backup` are copies made at each
-  startup (dropped and recreated). `/privacy delete` deletes the member's rows
-  in both by `user_id` across all servers (`delete_member_backup_rows`), a
-  deliberate exception listed in `AGENTS.md`.
+- `user_keys_backup`, `private_channels_backup`, `llm_sessions_backup` and
+  `llm_messages_backup` are copies made at each startup to protect the
+  migrations. They are dropped, by exact name (`STARTUP_BACKUP_TABLES`), as
+  soon as every migration has committed, and the nightly cleanup is scheduled
+  to reclaim their pages (rb-0161). They outlast a start only when a migration
+  failed. Should they remain, `/privacy delete` deletes the member's rows in
+  `llm_messages_backup` and `llm_sessions_backup` by `user_id` across all
+  servers (`delete_member_backup_rows`), a deliberate exception listed in
+  `AGENTS.md`, and the retention purge clears old rows from them.
 
 ### Isolated through repo_index
 - `repo_access_control` has no `guild_id`: each row belongs to one

@@ -97,11 +97,22 @@ async def delete_message_embeddings(db, user_id) -> int:
 MESSAGE_INDEX_DELETE_SQL = "DELETE FROM message_index WHERE author_id = ?"
 
 
-# Startup copies of these tables (_backup_tables) hold a member's rows until
-# the next start. /privacy delete removes the member's rows from the copies
-# of the tables it deletes from (ops #183). The copies are made with CREATE
-# TABLE AS SELECT, so they exist only on a database that was migrated.
+# Startup copies of these tables (_backup_tables) protect a migration and are
+# dropped once every migration has committed (rb-0161), so they outlast a
+# start only when a migration failed. /privacy delete still removes the
+# member's rows from them should they remain (ops #183). The copies are made
+# with CREATE TABLE AS SELECT, so they exist only on a database that was
+# migrated.
 MEMBER_BACKUP_TABLES = ("llm_messages_backup", "llm_sessions_backup")
+
+# Every startup copy _backup_tables makes, by exact name. Only these are
+# dropped after a successful start: never a name pattern (rb-0161).
+STARTUP_BACKUP_TABLES = (
+    "user_keys_backup",
+    "private_channels_backup",
+    "llm_sessions_backup",
+    "llm_messages_backup",
+)
 
 
 async def delete_member_backup_rows(db, user_id) -> int:
@@ -1622,9 +1633,33 @@ class Storage:
 
             await db.commit()
 
+            # Every migration has committed: the startup copies have done
+            # their job. A failed migration raised above, so they stay.
+            await self._drop_startup_backups(db)
+
+    async def _drop_startup_backups(self, db: aiosqlite.Connection) -> int:
+        """Drop the startup backup tables, by exact name (rb-0161), and
+        schedule the nightly cleanup so their freed pages are reclaimed.
+        Returns how many were dropped."""
+        dropped = 0
+        for table in STARTUP_BACKUP_TABLES:
+            async with db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
+            ) as cur:
+                if await cur.fetchone() is None:
+                    continue
+            await db.execute(f"DROP TABLE IF EXISTS {table}")
+            dropped += 1
+        if dropped:
+            await mark_compaction_pending(db)
+        await db.commit()
+        if dropped:
+            log.info("Dropped %d startup backup table(s) after a successful migration", dropped)
+        return dropped
+
     async def _backup_tables(self, db: aiosqlite.Connection, tables: list[str]):
         """Create a fresh backup of critical tables before migration."""
-        critical_tables = ['user_keys', 'private_channels', 'llm_sessions', 'llm_messages']
+        critical_tables = [name[: -len("_backup")] for name in STARTUP_BACKUP_TABLES]
         for table in critical_tables:
             if table in tables:
                 try:
