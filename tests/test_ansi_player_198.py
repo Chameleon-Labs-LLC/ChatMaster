@@ -198,6 +198,18 @@ def test_string_controls_are_skipped_whole():
         report = analyze(b"\x1b]0;TITLE" + end + b"art")
         assert "TITLE" not in report.frames[0] and "art" in report.frames[0]
         assert any("string codes" in w for w in report.warnings)
+    long_title = b"\x1b]0;" + b"T" * 5000 + b"\x07art"
+    assert "T" not in analyze(long_title).frames[0]
+    unterminated = analyze(b"\x1b]0;title art")
+    assert "title art" in unterminated.frames[0]
+
+
+def test_a_flood_of_string_controls_stays_fast():
+    import time
+    data = (b"\x1b]" + b"x" * 10) * (ansi_player.MAX_FILE_BYTES // 12)
+    start = time.monotonic()
+    analyze(data[:ansi_player.MAX_FILE_BYTES])
+    assert time.monotonic() - start < 2.0
 
 
 def test_erase_line_modes():

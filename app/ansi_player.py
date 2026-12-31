@@ -107,10 +107,34 @@ class Report:
         return len(self.frames) > 1
 
 
-# A CSI sequence, or a string control (OSC such as a window title, DCS,
-# APC, PM, SOS) up to its ST or BEL terminator. BEL is decoded to its CP437
-# glyph. An unterminated string control is left to show as a bare ESC.
-_ESC_RE = re.compile(r"\x1b\[([0-9;?]*)([A-Za-z])|\x1b[\]P_^X][^\x1b\u2022]{0,256}(?:\x1b\\|\u2022)")
+# A CSI sequence, or the start of a string control (OSC such as a window
+# title, DCS, APC, PM, SOS), which runs to its ST or BEL terminator however
+# long it is, as on a terminal. BEL is decoded to its CP437 glyph. An
+# unterminated string control is left to show as a bare ESC.
+_ESC_RE = re.compile(r"\x1b\[([0-9;?]*)([A-Za-z])|\x1b[\]P_^X]")
+_ST, _BEL = "\x1b\\", "\u2022"
+
+
+class _StringEnds:
+    """Where string controls end. The next ST and BEL positions are found
+    once and reused while they lie ahead, so a flood of string controls
+    costs one pass over the text, not one per control."""
+
+    def __init__(self, text: str):
+        self.text = text
+        self.st = self.bel = None
+
+    def _next(self, cached, needle: str, start: int):
+        if cached is None or (cached != -1 and cached < start):
+            return self.text.find(needle, start)
+        return cached
+
+    def after(self, start: int) -> int:
+        """The position just past the terminator from ``start``, or -1."""
+        self.st = self._next(self.st, _ST, start)
+        self.bel = self._next(self.bel, _BEL, start)
+        found = [p + 2 for p in (self.st,) if p >= 0] + [p + 1 for p in (self.bel,) if p >= 0]
+        return min(found) if found else -1
 
 
 def _drawn(c: "_Cell") -> bool:
@@ -215,13 +239,21 @@ class _Screen:
 
     def feed(self, text: str, frames: "_Frames") -> None:
         pos = 0
-        for m in _ESC_RE.finditer(text):
+        ends = _StringEnds(text)
+        while (m := _ESC_RE.search(text, pos)) is not None:
             self._plain(text[pos:m.start()])
-            pos = m.end()
             raw, cmd = m.group(1), m.group(2)
             if cmd is None:
-                self.ignored.add("window-title and other string codes")
+                end = ends.after(m.end())
+                if end < 0:
+                    # Unterminated: only the ESC is set aside.
+                    self._plain(text[m.start()])
+                    pos = m.start() + 1
+                else:
+                    self.ignored.add("window-title and other string codes")
+                    pos = end
                 continue
+            pos = m.end()
             nums = [_param(n) for n in raw.replace("?", "").split(";")] if raw else []
             quoted = raw[:_MAX_QUOTED] + ("…" if len(raw) > _MAX_QUOTED else "")
             n = nums[0] if nums and nums[0] else 1
