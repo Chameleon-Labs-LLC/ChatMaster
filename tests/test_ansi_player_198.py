@@ -95,7 +95,7 @@ def test_a_flood_of_frame_codes_on_a_blank_screen_is_capped():
     import time
     blank = "\r\n".join(" " * 160 for _ in range(200))
     start = time.monotonic()
-    report = analyze(_bytes(blank + f"x{ESC}[H" * 100_000))
+    report = analyze(_bytes(blank + f" {ESC}[H" * 100_000))
     assert time.monotonic() - start < 5.0
     assert any(str(ansi_player.MAX_FRAMES) in b for b in report.blockers)
     # A cursor-home with nothing drawn since the last frame isn't a new frame.
@@ -539,6 +539,17 @@ async def test_a_member_who_cant_send_in_the_channel_is_refused(bbs):
     assert "can't send messages" in inter.response.send_message.await_args.args[0]
     channel.send.assert_not_awaited()
 
+
+async def test_in_a_thread_the_thread_send_permission_counts(bbs):
+    """CodeRabbit: in a thread Discord checks send_messages_in_threads."""
+    perms = SimpleNamespace(send_messages=True, send_messages_in_threads=False)
+    thread = MagicMock(spec=discord.Thread)
+    thread.id, thread.send = 65, AsyncMock()
+    thread.permissions_for = lambda user: perms
+    inter = _interaction(moderator=True, channel=thread)
+    await bbs.play.callback(inter, _attachment(b"hi"), 1.0)
+    assert "can't send messages" in inter.response.send_message.await_args.args[0]
+    thread.send.assert_not_awaited()
 
 async def test_a_timed_out_confirmation_switches_its_buttons_off():
     from app.discord_client import AnsiConfirmView

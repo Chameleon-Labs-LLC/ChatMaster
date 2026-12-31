@@ -11356,7 +11356,10 @@ class BBSBot(commands.Bot):
             perms_for = getattr(channel, "permissions_for", None)
             if perms_for is not None and interaction.guild is not None:
                 try:
-                    can_send = perms_for(interaction.user).send_messages
+                    perms = perms_for(interaction.user)
+                    # In a thread, Discord checks the thread permission.
+                    can_send = (perms.send_messages_in_threads if isinstance(channel, discord.Thread)
+                                else perms.send_messages)
                 except Exception:
                     can_send = True
                 if not can_send:
