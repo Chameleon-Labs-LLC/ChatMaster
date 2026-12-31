@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.41.3] - 2026-12-31
+
+- Security updates for the networking libraries the bot installs.
+
+Dependency manifests only, so no council review (local review in a comment). gitleaks passed. These advisories are listed by the upstream projects but not yet in the GitHub database, so Dependabot and osv-scanner are silent.
+
+AI-Model: claude-opus-5-6
+
 ## [0.41.2] - 2026-12-31
 
 - `/emulate` applies only in the server where you started it, and only ever narrows your permissions. `/emulate off` works from anywhere.
