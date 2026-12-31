@@ -1670,7 +1670,7 @@ class Storage:
         made = [t for t in STARTUP_BACKUP_TABLES if t in getattr(self, "_backups_made", set())]
         if failed:
             if made:
-                log.warning("A migration logged a failure: keeping the startup backup tables")
+                log.warning("A warning was logged during the migrations: keeping the startup backup tables")
             return 0
         if not made:
             return 0
