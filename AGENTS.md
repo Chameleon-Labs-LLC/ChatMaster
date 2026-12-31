@@ -32,7 +32,8 @@ private channels, and multi-provider LLM chat. It runs headless on a server.
   `UNFILED_DRAFT_EVENTS_DELETE_SQL`), and the semantic-search vectors of
   their messages (`delete_message_embeddings`) and their messages in the
   retrieval index (`MESSAGE_INDEX_DELETE_SQL`), and their rows in the startup
-  backup tables `llm_messages_backup` and `llm_sessions_backup`
+  backup tables `llm_messages_backup` and `llm_sessions_backup`, which
+  remain after a failed migration or when that start could not remake them
   (`delete_member_backup_rows`). `Storage.max_llm_message_id` reads the
   highest `llm_messages` row id over every server for the restart snapshot;
   it returns one number and no row. The retention purge's sweep

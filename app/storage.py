@@ -97,11 +97,22 @@ async def delete_message_embeddings(db, user_id) -> int:
 MESSAGE_INDEX_DELETE_SQL = "DELETE FROM message_index WHERE author_id = ?"
 
 
-# Startup copies of these tables (_backup_tables) hold a member's rows until
-# the next start. /privacy delete removes the member's rows from the copies
-# of the tables it deletes from (ops #183). The copies are made with CREATE
-# TABLE AS SELECT, so they exist only on a database that was migrated.
+# Startup copies of these tables (_backup_tables) protect a migration and are
+# dropped once every migration has committed (rb-0161), so they outlast a
+# start only when a migration failed. /privacy delete still removes the
+# member's rows from them should they remain (ops #183). The copies are made
+# with CREATE TABLE AS SELECT, so they exist only on a database that was
+# migrated.
 MEMBER_BACKUP_TABLES = ("llm_messages_backup", "llm_sessions_backup")
+
+# Every startup copy _backup_tables makes, by exact name. Only these are
+# dropped after a successful start: never a name pattern (rb-0161).
+STARTUP_BACKUP_TABLES = (
+    "user_keys_backup",
+    "private_channels_backup",
+    "llm_sessions_backup",
+    "llm_messages_backup",
+)
 
 
 async def delete_member_backup_rows(db, user_id) -> int:
@@ -238,6 +249,17 @@ def _draft_stamp() -> str:
     return stamp
 
 log = logging.getLogger(__name__)
+
+
+class _FailureWatch(logging.Handler):
+    """Notes whether a warning or worse was logged while attached."""
+
+    def __init__(self) -> None:
+        super().__init__(level=logging.WARNING)
+        self.seen = False
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.seen = True
 
 # Marks an optional argument that was not passed (None is a meaningful value).
 _UNSET = object()
@@ -1554,6 +1576,23 @@ class Storage:
             raise
 
     async def _init_schema(self):
+        # Some migrations log a failure and carry on instead of raising: a
+        # warning or error logged here during the migrations keeps the
+        # startup copies (rb-0161).
+        watch = _FailureWatch()
+        log.addHandler(watch)
+        try:
+            await self._run_migrations()
+        finally:
+            log.removeHandler(watch)
+        try:
+            await self._drop_startup_backups(failed=watch.seen)
+        except Exception:
+            # The copies are only kept longer: never fail a start over them.
+            log.exception("Could not drop the startup backup tables; they stay until the next start")
+
+    async def _run_migrations(self):
+        self._backups_made: set[str] = set()
         async with self.get_connection() as db:
             # Check if this is a fresh database
             async with db.execute("SELECT name FROM sqlite_master WHERE type='table'") as cur:
@@ -1622,14 +1661,42 @@ class Storage:
 
             await db.commit()
 
+    async def _drop_startup_backups(self, *, failed: bool = False) -> int:
+        """Drop the startup backup tables this start made, by exact name
+        (rb-0161), once every migration has committed. Kept when a migration
+        raised (this is never reached) or logged a failure (``failed``).
+        A copy left by an earlier start that this one could not remake is
+        kept too. Returns how many were dropped."""
+        made = [t for t in STARTUP_BACKUP_TABLES if t in getattr(self, "_backups_made", set())]
+        if failed:
+            if made:
+                log.warning("A warning was logged during the migrations: keeping the startup backup tables")
+            return 0
+        if not made:
+            return 0
+        async with self.get_connection() as db:
+            # Schedule the nightly cleanup first, so its WAL checkpoint runs
+            # even if the start ends part way through the drops. With
+            # secure_delete on, the dropped pages are overwritten.
+            await mark_compaction_pending(db)
+            await db.commit()
+            for table in made:
+                await db.execute(f"DROP TABLE IF EXISTS {table}")
+            await db.commit()
+        log.info("Dropped %d startup backup table(s) after a successful migration", len(made))
+        return len(made)
+
     async def _backup_tables(self, db: aiosqlite.Connection, tables: list[str]):
         """Create a fresh backup of critical tables before migration."""
-        critical_tables = ['user_keys', 'private_channels', 'llm_sessions', 'llm_messages']
+        critical_tables = [name[: -len("_backup")] for name in STARTUP_BACKUP_TABLES]
         for table in critical_tables:
             if table in tables:
                 try:
                     await db.execute(f"DROP TABLE IF EXISTS {table}_backup")
                     await db.execute(f"CREATE TABLE {table}_backup AS SELECT * FROM {table}")
+                    if not hasattr(self, "_backups_made"):
+                        self._backups_made = set()
+                    self._backups_made.add(f"{table}_backup")
                 except Exception:
                     log.exception("Failed to back up table %s before migration", table)
 
@@ -1865,7 +1932,8 @@ class Storage:
                 await db.execute("ALTER TABLE llm_messages ADD COLUMN is_report_context INTEGER DEFAULT 0")
                 await db.commit()
         except Exception:
-            pass  # Table might not exist yet or migration already applied
+            # Logged at warning so the startup copies are kept (rb-0161).
+            log.warning("Adding llm_messages.is_report_context failed", exc_info=True)
 
     async def _migrate_llm_messages_restricted_repos(self, db: aiosqlite.Connection):
         """Add restricted_repos to llm_messages (#42). Rows stored before it

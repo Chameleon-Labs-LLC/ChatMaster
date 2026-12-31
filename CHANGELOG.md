@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.41.7] - 2026-12-31
+
+- The startup copies of member data are removed as soon as the bot has started successfully, instead of lasting until the next start.
+
 ## [0.41.6] - 2026-12-31
 
 - `/llm models_search` now takes plain text, with `*` matching any run of characters and `^` or `$` to anchor the start or end.
