@@ -89,6 +89,23 @@ def test_framed_output_fits_and_report_mentions_frames():
 
 # ---- council round one (PR 167) ------------------------------------------
 
+def test_a_flood_of_frame_codes_on_a_blank_screen_is_capped():
+    """Round 2, finding 1: blank frames count toward the limit, so a flood
+    of cursor-home codes over blank rows is refused quickly."""
+    import time
+    blank = "\r\n".join(" " * 160 for _ in range(200))
+    start = time.monotonic()
+    report = analyze(_bytes(blank + f"{ESC}[H" * 150_000))
+    assert time.monotonic() - start < 5.0
+    assert any(str(ansi_player.MAX_FRAMES) in b for b in report.blockers)
+
+
+def test_home_then_clear_takes_one_frame():
+    """Round 2, finding 4."""
+    report = analyze(_bytes(f"one{ESC}[H{ESC}[2Jtwo{ESC}[H{ESC}[2Jthree"))
+    assert len(report.frames) == 3
+
+
 def test_a_hostile_file_stays_small_and_fast():
     """Huge SAUCE width, far cursor moves and a flood of frames are capped
     before anything is allocated (finding 1)."""
@@ -346,10 +363,60 @@ async def test_a_failed_playback_is_logged_and_close_cancels(bbs, caplog):
     assert 56 not in bbs.bot._ansi_playbacks
     assert "playback in channel 56 failed" in caplog.text
 
+
+
+async def test_close_cancels_playbacks_and_refuses_new_ones():
+    """close() cancels a running playback before its first await, and no
+    playback starts after it (round 2, findings 2 and 6)."""
+    import contextlib
+    from app.discord_client import BBSBot
+    bot = object.__new__(BBSBot)
+    bot._ansi_playbacks = {}
     slow = SimpleNamespace(id=57, send=AsyncMock(return_value=SimpleNamespace(id=1, edit=AsyncMock())))
-    bbs.bot._start_ansi_playback(slow, ["a", "b"], 10.0)
-    task = bbs.bot._ansi_playbacks[57].task
-    for playback in list(bbs.bot._ansi_playbacks.values()):  # what close() does
-        playback.task.cancel()
+    bot._start_ansi_playback(slow, ["a", "b"], 10.0)
+    task = bot._ansi_playbacks[57].task
+    with contextlib.suppress(Exception):  # the rest of close() needs a full bot
+        await bot.close()
     with pytest.raises(asyncio.CancelledError):
         await task
+    bot._start_ansi_playback(slow, ["a"], 1.0)
+    await asyncio.sleep(0)
+    assert 57 not in bot._ansi_playbacks
+
+
+async def test_two_requests_at_once_start_one_playback(bbs):
+    """Round 2, finding 2: the slot is taken synchronously after the last
+    check, so concurrent requests can't both play."""
+    sent = SimpleNamespace(id=10, edit=AsyncMock())
+    channel = SimpleNamespace(id=58, send=AsyncMock(return_value=sent),
+                              fetch_message=AsyncMock(return_value=sent))
+    first, second = _interaction(moderator=True, channel=channel), _interaction(moderator=True, channel=channel)
+    two = _bytes(f"one{ESC}[2Jtwo")  # two frames, so the first playback is still running
+    await asyncio.gather(bbs.play.callback(first, _attachment(two), 1.0),
+                         bbs.play.callback(second, _attachment(two), 1.0))
+    await asyncio.sleep(0)
+    channel.send.assert_awaited_once()
+    bbs.bot._ansi_playbacks[58].task.cancel()
+    notes = [c.args[0] for i in (first, second) for c in i.followup.send.await_args_list] + [
+        c.args[0] for i in (first, second) for c in i.response.send_message.await_args_list]
+    assert any("meanwhile" in n or "already playing" in n for n in notes)
+
+
+async def test_a_stale_deletion_check_keeps_the_newer_playback(bbs):
+    """Round 2, finding 3: a check that finds the old message deleted only
+    drops the old playback's entry, never a newer one."""
+    from app.discord_client import AnsiPlayback
+    loop = asyncio.get_running_loop()
+    old, new = AnsiPlayback(loop.create_future(), SimpleNamespace(id=1)), None
+
+    async def fetch(_id):
+        nonlocal new
+        new = AnsiPlayback(loop.create_future(), None)
+        bbs.bot._ansi_playbacks[59] = new  # a newer playback started meanwhile
+        raise discord.NotFound(MagicMock(status=404), "gone")
+
+    channel = SimpleNamespace(id=59, fetch_message=fetch)
+    bbs.bot._ansi_playbacks[59] = old
+    assert await bbs.bot._ansi_playback_running(channel) is True
+    assert bbs.bot._ansi_playbacks[59] is new and old.task.cancelled()
+    new.task.cancel()

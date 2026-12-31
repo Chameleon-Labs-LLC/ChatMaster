@@ -11356,9 +11356,10 @@ class BBSBot(commands.Bot):
                     _ephemeral_msg("Another ANSI animation started in this channel meanwhile, so this one "
                                    "didn't play. Try again when it ends."), ephemeral=True)
                 return
+            # Started before any further await, so the slot is taken at once.
+            self._start_ansi_playback(channel, report.frames, seconds_per_frame)
             if not report.warnings:
                 await interaction.followup.send(text, ephemeral=True)
-            self._start_ansi_playback(channel, report.frames, seconds_per_frame)
 
         # /bbs leaders
         # Admin/moderator-only commands to hide from regular users in leaderboards
@@ -11370,7 +11371,7 @@ class BBSBot(commands.Bot):
             "personality create", "personality delete", "personality restore", "personality default",
             "llm stats", "llm history", "llm export", "emulate",
             # Moderator only
-            "asset_upload", "asset_send", "asset_info", "bbs ansi_play", "wall", "contest_create", "contest_edit", "contest_end",
+            "asset_upload", "asset_send", "asset_info", "ansi_play", "wall", "contest_create", "contest_edit", "contest_end",
             "contest_create_goal", "recurring_create", "recurring_list", "recurring_delete",
             "channel exclude", "channel include", "channel require_key", "channel remove_key",
             "key grant", "key revoke", "key list", "personality edit",
@@ -23136,24 +23137,40 @@ class BBSBot(commands.Bot):
         """Whether a /bbs ansi_play is still playing in ``channel``. A
         playback whose message was deleted is stopped and doesn't count, so
         a deleted message never leaves the channel blocked (ops #198)."""
-        playing = self._ansi_playbacks.get(channel.id)
-        if playing is None or playing.task.done():
-            self._ansi_playbacks.pop(channel.id, None)
-            return False
-        if playing.message is not None and hasattr(channel, "fetch_message"):
+        while True:
+            playing = self._ansi_playbacks.get(channel.id)
+            if playing is None:
+                return False
+            if playing.task.done():
+                self._drop_ansi_playback(channel.id, playing)
+                return False
+            if playing.message is None or not hasattr(channel, "fetch_message"):
+                return True
             try:
                 await channel.fetch_message(playing.message.id)
             except discord.NotFound:
                 playing.task.cancel()
-                self._ansi_playbacks.pop(channel.id, None)
-                return False
+                # Only this playback's entry: a newer one may have started
+                # during the await.
+                self._drop_ansi_playback(channel.id, playing)
+                continue
             except discord.HTTPException:
                 log.warning("ansi_play: could not check the playing message in channel %s", channel.id)
-        return True
+            # Looked up again after the await, in case it ended meanwhile.
+            current = self._ansi_playbacks.get(channel.id)
+            return current is not None and not current.task.done()
+
+    def _drop_ansi_playback(self, channel_id: int, playback: "AnsiPlayback") -> None:
+        if self._ansi_playbacks.get(channel_id) is playback:
+            del self._ansi_playbacks[channel_id]
 
     def _start_ansi_playback(self, channel: Any, frames: list[str], interval: float) -> None:
         """Start a playback task for ``channel``. When it ends its entry is
-        removed and any error is logged; close() cancels it (ops #198)."""
+        removed and any error is logged; close() cancels it (ops #198).
+        It is synchronous, so a caller that checked the slot and calls this
+        with no await in between can't race another request."""
+        if getattr(self, "_ansi_closed", False):
+            return
         holder: dict[str, Any] = {}
 
         def _keep(msg: Any) -> None:
@@ -23167,8 +23184,7 @@ class BBSBot(commands.Bot):
         self._ansi_playbacks[channel.id] = playback
 
         def _done(t: asyncio.Task) -> None:
-            if self._ansi_playbacks.get(channel.id) is playback:
-                del self._ansi_playbacks[channel.id]
+            self._drop_ansi_playback(channel.id, playback)
             if t.cancelled():
                 return
             exc = t.exception()
@@ -23180,14 +23196,16 @@ class BBSBot(commands.Bot):
 
     async def close(self):
         """Cleanup on bot shutdown."""
+        # Before any await, so no /bbs ansi_play can start one after this.
+        self._ansi_closed = True
+        for playback in list(getattr(self, "_ansi_playbacks", {}).values()):
+            playback.task.cancel()
         # First: a /repo index wake during the awaits below must not start a
         # heal that outlives storage (#132 review).
         self._repo_visibility_heal_closed = True
         await self._stop_repo_visibility_heal()
         await self._stop_suspicious_checks()
         await self._finish_privacy_compaction()
-        for playback in list(getattr(self, "_ansi_playbacks", {}).values()):
-            playback.task.cancel()
         status_task = getattr(self, "_bot_status_task", None)
         if status_task and not status_task.done():
             status_task.cancel()

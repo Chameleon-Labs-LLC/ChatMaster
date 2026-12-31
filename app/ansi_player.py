@@ -118,6 +118,8 @@ class _Screen:
         self.fg, self.bg, self.bold, self.underline = 37, 40, False, False
         self.down_converted: set[str] = set()
         self.ignored: set[str] = set()
+        # Whether anything changed since the last frame was taken.
+        self.dirty = False
 
     def _row(self, y: int) -> list[_Cell]:
         while len(self.rows) <= y:
@@ -135,10 +137,12 @@ class _Screen:
             row.append(_Cell())
         row[self.x] = _Cell(ch, self.fg, self.bg, self.bold, self.underline)
         self.x += 1
+        self.dirty = True
 
     def clear(self) -> None:
         self.rows = []
         self.x = self.y = 0
+        self.dirty = False
 
     def sgr(self, params: list[int]) -> None:
         if not params:
@@ -184,6 +188,7 @@ class _Screen:
         """ESC[K: 0 erases from the cursor to the end of the line, 1 from
         the start of the line to the cursor, 2 the whole line."""
         row = self._row(self.y)
+        self.dirty = True
         if mode == 2:
             row.clear()
         elif mode == 1:
@@ -211,7 +216,9 @@ class _Screen:
                 self.y, self.x = min(row, MAX_HEIGHT - 1), min(col, self.width - 1)
             elif cmd == "J":
                 if (nums[0] if nums else 0) == 2:
-                    if self.rows:
+                    # A clear right after a cursor-home (nothing drawn in
+                    # between) doesn't take the same frame twice.
+                    if self.rows and self.dirty:
                         frames.add(self)
                     self.clear()
                 else:
@@ -303,13 +310,20 @@ class _Frames:
     def __init__(self):
         self.rendered: list[str] = []
         self.count = 0
+        self.boundaries = 0
         self.widest = 0
 
+    @property
+    def over_limit(self) -> bool:
+        return self.boundaries > MAX_FRAMES
+
     def add(self, screen: "_Screen") -> None:
-        if len(self.rendered) > MAX_FRAMES:
-            # Past the limit the file is refused anyway: count without
-            # scanning, so a flood of cursor-home codes stays cheap.
-            self.count += 1
+        screen.dirty = False
+        # Every frame boundary counts toward the limit, blank or not, and
+        # past it nothing is scanned, so a flood of cursor-home codes stays
+        # cheap. The file is refused then anyway.
+        self.boundaries += 1
+        if self.over_limit:
             return
         rows = screen.rows
         if not any(c.ch != " " or c.bg != 40 for r in rows for c in r):
@@ -347,7 +361,7 @@ def analyze(data: bytes, interval: float = MIN_INTERVAL_SECONDS) -> Report:
     screen.feed(decode_cp437(art), found)
     if screen.rows:
         found.add(screen)
-    if not found.count:
+    if not found.count and not found.over_limit:
         report.blockers.append("The file has nothing to show.")
         return report
     report.widest_line = found.widest
@@ -377,7 +391,7 @@ def analyze(data: bytes, interval: float = MIN_INTERVAL_SECONDS) -> Report:
             f"Frames can be at most {MAX_INTERVAL_SECONDS:g} s apart, so one playback doesn't hold "
             f"the channel for hours."
         )
-    if found.count > MAX_FRAMES:
+    if found.over_limit:
         report.blockers.append(f"It has more than {MAX_FRAMES} frames, the limit.")
     too_long = [i + 1 for i, f in enumerate(report.frames) if f == _TOO_LONG]
     if too_long:
