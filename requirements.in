@@ -28,6 +28,9 @@ python-dotenv>=1.2.5
 # 1.114.1 is the lowest release outside the OSV range of GHSA-6g5v-v6mm-qqfv.
 litellm[mcp]>=1.114.1
 requests>=2.34.2
+# app/llm_models.py: /llm models_search runs member regexes with a timeout,
+# which only the regex engine supports (the standard re module cannot).
+regex>=2025.11.3
 aiohttp>=3.14.5
 # 7.4.2 is the lowest release that fixes GHSA-rv89-cpj4-746j.
 pypdf>=7.4.2

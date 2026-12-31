@@ -1,48 +1,53 @@
-"""Model search patterns: plain-text fallback for patterns that backtrack."""
+"""Model search: member regexes run with a time budget, else as plain text."""
 import time
+from types import SimpleNamespace
 
 import pytest
 
 from app import llm_models
-from app.llm_models import _pattern_can_backtrack, _search_regex
 
 
-@pytest.mark.parametrize("pattern", [
-    "(a+)+$", "(a*)*b", "(a|ab)*c", "((ab)+)+", "(?:x+)+y", "(a{1,5})+", "(a?)+",
-])
-def test_backtracking_patterns_are_detected(pattern):
-    assert _pattern_can_backtrack(pattern)
+def _model(model_id, name=None, provider="test"):
+    return SimpleNamespace(id=model_id, display_name=name or model_id, provider=provider,
+                           capabilities=SimpleNamespace(thinking=False, vision=False))
 
 
-@pytest.mark.parametrize("pattern", [
-    "gpt", "claude.*opus", "^gemini-2", "gpt-(4|5)", "(sonnet)+", "o[1-4]-mini",
-    r"\(a+\)+", "[()+*]+", "(abc){2}",
-])
-def test_ordinary_patterns_are_kept(pattern):
-    assert not _pattern_can_backtrack(pattern)
+@pytest.fixture
+def models(monkeypatch):
+    fake = {m.id: m for m in [
+        _model("claude-opus-5", "Claude Opus 5", "anthropic"),
+        _model("claude-sonnet-5", "Claude Sonnet 5", "anthropic"),
+        _model("gpt-5", "GPT-5", "openai"),
+    ] + [_model("a" * 40 + f"-{i}") for i in range(20)]}
+    monkeypatch.setattr(llm_models, "_models", fake)
+    monkeypatch.setattr(llm_models, "ensure_loaded", lambda: None)
+    return fake
 
 
-def test_backtracking_pattern_is_matched_as_plain_text():
-    regex = _search_regex("(a+)+$")
-    assert regex.pattern == r"\(a\+\)\+\$"
+def test_ordinary_regex_still_works(models):
+    results, as_text = llm_models.search_models_checked("claude.*opus")
+    assert [m.id for m in results] == ["claude-opus-5"] and as_text is False
+    assert [m.id for m in llm_models.search_models("(opus|sonnet)+")] == ["claude-opus-5", "claude-sonnet-5"]
+
+
+def test_provider_filter_applies(models):
+    assert [m.id for m in llm_models.search_models("5", provider_id="openai")] == ["gpt-5"]
+
+
+@pytest.mark.parametrize("pattern", [r"(a|aa)+$", r"(\w|\w\w)+$", r"(?x)(a|aa) +$"])
+def test_slow_pattern_is_cut_off_and_matched_as_plain_text(models, pattern):
     start = time.monotonic()
-    assert regex.search("a" * 60 + "!") is None
-    assert time.monotonic() - start < 0.5
+    results, as_text = llm_models.search_models_checked(pattern)
+    assert time.monotonic() - start < llm_models._SEARCH_TIME_BUDGET + 0.5
+    assert as_text is True and results == []
 
 
-def test_long_pattern_is_matched_as_plain_text_and_capped():
-    regex = _search_regex("x" * 500)
-    assert len(regex.pattern) == llm_models._MAX_SEARCH_PATTERN
+def test_long_pattern_is_matched_as_plain_text(models):
+    results, as_text = llm_models.search_models_checked("claude-opus-5" + "x" * 60)
+    assert as_text is True and results == []
+    results, as_text = llm_models.search_models_checked("(" * 70)  # not compiled at all
+    assert as_text is True and results == []
 
 
-def test_backreference_is_matched_as_plain_text():
-    assert _search_regex(r"(a)\1").pattern == r"\(a\)\\1"
-
-
-def test_ordinary_regex_still_works():
-    regex = _search_regex("claude.*opus")
-    assert regex.search("Claude-Opus-5") and not regex.search("gpt-5")
-
-
-def test_invalid_pattern_returns_none():
-    assert _search_regex("(unclosed") is None
+def test_invalid_pattern_returns_nothing(models):
+    assert llm_models.search_models_checked("(unclosed") == ([], False)

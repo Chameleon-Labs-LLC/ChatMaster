@@ -60,7 +60,7 @@ from app.llm_models import (
     get_all_providers, get_models_for_provider, validate_provider_model,
     normalize_provider, is_valid_provider, resolve_provider_filter,
     # New model registry functions
-    get_all_models, get_model, get_models_by_provider, search_models,
+    get_all_models, get_model, get_models_by_provider, search_models, search_models_checked,
     get_models_with_capability, get_last_updated, get_capabilities_list,
     format_model_table, format_capabilities_table, refresh_models_from_web,
     ModelInfo, LLMProvider,
@@ -21219,12 +21219,14 @@ class BBSBot(commands.Bot):
                 full_width_opt = await self.storage.get_user_option(interaction.user.id, "full_width", guild_id)
                 full_width = full_width_opt == "1"
 
-                results = search_models(pattern, provider_id=provider)
+                results, as_text = search_models_checked(pattern, provider_id=provider)
+                text_note = ("\n-# The pattern was too long or too slow as a regex, "
+                             "so it was matched as plain text." if as_text else "")
 
                 if not results:
                     await interaction.followup.send(
                         f"No models found matching pattern `{pattern}`" +
-                        (f" for provider `{provider}`" if provider else ""),
+                        (f" for provider `{provider}`" if provider else "") + text_note,
                         ephemeral=True
                     )
                     return
@@ -21233,7 +21235,7 @@ class BBSBot(commands.Bot):
 
                 emb = discord.Embed(
                     title=f"Model Search: `{pattern}`" + (f" ({provider})" if provider else ""),
-                    description=f"**{len(results)} matches**\n\n{table}",
+                    description=f"**{len(results)} matches**{text_note}\n\n{table}",
                     color=discord.Color.green()
                 )
 

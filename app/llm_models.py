@@ -22,10 +22,13 @@ from __future__ import annotations
 import json
 import logging
 import re
+import time
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Dict, List, Optional, Any, Tuple
+
+import regex
 
 from app.model_registry import get_registry
 
@@ -786,58 +789,63 @@ def get_models_by_provider(provider_id: str) -> List[ModelInfo]:
 
 
 _MAX_SEARCH_PATTERN = 64
+# Total matching time one search may spend on a member's regex, across all
+# models. The third-party ``regex`` engine enforces it per call, which the
+# standard ``re`` module cannot: a pattern such as ``(a|aa)+$`` or a run of
+# ``.*`` can otherwise hold the event loop for seconds or longer.
+_SEARCH_TIME_BUDGET = 0.25
 
 
-def _pattern_can_backtrack(pattern: str) -> bool:
-    """Whether a search pattern repeats a group that itself repeats or
-    alternates, as in ``(a+)+`` or ``(a|ab)*``. Such patterns can take
-    exponential time on a short string."""
-    stack: list[bool] = []  # per open group: does it hold a quantifier or "|"?
-    i, n = 0, len(pattern)
-    while i < n:
-        ch = pattern[i]
-        if ch == "\\":
-            i += 2
-            continue
-        if ch == "[":  # skip a character class
-            i += 1
-            if i < n and pattern[i] == "^":
-                i += 1
-            if i < n and pattern[i] == "]":
-                i += 1
-            while i < n and pattern[i] != "]":
-                i += 2 if pattern[i] == "\\" else 1
-            i += 1
-            continue
-        if ch == "(":
-            stack.append(False)
-            if pattern.startswith("?", i + 1):  # (?:...), (?i) etc.: not a quantifier
-                i += 1
-        elif ch == ")":
-            inner = stack.pop() if stack else False
-            repeated = i + 1 < n and pattern[i + 1] in "*+{"
-            if inner and repeated:
-                return True
-            if stack:
-                stack[-1] = stack[-1] or inner or (i + 1 < n and pattern[i + 1] in "*+{?")
-        elif ch in "*+?{|" and stack:
-            stack[-1] = True
-        i += 1
-    return False
-
-
-def _search_regex(pattern: str) -> "re.Pattern[str] | None":
-    """Compile a member's search pattern, or match it as plain text when it
-    is long or could backtrack badly. ``None`` for an invalid pattern."""
-    if len(pattern) > _MAX_SEARCH_PATTERN or _pattern_can_backtrack(pattern) \
-            or re.search(r"\\[1-9]|\(\?P=", pattern):
-        log.info("Model search pattern matched as plain text")
-        return re.compile(re.escape(pattern[:_MAX_SEARCH_PATTERN]), re.IGNORECASE)
+def _compile_search_pattern(pattern: str):
+    """The member's pattern compiled with the ``regex`` engine, or ``None``
+    when it is not a valid pattern."""
     try:
-        return re.compile(pattern, re.IGNORECASE)
-    except re.error:
-        log.warning("Invalid regex pattern: %s", pattern)
+        return regex.compile(pattern[:_MAX_SEARCH_PATTERN], regex.IGNORECASE)
+    except regex.error:
+        log.warning("Invalid model search pattern (%d chars)", len(pattern))
         return None
+
+
+def search_models_checked(
+    pattern: str,
+    provider_id: Optional[str] = None,
+    capability: Optional[str] = None,
+) -> Tuple[List[ModelInfo], bool]:
+    """Like :func:`search_models`, and also says whether the pattern was
+    matched as plain text because it was too long or too slow as a regex."""
+    ensure_loaded()
+
+    candidates = []
+    for model in _models.values():
+        if provider_id and model.provider.lower() != provider_id.lower():
+            continue
+        if capability and not getattr(model.capabilities, capability, None):
+            continue
+        candidates.append(model)
+
+    as_text = len(pattern) > _MAX_SEARCH_PATTERN
+    compiled = None if as_text else _compile_search_pattern(pattern)
+    if compiled is None and not as_text:
+        return [], False
+
+    if compiled is not None:
+        deadline = time.monotonic() + _SEARCH_TIME_BUDGET
+        try:
+            results = []
+            for model in candidates:
+                for text in (model.id, model.display_name):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError
+                    if compiled.search(text, timeout=remaining):
+                        results.append(model)
+                        break
+            return results, False
+        except TimeoutError:
+            log.info("Model search pattern too slow as a regex; matched as plain text")
+
+    needle = pattern[:_MAX_SEARCH_PATTERN].lower()
+    return [m for m in candidates if needle in m.id.lower() or needle in m.display_name.lower()], True
 
 
 def search_models(
@@ -850,37 +858,15 @@ def search_models(
 
     Args:
         pattern: Regex pattern to match against model ID and display name.
-            A long pattern, or one that could backtrack badly, is matched
-            as plain text instead.
+            A pattern over 64 characters, or one too slow to run as a regex,
+            is matched as plain text instead.
         provider_id: Optional provider filter
         capability: Optional capability filter (e.g., "thinking", "vision")
 
     Returns:
         List of matching ModelInfo objects
     """
-    ensure_loaded()
-
-    regex = _search_regex(pattern)
-    if regex is None:
-        return []
-
-    results = []
-    for model in _models.values():
-        # Filter by provider
-        if provider_id and model.provider.lower() != provider_id.lower():
-            continue
-
-        # Filter by capability
-        if capability:
-            cap_value = getattr(model.capabilities, capability, None)
-            if not cap_value:
-                continue
-
-        # Match pattern against ID and display name
-        if regex.search(model.id) or regex.search(model.display_name):
-            results.append(model)
-
-    return results
+    return search_models_checked(pattern, provider_id, capability)[0]
 
 
 def get_models_with_capability(capability: str) -> List[ModelInfo]:
