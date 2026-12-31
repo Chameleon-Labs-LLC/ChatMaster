@@ -317,55 +317,95 @@ def test_opens_modal_follows_helper_calls():
     assert _opens_modal(callbacks["via_method"]) is False
 
 
-# Read-only user commands with public replies opened to the bot command bridge
-# (ops 154, step 4). Each only reads: the check below fails if one of their
-# callbacks starts calling a storage method that isn't a read.
-READ_ONLY_BRIDGE_COMMANDS = {
-    "bbs contest_list", "bbs leaders", "channel guide", "eightball",
-    "llm models_capabilities", "llm models_search", "multi_llm guide", "multi_llm list",
-    "news view", "plans", "polls", "privacy info", "report labels", "role list", "roll", "time",
+# Read-only user commands with public replies opened to the bot command
+# bridge (ops 154, step 4). The bridge posts every reply in its channel, so
+# each was reviewed for a reply with nothing per-user and nothing from a
+# private channel (see PR 169's body). Their storage calls are pinned to a
+# reviewed list, followed through helpers, and each listed method is checked
+# in app/storage.py for write SQL, so a new or renamed call fails here until
+# someone reviews it.
+READ_ONLY_BRIDGE_STORAGE = {
+    "bbs contest_list": {"get_active_contests"},
+    "eightball": set(),
+    "llm models_capabilities": set(),
+    "llm models_search": {"get_user_option"},
+    "multi_llm guide": set(),
+    "multi_llm list": {"get_multi_llm_config"},
+    "news view": {"get_recent_news"},
+    "plans": {"get_all_plans"},
+    "polls": {"get_published_polls_for_guild"},
+    "privacy info": set(),
+    "report labels": set(),
+    "roll": set(),
+    "time": set(),
 }
-# The bridge posts every reply in its channel, so a command whose slash
-# reply is private to the caller (their own totals or streak) or to
-# moderators (draft polls, recurring contests, anti-spam settings) stays off.
-PRIVATE_REPLY_COMMANDS = {"stats", "bbs streaks", "poll list", "bbs_admin recurring_list",
-                          "antispam status"}
-_READ_PREFIXES = ("get", "list", "count", "has", "fetch", "find", "is_", "load", "search")
+# Kept off: their slash replies are private to the caller (own totals,
+# streak, rank or roles), to moderators (draft polls, recurring contests,
+# anti-spam settings), or can name private channels (the channel guide).
+PRIVATE_REPLY_COMMANDS = {
+    "stats", "bbs streaks", "bbs leaders", "role list", "channel guide",
+    "poll list", "bbs_admin recurring_list", "antispam status",
+}
+_DB_CALLS = {"execute", "executemany", "executescript", "commit", "cursor",
+             "get_connection", "_get_connection", "connect", "_connect", "transaction"}
+_WRITE_SQL = re.compile(
+    r"\bINSERT\s+(OR\s+\w+\s+)?INTO\b|\bREPLACE\s+INTO\b|\bUPDATE\s+\w+\s+SET\b|\bDELETE\s+FROM\b"
+    r"|\b(CREATE|DROP|ALTER)\s+(TABLE|INDEX|TRIGGER|VIEW)\b|\bVACUUM\b", re.I)
 
 
-def _callbacks_by_command_name() -> dict[str, ast.AST]:
-    """Map 'group sub' / 'top' to its callback, using the group variable's
-    ``name=`` from the ``app_commands.Group(...)`` assignment."""
-    tree = ast.parse((ROOT / "app" / "discord_client.py").read_text(encoding="utf-8"))
-    groups: dict[str, str] = {}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
-            func = ast.unparse(node.value.func)
-            if func.endswith("Group"):
-                for kw in node.value.keywords:
-                    if kw.arg == "name" and isinstance(kw.value, ast.Constant):
-                        for target in node.targets:
-                            groups[ast.unparse(target)] = kw.value.value
-    found: dict[str, ast.AST] = {}
-    for node in ast.walk(tree):
-        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
-        for deco in node.decorator_list:
-            if not (isinstance(deco, ast.Call) and isinstance(deco.func, ast.Attribute)
-                    and deco.func.attr == "command"):
-                continue
-            names = [kw.value.value for kw in deco.keywords
-                     if kw.arg == "name" and isinstance(kw.value, ast.Constant)]
-            if not names:
-                continue
-            base = ast.unparse(deco.func.value)
-            full = names[0] if base == "self.tree" else f"{groups.get(base, base)} {names[0]}"
-            found[full] = node
+def _reached(func, index, seen=None):
+    """``func`` and every function it calls by name or as ``self.<name>``,
+    transitively; every same-named function counts."""
+    seen = seen if seen is not None else {}
+    if id(func) in seen:
+        return seen
+    seen[id(func)] = func
+    for node in ast.walk(func):
+        if isinstance(node, ast.Call):
+            name = None
+            if isinstance(node.func, ast.Name):
+                name = node.func.id
+            elif (isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name)
+                  and node.func.value.id == "self"):
+                name = node.func.attr
+            for target in index.get(name, []) if name else []:
+                _reached(target, index, seen)
+    return seen
+
+
+def _storage_uses(funcs) -> set[str]:
+    """Methods read off anything named ``storage`` (``self.storage.x``,
+    ``storage.x`` after an alias)."""
+    used = set()
+    for func in funcs:
+        for node in ast.walk(func):
+            if isinstance(node, ast.Attribute):
+                base = node.value
+                if ((isinstance(base, ast.Attribute) and base.attr == "storage")
+                        or (isinstance(base, ast.Name) and base.id == "storage")):
+                    used.add(node.attr)
+    return used
+
+
+def _db_access(funcs) -> list[str]:
+    found = []
+    for func in funcs:
+        for node in ast.walk(func):
+            if isinstance(node, ast.Attribute) and node.attr in _DB_CALLS:
+                found.append(f"{func.name}: .{node.attr}")
+            if isinstance(node, ast.Constant) and isinstance(node.value, str) and _WRITE_SQL.search(node.value):
+                found.append(f"{func.name}: SQL {node.value[:40]!r}")
     return found
 
 
+@pytest.fixture(scope="module")
+def bridge_ast(generator):
+    tree = ast.parse((ROOT / "app" / "discord_client.py").read_text(encoding="utf-8"))
+    return generator.command_functions(tree), generator.function_index(tree)
+
+
 def test_read_only_bridge_commands_are_reachable(by_name):
-    for name in READ_ONLY_BRIDGE_COMMANDS:
+    for name in READ_ONLY_BRIDGE_STORAGE:
         assert by_name[name]["bot_bridge_safe"] is True, name
         assert by_name[name]["bridge_reachable"] is True, name
 
@@ -375,11 +415,30 @@ def test_commands_with_private_replies_stay_off_the_bridge(by_name):
         assert by_name[name]["bot_bridge_safe"] is False, name
 
 
-def test_read_only_bridge_commands_only_read_storage():
-    callbacks = _callbacks_by_command_name()
-    for name in READ_ONLY_BRIDGE_COMMANDS:
-        assert name in callbacks, name
-        for node in ast.walk(callbacks[name]):
-            if (isinstance(node, ast.Attribute) and isinstance(node.value, ast.Attribute)
-                    and node.value.attr == "storage"):
-                assert node.attr.startswith(_READ_PREFIXES), f"/{name} calls storage.{node.attr}"
+def test_read_only_bridge_commands_use_only_reviewed_storage_reads(bridge_ast):
+    callbacks, index = bridge_ast
+    for name, reviewed in READ_ONLY_BRIDGE_STORAGE.items():
+        reached = list(_reached(callbacks[name], index).values())
+        assert _storage_uses(reached) == reviewed, name
+        assert _db_access(reached) == [], name
+
+
+def test_reviewed_storage_reads_write_nothing(generator):
+    tree = ast.parse((ROOT / "app" / "storage.py").read_text(encoding="utf-8"))
+    index = generator.function_index(tree)
+    for method in set().union(*READ_ONLY_BRIDGE_STORAGE.values()):
+        assert method in index, method
+        for func in index[method]:
+            for reached in _reached(func, index).values():
+                for node in ast.walk(reached):
+                    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                        assert not _WRITE_SQL.search(node.value), f"{method} -> {reached.name}: {node.value[:60]!r}"
+                    if isinstance(node, ast.Attribute):
+                        assert node.attr not in {"commit", "executescript", "executemany"}, \
+                            f"{method} -> {reached.name}: .{node.attr}"
+
+
+def test_the_storage_check_catches_a_write(bridge_ast):
+    """The tripwire itself: /fortune caches today's fortune."""
+    callbacks, index = bridge_ast
+    assert "set_todays_fortune" in _storage_uses(_reached(callbacks["fortune"], index).values())

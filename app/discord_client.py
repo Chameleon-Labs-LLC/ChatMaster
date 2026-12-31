@@ -13060,7 +13060,6 @@ class BBSBot(commands.Bot):
             usages=["/bbs leaders", "/bbs leaders type:weekly", "/bbs leaders include_admins:true"],
             category="BBS",
             ephemeral=True,
-            bot_bridge_safe=True,
         )
         _add_help(
             name="bbs contest_list",
@@ -16422,7 +16421,6 @@ class BBSBot(commands.Bot):
             long="Shows all roles you can self-assign in this server. ✅ means you have the role, ⬜ means you don't.",
             usages=["/role list"],
             category="General",
-            bot_bridge_safe=True,
         )
 
         async def _role_autocomplete(interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
@@ -16904,7 +16902,6 @@ class BBSBot(commands.Bot):
             usages=["/channel guide"],
             category="General",
             ephemeral=True,
-            bot_bridge_safe=True,
         )
 
         # /channel guide_generate - rebuild the channel guide (admin only)
