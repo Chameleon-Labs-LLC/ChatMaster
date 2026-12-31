@@ -1,53 +1,76 @@
-"""Model search: member regexes run with a time budget, else as plain text."""
+"""Model search: plain-text queries with * wildcards; no regex engine."""
 import time
 from types import SimpleNamespace
 
 import pytest
 
 from app import llm_models
+from app.llm_models import _query_matches
 
 
-def _model(model_id, name=None, provider="test"):
-    return SimpleNamespace(id=model_id, display_name=name or model_id, provider=provider,
-                           capabilities=SimpleNamespace(thinking=False, vision=False))
+@pytest.mark.parametrize("query,text,expected", [
+    ("claude", "Claude Opus 5", True),
+    ("OPUS", "claude-opus-5", True),
+    ("claude*opus", "claude-opus-5", True),
+    ("opus*claude", "claude-opus-5", False),
+    ("^gpt", "gpt-5", True),
+    ("^gpt", "chatgpt-5", False),
+    ("5$", "gpt-5", True),
+    ("^gpt-5$", "gpt-5", True),
+    ("^gpt-5$", "gpt-5-mini", False),
+    ("^gemini*flash$", "gemini-2.5-flash", True),
+    ("^gemini*flash$", "gemini-2.5-flash-lite", False),
+    ("^a*a$", "a", False),  # the two pieces can't share one character
+    ("*", "anything", True),
+    ("", "anything", True),
+    ("gpt.*5", "gpt-5", False),  # regex syntax is plain text now
+    ("flash|pro", "gemini-pro", False),
+    ("(a+)+$", "(a+)+", True),
+])
+def test_query_matching(query, text, expected):
+    assert _query_matches(query, text) is expected
+
+
+@pytest.mark.parametrize("query", [
+    "a{1000000000}",          # would expand while compiling as a regex
+    "(?zz)abc",               # a bad inline flag
+    "(unclosed",
+    "(a|aa)+$",
+    ".*" * 30 + "b",
+    "*a" * 500 + "b",          # many wildcards
+    "x" * 6000,                # a long query is not truncated
+])
+def test_hostile_queries_are_fast_and_safe(query):
+    text = "a" * 40 + "-claude-sonnet-4-5-20250929"
+    start = time.monotonic()
+    for _ in range(200):
+        _query_matches(query, text)
+    assert time.monotonic() - start < 0.5
+
+
+def test_long_query_is_matched_in_full():
+    name = "x" * 100
+    assert _query_matches("x" * 100, name)
+    assert not _query_matches("x" * 100 + "y", name)  # not cut down to a prefix
 
 
 @pytest.fixture
 def models(monkeypatch):
+    def model(model_id, name, provider):
+        return SimpleNamespace(id=model_id, display_name=name, provider=provider,
+                               capabilities=SimpleNamespace(thinking=False, vision=False))
     fake = {m.id: m for m in [
-        _model("claude-opus-5", "Claude Opus 5", "anthropic"),
-        _model("claude-sonnet-5", "Claude Sonnet 5", "anthropic"),
-        _model("gpt-5", "GPT-5", "openai"),
-    ] + [_model("a" * 40 + f"-{i}") for i in range(20)]}
+        model("claude-opus-5", "Claude Opus 5", "anthropic"),
+        model("claude-sonnet-5", "Claude Sonnet 5", "anthropic"),
+        model("gpt-5", "GPT-5", "openai"),
+    ]}
     monkeypatch.setattr(llm_models, "_models", fake)
     monkeypatch.setattr(llm_models, "ensure_loaded", lambda: None)
     return fake
 
 
-def test_ordinary_regex_still_works(models):
-    results, as_text = llm_models.search_models_checked("claude.*opus")
-    assert [m.id for m in results] == ["claude-opus-5"] and as_text is False
-    assert [m.id for m in llm_models.search_models("(opus|sonnet)+")] == ["claude-opus-5", "claude-sonnet-5"]
-
-
-def test_provider_filter_applies(models):
+def test_search_models_uses_the_plain_text_query(models):
+    assert [m.id for m in llm_models.search_models("claude*5")] == ["claude-opus-5", "claude-sonnet-5"]
+    assert [m.id for m in llm_models.search_models("Sonnet 5")] == ["claude-sonnet-5"]  # display name
     assert [m.id for m in llm_models.search_models("5", provider_id="openai")] == ["gpt-5"]
-
-
-@pytest.mark.parametrize("pattern", [r"(a|aa)+$", r"(\w|\w\w)+$", r"(?x)(a|aa) +$"])
-def test_slow_pattern_is_cut_off_and_matched_as_plain_text(models, pattern):
-    start = time.monotonic()
-    results, as_text = llm_models.search_models_checked(pattern)
-    assert time.monotonic() - start < llm_models._SEARCH_TIME_BUDGET + 0.5
-    assert as_text is True and results == []
-
-
-def test_long_pattern_is_matched_as_plain_text(models):
-    results, as_text = llm_models.search_models_checked("claude-opus-5" + "x" * 60)
-    assert as_text is True and results == []
-    results, as_text = llm_models.search_models_checked("(" * 70)  # not compiled at all
-    assert as_text is True and results == []
-
-
-def test_invalid_pattern_returns_nothing(models):
-    assert llm_models.search_models_checked("(unclosed") == ([], False)
+    assert llm_models.search_models("a{1000000000}") == []

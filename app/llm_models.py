@@ -22,13 +22,10 @@ from __future__ import annotations
 import json
 import logging
 import re
-import time
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Dict, List, Optional, Any, Tuple
-
-import regex
 
 from app.model_registry import get_registry
 
@@ -788,64 +785,49 @@ def get_models_by_provider(provider_id: str) -> List[ModelInfo]:
     return [_models[mid] for mid in provider.models if mid in _models]
 
 
-_MAX_SEARCH_PATTERN = 64
-# Total matching time one search may spend on a member's regex, across all
-# models. The third-party ``regex`` engine enforces it per call, which the
-# standard ``re`` module cannot: a pattern such as ``(a|aa)+$`` or a run of
-# ``.*`` can otherwise hold the event loop for seconds or longer.
-_SEARCH_TIME_BUDGET = 0.25
+def _query_matches(query: str, text: str) -> bool:
+    """Whether ``text`` matches a model search query.
 
+    The query is plain text, matched case-insensitively anywhere in ``text``.
+    ``*`` stands for any run of characters, a leading ``^`` anchors the
+    query to the start and a trailing ``$`` to the end. Nothing else is
+    special. Matching walks the text once per ``*``-separated piece with
+    ``str.find``, so its cost stays linear in the query and the text."""
+    query, text = query.lower(), text.lower()
+    anchored_start = query.startswith("^")
+    anchored_end = query.endswith("$") and len(query) > (1 if anchored_start else 0)
+    if anchored_start:
+        query = query[1:]
+    if anchored_end:
+        query = query[:-1]
+    pieces = query.split("*")
+    if len(pieces) == 1:
+        if anchored_start and anchored_end:
+            return text == query
+        if anchored_start:
+            return text.startswith(query)
+        if anchored_end:
+            return text.endswith(query)
+        return query in text
 
-def _compile_search_pattern(pattern: str):
-    """The member's pattern compiled with the ``regex`` engine, or ``None``
-    when it is not a valid pattern."""
-    try:
-        return regex.compile(pattern[:_MAX_SEARCH_PATTERN], regex.IGNORECASE)
-    except regex.error:
-        log.warning("Invalid model search pattern (%d chars)", len(pattern))
-        return None
-
-
-def search_models_checked(
-    pattern: str,
-    provider_id: Optional[str] = None,
-    capability: Optional[str] = None,
-) -> Tuple[List[ModelInfo], bool]:
-    """Like :func:`search_models`, and also says whether the pattern was
-    matched as plain text because it was too long or too slow as a regex."""
-    ensure_loaded()
-
-    candidates = []
-    for model in _models.values():
-        if provider_id and model.provider.lower() != provider_id.lower():
-            continue
-        if capability and not getattr(model.capabilities, capability, None):
-            continue
-        candidates.append(model)
-
-    as_text = len(pattern) > _MAX_SEARCH_PATTERN
-    compiled = None if as_text else _compile_search_pattern(pattern)
-    if compiled is None and not as_text:
-        return [], False
-
-    if compiled is not None:
-        deadline = time.monotonic() + _SEARCH_TIME_BUDGET
-        try:
-            results = []
-            for model in candidates:
-                for text in (model.id, model.display_name):
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise TimeoutError
-                    if compiled.search(text, timeout=remaining):
-                        results.append(model)
-                        break
-            return results, False
-        except TimeoutError:
-            log.info("Model search pattern too slow as a regex; matched as plain text")
-
-    needle = pattern[:_MAX_SEARCH_PATTERN].lower()
-    return [m for m in candidates if needle in m.id.lower() or needle in m.display_name.lower()], True
+    first, middle, last = pieces[0], pieces[1:-1], pieces[-1]
+    if anchored_start:
+        if not text.startswith(first):
+            return False
+        pos = len(first)
+    else:
+        found = text.find(first)
+        if found < 0:
+            return False
+        pos = found + len(first)
+    for piece in middle:
+        found = text.find(piece, pos)
+        if found < 0:
+            return False
+        pos = found + len(piece)
+    if anchored_end:
+        return text.endswith(last) and len(text) - len(last) >= pos
+    return text.find(last, pos) >= 0
 
 
 def search_models(
@@ -854,20 +836,30 @@ def search_models(
     capability: Optional[str] = None,
 ) -> List[ModelInfo]:
     """
-    Search models by regex pattern.
+    Search models by a plain-text query.
 
     Args:
-        pattern: Regex pattern to match against model ID and display name.
-            A pattern over 64 characters, or one too slow to run as a regex,
-            is matched as plain text instead.
+        pattern: Text to find in the model ID or display name, ignoring
+            case. ``*`` matches any run of characters; a leading ``^`` or
+            trailing ``$`` anchors the query (see :func:`_query_matches`).
+            The query never reaches a regex engine.
         provider_id: Optional provider filter
         capability: Optional capability filter (e.g., "thinking", "vision")
 
     Returns:
         List of matching ModelInfo objects
     """
-    return search_models_checked(pattern, provider_id, capability)[0]
+    ensure_loaded()
 
+    results = []
+    for model in _models.values():
+        if provider_id and model.provider.lower() != provider_id.lower():
+            continue
+        if capability and not getattr(model.capabilities, capability, None):
+            continue
+        if _query_matches(pattern, model.id) or _query_matches(pattern, model.display_name):
+            results.append(model)
+    return results
 
 def get_models_with_capability(capability: str) -> List[ModelInfo]:
     """Get all models with a specific capability."""

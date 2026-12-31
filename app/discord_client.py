@@ -60,7 +60,7 @@ from app.llm_models import (
     get_all_providers, get_models_for_provider, validate_provider_model,
     normalize_provider, is_valid_provider, resolve_provider_filter,
     # New model registry functions
-    get_all_models, get_model, get_models_by_provider, search_models, search_models_checked,
+    get_all_models, get_model, get_models_by_provider, search_models,
     get_models_with_capability, get_last_updated, get_capabilities_list,
     format_model_table, format_capabilities_table, refresh_models_from_web,
     ModelInfo, LLMProvider,
@@ -21165,7 +21165,7 @@ class BBSBot(commands.Bot):
                     description=description,
                     color=discord.Color.blue()
                 )
-                footer = "Use /llm models_search for regex filtering • /llm models_capabilities for legend"
+                footer = "Use /llm models_search to filter by name • /llm models_capabilities for legend"
                 if not full_width:
                     footer += " • /options full_width:True for full output"
                 emb.set_footer(text=footer)
@@ -21195,10 +21195,10 @@ class BBSBot(commands.Bot):
             bot_bridge_safe=True,
         )
 
-        # /llm models_search: regex search for models
-        @llm_group.command(name="models_search", description="Search models by regex pattern")
+        # /llm models_search: plain-text search for models (* = any run of characters)
+        @llm_group.command(name="models_search", description="Search models by name (* matches anything)")
         @app_commands.describe(
-            pattern="Regex pattern to match model names (e.g., 'gpt.*5', 'claude.*opus')",
+            pattern="Text in the model name; * matches anything, ^ and $ anchor (e.g. 'gpt*5', 'claude*opus')",
             provider="Optional: filter by provider"
         )
         @app_commands.choices(provider=[
@@ -21219,14 +21219,14 @@ class BBSBot(commands.Bot):
                 full_width_opt = await self.storage.get_user_option(interaction.user.id, "full_width", guild_id)
                 full_width = full_width_opt == "1"
 
-                results, as_text = search_models_checked(pattern, provider_id=provider)
-                text_note = ("\n-# The pattern was too long or too slow as a regex, "
-                             "so it was matched as plain text." if as_text else "")
+                results = search_models(pattern, provider_id=provider)
+                shown = pattern if len(pattern) <= 80 else pattern[:79] + "…"
+                shown = shown.replace("`", "ˋ")
 
                 if not results:
                     await interaction.followup.send(
-                        f"No models found matching pattern `{pattern}`" +
-                        (f" for provider `{provider}`" if provider else "") + text_note,
+                        f"No models found matching `{shown}`" +
+                        (f" for provider `{provider}`" if provider else ""),
                         ephemeral=True
                     )
                     return
@@ -21234,8 +21234,8 @@ class BBSBot(commands.Bot):
                 table = format_model_table(results, full_width=full_width)
 
                 emb = discord.Embed(
-                    title=f"Model Search: `{pattern}`" + (f" ({provider})" if provider else ""),
-                    description=f"**{len(results)} matches**{text_note}\n\n{table}",
+                    title=f"Model Search: `{shown}`" + (f" ({provider})" if provider else ""),
+                    description=f"**{len(results)} matches**\n\n{table}",
                     color=discord.Color.green()
                 )
 
@@ -21250,9 +21250,9 @@ class BBSBot(commands.Bot):
 
         _add_help(
             name="llm models_search",
-            description="Search models using regex patterns.",
-            long="Search through available LLM models using regular expressions. Matches against model ID and display name. Useful for finding specific model versions or families.",
-            usages=["/llm models_search pattern:gpt.*5", "/llm models_search pattern:claude provider:anthropic", "/llm models_search pattern:flash|pro"],
+            description="Search models by name.",
+            long="Search the available LLM models by model ID and display name. The text is matched anywhere in the name, ignoring case. Use * to match any run of characters, ^ to match only at the start and $ only at the end. Useful for finding specific model versions or families.",
+            usages=["/llm models_search pattern:gpt*5", "/llm models_search pattern:claude provider:anthropic", "/llm models_search pattern:^gemini*flash"],
             category="AI",
             requires_guild=False,
             bot_bridge_safe=True,

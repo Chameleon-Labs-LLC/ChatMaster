@@ -139,6 +139,12 @@
 - Works in every server; a server's own `petscii_xx` emoji are used when an admin has installed them
 - Level: user
 
+```
+/llm models_search pattern:claude*opus
+```
+- Find models by name, ignoring case; `*` matches anything, `^` and `$` anchor to the start and end
+- Level: user
+
 ---
 
 ## SECTION 3: AI PERSONALITIES (4 minutes)
