@@ -891,6 +891,28 @@ def get_capabilities_list() -> List[str]:
     ]
 
 
+def fit_model_table(
+    models: List[ModelInfo],
+    budget: int,
+    full_width: bool = False,
+) -> Tuple[str, int]:
+    """The longest :func:`format_model_table` of the first models in
+    ``models`` that fits in ``budget`` characters, and how many models it
+    shows. Shows at least one model, so the caller can still say how many
+    more there are."""
+    table = format_model_table(models, full_width=full_width)
+    if len(table) <= budget or len(models) <= 1:
+        return table, len(models)
+    low, high = 1, len(models) - 1  # find the most rows that fit
+    while low < high:
+        mid = (low + high + 1) // 2
+        if len(format_model_table(models[:mid], full_width=full_width)) <= budget:
+            low = mid
+        else:
+            high = mid - 1
+    return format_model_table(models[:low], full_width=full_width), low
+
+
 def format_model_table(
     models: List[ModelInfo],
     show_capabilities: bool = True,

@@ -74,3 +74,22 @@ def test_search_models_uses_the_plain_text_query(models):
     assert [m.id for m in llm_models.search_models("Sonnet 5")] == ["claude-sonnet-5"]  # display name
     assert [m.id for m in llm_models.search_models("5", provider_id="openai")] == ["gpt-5"]
     assert llm_models.search_models("a{1000000000}") == []
+
+
+@pytest.mark.parametrize("full_width", [False, True])
+def test_fit_model_table_caps_rows_to_the_budget(full_width):
+    llm_models.ensure_loaded()
+    every = llm_models.search_models("*")
+    assert len(every) > 30
+    table, shown = llm_models.fit_model_table(every, 3900, full_width=full_width)
+    assert len(table) <= 3900 and 0 < shown < len(every)
+    assert table.rstrip().endswith("```")  # the code block stays closed
+    # one more row would not fit
+    assert len(llm_models.format_model_table(every[:shown + 1], full_width=full_width)) > 3900
+
+
+def test_fit_model_table_keeps_a_small_result_whole():
+    llm_models.ensure_loaded()
+    few = llm_models.search_models("^gpt-5$")
+    table, shown = llm_models.fit_model_table(few, 3900)
+    assert shown == len(few) and table == llm_models.format_model_table(few)

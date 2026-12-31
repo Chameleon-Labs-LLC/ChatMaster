@@ -62,7 +62,7 @@ from app.llm_models import (
     # New model registry functions
     get_all_models, get_model, get_models_by_provider, search_models,
     get_models_with_capability, get_last_updated, get_capabilities_list,
-    format_model_table, format_capabilities_table, refresh_models_from_web,
+    format_model_table, fit_model_table, format_capabilities_table, refresh_models_from_web,
     ModelInfo, LLMProvider,
 )
 from app.preference_manager import PreferenceManager
@@ -21231,11 +21231,19 @@ class BBSBot(commands.Bot):
                     )
                     return
 
-                table = format_model_table(results, full_width=full_width)
+                # Embed descriptions are capped at 4096 characters; a broad
+                # query such as "*" matches every model, so show as many rows
+                # as fit and say how many more there are.
+                count_line = f"**{len(results)} matches**\n\n"
+                more_note_room = 80
+                table, shown_count = fit_model_table(
+                    results, 4000 - len(count_line) - more_note_room, full_width=full_width)
+                more = len(results) - shown_count
+                more_note = f"\n*…and {more} more. Narrow your search to see them.*" if more else ""
 
                 emb = discord.Embed(
                     title=f"Model Search: `{shown}`" + (f" ({provider})" if provider else ""),
-                    description=f"**{len(results)} matches**\n\n{table}",
+                    description=f"{count_line}{table}{more_note}",
                     color=discord.Color.green()
                 )
 
