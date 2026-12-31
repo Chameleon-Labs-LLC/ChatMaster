@@ -1329,7 +1329,7 @@ def build_help_entries() -> tuple[dict, set]:
     _add_help(
         name="privacy info",
         description="View privacy policy and data retention information.",
-        long="Learn about how your data is handled and stored, including the record of AI model calls made for you when cost auditing is on (server, channel, time, model, tokens; no message text), kept 365 days unless the bot's settings say otherwise. A nightly cleanup removes what is left of deleted messages in the database file (search indexes and older copies).",
+        long="Learn about how your data is handled and stored, including the record of AI model calls made for you when cost auditing is on (server, channel, time, model, tokens; no message text), kept 365 days unless the bot's settings say otherwise. A nightly cleanup removes what is left of deleted messages in the database file (search indexes and older copies). When a report screening service is set up, a report's title and details go to TypeSafe as written to judge whether it is safe to post publicly (your Discord identity and the server name are not added).",
         usages=["/privacy info"],
         category="Privacy",
         ephemeral=True,

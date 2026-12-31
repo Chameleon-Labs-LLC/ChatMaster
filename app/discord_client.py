@@ -194,6 +194,12 @@ REPORT_FILED_PRIVATELY_NOTE = (
     "Your report was filed privately because it may contain personal or sensitive details."
 )
 REPORT_CHOSE_PRIVATE_NOTE = "Your report was filed privately."
+REPORT_SHARED_CONTEXT_NOTE = (
+    "This report was filed privately because what it was drafted from included "
+    "other people's messages, an attachment or private content. A report that a "
+    "member starts and writes alone, with a request such as \"I want to report a "
+    "bug\" or with /report, can be considered for public filing."
+)
 
 
 _OWNER_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
@@ -466,9 +472,16 @@ def note_report_turn_exposure(
     caller leaves out reads of public repositories only, see
     ``report_exposing_tool_names``). Fail closed: the mark stays until a new
     report starts, and that report is never filed publicly (#44)."""
-    if not report_turn:
-        return
     exposing = [n for n in tool_names if n not in REPORT_PUBLIC_SAFE_TOOLS]
+    if not report_turn:
+        # An ordinary chat turn: a report the model files from one is judged
+        # on what these turns actually took in (``chat_shared_context``).
+        if attachments or group_context or legacy_path or exposing:
+            note_chat_turn_exposure(
+                session, attachments=attachments, group_context=group_context,
+                legacy_path=legacy_path, tools=exposing,
+            )
+        return
     if attachments or group_context or legacy_path or exposing:
         if not getattr(session, "report_shared_context", False):
             # Names only: says why a report will be filed privately.
@@ -478,6 +491,57 @@ def note_report_turn_exposure(
                 attachments, group_context, legacy_path, ",".join(exposing) or "none",
             )
         session.report_shared_context = True
+        # The report's turns stay in the conversation later ordinary turns
+        # are built from, after this report ends or another starts.
+        session.chat_shared_context = True
+
+
+def note_chat_turn_exposure(session, **why) -> None:
+    """Latch ``session.chat_shared_context``: an ordinary chat turn (not a
+    report turn) took in content that is not the member's own, such as
+    attachment contents, other members' messages (group context, channel
+    search results, the channel context fed after a switch, another
+    member's turn in a thread) or a tool outside ``REPORT_PUBLIC_SAFE_TOOLS``.
+    A report the model files from an ordinary turn is never public once this
+    is set. Fail closed: it is never cleared for the session, since those
+    turns' replies stay in the channel history later turns are built from.
+    ``why`` names the sources for the log line only."""
+    if not getattr(session, "chat_shared_context", False):
+        log.info(
+            "Chat turn took in shared context (%s): a report filed from ordinary "
+            "chat in this session stays private",
+            ", ".join(f"{k}={v}" for k, v in why.items() if v) or "unspecified",
+        )
+    session.chat_shared_context = True
+
+
+def _interaction_guild_id(interaction) -> int | None:
+    """The interaction's server id, also when the server is not in the
+    bot's cache (``interaction.guild`` is None there); None in a DM."""
+    gid = getattr(interaction, "guild_id", None)
+    if gid is None:
+        gid = getattr(getattr(interaction, "guild", None), "id", None)
+    return gid
+
+
+def report_draft_shared_context(session, *, report_turn: bool) -> bool:
+    """Whether a draft the model files on this turn may hold content that is
+    not the reporter's own. A report turn uses its own isolated history, so
+    only that report's turns count (``report_shared_context``). An ordinary
+    turn is built from the conversation as a whole, so what every ordinary
+    turn in the session took in counts (``chat_shared_context``), and the
+    report's latch too, in case a report was under way earlier. Content from
+    a restricted repository in the session (``restricted_repos`` marks, set
+    when one was read or a marked row came back into a prompt) counts on
+    either kind of turn."""
+    if getattr(session, "restricted_repos", None):
+        return True
+    if report_turn:
+        return bool(getattr(session, "report_shared_context", True))
+    return bool(
+        getattr(session, "chat_shared_context", True)
+        or getattr(session, "report_shared_context", True)
+    )
 
 
 def _log_unstored_issue_link(report_id: int, url: str, writing: "asyncio.Future") -> None:
@@ -517,6 +581,7 @@ def note_report_turn_author(session, author_id: int) -> None:
     draft; an unknown starter counts as someone else (fail closed)."""
     if getattr(session, "report_starter_id", None) != author_id:
         session.report_shared_context = True
+        session.chat_shared_context = True
 
 
 # Repository reads that stay eligible for a public report when the call
@@ -1488,6 +1553,10 @@ class _Session:
     # repositories only): its report is never filed
     # publicly. Reset when a new report starts.
     report_shared_context: bool = False
+    # An ordinary (non-report) chat turn in this session took in content that
+    # is not the member's own (``note_chat_turn_exposure``): a report the
+    # model files from an ordinary turn is never public. Never cleared.
+    chat_shared_context: bool = False
     # Who started the current report. In a thread the session is shared, so
     # a report turn from anyone else marks the report as shared context.
     report_starter_id: int | None = None
@@ -6039,10 +6108,9 @@ class BBSBot(commands.Bot):
             session_attachments: Attachments posted earlier in the report
                 conversation (issue #39); merged with the message's own
             shared_context: The draft may hold other people's content
-                (``report_turn_shares_context``), so it is never filed
-                publicly (``thread_source``). True unless the caller knows
-                the draft came only from the reporter's own report turns
-                (in a thread: no one else took a turn in the report).
+                (``report_draft_shared_context``), so it is never filed
+                publicly (``shared_context``). True unless the caller knows
+                what the turns the draft came from took in.
 
         Returns:
             Formatted string with creation result (empty if handled via reply)
@@ -6218,10 +6286,12 @@ class BBSBot(commands.Bot):
             )
             _origin_report_start = _origin_session.report_start_turn if _origin_session else None
             # Shared context: the draft took in content that is not the
-            # reporter's own (a non-report turn, attachment contents, a tool
-            # that reads other people's content, group-context messages
-            # from other members, or another member's turn in a thread).
-            # Never filed publicly (``thread_source``). Being in a thread or
+            # reporter's own (attachment contents, a tool that reads other
+            # people's content, other members' messages fed to a turn, or
+            # another member's turn in a thread). An ordinary chat turn
+            # counts only when such content reached one of the session's
+            # ordinary turns (``chat_shared_context``).
+            # Never filed publicly (``shared_context``). Being in a thread or
             # in a channel with group context is not enough by itself: a
             # reporter nobody else spoke around is screened like any other.
             _from_thread = shared_context
@@ -6985,6 +7055,9 @@ class BBSBot(commands.Bot):
             if fileable:
                 filing, _target_public, chat_note, show_link = await self._file_chat_report_issue(
                     target=direct_target,
+                    # What the draft took in counts here too: other people's
+                    # words keep it private before anything is sent out.
+                    from_thread=shared_context,
                     guild=guild,
                     user=user,
                     report_id=report_id,
@@ -7591,6 +7664,16 @@ class BBSBot(commands.Bot):
                     await _drain_pending_end_writes()
                 except Exception:
                     log.warning("Could not wait for conversation-end writes", exc_info=True)
+                try:
+                    # Save again just before storage closes: a turn that
+                    # finished during the waits above may have latched a
+                    # session's shared-context marks after the first save,
+                    # and its stored reply would come back after the restart
+                    # without them. Once storage is closed, no later reply
+                    # can be stored.
+                    await self._save_runtime_state()
+                except Exception:
+                    log.warning("Could not save the runtime state again", exc_info=True)
                 try:
                     await self.storage.close_all_connections()
                 except Exception:
@@ -8600,6 +8683,7 @@ class BBSBot(commands.Bot):
                         resolve=self._report_target_resolver(
                             guild_id, target_project, category=cat, started_repo=started_repo,
                         ),
+                        reporter=interaction.user,
                     )
                     if filing is not None:
                         github_url, cap_notice, issue_client = filing.url, filing.cap_notice, filing.client
@@ -17129,6 +17213,22 @@ class BBSBot(commands.Bot):
                 inline=False
             )
 
+            if getattr(self, "decision_model", None) is not None:
+                emb.add_field(
+                    name="📝 Reports",
+                    value=(
+                        "• A report to a project that can post publicly is sent to TypeSafe, a "
+                        "screening service, which judges whether it is safe to post. The text is "
+                        "sent as written, including a report from a DM; your Discord identity "
+                        "and the server name are not added, but a name you type goes with it\n"
+                        "• Not sent: a draft that took in other people's messages or restricted "
+                        "repository content, a report you chose to file privately or labelled "
+                        "Security, and text holding a credential, an email address, a Discord "
+                        "mention, your own name or a restricted repository's name"
+                    ),
+                    inline=False
+                )
+
             emb.add_field(
                 name="🛡️ Your Privacy Rights",
                 value=(
@@ -17145,7 +17245,7 @@ class BBSBot(commands.Bot):
                 name="🔐 Data Security",
                 value=(
                     "• All data encrypted at rest and in transit\n"
-                    "• No sale or sharing of personal data\n"
+                    "• No sale of personal data\n"
                     "• Compliance with Global Privacy Control (GPC)\n"
                     "• Regular automated cleanup processes"
                 ),
@@ -17173,7 +17273,10 @@ class BBSBot(commands.Bot):
                 "• You can export or delete your data anytime\n"
                 "• A nightly cleanup removes what is left of deleted messages in the "
                 "database file (search indexes and older copies)\n"
-                "• No sale or sharing of personal data"
+                "• When a report screening service is set up, a report's title and details "
+                "go to TypeSafe as written to judge whether it is safe to post publicly "
+                "(your Discord identity and the server name are not added)\n"
+                "• No sale of personal data"
             ),
             usages=["/privacy info"],
             category="Privacy",
@@ -17385,7 +17488,7 @@ class BBSBot(commands.Bot):
                     "• **Auto-Deletion**: Messages deleted after 30 days\n"
                     "• **Data Export**: Download your data anytime (`/privacy export`)\n"
                     "• **Right to Delete**: Permanent deletion available (`/privacy delete`)\n"
-                    "• **No Sale**: Your data is never sold or shared\n"
+                    "• **No Sale**: Your data is never sold\n"
                     "• **Encryption**: All data encrypted at rest and in transit"
                 ),
                 inline=False
@@ -24958,7 +25061,38 @@ class BBSBot(commands.Bot):
                 log.warning("Could not remove the consent buttons for %s", ref, exc_info=True)
         return choice
 
-    async def _restricted_report_names(self, guild, target: ReportTarget | None = None) -> RestrictedNames:
+    async def _report_restricted_names(self, guild_id, reporter, target: ReportTarget | None) -> RestrictedNames:
+        """The restricted names a report is screened against. In a server,
+        that server's and the global ones. In a direct message, the global
+        ones and those of every server the reporter shares with the bot, as
+        the report may be about any of them; when those servers cannot be
+        read, the list counts as unavailable (fail closed)."""
+        if guild_id is not None:
+            return await self._restricted_report_names(guild_id, target)
+        mutual = getattr(reporter, "mutual_guilds", None) if reporter is not None else None
+        if mutual is None:
+            return RestrictedNames(unavailable=True)
+        try:
+            ids = sorted({int(g.id) for g in mutual})
+            cache_ready = all(getattr(g, "chunked", False) for g in (getattr(self, "guilds", None) or []))
+        except Exception:
+            log.warning("Could not read the reporter's servers for report screening", exc_info=True)
+            return RestrictedNames(unavailable=True)
+        if not ids or not cache_ready:
+            # The member cache cannot say which servers the reporter shares
+            # with the bot (startup, or an uncached member): screen against
+            # the restricted names of every server. The names stay in memory;
+            # only the yes/no answer is used.
+            return await self._restricted_report_names(None, target, every_server=True)
+        combined = await self._restricted_report_names(None, target)
+        for gid in ids:
+            names = await self._restricted_report_names(gid, target)
+            combined = combined.merged(names)
+        return combined
+
+    async def _restricted_report_names(
+        self, guild, target: ReportTarget | None = None, *, every_server: bool = False,
+    ) -> RestrictedNames:
         """Names, URLs and aliases of every restricted repository indexed for
         ``guild`` or globally, for the report screening rule (ops #166). All
         restricted rows count, not only the ones the reporter can use, and
@@ -24971,12 +25105,20 @@ class BBSBot(commands.Bot):
         from app.repo_aliases import derive_acronym
         from app.tools import _repo_is_restricted
 
+        # ``guild`` is a server id, or a server object (tests, older callers).
+        guild_id = guild if isinstance(guild, int) and not isinstance(guild, bool) else getattr(guild, "id", None)
         try:
-            guild_rows = (
-                await self.storage.list_indexed_repositories(str(guild.id))
-                if guild is not None else []
-            )
-            global_rows = await self.storage.list_indexed_repositories(None)
+            if every_server:
+                # A direct-message report whose servers cannot be told
+                # (``_report_restricted_names``); includes the global rows.
+                guild_rows = await self.storage.list_indexed_repositories_every_server()
+                global_rows = []
+            else:
+                guild_rows = (
+                    await self.storage.list_indexed_repositories(str(guild_id))
+                    if guild_id is not None else []
+                )
+                global_rows = await self.storage.list_indexed_repositories(None)
         except Exception:
             log.warning("Could not list indexed repositories for report screening", exc_info=True)
             return RestrictedNames(unavailable=True)
@@ -25021,6 +25163,8 @@ class BBSBot(commands.Bot):
         from_dm: bool,
         from_thread: bool = False,
         ref: str,
+        reporter: discord.abc.User | None,
+        guild_id: int | None,
     ) -> tuple[str | None, str, dict[str, float]]:
         """Decide where a report may be filed and, when it may be public, ask
         the reporter (shown ``title`` and ``public_body``).
@@ -25032,6 +25176,14 @@ class BBSBot(commands.Bot):
 
         Returns ``(visibility, reason, probabilities)``; ``visibility`` is None
         when the reporter cancelled or did not answer (``consent_declined``).
+
+        ``reporter`` and ``guild_id`` say whose report it is and in which
+        server (None for a direct message), so the reporter-name and the
+        server's restricted-name checks run before any text reaches the
+        decision model, with or without an interaction. They are required,
+        with no default, so a new caller cannot leave both checks out by
+        forgetting them. The server is named by id, so a server missing from
+        the bot's cache is still checked.
         """
         gi = getattr(self.cfg, "github_issues", None)
         # Through the bot command bridge no button can be pressed, so the
@@ -25041,9 +25193,13 @@ class BBSBot(commands.Bot):
         # person (requester_id) has no one to ask and is filed privately.
         bridged = bool(getattr(interaction, "_bridge_invocation", False))
         bridge_consent = bridged and reporter_choice == "public" and _bridge_bot_reports_as_itself(interaction)
-        reporter = getattr(interaction, "user", None)
-        guild = getattr(interaction, "guild", None)
-        restricted = await self._restricted_report_names(guild, target)
+        if interaction is not None:
+            reporter = getattr(interaction, "user", None) or reporter
+            interaction_guild_id = _interaction_guild_id(interaction)
+            if interaction_guild_id is not None:
+                guild_id = interaction_guild_id
+        guild = guild_id
+        restricted = await self._report_restricted_names(guild_id, reporter, target)
         decision = await decide_report_visibility(
             target=target,
             text=text,
@@ -25069,7 +25225,7 @@ class BBSBot(commands.Bot):
             reason = "consented"
             # The decision-model call can take a while: re-read the list, as
             # the consent path does (ops #166).
-            rechecked = await self._restricted_report_names(guild, target)
+            rechecked = await self._report_restricted_names(guild_id, reporter, target)
             if rechecked.found_in("\n".join(t for t in (text, title) if t)):
                 visibility, reason = "private", "restricted_repo"
         elif visibility == "public":
@@ -25081,7 +25237,7 @@ class BBSBot(commands.Bot):
                 reason = "consented"
                 # The consent wait can be long: a repository restricted
                 # meanwhile still keeps the report private (ops #166).
-                rechecked = await self._restricted_report_names(guild, target)
+                rechecked = await self._report_restricted_names(guild_id, reporter, target)
                 # Not public_body: its fixed footer names ChatMaster.
                 if rechecked.found_in("\n".join(t for t in (text, title) if t)):
                     visibility, reason = "private", "restricted_repo"
@@ -25246,7 +25402,9 @@ class BBSBot(commands.Bot):
         if filing.url:
             if reason in CONTENT_PRIVATE_REASONS:
                 return filing, REPORT_FILED_PRIVATELY_NOTE, False
-            # The reporter's choice, a thread source, or no way to ask.
+            if reason == "shared_context":
+                return filing, REPORT_SHARED_CONTEXT_NOTE, False
+            # The reporter's choice, or no way to ask.
             return filing, REPORT_CHOSE_PRIVATE_NOTE, False
         if filing.cap_notice:
             return filing, None, False  # the cap notice says why
@@ -25417,6 +25575,7 @@ class BBSBot(commands.Bot):
         user_id: int | None = None,
         from_thread: bool = False,
         screen_also: str | None = None,
+        reporter: discord.abc.User | None,
     ) -> tuple[FilingResult | None, str | None, bool]:
         """Decide where a saved report's issue goes, ask the reporter when it
         may be public, and file it (/report project and the AI chat tool).
@@ -25435,8 +25594,9 @@ class BBSBot(commands.Bot):
         reply may show the issue link.
         """
         if interaction is not None:
-            if guild_id is None and interaction.guild is not None:
-                guild_id = interaction.guild.id
+            if guild_id is None:
+                # By id: a server missing from the bot's cache still counts.
+                guild_id = _interaction_guild_id(interaction)
             if user_id is None:
                 user_id = interaction.user.id
             from_dm = interaction.guild is None
@@ -25462,6 +25622,8 @@ class BBSBot(commands.Bot):
             from_dm=from_dm,
             from_thread=from_thread,
             ref=f"report {report_id}",
+            reporter=reporter,
+            guild_id=guild_id,
         )
         if visibility is None:
             log.info(
@@ -25514,7 +25676,7 @@ class BBSBot(commands.Bot):
         path, which has no Confirm) there is no one to ask, so nothing is
         filed publicly (``no_consent``). ``from_thread`` marks a report whose
         draft took in content that is not the reporter's own
-        (``report_shared_context``): never public (``thread_source``). Both of
+        (``report_shared_context``): never public (``shared_context``). Both of
         the tool's branches call this.
         Returns the filing (None when the reporter declined), whether the
         target is marked public, a line for the reply (None when it needs
@@ -25581,6 +25743,7 @@ class BBSBot(commands.Bot):
             user_id=user.id,
             from_thread=from_thread,
             screen_also=screen_also,
+            reporter=user,
         )
         if filing is not None and filing.url:
             await self._record_issue_url(report_id, filing.url)
@@ -26147,6 +26310,8 @@ class BBSBot(commands.Bot):
                         from_dm=interaction.guild is None,
                         from_thread=from_thread,
                         ref=ref,
+                        reporter=interaction.user,
+                        guild_id=_interaction_guild_id(interaction),
                     )
                     if visibility is None:
                         log.info(
@@ -26501,6 +26666,8 @@ class BBSBot(commands.Bot):
                         from_dm=not guild_id,
                         from_thread=from_thread,
                         ref=f"report {report_id}",
+                        reporter=user,
+                        guild_id=guild_id or None,
                     )
                 filing, privacy_note, show_link = await self._file_decided_report(
                     target=target,
@@ -27151,6 +27318,21 @@ class BBSBot(commands.Bot):
                 return  # logged by _ensure_llm_session_row
             if session.session_id is None:
                 session.session_id = sid
+
+    async def _stored_after_snapshot(self, key, s, last_message_id) -> bool:
+        """Whether the restored session's conversation has a message stored
+        after the snapshot read ``last_message_id`` (True when unknown)."""
+        if not isinstance(last_message_id, int) or isinstance(last_message_id, bool):
+            return True
+        try:
+            return await self.storage.llm_messages_after(
+                scope_id=key.guild_id or 0,
+                conversation_id=s.conversation_instance_id(key.to_db_string()),
+                after_id=last_message_id,
+            )
+        except Exception:
+            log.warning("Could not check for messages stored after the snapshot", exc_info=True)
+            return True
 
     async def _rebuild_restored_speakers(self, s: "_Session", key) -> None:
         """Speakers of a shared session restored from a snapshot that did
@@ -29379,6 +29561,11 @@ class BBSBot(commands.Bot):
                     s.clear_report_offers(message.author.id)
                 if decision.begin_report:
                     s.report_start_turn = current_history_turn
+                    # The earlier report's turns stay in the session history
+                    # an ordinary turn may fall back to: its exposure moves
+                    # to the chat mark before the new report starts clean.
+                    if s.report_shared_context:
+                        note_chat_turn_exposure(s, earlier_report=True)
                     s.report_shared_context = False
                     s.report_starter_id = message.author.id
                     # Images staged from now on belong to this report;
@@ -29677,6 +29864,7 @@ class BBSBot(commands.Bot):
                             channel_context = await self._fetch_channel_context(message.channel, limit=15)
                             if channel_context:
                                 extras.append(channel_context)
+                                note_chat_turn_exposure(s, channel_context=True)
                                 log.info(f"Injected channel context for user {message.author.id} switching to #{message.channel.name}")
                         except Exception:
                             log.exception("Failed to inject channel context")
@@ -29791,6 +29979,10 @@ class BBSBot(commands.Bot):
                                     conversation_id=conversation_id,
                                     allow_broad_public_search=allow_broad_public_search,
                                 )
+                                if memory_context:
+                                    # It searches the channel's messages,
+                                    # whoever wrote them (ordinary turns only).
+                                    note_chat_turn_exposure(s, channel_search=True)
                             except Exception:
                                 log.exception("Context Intelligence failed, falling back to basic memory")
     
@@ -29922,13 +30114,15 @@ class BBSBot(commands.Bot):
                     else:
                         # Try to build context from Discord channel history (primary source)
                         channel_history_messages = []
+                        # Filter fallback by user for lanes (not threads/DMs).
+                        # Set before the try: the shared-conversation check
+                        # below reads it even when the build fails.
+                        filter_uid = None if key.thread_id or key.guild_id == 0 else key.user_id
                         if hasattr(message.channel, 'history'):
                             try:
                                 from app.model_config import estimate_tokens as _est_tokens
                                 system_estimate = sum(_est_tokens(e) for e in extras) + 2000
                                 model_name = self.llm_client.settings.model if self.llm_client else resolve("openai", "gpt")
-                                # Filter fallback by user for lanes (not threads/DMs)
-                                filter_uid = None if key.thread_id or key.guild_id == 0 else key.user_id
                                 channel_history_messages = await self._build_conversation_from_channel(
                                     channel=message.channel,
                                     current_message=message,
@@ -29942,6 +30136,15 @@ class BBSBot(commands.Bot):
                                 )
                             except Exception:
                                 log.exception("Failed to build conversation from channel history")
+                            if filter_uid is None and message.guild is not None and (
+                                s.speakers_unknown
+                                or (s.speakers - {int(message.author.id)})
+                                or (channel_history_messages and (wants_remember or needs_full_context))
+                            ):
+                                # A shared (thread) conversation: other
+                                # members' turns, or the thread's own
+                                # history on a recall, are in this turn.
+                                note_chat_turn_exposure(s, shared_conversation=True)
     
                         if channel_history_messages:
                             messages_to_send = channel_history_messages
@@ -30177,6 +30380,12 @@ class BBSBot(commands.Bot):
                                     "content": f"[Retrieved {len(historical_msgs)} previous messages from your conversation history as requested]"
                                 }
                                 messages_to_send = [context_note] + historical_msgs + messages_to_send
+                                # Rows from earlier sessions of the route: what
+                                # their turns took in is not known here.
+                                if is_report_context:
+                                    s.report_shared_context = True
+                                else:
+                                    note_chat_turn_exposure(s, history_recall=True)
                                 log.info(
                                     "User %s requested history: fetched %d messages from database",
                                     message.author.id,
@@ -30479,7 +30688,7 @@ class BBSBot(commands.Bot):
                                         origin_session=s,
                                         skip_confirmation=is_quick_report,
                                         potential_duplicates=potential_duplicates if potential_duplicates else None,
-                                        shared_context=not is_report_context or s.report_shared_context,
+                                        shared_context=report_draft_shared_context(s, report_turn=is_report_context),
                                     )
                                     if report_result:
                                         # Report filed directly (quick report) — end report mode
@@ -30727,7 +30936,7 @@ class BBSBot(commands.Bot):
                                             skip_confirmation=is_quick_report,
                                             potential_duplicates=potential_duplicates if potential_duplicates else None,
                                             # The legacy path latched the mark.
-                                            shared_context=not is_report_context or s.report_shared_context,
+                                            shared_context=report_draft_shared_context(s, report_turn=is_report_context),
                                         )
                                         if report_result:
                                             # Report filed directly — end report mode
@@ -30883,7 +31092,7 @@ class BBSBot(commands.Bot):
                                             turn_blocked=report_blocked,
                                             **_report_image_args(s, message, content),
                                             origin_session=s,
-                                            shared_context=not is_report_context or s.report_shared_context,
+                                            shared_context=report_draft_shared_context(s, report_turn=is_report_context),
                                         )
                                         # Remove the JSON from reply
                                         reply = reply.replace(json_str, '').strip()
@@ -32171,6 +32380,15 @@ class BBSBot(commands.Bot):
                 await asyncio.gather(*(
                     BBSBot._settle_pending_row(sess) for sess in waiting
                 ))
+            # Read before any session's marks are copied: a turn that latches
+            # a mark after the copy stores its reply after this, under a
+            # higher row id, and the restore counts that row as exposure
+            # (a running turn is not waited for).
+            try:
+                last_message_id: int | None = await self.storage.max_llm_message_id()
+            except Exception:
+                log.warning("Could not read the last message id for the snapshot", exc_info=True)
+                last_message_id = None
             for key, sess in list(self._sessions.items()):
                 try:
                     hist = sess.history[-10:] if sess.history else []
@@ -32195,6 +32413,8 @@ class BBSBot(commands.Bot):
                         "restricted_repos": encode_restricted_marks(sess.restricted_repos),
                         "speakers": sorted(int(u) for u in sess.speakers),
                         "speakers_unknown": bool(sess.speakers_unknown),
+                        "chat_shared_context": bool(sess.chat_shared_context),
+                        "report_shared_context": bool(sess.report_shared_context),
                     })
                 except Exception:
                     continue
@@ -32202,6 +32422,7 @@ class BBSBot(commands.Bot):
                 "sessions": state_sessions,
                 "reactions": self._reaction_profiles,
                 "saved_at": time.time(),
+                "last_message_id": last_message_id,
             }
             async with _SAVED_STATE_LOCK:
                 await BBSBot._flush_unsaved_fallback_jobs(self)
@@ -32528,6 +32749,21 @@ class BBSBot(commands.Bot):
                     )
                     s.speakers = {int(u) for u in item.get("speakers") or ()}
                     s.speakers_unknown = bool(item.get("speakers_unknown"))
+                    # Saved before it was tracked: what those turns took in
+                    # is unknown, so it counts as set (fail closed).
+                    s.chat_shared_context = bool(item.get("chat_shared_context", True))
+                    # Report mode does not survive a restart, but the report's
+                    # turns stay in the restored history: its exposure counts
+                    # for ordinary turns (missing: unknown, so set).
+                    if item.get("report_shared_context", True):
+                        s.chat_shared_context = True
+                    # A row stored after the snapshot read the last message id
+                    # came from a turn still running then, whose marks may be
+                    # missing here: count it as set. No id: unknown, so set.
+                    if not s.chat_shared_context:
+                        s.chat_shared_context = await BBSBot._stored_after_snapshot(
+                            self, key, s, data.get("last_message_id"),
+                        )
                     if "speakers" not in item and not key.user_id:
                         # Saved before speakers were tracked (ops #182):
                         # rebuild them from the stored messages; with none

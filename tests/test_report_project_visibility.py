@@ -488,7 +488,7 @@ async def test_screenshot_forces_private(env):
     interaction = make_interaction()
     await env.run(interaction, screenshot=shot)
 
-    assert model.calls == []
+    assert len(model.calls) == 1  # Jev evaluates every report
     assert consent_messages(interaction) == []
     (url, _payload), = env.session.posts
     assert url == f"https://api.github.com/repos/{PRIVATE_REPO}/issues"

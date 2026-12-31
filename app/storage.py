@@ -4768,6 +4768,29 @@ class Storage:
 
             return msg_id
 
+    async def max_llm_message_id(self) -> int:
+        """The highest ``llm_messages`` row id, or 0 with none. A restart
+        snapshot records it so a row stored after the snapshot can be told
+        apart (``llm_messages_after``). Read across every server: it is a
+        single number and returns no row content."""
+        async with self.get_connection() as db:
+            async with db.execute("SELECT COALESCE(MAX(id), 0) FROM llm_messages") as cur:
+                row = await cur.fetchone()
+        return int(row[0] or 0) if row else 0
+
+    async def llm_messages_after(
+        self, *, scope_id: int, conversation_id: str, after_id: int,
+    ) -> bool:
+        """Whether the conversation has a row with an id above ``after_id``
+        (stored after a restart snapshot recorded ``max_llm_message_id``)."""
+        async with self.get_connection() as db:
+            async with db.execute(
+                "SELECT 1 FROM llm_messages WHERE scope_id = ? "
+                "AND conversation_id = ? AND id > ? LIMIT 1",
+                (str(scope_id), conversation_id, int(after_id)),
+            ) as cur:
+                return await cur.fetchone() is not None
+
     async def get_llm_messages_for_channel(
         self, scope_id: int, channel_id: int, limit: int = 20, before_timestamp: str | None = None,
         exclude_report_context: bool = True, conversation_id: str | None = None,
@@ -9476,6 +9499,24 @@ class Storage:
                     'metadata': parse_metadata_json(row[13]),
                 })
             return results
+
+    async def list_indexed_repositories_every_server(self) -> list:
+        """Every repo_index row, in every server and the global ones, in the
+        shape list_indexed_repositories returns.
+
+        A deliberate cross-guild read (see Docs/Instructions/db-schema.md),
+        only for screening a report filed from a direct message when the
+        reporter's servers cannot be told (the member cache is not ready):
+        the caller keeps the rows in memory and uses them only to answer
+        whether a report names a restricted repository. Never show, list or
+        return them to anyone."""
+        async with self.get_connection() as db:
+            async with db.execute("SELECT DISTINCT guild_id FROM repo_index") as cur:
+                scopes = [r[0] for r in await cur.fetchall()]
+        rows: list = []
+        for scope in scopes:
+            rows.extend(await self.list_indexed_repositories(scope))
+        return rows
 
     async def get_repository_by_id(self, repo_id: int) -> Optional[dict]:
         """One repo_index row by its id, in the shape get_repository_by_url

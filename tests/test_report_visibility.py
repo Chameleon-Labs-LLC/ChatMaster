@@ -61,7 +61,7 @@ async def test_public_requires_private_repo():
 
 
 @pytest.mark.parametrize("kw,reason", [
-    ({"from_thread": True}, "thread_source"),
+    ({"from_thread": True}, "shared_context"),
     ({"can_ask_consent": False}, "no_consent"),
     ({"reporter_choice": "private"}, "reporter_choice"),
     ({"labels": ["bug", "Security"]}, "security_label"),
@@ -86,7 +86,7 @@ async def test_order_first_match_wins():
     d = await decide(target=ReportTarget("o/r", False, None), from_thread=True)
     assert d.reason == "target_private"
     d = await decide(from_thread=True, can_ask_consent=False)
-    assert d.reason == "thread_source"
+    assert d.reason == "shared_context"
 
 
 async def test_model_not_called_when_a_rule_fires(spy_model):
@@ -360,9 +360,10 @@ def test_every_reason_is_classified():
     from app.report_visibility import CONTENT_PRIVATE_REASONS
 
     source = inspect.getsource(decide_report_visibility)
-    reasons = set(re.findall(r'private\("([a-z_]+)"', source))
+    reasons = set(re.findall(r'(?:private|rule)\("([a-z_]+)"', source))
     reasons |= set(re.findall(r'VisibilityDecision\("public", "([a-z_]+)"', source))
-    other = {"target_private", "thread_source", "no_consent", "reporter_choice", "eligible"}
+    reasons |= set(re.findall(r'model_failure = "([a-z_]+)"', source))
+    other = {"target_private", "shared_context", "no_consent", "reporter_choice", "eligible"}
     assert isinstance(CONTENT_PRIVATE_REASONS, frozenset)
     assert not (CONTENT_PRIVATE_REASONS & other)
     assert reasons == CONTENT_PRIVATE_REASONS | other

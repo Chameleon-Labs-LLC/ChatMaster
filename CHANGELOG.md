@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.40.0] - 2026-12-30
+
+- **New Features**
+  - Report drafts now account for shared conversation context, including other participants’ words. Reports containing that context are kept private, and the reply may explain why.
+  - Report requests are recognized in more phrasings, including requests to start an interview.
+  - When configured, TypeSafe may score report text as written, including some reports ultimately filed privately. Specified sensitive content and report types are excluded.
+- **Documentation**
+  - Updated privacy guidance clarifies when reports are kept private, what may be sent for screening, and which content is excluded.
+
 ## [0.39.0] - 2026-12-30
 
 - Math in chat replies shows as readable text, with no raw LaTeX `$...$` markup.
