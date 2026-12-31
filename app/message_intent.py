@@ -54,12 +54,30 @@ _REPORT_LEAD_IN = (
     r"^(?:(?:hey|hi|ok|okay|so|please|pls|can\s+you|could\s+you|would\s+you|"
     r"will\s+you|i\s+want\s+to|i'?d\s+like\s+to|i\s+need\s+to|let'?s)[\s,]+)*"
 )
+# "don't interview me for a bug report" is not a request. Fixed-width
+# lookbehinds, one per negation.
+_NOT_NEGATED = r"(?<!n't\s)(?<!not\s)(?<!never\s)(?<!stop\s)"
+
 REPORT_START_PATTERNS = [
     _REPORT_LEAD_IN + r"(error|bug|issue)\s+(for|in|with)\s+\w+",  # "error for CM", "bug in ImageAI"
     _REPORT_LEAD_IN + r"(suggest|suggestion|feature)\s+(for|in)\s+\w+",  # "suggest for CL"
     _REPORT_LEAD_IN + r"(report|enhancement)\s+(for|in)\s+\w+",  # "report for ChatMaster"
     _REPORT_LEAD_IN + r"new\s+(error|bug|issue|report|suggestion)\s+(for|in)\s+\w+",  # "new error for CM"
     _REPORT_LEAD_IN + r"(create|file|submit|open|make|report)\s+(a\s+|an\s+)?(new\s+)?(report|bug|issue|suggestion)\b",  # "file a bug", "report a bug"
+    # "help me write up a bug report", "draft a feature request": named
+    # software report kinds only, so "write a report" (school) does not count.
+    _REPORT_LEAD_IN + r"(?:help\s+me\s+)?(?:write|draft|put\s+together|start|create|file|submit|open|make)"
+    r"\s+(?:up\s+)?(?:a\s+|an\s+)?(?:new\s+)?(?:bug\s+report|feature\s+request|github\s+issue)\b",
+    # "interview me for a bug report", "for this report, interview me": the
+    # report is gathered over several turns, which must all be report turns.
+    # A connecting "for/about a ..." and named report kinds only, so
+    # "interview me about the issue with my landlord" does not count.
+    _NOT_NEGATED + r"\binterview\s+me\b[^\n]{0,40}?\b(?:for|about|on)\s+(?:a|an)\s+(?:new\s+)?"
+    r"(?:bug\s+report|report(?!\s+(?:card|on)\b)|bug|feature\s+(?:request|suggestion)|suggestion)\b",
+    r"\b(?:file|write|make|create|submit|start)\s+(?:a|an)\s+(?:new\s+)?"
+    r"(?:bug\s+report|report(?!\s+(?:card|on)\b)|feature\s+request|suggestion)\b[^\n]{0,60}?" + _NOT_NEGATED + r"\binterview\s+me\b",
+    r"\bfor\s+(?:this|my|a|an|the)\s+(?:new\s+)?"
+    r"(?:bug\s+report|report(?!\s+(?:card|on)\b)|feature\s+(?:request|suggestion)|suggestion)\s*[,:;\-]?\s*(?:please\s+)?" + _NOT_NEGATED + r"interview\s+me\b",
 ]
 
 
@@ -154,6 +172,17 @@ def report_request_names_project(content: str) -> bool:
     return any(w in PROJECT_ALIASES for w in words)
 
 
+# A refusal: a negation, then "interview me" either right after it (any
+# punctuation between, "don't. interview me") or within a few words of the
+# same sentence ("don't, for any reason at all, interview me"). The words may
+# not cross a sentence end, so "There is no workaround. Interview me for a
+# bug report" still starts report mode.
+_REFUSED_INTERVIEW_RE = re.compile(
+    r"\b(?:don'?t|dont|do\s+not|never|not|no|stop|without)\b"
+    r"(?:[\s,.;:!?\-]+|(?:[\s,;:\-]+[\w']+){1,6}?[\s,;:\-]+)interview\s+me\b"
+)
+
+
 def detect_new_report_request(content: str) -> bool:
     """
     Detect if the message content indicates a NEW report request.
@@ -168,8 +197,14 @@ def detect_new_report_request(content: str) -> bool:
     Returns:
         True if this looks like a new report request that needs isolated context
     """
-    # Clean the content - remove leading/trailing whitespace
-    text = content.strip().lower()
+    # Clean the content: trim, fold runs of spaces and tabs to one space and
+    # use a plain apostrophe, so the one-space negation lookbehinds in
+    # _NOT_NEGATED see "don't  interview me" and "don’t interview me" too.
+    text = re.sub(r"[^\S\n]+", " ", content.strip().lower()).replace("\u2019", "'")
+    # A refused interview ("please don't interview me", "dont ever interview
+    # me", "do not, ever, interview me") is taken out before matching: a
+    # negation within the three words before "interview me".
+    text = _REFUSED_INTERVIEW_RE.sub(" refused ", text)
 
     # Check against report start patterns
     for pattern in REPORT_START_PATTERNS:

@@ -13,6 +13,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+
+from app.discord_client import REPORT_SHARED_CONTEXT_NOTE
 from discord import app_commands
 
 import app.discord_client as dc
@@ -697,7 +699,7 @@ async def test_interview_with_attachment_is_private(env):
     interaction = make_interaction(consent="public")
     await press_preview_submit(env, draft, interaction)
 
-    assert model.calls == []
+    assert len(model.calls) == 1  # Jev evaluates every report
     assert consent_messages(interaction) == []
     posts = [p for p in env.session.posts if "/issues" in p[0]]
     (url, _), = posts
@@ -719,15 +721,15 @@ async def test_thread_conversion_is_private(env, contributors):
     interaction = make_interaction(consent="public")
     await press_preview_submit(env, draft, interaction)
 
-    assert model.calls == []
+    assert len(model.calls) == 0  # other people's words are never sent out
     assert consent_messages(interaction) == []
     (url, payload), = env.session.posts
     assert url == f"https://api.github.com/repos/{PRIVATE_REPO}/issues"
     assert payload["body"].startswith("## Discord Report by Alice Full")
     text = reply(interaction)
-    assert text == f"✅ Created report **#1** for **{PROJECT}**\n{CHOSE_PRIVATE_SENTENCE}"
+    assert text == f"✅ Created report **#1** for **{PROJECT}**\n{REPORT_SHARED_CONTEXT_NOTE}"
     assert_no_private_repo(text)
-    assert await report_rows(env.store) == [(1, PRIVATE_URL, "private", "thread_source")]
+    assert await report_rows(env.store) == [(1, PRIVATE_URL, "private", "shared_context")]
     kwargs = notified(env)
     assert kwargs["github_url"] == PRIVATE_URL and kwargs["reporter_sees_link"] is False
     note = channel_note(interaction)
@@ -764,9 +766,9 @@ async def test_thread_flag_is_read_from_storage(env):
     interaction = make_interaction(consent="public")
     await env.bot._submit_interview_with_consent(interaction, stale)
 
-    assert model.calls == []
+    assert len(model.calls) == 0  # other people's words are never sent out
     assert consent_messages(interaction) == []
-    assert await report_rows(env.store) == [(1, PRIVATE_URL, "private", "thread_source")]
+    assert await report_rows(env.store) == [(1, PRIVATE_URL, "private", "shared_context")]
 
 
 # --- AI chat tool ------------------------------------------------------------
@@ -801,13 +803,13 @@ async def test_chat_tool_direct_branch_is_private_on_public_target(env):
     env.bot.decision_model = model
     result = await chat_direct(env)
 
-    assert model.calls == []
+    assert len(model.calls) == 0  # other people's words are never sent out
     assert env.issue_calls == [(PRIVATE_REPO, chat_issue_kwargs())]
     assert result.startswith(f"✅ Created report **#1** for **{PROJECT}**")
-    assert result.endswith(f"\n{CHOSE_PRIVATE_SENTENCE}")
+    assert result.endswith(f"\n{REPORT_SHARED_CONTEXT_NOTE}")
     assert_no_private_repo(result)
     assert PRIVATE_LINK_NOTE not in result  # it promises the reporter the link
-    assert await report_rows(env.store) == [(1, PRIVATE_URL, "private", "no_consent")]
+    assert await report_rows(env.store) == [(1, PRIVATE_URL, "private", "shared_context")]
     kwargs = notified(env)
     assert kwargs["github_url"] == PRIVATE_URL and kwargs["reporter_sees_link"] is False
 
@@ -838,12 +840,14 @@ async def test_chat_tool_private_sentence_is_the_last_line(env, branch):
     assert "\n📎 1 attachment(s) included\n" in text
     # The confirmed branch is screened (#44): an attachment is a content
     # reason, so its sentence says the report may hold sensitive details.
-    expected = FLAGGED_SENTENCE if branch == "confirmed" else CHOSE_PRIVATE_SENTENCE
+    # The direct branch is filed from a draft that may hold other people's
+    # words, so it says so.
+    expected = FLAGGED_SENTENCE if branch == "confirmed" else REPORT_SHARED_CONTEXT_NOTE
     assert text.endswith(f"\n{expected}")
     assert_no_private_repo(text)
     (url, _), = [p for p in env.session.posts if "/issues" in p[0]]
     assert url == f"https://api.github.com/repos/{PRIVATE_REPO}/issues"
-    reason = "has_attachment" if branch == "confirmed" else "no_consent"
+    reason = "has_attachment" if branch == "confirmed" else "shared_context"
     assert await report_rows(env.store) == [(1, PRIVATE_URL, "private", reason)]
 
 
@@ -975,11 +979,12 @@ async def test_chat_tool_in_a_thread_with_shared_context_stays_private(env):
     env.bot.decision_model = model
     interaction = await chat_confirmed(env, in_thread=True, shared_context=True)
 
-    assert model.calls == [] and consent_messages(interaction) == []
+    assert len(model.calls) == 0  # other people's words are never sent out
+    assert consent_messages(interaction) == []
     (url, _), = [p for p in env.session.posts if "/issues" in p[0]]
     assert url == f"https://api.github.com/repos/{PRIVATE_REPO}/issues"
     rows = await report_rows(env.store)
-    assert [r[2:] for r in rows] == [("private", "thread_source")]
+    assert [r[2:] for r in rows] == [("private", "shared_context")]
 
 
 async def test_chat_tool_consent_timeout_files_nothing(env):
@@ -1002,9 +1007,10 @@ async def test_chat_tool_shared_context_stays_private(env):
     env.bot.decision_model = model
     interaction = await chat_confirmed(env, shared_context=True)
 
-    assert model.calls == [] and consent_messages(interaction) == []
+    assert len(model.calls) == 0  # other people's words are never sent out
+    assert consent_messages(interaction) == []
     rows = await report_rows(env.store)
-    assert [r[2:] for r in rows] == [("private", "thread_source")]
+    assert [r[2:] for r in rows] == [("private", "shared_context")]
 
 
 async def test_chat_tool_declined_consent_posts_no_channel_note(env):
@@ -1531,10 +1537,11 @@ async def test_old_thread_draft_with_flag_zero_files_privately(env):
     interaction = make_interaction(consent="public")
     await press_preview_submit(env, draft, interaction)
 
-    assert model.calls == [] and consent_messages(interaction) == []
+    assert len(model.calls) == 0  # other people's words are never sent out
+    assert consent_messages(interaction) == []
     (url, _), = env.session.posts
     assert url == f"https://api.github.com/repos/{PRIVATE_REPO}/issues"
-    assert await report_rows(env.store) == [(1, PRIVATE_URL, "private", "thread_source")]
+    assert await report_rows(env.store) == [(1, PRIVATE_URL, "private", "shared_context")]
 
 
 async def test_draft_of_unknown_origin_files_privately(env):
@@ -1550,8 +1557,9 @@ async def test_draft_of_unknown_origin_files_privately(env):
     interaction = make_interaction(consent="public")
     await press_preview_submit(env, draft, interaction)
 
-    assert model.calls == [] and consent_messages(interaction) == []
-    assert await report_rows(env.store) == [(1, PRIVATE_URL, "private", "thread_source")]
+    assert len(model.calls) == 0  # other people's words are never sent out
+    assert consent_messages(interaction) == []
+    assert await report_rows(env.store) == [(1, PRIVATE_URL, "private", "shared_context")]
 
 
 async def test_new_ordinary_draft_can_still_be_public(env):

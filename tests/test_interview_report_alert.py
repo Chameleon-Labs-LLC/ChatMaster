@@ -192,3 +192,23 @@ async def test_a_draft_deleted_after_the_claim_is_not_saved_or_filed(monkeypatch
     bot.storage.create_report.assert_not_awaited()
     bot._notify_admins_mods_report.assert_not_awaited()
     bot._post_public_report_note.assert_not_awaited()
+
+
+async def test_interview_fallback_passes_reporter_and_server_id_even_uncached(monkeypatch):
+    # The fallback has no interaction: it names the reporter and the server
+    # by id, so the screening checks run even when the server is not cached.
+    from app.discord_client import FilingResult
+
+    bot = _bot(None)  # get_guild finds nothing
+    bot._report_target = AsyncMock(
+        return_value=ReportTarget(repo="acme/widgets", public=True, private_repo="acme/private")
+    )
+    bot._interview_draft_flags = MagicMock(return_value=(False, False))
+    bot._decide_report = AsyncMock(return_value=("private", "no_consent", {}))
+    bot._file_decided_report = AsyncMock(return_value=(
+        FilingResult(url=None, cap_notice=None, filed_in="none", client=None), None, False,
+    ))
+    user = _reporter()
+    await BBSBot._submit_interview_draft(bot, _draft(), user)
+    kw = bot._decide_report.await_args.kwargs
+    assert kw["reporter"] is user and kw["guild_id"] == 42
