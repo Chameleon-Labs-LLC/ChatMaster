@@ -338,6 +338,7 @@ def _interaction(*, moderator: bool, channel=None):
     return SimpleNamespace(
         user=user,
         guild=SimpleNamespace(id=4242),
+        guild_id=4242,
         channel=channel,
         response=SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock()),
         followup=SimpleNamespace(send=AsyncMock()),
@@ -483,7 +484,7 @@ async def test_an_emulating_moderator_without_a_key_is_refused(bbs):
     """CodeRabbit: /emulate applies to this command, as to others."""
     channel = SimpleNamespace(id=61, send=AsyncMock())
     inter = _interaction(moderator=True, channel=channel)
-    bbs.bot.emulation_state = {inter.user.id: {"mode": "user"}}
+    bbs.bot.emulation_state = {inter.user.id: {"mode": "user", "guild_id": 4242}}
     await bbs.play.callback(inter, _attachment(b"hi"), 1.0)
     assert "ANSI key" in inter.response.send_message.await_args.args[0]
     bbs.bot.emulation_state = {}
@@ -495,7 +496,7 @@ async def test_emulating_moderator_doesnt_grant_access_without_real_rights(bbs):
     """Emulation only narrows access: an emulated moderator with no real rights is refused."""
     channel = SimpleNamespace(id=62, send=AsyncMock())
     inter = _interaction(moderator=False, channel=channel)
-    bbs.bot.emulation_state = {inter.user.id: {"mode": "moderator"}}
+    bbs.bot.emulation_state = {inter.user.id: {"mode": "moderator", "guild_id": 4242}}
     await bbs.play.callback(inter, _attachment(b"hi"), 1.0)
     assert "ANSI key" in inter.response.send_message.await_args.args[0]
     inter.response.defer.assert_not_awaited()
@@ -505,7 +506,7 @@ async def test_a_key_holder_emulating_a_user_is_refused(bbs):
     channel = SimpleNamespace(id=63, send=AsyncMock())
     inter = _interaction(moderator=False, channel=channel)
     bbs.bot.storage.has_key = AsyncMock(return_value=True)
-    bbs.bot.emulation_state = {inter.user.id: {"mode": "user"}}
+    bbs.bot.emulation_state = {inter.user.id: {"mode": "user", "guild_id": 4242}}
     await bbs.play.callback(inter, _attachment(b"hi"), 1.0)
     assert "ANSI key" in inter.response.send_message.await_args.args[0]
     bbs.bot.emulation_state = {}

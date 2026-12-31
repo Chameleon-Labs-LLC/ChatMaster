@@ -284,7 +284,7 @@ def _interaction(user_id, roles=()):
 async def env(db):
     bot, commands = await _commands()
     bot.storage = db
-    bot.get_effective_permissions = lambda user_id, interaction=None: (user_id == BOT_ADMIN, True)
+    bot.get_effective_permissions = lambda user_id, interaction=None, **_kw: (user_id == BOT_ADMIN, True)
     repo_id = await _repo(db)
     await db.log_llm_message(1, MEMBER, GUILD, 55, "user", "what does auth.py do?")
     await db.log_llm_message(1, MEMBER, GUILD, 55, "assistant", "PRIVATE-CODE-EXCERPT",
