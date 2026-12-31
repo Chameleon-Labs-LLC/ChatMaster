@@ -3577,6 +3577,9 @@ class BBSBot(commands.Bot):
         if cleaned.startswith("💨 "):
             cleaned = cleaned[2:].strip()
         cleaned = discord.utils.escape_mentions(cleaned)
+        # The relay wraps this text in a ``` block; a run of backticks in
+        # member text would end that block early.
+        cleaned = re.sub(r"`{3,}", lambda m: "ˋ" * len(m.group()), cleaned)
         if len(cleaned) > limit:
             cleaned = cleaned[: limit - 1].rstrip() + "…"
         return cleaned
@@ -4588,6 +4591,9 @@ class BBSBot(commands.Bot):
             lines.append(f"{field.name}: {field.value}")
         if getattr(embed, "footer", None) and getattr(embed.footer, "text", None):
             lines.append(f"Footer: {embed.footer.text}")
+        timestamp = getattr(embed, "timestamp", None)
+        if timestamp:
+            lines.append(f"Time: {timestamp.astimezone(timezone.utc):%Y-%m-%d %H:%M} UTC")
         return "\n".join(lines).strip()
 
     def _parse_bridge_args(self, tokens: list[str]) -> dict[str, str]:
