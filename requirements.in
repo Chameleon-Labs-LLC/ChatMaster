@@ -12,7 +12,10 @@ aiosqlite>=0.22.1
 asyncpg>=0.32.0
 PyYAML>=6.0.5
 pydantic>=2.14.4
-python-dotenv>=1.2.4
+# 1.2.5 is the lowest release that fixes GHSA-3f4c-pq79-c39p (high; only the
+# `dotenv list` command, which the bot does not run).
+# security-fix: python-dotenv==1.2.5 GHSA-3f4c-pq79-c39p
+python-dotenv>=1.2.5
 # 1.103.1+ required: the lowest release outside every range that
 # GHSA-7hp6-4w63-5g45 (CVE-2026-114612) affects, and above the CVE-2026-84377
 # fix in 1.96.2. The floor was 1.89.4 because earlier versions drop Gemini 3.x
@@ -41,6 +44,19 @@ urllib3>=2.8.1
 # OSV range for python-multipart (GHSA-v2qr-c7qm-5hwr last; 0.0.35 fixed
 # GHSA-qj86-fwff-p8c8 and GHSA-2mhv-3mch-9wvq).
 python-multipart>=0.0.36
+# Transitive (litellm[mcp] -> mcp). 1.11.2 is the lowest release that fixes
+# GHSA-g2cf-gvmv-xqv6 (high), GHSA-r9ph-x68w-rx5r, GHSA-c375-xmjr-3hg8 and
+# GHSA-x93w-7jmp-whwp.
+starlette>=1.11.2
+# Transitive (mcp and others). 2.18.4 is the lowest release that fixes
+# GHSA-7px4-cqxm-cg2p and the five other advisories since 2.17.1.
+# security-fix: httpx2==2.18.4 GHSA-7px4-cqxm-cg2p
+# security-fix: httpcore2==2.18.4 GHSA-7px4-cqxm-cg2p
+httpx2>=2.18.4
+# Transitive (httpx, httpx2, starlette, mcp). 4.17.0 is the first release that
+# fixes GHSA-g36m-r6gw-cj73 (high) and GHSA-rj4j-hmqp-rh3q.
+# security-fix: anyio==4.17.0 GHSA-g36m-r6gw-cj73
+anyio>=4.17.0
 # Transitive (huggingface-hub via litellm). 4.3.0 is the lowest release outside
 # every OSV range for filelock (GHSA-22wc-j8c9-7gxg and others).
 filelock>=4.3.0
