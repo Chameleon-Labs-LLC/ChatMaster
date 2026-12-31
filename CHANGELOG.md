@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.41.4] - 2026-12-31
+
+- Twelve read-only user commands can be run by an allowlisted test bot through the command bridge.
+
 ## [0.41.3] - 2026-12-31
 
 - Security updates for the networking libraries the bot installs.
