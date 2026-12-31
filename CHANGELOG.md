@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.41.2] - 2026-12-31
+
+- `/emulate` applies only in the server where you started it, and only ever narrows your permissions. `/emulate off` works from anywhere.
+
 ## [0.41.1] - 2026-12-30
 
 - Three new playful "thinking" messages about making friends with Skynet.
