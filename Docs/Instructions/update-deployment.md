@@ -6,8 +6,12 @@ follow. It covers a git clone that runs from a `.venv`; for Docker, rebuild the
 image instead of steps 4 and 5.
 
 Commands are for bash (Git Bash on Windows). `OLD` and `NEW` are version
-numbers such as `0.41.4`, and `PY` is the venv's Python: `.venv/bin/python` on
-Linux, `.venv/Scripts/python.exe` on Windows.
+numbers such as `0.41.4`. Set these two first, and again in any new shell:
+
+```bash
+PY=.venv/bin/python        # Windows: .venv/Scripts/python.exe
+DB=bbs_app.sqlite3         # app.db_path in config.yaml
+```
 
 ## Before the first update
 
@@ -29,7 +33,8 @@ cat VERSION; git show origin/main:VERSION
 git log --oneline HEAD..origin/main
 ```
 
-- No new commits: the bot is up to date. Stop here.
+- Same version in both: the bot is up to date. Stop here, even if `git log` lists
+  commits. Documentation changes can reach `main` between releases.
 - The bot rewrites `data/llm_models.json`, so a change there is normal. Any
   other change to a tracked file is a local change; step 4 says what to do.
 
@@ -38,6 +43,7 @@ git log --oneline HEAD..origin/main
 ```bash
 git diff HEAD..origin/main -- CHANGELOG.md
 git diff HEAD..origin/main -- config.example.yaml requirements.in
+git diff --stat HEAD..origin/main -- requirements.txt
 git diff --stat HEAD..origin/main
 git diff HEAD..origin/main -- app/storage.py Docs/Instructions/db-schema.md
 ```
@@ -45,7 +51,8 @@ git diff HEAD..origin/main -- app/storage.py Docs/Instructions/db-schema.md
 Look for:
 
 - new settings, and whether this deployment needs anything but the default
-- changed packages (step 4 builds them separately)
+- changed packages (step 4 builds them separately). A security fix can change
+  `requirements.txt` alone.
 - new or changed commands, Discord permissions or intents
 - database changes, which make going back harder (see "Going back")
 
@@ -62,12 +69,16 @@ approved.
 mkdir -p backups
 git rev-parse HEAD > backups/commit-vOLD.txt
 cp config.yaml backups/config-vOLD.yaml
-"$PY" -c "import sqlite3, sys; s = sqlite3.connect(sys.argv[1]); d = sqlite3.connect(sys.argv[2]); s.backup(d); print(d.execute('PRAGMA integrity_check').fetchone()[0])" bbs_app.sqlite3 backups/bbs_app-vOLD.sqlite3
+"$PY" -c "import pathlib, sqlite3, sys; s = sqlite3.connect(pathlib.Path(sys.argv[1]).resolve().as_uri() + '?mode=ro', uri=True); d = sqlite3.connect(sys.argv[2]); s.backup(d); print(d.execute('PRAGMA integrity_check').fetchone()[0], d.execute('SELECT COUNT(*) FROM llm_messages').fetchone()[0], 'messages')" "$DB" backups/bbs_app-vOLD.sqlite3
 ```
 
-The last command must print `ok`. These files can hold secrets and members'
-messages, including messages members delete later. Keep them private, and
-delete them once the new version has proved itself.
+The last command must print `ok` and a message count that fits your bot. If it
+prints an error, `DB` is wrong or you are in the wrong folder: fix that before
+you go on.
+
+These files can hold secrets and members' messages, including messages members
+delete later. Keep them private, and delete them once the new version has proved
+itself.
 
 ## 4. Update the files
 
@@ -90,7 +101,6 @@ running bot's are not touched:
 python -m venv .venv-new
 NEWPY=.venv-new/bin/python          # Windows: .venv-new/Scripts/python.exe
 "$NEWPY" -m pip install -r requirements.txt
-"$NEWPY" -m pip install -r requirements-dev.txt
 "$NEWPY" -m pip check
 ```
 
@@ -102,17 +112,30 @@ Add a new setting to `config.yaml` only where the default is wrong for you, then
 check that the file loads:
 
 ```bash
-"$NEWPY" -c "from app.config import AppConfig; AppConfig.load('config.yaml'); print('config ok')"
+test -f config.yaml && "$NEWPY" -c "from app.config import AppConfig; AppConfig.load('config.yaml'); print('config ok')"
 ```
+
+It must print `config ok`. Without the `test`, a missing `config.yaml` would pass,
+because the bot then loads `config.example.yaml`.
 
 ## 5. Test
 
 CI runs the full suite on Linux for every pull request. The useful local check
-is the test files that changed, mostly on Windows:
+is the test files that changed, mostly on Windows. The test tools go in their own
+folder, which keeps them out of the one the bot runs from:
+
+```bash
+python -m venv .venv-test
+TESTPY=.venv-test/bin/python        # Windows: .venv-test/Scripts/python.exe
+"$TESTPY" -m pip install -r requirements.txt
+"$TESTPY" -m pip install -r requirements-dev.txt
+```
+
+On Windows, add `tzdata` here too. Then:
 
 ```bash
 git diff --name-only --diff-filter=d "$(cat backups/commit-vOLD.txt)" HEAD -- 'tests/test_*.py' > backups/changed-tests.txt
-[ -s backups/changed-tests.txt ] && xargs "$NEWPY" -m pytest -q < backups/changed-tests.txt
+[ -s backups/changed-tests.txt ] && xargs "$TESTPY" -m pytest -q < backups/changed-tests.txt
 ```
 
 If a test fails, don't restart. Run it alone and find out whether the bot or the
@@ -127,8 +150,12 @@ mv .venv .venv-vOLD
 mv .venv-new .venv
 ```
 
-Otherwise just restart it. After a switch, use `python -m pip`, not `pip`: the
-`pip` script still points at the old folder name.
+Otherwise just restart it.
+
+After a switch, `pip`, `pytest`, `activate` and the other scripts in the folder still
+point at its old name. Use `.venv/bin/python -m pip` and so on. Before you switch,
+check that your service starts the bot with the folder's Python
+(`.venv/bin/python main.py`) and not through one of those scripts.
 
 ## 7. Verify
 
@@ -153,11 +180,19 @@ mv .venv .venv-vNEW && mv .venv-vOLD .venv     # only if you switched folders
 ```
 
 Restore `backups/config-vOLD.yaml` if you changed the config. If the new version
-changed the database, restore that too: remove `bbs_app.sqlite3-wal` and
-`bbs_app.sqlite3-shm`, and copy the backup over `bbs_app.sqlite3`. Everything
-stored since the backup is lost, including deletions members asked for, so those
-must be done again. `db-schema.md` names changes that older versions must not
-run against.
+changed the database, restore that too:
 
-Start the bot and verify as in step 7. `git switch main` returns to the normal
-branch for the next update.
+```bash
+rm -f "$DB-wal" "$DB-shm"
+cp backups/bbs_app-vOLD.sqlite3 "$DB"
+```
+
+Everything stored since the backup is lost, including deletions members asked
+for, so those must be done again. `db-schema.md` names changes that older
+versions must not run against.
+
+Start the bot and verify as in step 7.
+
+Leave the files like this until the next update. Then, just before step 4, run
+`git restore data/llm_models.json` and `git switch main`. That puts the newer code
+back on disk, so don't restart the bot between that and step 6.
