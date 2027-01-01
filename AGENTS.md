@@ -100,6 +100,7 @@ private channels, and multi-provider LLM chat. It runs headless on a server.
 - Schema and isolation columns: `Docs/Instructions/db-schema.md`
 - Env vars, Discord intents, bot permissions: `Docs/Instructions/env-and-discord-setup.md`
 - Command help sync procedure: `Docs/Instructions/command-help-sync.md`
+- Updating a deployed bot: `Docs/Instructions/update-deployment.md`
 - Feature overview: `Docs/ChatMaster_Features.md`; attachments:
   `Docs/Multimodal_Image_Support.md`; model limits and thinking modes:
   `app/model_config.py`

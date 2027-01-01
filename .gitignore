@@ -108,6 +108,7 @@ celerybeat.pid
 .env
 .venv
 .venv_linux
+.venv-*/
 env/
 venv/
 ENV/
