@@ -37,6 +37,9 @@ boto3>=1.44.23
 # No OSV advisory affects 2.x. numpy 2.5+ needs Python 3.12, the lowest
 # version the lock supports.
 numpy>=2.5.5
+# app/storage.py looks up time zones by name with zoneinfo. Windows has no time
+# zone data of its own, so it needs this package; Linux and macOS use the system's.
+tzdata>=2025.1 ; sys_platform == 'win32'
 # Transitive (requests, aiohttp, boto3). 2.8.1 is the lowest release that fixes
 # GHSA-rhw4-jf8v-p749, GHSA-8qhf-47q9-4g2j and GHSA-3964-798m-7ccq (all high).
 urllib3>=2.8.1

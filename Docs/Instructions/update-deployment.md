@@ -15,8 +15,8 @@ DB=bbs_app.sqlite3         # app.db_path in config.yaml
 
 ## Before the first update
 
-Write these down somewhere git does not track, such as `CLAUDE.local.md` listed
-in `.git/info/exclude`:
+Write these down somewhere git does not track, such as `CLAUDE.local.md` (it is
+gitignored):
 
 - how to stop, start and restart the bot (for example
   `sudo systemctl restart chatmaster`, or the Windows task that runs it)
@@ -29,23 +29,24 @@ in `.git/info/exclude`:
 ```bash
 git fetch --tags origin
 git status --short --branch
-cat VERSION; git show origin/main:VERSION
-git log --oneline HEAD..origin/main
+TAG=$(git describe --tags --abbrev=0 origin/main); echo "$TAG"
+cat VERSION; git show "$TAG:VERSION"
+git log --oneline HEAD.."$TAG"
 ```
 
-- Same version in both: the bot is up to date. Stop here, even if `git log` lists
-  commits. Documentation changes can reach `main` between releases.
+- `TAG` is the newest release. If both versions are the same, the bot is up to
+  date. Stop here. Commits on `main` after the tag belong to the next release.
 - The bot rewrites `data/llm_models.json`, so a change there is normal. Any
   other change to a tracked file is a local change; step 4 says what to do.
 
 ## 2. Decide
 
 ```bash
-git diff HEAD..origin/main -- CHANGELOG.md
-git diff HEAD..origin/main -- config.example.yaml requirements.in
-git diff --stat HEAD..origin/main -- requirements.txt
-git diff --stat HEAD..origin/main
-git diff HEAD..origin/main -- app/storage.py Docs/Instructions/db-schema.md
+git diff HEAD.."$TAG" -- CHANGELOG.md
+git diff HEAD.."$TAG" -- config.example.yaml requirements.in
+git diff --stat HEAD.."$TAG" -- requirements.txt
+git diff --stat HEAD.."$TAG"
+git diff HEAD.."$TAG" -- app/storage.py Docs/Instructions/db-schema.md
 ```
 
 Look for:
@@ -67,8 +68,9 @@ approved.
 
 ```bash
 mkdir -p backups
+chmod 700 backups
 git rev-parse HEAD > backups/commit-vOLD.txt
-cp config.yaml backups/config-vOLD.yaml
+[ -f config.yaml ] && cp config.yaml backups/config-vOLD.yaml
 "$PY" -c "import pathlib, sqlite3, sys; s = sqlite3.connect(pathlib.Path(sys.argv[1]).resolve().as_uri() + '?mode=ro', uri=True); d = sqlite3.connect(sys.argv[2]); s.backup(d); print(d.execute('PRAGMA integrity_check').fetchone()[0], d.execute('SELECT COUNT(*) FROM llm_messages').fetchone()[0], 'messages')" "$DB" backups/bbs_app-vOLD.sqlite3
 ```
 
@@ -77,8 +79,8 @@ prints an error, `DB` is wrong or you are in the wrong folder: fix that before
 you go on.
 
 These files can hold secrets and members' messages, including messages members
-delete later. Keep them private, and delete them once the new version has proved
-itself.
+delete later. `chmod 700` keeps other users of the server out (on Windows, use the
+folder's own permissions). Delete the files once the new version has proved itself.
 
 ## 4. Update the files
 
@@ -88,6 +90,9 @@ The running bot keeps its old code in memory until it restarts.
 git restore data/llm_models.json
 git merge --ff-only vNEW
 ```
+
+`git restore` drops the model list the bot last downloaded. That is harmless: the
+bot downloads it again.
 
 If git refuses, stop and find out why. Don't force or reset. For a local change,
 save it first (`git diff > backups/local-vOLD.patch`) and check whether the new
@@ -104,9 +109,7 @@ NEWPY=.venv-new/bin/python          # Windows: .venv-new/Scripts/python.exe
 "$NEWPY" -m pip check
 ```
 
-On Windows also run `"$NEWPY" -m pip install tzdata`. Python needs it there for
-time zone names, and the lock does not include it. If `requirements.txt` did not
-change, use `NEWPY="$PY"` below.
+If `requirements.txt` did not change, use `NEWPY="$PY"` below.
 
 Add a new setting to `config.yaml` only where the default is wrong for you, then
 check that the file loads:
@@ -116,7 +119,8 @@ test -f config.yaml && "$NEWPY" -c "from app.config import AppConfig; AppConfig.
 ```
 
 It must print `config ok`. Without the `test`, a missing `config.yaml` would pass,
-because the bot then loads `config.example.yaml`.
+because the bot then loads `config.example.yaml`. If you run without a
+`config.yaml` on purpose, leave the `test` out.
 
 ## 5. Test
 
@@ -131,7 +135,7 @@ TESTPY=.venv-test/bin/python        # Windows: .venv-test/Scripts/python.exe
 "$TESTPY" -m pip install -r requirements-dev.txt
 ```
 
-On Windows, add `tzdata` here too. Then:
+Keep this folder if you like: the same commands bring it up to date next time. Then:
 
 ```bash
 git diff --name-only --diff-filter=d "$(cat backups/commit-vOLD.txt)" HEAD -- 'tests/test_*.py' > backups/changed-tests.txt
@@ -164,7 +168,9 @@ In the log, after the restart time:
 - `Starting ChatMaster vNEW`
 - `sync complete - N commands synced`
 - `Bot connected as ... (ChatMaster vNEW)`
-- no `[ERROR]` lines or tracebacks
+- no errors or tracebacks. The log file writes the level as `[ERROR]`. The console,
+  and so `journalctl -u chatmaster --since "10 min ago"`, writes `ERROR` without
+  brackets.
 
 Then mention the bot in Discord and check that it answers. If commands changed,
 reload Discord (Ctrl+R) to see them.
