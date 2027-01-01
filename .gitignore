@@ -241,6 +241,7 @@ majorbbs-console/
 *.sqlite3
 *.db
 .claude/settings.local.json
+CLAUDE.local.md
 .claude/scheduled_tasks.lock
 .remember/
 .superpowers/
